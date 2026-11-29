@@ -1,3 +1,4 @@
+import CoreFoundation
 import Foundation
 
 final class UsageFetcher {
@@ -554,7 +555,9 @@ final class UsageFetcher {
     /// 同一个字段在不同账号上见过数字和字符串两种写法，都接受；接不住返回 nil，
     /// 而不是当成 0——一个凭空的 0 会被读成「额度用光了」。
     static func flexibleDouble(_ value: Any?) -> Double? {
-        if let number = value as? NSNumber, !(value is Bool) { return number.doubleValue }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() {
+            return number.doubleValue
+        }
         if let text = value as? String {
             return Double(text.trimmingCharacters(in: .whitespacesAndNewlines))
         }

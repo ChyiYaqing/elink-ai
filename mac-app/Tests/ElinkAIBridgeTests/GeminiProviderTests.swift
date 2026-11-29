@@ -212,6 +212,35 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertTrue(usage.scopedLimits.isEmpty)
     }
 
+    func testAntigravityStatuslineParsesExhaustedAndUnusedQuotaFromJSON() throws {
+        let now = Date(timeIntervalSince1970: 1_783_933_200)
+        let data = Data("""
+        {
+          "quota": {
+            "gemini-5h": {"remaining_fraction": 1, "reset_time": "2026-07-13T12:00:00Z"},
+            "gemini-weekly": {"remaining_fraction": 0, "reset_time": "2026-07-18T09:00:00Z"}
+          }
+        }
+        """.utf8)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        let usage = UsageFetcher.antigravityStatuslineGeminiUsage(payload, fetchedAt: now, now: now)
+
+        XCTAssertEqual(usage.primary.percent, 0)
+        XCTAssertEqual(usage.weekly.percent, 100)
+        XCTAssertEqual(usage.weekly.resetAt, now.addingTimeInterval(5 * 24 * 3600))
+    }
+
+    func testFlexibleDoubleRejectsJSONBooleansAndAcceptsNumbersAndNumericStrings() throws {
+        let data = Data(#"{"enabled": true, "disabled": false, "fraction": 0.25, "string": " 0.75 "}"#.utf8)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        XCTAssertNil(UsageFetcher.flexibleDouble(payload["enabled"]))
+        XCTAssertNil(UsageFetcher.flexibleDouble(payload["disabled"]))
+        XCTAssertEqual(UsageFetcher.flexibleDouble(payload["fraction"]), 0.25)
+        XCTAssertEqual(UsageFetcher.flexibleDouble(payload["string"]), 0.75)
+    }
+
     func testParsesAntigravityTranscriptUsageAndPricesGeminiModels() throws {
         let jsonl = """
         {"step_index": 0, "type": "USER_INPUT", "created_at": "2026-11-25T02:19:20Z"}
