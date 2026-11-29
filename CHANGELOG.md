@@ -6,6 +6,13 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.24
+
+### Fixed
+
+- The Mac app now shows 100% used when Gemini's 7-day quota is exhausted and
+  0% used when it is untouched, with the reset time preserved.
+
 ## 0.1.23
 
 ### Changed
