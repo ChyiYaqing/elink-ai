@@ -10,9 +10,12 @@ import sys
 import tempfile
 
 
-def weekly_quota(payload):
+WEEKLY_BUCKETS = ("gemini-weekly", "3p-weekly")
+
+
+def weekly_quota(payload, name):
     quota = payload.get("quota")
-    bucket = quota.get("gemini-weekly") if isinstance(quota, dict) else None
+    bucket = quota.get(name) if isinstance(quota, dict) else None
     if not isinstance(bucket, dict) or bucket.get("disabled") is True:
         return None
     key = "remaining_fraction" if "remaining_fraction" in bucket else "remainingFraction"
@@ -36,23 +39,24 @@ def preserve_weekly_usage(previous, incoming, now):
         return
     if previous.get("email") != email or previous.get("plan_tier") != incoming.get("plan_tier"):
         return
-    old = weekly_quota(previous)
-    new = weekly_quota(incoming)
-    if old is None or new is None:
-        return
-    old_bucket, _, old_remaining, old_reset = old
-    bucket, key, remaining, reset = new
-    # Repaints from other sessions have no quota observation timestamp. Within
-    # the same active window, keep the lowest remaining fraction seen so far.
-    if old_reset == reset and reset > now and old_remaining < remaining:
-        bucket[key] = old_remaining
-    elif old_reset > now >= reset:
-        # A session can keep reporting the expired window after a reset.
-        restored = old_bucket.copy()
-        for countdown in ("reset_in_seconds", "resetInSeconds"):
-            if countdown in restored:
-                restored[countdown] = int((old_reset - now).total_seconds())
-        incoming["quota"]["gemini-weekly"] = restored
+    for name in WEEKLY_BUCKETS:
+        old = weekly_quota(previous, name)
+        new = weekly_quota(incoming, name)
+        if old is None or new is None:
+            continue
+        old_bucket, _, old_remaining, old_reset = old
+        bucket, key, remaining, reset = new
+        # Repaints from other sessions have no quota observation timestamp. Within
+        # the same active window, keep the lowest remaining fraction seen so far.
+        if old_reset == reset and reset > now and old_remaining < remaining:
+            bucket[key] = old_remaining
+        elif old_reset > now >= reset:
+            # A session can keep reporting the expired window after a reset.
+            restored = old_bucket.copy()
+            for countdown in ("reset_in_seconds", "resetInSeconds"):
+                if countdown in restored:
+                    restored[countdown] = int((old_reset - now).total_seconds())
+            incoming["quota"][name] = restored
 
 
 def update_cache(payload, directory):
