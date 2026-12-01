@@ -100,3 +100,16 @@ def test_concurrent_snapshots_keep_the_highest_weekly_usage(tmp_path):
                           [0.4, 0, 0.7, 0.2, 0.5, 0.9, 0.6, 0.8] * 2))
 
     assert read_snapshot(tmp_path)["quota"]["gemini-weekly"]["remaining_fraction"] == 0
+
+
+def test_older_session_cannot_replace_claude_gpt_weekly_quota(tmp_path):
+    reset = datetime.now(timezone.utc) + timedelta(days=4)
+    fresh = snapshot(0.5, reset)
+    fresh["quota"]["3p-weekly"] = {"remaining_fraction": 0.6, "reset_time": reset.isoformat()}
+    older = snapshot(0.5, reset)
+    older["quota"]["3p-weekly"] = {"remaining_fraction": 0.9, "reset_time": reset.isoformat()}
+
+    write_snapshot(tmp_path, fresh)
+    write_snapshot(tmp_path, older)
+
+    assert read_snapshot(tmp_path)["quota"]["3p-weekly"] == fresh["quota"]["3p-weekly"]

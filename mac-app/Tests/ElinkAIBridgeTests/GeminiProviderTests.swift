@@ -209,7 +209,53 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertEqual(usage.primary.resetMinutes, 180)
         XCTAssertEqual(usage.weekly.percent ?? -1, 6.22, accuracy: 0.01)
         XCTAssertEqual(usage.weekly.resetMinutes, 5 * 24 * 60)
-        XCTAssertTrue(usage.scopedLimits.isEmpty)
+        // Claude/GPT 池单独成行，不影响 Gemini 的 5h / 7d；claude-sonnet 等未知键忽略
+        XCTAssertEqual(usage.scopedLimits.map(\.id), ["3p-5h", "3p-weekly"])
+        XCTAssertEqual(usage.scopedLimits[0].window.percent, 0)
+        XCTAssertEqual(usage.scopedLimits[0].window.resetMinutes, 5 * 60)
+        XCTAssertEqual(usage.scopedLimits[1].window.resetMinutes, 7 * 24 * 60)
+    }
+
+    func testAntigravityStatuslineShowsIdleAndActiveClaudeGPTQuota() throws {
+        let now = Date(timeIntervalSince1970: 1_783_933_200) // 2026-07-13T09:00:00Z
+        let data = Data("""
+        {
+          "quota": {
+            "3p-5h": {"remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z", "reset_in_seconds": 0},
+            "3p-weekly": {"remaining_fraction": 0.9029207, "reset_time": "2026-07-18T09:00:00Z"},
+            "gemini-5h": {"remaining_fraction": 1, "reset_time": "2026-07-13T12:00:00Z", "disabled": true},
+            "gemini-weekly": {"remaining_fraction": 0, "reset_time": "2026-07-16T09:00:00Z"}
+          }
+        }
+        """.utf8)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        let usage = UsageFetcher.antigravityStatuslineGeminiUsage(payload, fetchedAt: now, now: now)
+
+        XCTAssertNil(usage.primary.percent)
+        XCTAssertEqual(usage.weekly.percent, 100)
+        XCTAssertEqual(usage.scopedLimits.map(\.id), ["3p-5h", "3p-weekly"])
+        // 没用过的 5h 窗口：0%、无活跃窗口，而不是整行消失
+        XCTAssertEqual(usage.scopedLimits[0].window, UsageWindow(percent: 0))
+        XCTAssertEqual(usage.scopedLimits[1].window.percent ?? -1, 9.71, accuracy: 0.01)
+        XCTAssertEqual(usage.scopedLimits[1].window.resetMinutes, 5 * 24 * 60)
+    }
+
+    func testGeminiAPIResultKeepsClaudeGPTQuotaFromStatuslineCache() {
+        let now = Date()
+        let window = UsageWindow(percent: 20, resetMinutes: 60, resetAt: now.addingTimeInterval(3600))
+        let thirdParty = ScopedLimit(id: "3p-weekly", title: "Claude/GPT 7d", window: window)
+        let stale = ProviderUsage(weekly: window,
+                                  scopedLimits: [ScopedLimit(id: "gemini-pro", title: "gemini-pro", window: window),
+                                                 thirdParty],
+                                  fetchedAt: now.addingTimeInterval(-1800))
+
+        let merged = UsageFetcher.mergeGeminiFallback(
+            live: ProviderUsage(primary: window, fetchedAt: now), stale: stale)
+
+        XCTAssertNil(merged.weekly.percent)
+        XCTAssertEqual(merged.scopedLimits, [thirdParty])
+        XCTAssertFalse(merged.isCached)
     }
 
     func testAntigravityStatuslineParsesExhaustedAndUnusedQuotaFromJSON() throws {

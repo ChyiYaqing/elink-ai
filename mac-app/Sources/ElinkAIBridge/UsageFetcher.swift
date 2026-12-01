@@ -913,8 +913,16 @@ final class UsageFetcher {
     /// UsageWindow 不带时间，拼起来会把旧窗口当成本轮数据。API 完全没数据时
     /// 才退回旧缓存，标为缓存（让 keepLastGood 的时间戳检查保住内存里更新的
     /// 值），并保留 API 的错误，429 退避靠它识别。
+    ///
+    /// Claude/GPT（`3p-*`）额度只有 statusLine 缓存里有，API 不返回，缓存就是
+    /// 能拿到的最新值，所以 API 胜出时也带上，免得这两行随 agy 是否在跑忽隐忽现。
     static func mergeGeminiFallback(live: ProviderUsage, stale: ProviderUsage?) -> ProviderUsage {
-        guard let stale, live.primary.percent == nil, live.weekly.percent == nil else { return live }
+        guard let stale else { return live }
+        guard live.primary.percent == nil, live.weekly.percent == nil else {
+            var usage = live
+            usage.scopedLimits += stale.scopedLimits.filter { $0.id.hasPrefix("3p-") }
+            return usage
+        }
         var usage = stale
         usage.isCached = true
         usage.error = live.error
@@ -1006,7 +1014,7 @@ final class UsageFetcher {
 
         for key in quota.keys.sorted() {
             let lower = key.lowercased()
-            // 只取 Gemini 自己的 bucket（跳过 3p-5h / 3p-weekly / claude / gpt 等第三方池）
+            // 只取 Gemini 自己的 bucket（3p-5h / 3p-weekly 在下面单独处理）
             guard lower.contains("gemini") else { continue }
             guard let entry = quota[key] as? [String: Any] else { continue }
             if entry["disabled"] as? Bool == true { continue }
@@ -1054,6 +1062,33 @@ final class UsageFetcher {
             if lower != "gemini-5h" && lower != "gemini-weekly" {
                 scopedLimits.append(ScopedLimit(id: key, title: key, window: window))
             }
+        }
+
+        // Claude / GPT 等第三方模型在 Antigravity 里共用 `3p-*` 这一池额度，和
+        // Gemini 分开计；挂在 Gemini 卡片的 scopedLimits 下，不参与 primary / weekly。
+        for (key, title) in [("3p-5h", tr("Claude/GPT 5 小时", "Claude/GPT 5h")),
+                             ("3p-weekly", tr("Claude/GPT 7 天", "Claude/GPT 7d"))] {
+            guard let entry = quota[key] as? [String: Any],
+                  entry["disabled"] as? Bool != true,
+                  let remaining = flexibleDouble(entry["remaining_fraction"])
+                      ?? flexibleDouble(entry["remainingFraction"]) else { continue }
+            let clampedRemaining = min(1.0, max(0.0, remaining))
+            let resetAt = (entry["reset_time"] as? String).flatMap(Self.isoDate)
+                ?? (entry["resetTime"] as? String).flatMap(Self.isoDate)
+            var window = UsageWindow(
+                percent: (1.0 - clampedRemaining) * 100.0,
+                resetMinutes: resetAt.flatMap {
+                    Self.remainingMinutes(untilEpoch: $0.timeIntervalSince1970, now: now)
+                },
+                resetAt: resetAt
+            ).discardingIfExpired(at: now)
+            // 没用过的窗口 agy 报 remaining 1、reset_time 1970：显示 0%、无活跃窗口，
+            // 而不是当成过期窗口整行藏掉。
+            if clampedRemaining == 1, window.percent == nil {
+                window = UsageWindow(percent: 0)
+            }
+            guard window.percent != nil else { continue }
+            scopedLimits.append(ScopedLimit(id: key, title: title, window: window))
         }
 
         func pickWorst(_ windows: [UsageWindow]) -> UsageWindow {
