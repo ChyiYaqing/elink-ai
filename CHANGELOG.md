@@ -6,6 +6,25 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.25
+
+### Added
+
+- The Gemini card in the Mac app now shows Antigravity's separate Claude/GPT
+  5-hour and 7-day quota limits (`3p-5h` and `3p-weekly`) alongside Gemini's
+  own windows, retaining them when Code Assist API results win and showing idle
+  5-hour windows as 0% with no active window.
+
+### Fixed
+
+- The Antigravity statusLine hook (`hooks/antigravity-statusline.sh`) now
+  prevents stale sessions from overwriting newer `gemini-weekly` and
+  `3p-weekly` quota usage within the same reset window or after a window resets.
+- Both the Mac app and Linux TUI now suppress persistent `HTTP 403` error
+  notices when falling back to cached Antigravity statusLine quota on personal
+  Google AI accounts, keeping only the cached freshness badge while preserving
+  uncached 403 and non-403 errors.
+
 ## 0.1.24
 
 ### Fixed
