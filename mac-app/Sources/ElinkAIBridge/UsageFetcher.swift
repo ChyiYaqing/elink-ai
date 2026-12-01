@@ -912,7 +912,8 @@ final class UsageFetcher {
     /// API 拿到任一窗口就整份用 API 的：两个来源各窗口的采集时间不同，而
     /// UsageWindow 不带时间，拼起来会把旧窗口当成本轮数据。API 完全没数据时
     /// 才退回旧缓存，标为缓存（让 keepLastGood 的时间戳检查保住内存里更新的
-    /// 值），并保留 API 的错误，429 退避靠它识别。
+    /// 值），并保留 API 的错误，429 退避靠它识别；但个人账号调 Code Assist
+    /// 固定返回 HTTP 403，有 statusLine 缓存兜底时不挂这条常驻报错。
     ///
     /// Claude/GPT（`3p-*`）额度只有 statusLine 缓存里有，API 不返回，缓存就是
     /// 能拿到的最新值，所以 API 胜出时也带上，免得这两行随 agy 是否在跑忽隐忽现。
@@ -925,7 +926,7 @@ final class UsageFetcher {
         }
         var usage = stale
         usage.isCached = true
-        usage.error = live.error
+        usage.error = live.error?.contains("HTTP 403") == true ? nil : live.error
         return usage
     }
 

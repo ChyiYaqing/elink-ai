@@ -961,12 +961,15 @@ pub fn statusline_usage(json: &Value, fetched_at: i64, now: i64) -> Option<Provi
 /// splicing them would pass an old window off as this round's data. Only when
 /// the API has nothing does the stale statusLine cache stand in, flagged cached
 /// so `keep_last_good`'s timestamp check keeps fresher in-memory values, and
-/// keeping the API error, which the 429 backoff is detected from.
+/// keeping the API error, which the 429 backoff is detected from. Consumer
+/// Google AI accounts always get HTTP 403 from Code Assist, so suppress that
+/// noise when the statusLine cache stands in.
 fn merge_gemini_fallback(live: ProviderUsage, stale: Option<ProviderUsage>) -> ProviderUsage {
     match stale {
         Some(stale) if live.primary.percent.is_none() && live.weekly.percent.is_none() => {
+            let error = live.error.filter(|message| !message.contains("HTTP 403"));
             ProviderUsage {
-                error: live.error,
+                error,
                 is_cached: true,
                 ..stale
             }
@@ -2025,6 +2028,20 @@ mod tests {
         let kept = keep_last_good(&newer, merged, NOW);
         assert_eq!(kept.primary.percent, Some(30.0));
         assert!(kept.error.as_deref().unwrap().contains("429"));
+
+        // Consumer accounts get HTTP 403 from Code Assist: suppress that error when
+        // statusLine cache fills in, but keep it when no cache exists.
+        let forbidden = ProviderUsage::with_error("gemini usage HTTP 403");
+        let cached_forbidden = merge_gemini_fallback(forbidden.clone(), Some(stale));
+        assert!(cached_forbidden.is_cached);
+        assert_eq!(cached_forbidden.weekly.percent, Some(40.0));
+        assert_eq!(cached_forbidden.error, None);
+
+        let uncached_forbidden = merge_gemini_fallback(forbidden, None);
+        assert_eq!(
+            uncached_forbidden.error.as_deref(),
+            Some("gemini usage HTTP 403")
+        );
     }
 
     #[test]
