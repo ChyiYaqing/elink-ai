@@ -30,6 +30,19 @@ final class GeminiProviderTests: XCTestCase {
         let kept = UsageFetcher.keepLastGood(old: newer, new: fallback)
         XCTAssertEqual(kept.primary.percent, 30)
         XCTAssertEqual(kept.error, "Gemini usage HTTP 429")
+
+        // 个人账号调 Code Assist 返回 403：有 statusLine 缓存兜底时静默显示缓存，
+        // 无缓存时仍保留 403 报错
+        for message in ["Gemini usage HTTP 403", "Gemini 用量 HTTP 403"] {
+            let forbidden = UsageFetcher.mergeGeminiFallback(
+                live: ProviderUsage(error: message), stale: stale)
+            XCTAssertTrue(forbidden.isCached)
+            XCTAssertEqual(forbidden.weekly.percent, 40)
+            XCTAssertNil(forbidden.error)
+        }
+        let noCacheForbidden = UsageFetcher.mergeGeminiFallback(
+            live: ProviderUsage(error: "Gemini usage HTTP 403"), stale: nil)
+        XCTAssertEqual(noCacheForbidden.error, "Gemini usage HTTP 403")
     }
 
     func testParsesGeminiFiveHourAndWeeklyQuotaBuckets() {
