@@ -112,6 +112,7 @@ final class ClaudeDelegatedRefreshTests: XCTestCase {
                 }
                 return renewSucceeds
             },
+            antigravityUsageProvider: { nil },
             requestHandler: { request in
                 guard request.url?.host == "api.anthropic.com" else {
                     return UsageFetcher.HTTPOutcome(data: Data("{}".utf8), status: 401, retryAfter: nil)

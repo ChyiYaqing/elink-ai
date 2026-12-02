@@ -23,6 +23,7 @@ final class UsageFetcher {
     private let claudeRefresher: (Bool) -> Bool
     private let geminiCredentialsProvider: () -> Result<GeminiCredentials, CredentialError>?
     private let antigravityStatuslineFilePath: String
+    private let antigravityUsageProvider: () -> Data?
     private let requestHandler: (URLRequest) -> HTTPOutcome?
     var onUpdate: (() -> Void)?
 
@@ -56,6 +57,7 @@ final class UsageFetcher {
          claudeRefresher: ((Bool) -> Bool)? = nil,
          geminiCredentialsProvider: (() -> Result<GeminiCredentials, CredentialError>?)? = nil,
          antigravityStatuslinePath: String = UsageFetcher.antigravityStatuslinePath,
+         antigravityUsageProvider: (() -> Data?)? = nil,
          requestHandler: ((URLRequest) -> HTTPOutcome?)? = nil) {
         self.cacheStore = cacheStore
         self.claudeTokenProvider = claudeTokenProvider ?? Self.claudeToken
@@ -67,6 +69,7 @@ final class UsageFetcher {
         }
         self.geminiCredentialsProvider = geminiCredentialsProvider ?? Self.defaultGeminiCredentialsFromDisk
         self.antigravityStatuslineFilePath = antigravityStatuslinePath
+        self.antigravityUsageProvider = antigravityUsageProvider ?? Self.defaultAntigravityCLIUsageData
         self.requestHandler = requestHandler ?? Self.request
         storedClaude = cacheStore?.cachedUsage(provider: "claude") ?? ProviderUsage()
         storedCodex = cacheStore?.cachedUsage(provider: "codex") ?? ProviderUsage()
@@ -924,13 +927,118 @@ final class UsageFetcher {
     }
 
     private func fetchGemini() -> ProviderUsage {
-        // 优先读 Antigravity CLI statusLine 写入的本地缓存：官方文档化路径，
-        // 直接包含 gemini-5h / gemini-weekly，且不受旧 Gemini CLI 个人账号 403 限制。
-        // 缓存只在 agy 运行时刷新，过了新鲜期就改问 Code Assist API，API 拿不到
-        // 数据时才退回旧缓存，否则周额度会一直停在旧值。
+        // 1. 优先调用官方子命令 `agy usage --json`：直接拿实时权威的 4 组配额
+        //    （gemini-5h / gemini-weekly / 3p-5h / 3p-weekly），不依赖 statusLine
+        //    配置，也不受旧 Gemini CLI 个人账号 403 限制。
+        if let cliUsage = fetchGeminiFromAntigravityCLI() { return cliUsage }
+        // 2. 未安装 agy 或命令失败时，退回本地 statusLine 缓存与 Code Assist API。
         let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath)
         if let cached, cached.fresh { return cached.usage }
         return Self.mergeGeminiFallback(live: fetchGeminiFromAPI(), stale: cached?.usage)
+    }
+
+    private func fetchGeminiFromAntigravityCLI() -> ProviderUsage? {
+        guard let data = antigravityUsageProvider(),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        return Self.antigravityCLIUsage(json, fetchedAt: Date())
+    }
+
+    static let antigravityBinaryCandidates = [
+        "~/.local/bin/agy", "/opt/homebrew/bin/agy", "/usr/local/bin/agy",
+    ]
+
+    static func antigravityBinary(
+        candidates: [String] = antigravityBinaryCandidates,
+        pathEnv: String? = ProcessInfo.processInfo.environment["PATH"],
+        isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
+    ) -> String? {
+        var paths: [String] = []
+        if let pathEnv {
+            for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
+                paths.append((String(dir) as NSString).appendingPathComponent("agy"))
+            }
+        }
+        paths.append(contentsOf: candidates.map { ($0 as NSString).expandingTildeInPath })
+        var seen: Set<String> = []
+        for path in paths where seen.insert(path).inserted {
+            if isExecutable(path) { return path }
+        }
+        return nil
+    }
+
+    private static let agyReaper = DispatchQueue(label: "elink.agy.reaper")
+
+    private static func defaultAntigravityCLIUsageData() -> Data? {
+        guard let binary = antigravityBinary() else { return nil }
+        return runAntigravityUsageCLI(binary: binary)
+    }
+
+    static func runAntigravityUsageCLI(binary: String, timeout: TimeInterval = 20) -> Data? {
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: binary)
+        process.arguments = ["usage", "--json"]
+        process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
+        process.standardInput = FileHandle.nullDevice
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+
+        // 与 UpdateChecker.runCLI 一致：超时用 SIGKILL 保证管道必 EOF，避免卡死。
+        let pid = process.processIdentifier
+        let lock = NSLock()
+        var reaped = false
+        let killer = DispatchSource.makeTimerSource(queue: agyReaper)
+        killer.schedule(deadline: .now() + timeout)
+        killer.setEventHandler { lock.holding { if !reaped { kill(pid, SIGKILL) } } }
+        killer.resume()
+
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        lock.holding { reaped = true }
+        killer.cancel()
+
+        if process.terminationReason != .exit {
+            Log.warning("agy usage --json timed out after \(Int(timeout))s", category: "usage")
+            return nil
+        }
+        guard process.terminationStatus == 0, !data.isEmpty else { return nil }
+        return data
+    }
+
+    /// 解析 `agy usage --json` 输出：`command.data.groups[].buckets[]` 每项自带
+    /// `id`（`gemini-5h`、`gemini-weekly`、`3p-5h`、`3p-weekly`）、`remaining_fraction`、
+    /// `reset_time` 与可选 `disabled`，归一化成 statusLine 同构字典复用解析逻辑。
+    static func antigravityCLIUsage(
+        _ json: [String: Any],
+        fetchedAt: Date = Date(),
+        now: Date = Date()
+    ) -> ProviderUsage? {
+        if let status = json["status"] as? String, status.uppercased() != "SUCCESS" {
+            return nil
+        }
+        guard let command = json["command"] as? [String: Any],
+              let data = command["data"] as? [String: Any],
+              let groups = data["groups"] as? [[String: Any]] else {
+            return nil
+        }
+        var quota: [String: Any] = [:]
+        for group in groups {
+            for bucket in group["buckets"] as? [[String: Any]] ?? [] {
+                guard let id = bucket["id"] as? String, !id.isEmpty else { continue }
+                quota[id] = bucket
+            }
+        }
+        guard !quota.isEmpty else { return nil }
+        let usage = antigravityStatuslineGeminiUsage(["quota": quota], fetchedAt: fetchedAt, now: now)
+        guard usage.primary.percent != nil
+            || usage.weekly.percent != nil
+            || !usage.scopedLimits.isEmpty else {
+            return nil
+        }
+        return usage
     }
 
     /// API 拿到任一窗口就整份用 API 的：两个来源各窗口的采集时间不同，而

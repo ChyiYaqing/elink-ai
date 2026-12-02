@@ -76,6 +76,7 @@ final class UsageBackoffTests: XCTestCase {
         let validUsage = Data(#"{"five_hour":{"utilization":11,"resets_at":"2099-01-01T00:00:00Z"},"seven_day":{"utilization":22,"resets_at":"2099-01-02T00:00:00Z"}}"#.utf8)
         let fetcher = UsageFetcher(
             claudeTokenProvider: { .success("test-claude-token") },
+            antigravityUsageProvider: { nil },
             requestHandler: { request in
                 guard request.url?.host == "api.anthropic.com" else {
                     return UsageFetcher.HTTPOutcome(data: Data("{}".utf8), status: 401, retryAfter: nil)

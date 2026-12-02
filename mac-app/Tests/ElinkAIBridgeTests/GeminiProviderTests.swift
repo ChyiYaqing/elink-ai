@@ -362,4 +362,164 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertEqual(third.primary.percent ?? -1, 65.0, accuracy: 0.01)
         XCTAssertEqual(third.weekly.percent ?? -1, 38.0, accuracy: 0.01)
     }
+
+    func testParsesAntigravityCLIUsageJSON() throws {
+        let now = Date(timeIntervalSince1970: 1_783_933_200) // 2026-07-13T09:00:00Z
+        let data = Data("""
+        {
+          "conversation_id": "",
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {
+                      "id": "gemini-weekly",
+                      "window": "weekly",
+                      "remaining_fraction": 0.44707545,
+                      "reset_time": "2026-07-18T09:00:00Z"
+                    },
+                    {
+                      "id": "gemini-5h",
+                      "window": "5h",
+                      "remaining_fraction": 0.6805532,
+                      "reset_time": "2026-07-13T12:00:00Z"
+                    }
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {
+                      "id": "3p-weekly",
+                      "window": "weekly",
+                      "remaining_fraction": 0,
+                      "reset_time": "2026-07-17T09:00:00Z"
+                    },
+                    {
+                      "id": "3p-5h",
+                      "window": "5h",
+                      "disabled": true,
+                      "remaining_fraction": 1
+                    }
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """.utf8)
+        let payload = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+
+        let usage = try XCTUnwrap(UsageFetcher.antigravityCLIUsage(payload, fetchedAt: now, now: now))
+        XCTAssertEqual(usage.primary.percent ?? -1, 31.94, accuracy: 0.01)
+        XCTAssertEqual(usage.primary.resetMinutes, 180)
+        XCTAssertEqual(usage.weekly.percent ?? -1, 55.29, accuracy: 0.01)
+        XCTAssertEqual(usage.weekly.resetMinutes, 5 * 24 * 60)
+        XCTAssertEqual(usage.scopedLimits.map(\.id), ["3p-weekly"])
+        XCTAssertEqual(usage.scopedLimits[0].window.percent, 100)
+        XCTAssertEqual(usage.scopedLimits[0].window.resetMinutes, 4 * 24 * 60)
+        XCTAssertFalse(usage.isCached)
+
+        var failed = payload
+        failed["status"] = "ERROR"
+        XCTAssertNil(UsageFetcher.antigravityCLIUsage(failed, fetchedAt: now, now: now))
+    }
+
+    func testAntigravityBinaryDiscoveryPrefersPathThenCandidates() {
+        let fromPath = UsageFetcher.antigravityBinary(
+            candidates: ["/opt/homebrew/bin/agy"],
+            pathEnv: "/custom/bin:/usr/bin",
+            isExecutable: { $0 == "/custom/bin/agy" || $0 == "/opt/homebrew/bin/agy" }
+        )
+        XCTAssertEqual(fromPath, "/custom/bin/agy")
+
+        let fromCandidate = UsageFetcher.antigravityBinary(
+            candidates: ["/opt/homebrew/bin/agy"],
+            pathEnv: "/usr/bin:/bin",
+            isExecutable: { $0 == "/opt/homebrew/bin/agy" }
+        )
+        XCTAssertEqual(fromCandidate, "/opt/homebrew/bin/agy")
+
+        let missing = UsageFetcher.antigravityBinary(
+            candidates: ["/opt/homebrew/bin/agy"],
+            pathEnv: "/usr/bin",
+            isExecutable: { _ in false }
+        )
+        XCTAssertNil(missing)
+    }
+
+    func testFetchGeminiPrefersAntigravityCLIOverStatuslineAndFallsBackWhenCLINil() throws {
+        let tempPath = NSTemporaryDirectory() + "elink-agy-cli-fallback-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tempPath) }
+
+        let now = Date()
+        let formatter = ISO8601DateFormatter()
+        let fiveHourReset = formatter.string(from: now.addingTimeInterval(3 * 3600))
+        let weeklyReset = formatter.string(from: now.addingTimeInterval(5 * 24 * 3600))
+        let statuslineBody = """
+        {
+          "quota": {
+            "gemini-5h": {"remaining_fraction": 0.9, "reset_time": "\(fiveHourReset)"},
+            "gemini-weekly": {"remaining_fraction": 0.8, "reset_time": "\(weeklyReset)"}
+          }
+        }
+        """
+        try Data(statuslineBody.utf8).write(to: URL(fileURLWithPath: tempPath))
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-30)], ofItemAtPath: tempPath
+        )
+
+        let cliData = Data("""
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"id": "gemini-5h", "remaining_fraction": 0.68, "reset_time": "\(fiveHourReset)"},
+                    {"id": "gemini-weekly", "remaining_fraction": 0.45, "reset_time": "\(weeklyReset)"}
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """.utf8)
+
+        let cliFetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: tempPath,
+            antigravityUsageProvider: { cliData },
+            requestHandler: { _ in nil }
+        )
+        let cliDone = expectation(description: "cli refresh")
+        cliFetcher.refresh(force: true) { cliDone.fulfill() }
+        wait(for: [cliDone], timeout: 5)
+        XCTAssertEqual(cliFetcher.gemini.primary.percent ?? -1, 32.0, accuracy: 0.01)
+        XCTAssertEqual(cliFetcher.gemini.weekly.percent ?? -1, 55.0, accuracy: 0.01)
+        XCTAssertFalse(cliFetcher.gemini.isCached)
+
+        // CLI 不可用时平滑回退到本地 statusLine 缓存
+        let fallbackFetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: tempPath,
+            antigravityUsageProvider: { nil },
+            requestHandler: { _ in nil }
+        )
+        let fallbackDone = expectation(description: "fallback refresh")
+        fallbackFetcher.refresh(force: true) { fallbackDone.fulfill() }
+        wait(for: [fallbackDone], timeout: 5)
+        XCTAssertEqual(fallbackFetcher.gemini.primary.percent ?? -1, 10.0, accuracy: 0.01)
+        XCTAssertEqual(fallbackFetcher.gemini.weekly.percent ?? -1, 20.0, accuracy: 0.01)
+        XCTAssertFalse(fallbackFetcher.gemini.isCached)
+    }
 }
