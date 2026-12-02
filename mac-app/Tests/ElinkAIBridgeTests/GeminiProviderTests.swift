@@ -318,4 +318,48 @@ final class GeminiProviderTests: XCTestCase {
         )
         XCTAssertEqual(cost, 4.65, accuracy: 0.001)
     }
+
+    func testUsageFetcherGeminiReadsFresherAntigravityStatuslineWithoutWaitingForTimer() throws {
+        let tempPath = NSTemporaryDirectory() + "elink-agy-statusline-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tempPath) }
+
+        let now = Date()
+        let formatter = ISO8601DateFormatter()
+        let fiveHourReset = formatter.string(from: now.addingTimeInterval(3 * 3600))
+        let weeklyReset = formatter.string(from: now.addingTimeInterval(5 * 24 * 3600))
+
+        func writeStatusline(fiveHourRemaining: Double, weeklyRemaining: Double, mtime: Date) throws {
+            let body = """
+            {
+              "quota": {
+                "gemini-5h": {"remaining_fraction": \(fiveHourRemaining), "reset_time": "\(fiveHourReset)"},
+                "gemini-weekly": {"remaining_fraction": \(weeklyRemaining), "reset_time": "\(weeklyReset)"}
+              }
+            }
+            """
+            try Data(body.utf8).write(to: URL(fileURLWithPath: tempPath))
+            try FileManager.default.setAttributes([.modificationDate: mtime], ofItemAtPath: tempPath)
+        }
+
+        try writeStatusline(fiveHourRemaining: 0.8, weeklyRemaining: 0.9, mtime: now.addingTimeInterval(-60))
+        let fetcher = UsageFetcher(antigravityStatuslinePath: tempPath)
+
+        let first = fetcher.gemini
+        XCTAssertEqual(first.primary.percent ?? -1, 20.0, accuracy: 0.01)
+        XCTAssertEqual(first.weekly.percent ?? -1, 10.0, accuracy: 0.01)
+        XCTAssertFalse(first.isCached)
+
+        // 更新本地 statusLine 文件后，不等待 120s 定时器即可读到最新值
+        try writeStatusline(fiveHourRemaining: 0.35, weeklyRemaining: 0.62, mtime: now.addingTimeInterval(-5))
+        let second = fetcher.gemini
+        XCTAssertEqual(second.primary.percent ?? -1, 65.0, accuracy: 0.01)
+        XCTAssertEqual(second.weekly.percent ?? -1, 38.0, accuracy: 0.01)
+        XCTAssertFalse(second.isCached)
+
+        // 超过新鲜期（10 分钟）的旧文件不会覆盖内存里更新鲜的数值
+        try writeStatusline(fiveHourRemaining: 0.99, weeklyRemaining: 0.99, mtime: now.addingTimeInterval(-900))
+        let third = fetcher.gemini
+        XCTAssertEqual(third.primary.percent ?? -1, 65.0, accuracy: 0.01)
+        XCTAssertEqual(third.weekly.percent ?? -1, 38.0, accuracy: 0.01)
+    }
 }

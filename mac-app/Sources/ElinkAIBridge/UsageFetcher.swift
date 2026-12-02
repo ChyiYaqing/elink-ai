@@ -22,17 +22,40 @@ final class UsageFetcher {
     /// 入参是「这轮刷新是否由用户主动触发」，返回是否观察到凭据续上。
     private let claudeRefresher: (Bool) -> Bool
     private let geminiCredentialsProvider: () -> Result<GeminiCredentials, CredentialError>?
+    private let antigravityStatuslineFilePath: String
     private let requestHandler: (URLRequest) -> HTTPOutcome?
     var onUpdate: (() -> Void)?
 
     var claude: ProviderUsage { lock.holding { Self.discardingExpiredWindows(storedClaude) } }
     var codex: ProviderUsage { lock.holding { Self.discardingExpiredWindows(storedCodex) } }
-    var gemini: ProviderUsage { lock.holding { Self.discardingExpiredWindows(storedGemini) } }
+    var gemini: ProviderUsage {
+        // antigravity.json 是本地 statusLine 缓存，无 API 限流成本；文件有更新鲜的
+        // 写入时直接同步，避免卡片滞后于 120 秒定时轮询。
+        let now = Date()
+        let current = lock.holding { storedGemini }
+        if let attrs = try? FileManager.default.attributesOfItem(atPath: antigravityStatuslineFilePath),
+           let modified = attrs[.modificationDate] as? Date,
+           modified <= now,
+           now.timeIntervalSince(modified) <= Self.antigravityCacheFreshness,
+           current.fetchedAt.map({ modified > $0 }) ?? true,
+           let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath, now: now),
+           cached.fresh {
+            let updated = lock.holding { () -> ProviderUsage in
+                if storedGemini.fetchedAt.map({ modified > $0 }) ?? true {
+                    storedGemini = cached.usage
+                }
+                return storedGemini
+            }
+            return Self.discardingExpiredWindows(updated, now: now)
+        }
+        return Self.discardingExpiredWindows(current, now: now)
+    }
 
     init(cacheStore: UsageStore? = nil,
          claudeTokenProvider: (() -> Result<String, CredentialError>)? = nil,
          claudeRefresher: ((Bool) -> Bool)? = nil,
          geminiCredentialsProvider: (() -> Result<GeminiCredentials, CredentialError>?)? = nil,
+         antigravityStatuslinePath: String = UsageFetcher.antigravityStatuslinePath,
          requestHandler: ((URLRequest) -> HTTPOutcome?)? = nil) {
         self.cacheStore = cacheStore
         self.claudeTokenProvider = claudeTokenProvider ?? Self.claudeToken
@@ -43,6 +66,7 @@ final class UsageFetcher {
             )
         }
         self.geminiCredentialsProvider = geminiCredentialsProvider ?? Self.defaultGeminiCredentialsFromDisk
+        self.antigravityStatuslineFilePath = antigravityStatuslinePath
         self.requestHandler = requestHandler ?? Self.request
         storedClaude = cacheStore?.cachedUsage(provider: "claude") ?? ProviderUsage()
         storedCodex = cacheStore?.cachedUsage(provider: "codex") ?? ProviderUsage()
@@ -904,7 +928,7 @@ final class UsageFetcher {
         // 直接包含 gemini-5h / gemini-weekly，且不受旧 Gemini CLI 个人账号 403 限制。
         // 缓存只在 agy 运行时刷新，过了新鲜期就改问 Code Assist API，API 拿不到
         // 数据时才退回旧缓存，否则周额度会一直停在旧值。
-        let cached = Self.cachedAntigravityGeminiUsage()
+        let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath)
         if let cached, cached.fresh { return cached.usage }
         return Self.mergeGeminiFallback(live: fetchGeminiFromAPI(), stale: cached?.usage)
     }

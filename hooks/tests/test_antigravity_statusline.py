@@ -67,11 +67,15 @@ def test_expired_session_cannot_replace_the_active_weekly_window(tmp_path):
     expired = snapshot(0, now - timedelta(days=1), model="Older Gemini session")
 
     write_snapshot(tmp_path, active)
-    write_snapshot(tmp_path, expired)
+    target = tmp_path / "antigravity.json"
+    older_mtime = target.stat().st_mtime - 1800
+    os.utime(target, (older_mtime, older_mtime))
+
+    assert write_snapshot(tmp_path, expired) == "Older Gemini session"
 
     cached = read_snapshot(tmp_path)
     assert cached["quota"]["gemini-weekly"] == active["quota"]["gemini-weekly"]
-    assert cached["model"] == expired["model"]
+    assert target.stat().st_mtime == older_mtime
 
 
 def test_statusline_without_quota_keeps_the_cached_snapshot(tmp_path):
@@ -113,3 +117,139 @@ def test_older_session_cannot_replace_claude_gpt_weekly_quota(tmp_path):
     write_snapshot(tmp_path, older)
 
     assert read_snapshot(tmp_path)["quota"]["3p-weekly"] == fresh["quota"]["3p-weekly"]
+
+
+def test_older_session_cannot_replace_active_five_hour_quota(tmp_path):
+    now = datetime.now(timezone.utc)
+    weekly_reset = now + timedelta(days=6)
+    five_hour_reset = now + timedelta(hours=3)
+    fresh = snapshot(0.65, weekly_reset)
+    fresh["quota"]["gemini-5h"] = {
+        "remaining_fraction": 0.4,
+        "reset_time": five_hour_reset.isoformat(),
+        "reset_in_seconds": 10800,
+    }
+    fresh["quota"]["3p-5h"] = {
+        "remaining_fraction": 0.5,
+        "reset_time": five_hour_reset.isoformat(),
+    }
+
+    write_snapshot(tmp_path, fresh)
+
+    # Same 5h window with stale higher remaining_fraction
+    same_window_stale = snapshot(0.65, weekly_reset)
+    same_window_stale["quota"]["gemini-5h"] = {
+        "remaining_fraction": 0.85,
+        "reset_time": five_hour_reset.isoformat(),
+    }
+    same_window_stale["quota"]["3p-5h"] = {
+        "remaining_fraction": 0.9,
+        "reset_time": five_hour_reset.isoformat(),
+    }
+    write_snapshot(tmp_path, same_window_stale)
+    cached = read_snapshot(tmp_path)
+    assert cached["quota"]["gemini-5h"]["remaining_fraction"] == 0.4
+    assert cached["quota"]["3p-5h"]["remaining_fraction"] == 0.5
+
+    # Expired 5h window from yesterday cannot wipe today's active 5h window
+    expired_5h = snapshot(0.65, weekly_reset)
+    expired_5h["quota"]["gemini-5h"] = {
+        "remaining_fraction": 0.56,
+        "reset_time": (now - timedelta(days=1)).isoformat(),
+        "reset_in_seconds": 0,
+    }
+    expired_5h["quota"]["3p-5h"] = {
+        "remaining_fraction": 1,
+        "reset_time": "1970-01-01T00:00:00Z",
+        "reset_in_seconds": 0,
+    }
+    write_snapshot(tmp_path, expired_5h)
+    cached = read_snapshot(tmp_path)
+    assert cached["quota"]["gemini-5h"]["reset_time"] == five_hour_reset.isoformat()
+    assert cached["quota"]["gemini-5h"]["remaining_fraction"] == 0.4
+    assert cached["quota"]["3p-5h"]["reset_time"] == five_hour_reset.isoformat()
+
+
+def test_early_reset_weekly_window_cannot_be_reverted_by_unexpired_older_session(tmp_path):
+    now = datetime.now(timezone.utc)
+    reset_after_early = snapshot(0.92, now + timedelta(days=6))
+    stale_before_early = snapshot(0.0, now + timedelta(days=2))
+
+    write_snapshot(tmp_path, reset_after_early)
+    write_snapshot(tmp_path, stale_before_early)
+
+    assert read_snapshot(tmp_path)["quota"]["gemini-weekly"] == reset_after_early["quota"]["gemini-weekly"]
+
+
+def test_disabled_five_hour_rejected_when_stale_but_accepted_when_weekly_exhausted(tmp_path):
+    now = datetime.now(timezone.utc)
+    weekly_reset = now + timedelta(days=6)
+    five_hour_reset = now + timedelta(hours=3)
+    active = snapshot(0.65, weekly_reset)
+    active["quota"]["gemini-5h"] = {
+        "remaining_fraction": 0.4,
+        "reset_time": five_hour_reset.isoformat(),
+    }
+    write_snapshot(tmp_path, active)
+
+    # Stale session from a prior exhausted window reports disabled=true while weekly is active
+    stale_disabled = snapshot(0.8, weekly_reset)
+    stale_disabled["quota"]["gemini-5h"] = {
+        "remaining_fraction": 1,
+        "reset_time": (now - timedelta(days=1)).isoformat(),
+        "disabled": True,
+    }
+    write_snapshot(tmp_path, stale_disabled)
+    assert read_snapshot(tmp_path)["quota"]["gemini-5h"]["remaining_fraction"] == 0.4
+    assert "disabled" not in read_snapshot(tmp_path)["quota"]["gemini-5h"]
+
+    # Legitimate exhaustion: weekly drops to 0 and 5h becomes disabled=true
+    exhausted = snapshot(0, weekly_reset)
+    exhausted["quota"]["gemini-5h"] = {
+        "remaining_fraction": 1,
+        "reset_time": five_hour_reset.isoformat(),
+        "disabled": True,
+    }
+    write_snapshot(tmp_path, exhausted)
+    cached = read_snapshot(tmp_path)
+    assert cached["quota"]["gemini-weekly"]["remaining_fraction"] == 0
+    assert cached["quota"]["gemini-5h"]["disabled"] is True
+
+
+def test_idle_repaint_preserves_cache_mtime_until_quota_changes(tmp_path):
+    now = datetime.now(timezone.utc)
+    weekly_reset = now + timedelta(days=6)
+    five_hour_reset = now + timedelta(hours=3)
+    initial = snapshot(0.65, weekly_reset)
+    initial["quota"]["gemini-weekly"]["reset_in_seconds"] = 500000
+    initial["quota"]["gemini-5h"] = {
+        "remaining_fraction": 0.4,
+        "reset_time": five_hour_reset.isoformat(),
+        "reset_in_seconds": 10800,
+    }
+    write_snapshot(tmp_path, initial)
+
+    target = tmp_path / "antigravity.json"
+    older_mtime = target.stat().st_mtime - 3600
+    os.utime(target, (older_mtime, older_mtime))
+
+    # Idle repaint only ticks reset_in_seconds: must not refresh mtime
+    idle = snapshot(0.65, weekly_reset)
+    idle["quota"]["gemini-weekly"]["reset_in_seconds"] = 499400
+    idle["quota"]["gemini-5h"] = {
+        "remaining_fraction": 0.4,
+        "reset_time": five_hour_reset.isoformat(),
+        "reset_in_seconds": 10200,
+    }
+    write_snapshot(tmp_path, idle)
+    assert target.stat().st_mtime == older_mtime
+
+    # Real quota consumption updates the file and advances mtime
+    updated = snapshot(0.62, weekly_reset)
+    updated["quota"]["gemini-5h"] = {
+        "remaining_fraction": 0.35,
+        "reset_time": five_hour_reset.isoformat(),
+    }
+    write_snapshot(tmp_path, updated)
+    assert target.stat().st_mtime > older_mtime
+    assert read_snapshot(tmp_path)["quota"]["gemini-5h"]["remaining_fraction"] == 0.35
