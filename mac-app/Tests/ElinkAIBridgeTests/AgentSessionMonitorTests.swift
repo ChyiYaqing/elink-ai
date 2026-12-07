@@ -486,6 +486,44 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertNil(SessionScanner.geminiSnippetText("<USER_SETTINGS_CHANGE>mode</USER_SETTINGS_CHANGE>"))
         XCTAssertNil(SessionScanner.geminiSnippetText("<session_context>..."))
         XCTAssertNil(SessionScanner.geminiSnippetText("<hook_context>from SessionStart</hook_context>"))
+        // 非交互模式的 SessionStart hook 前置在正文前：只剔除注入块，保留真实正文
+        XCTAssertEqual(SessionScanner.geminiSnippetText("<hook_context>repo rules</hook_context>\n\n修复问题"), "修复问题")
+        // USER_REQUEST 里的就是用户原话，以标签开头也原样保留
+        XCTAssertEqual(SessionScanner.geminiSnippetText("<USER_REQUEST><hook_context>示例</hook_context> 请解释这段 XML</USER_REQUEST>"),
+                       "<hook_context>示例</hook_context> 请解释这段 XML")
+        // 正文中间提到的标签不是注入块
+        XCTAssertEqual(SessionScanner.geminiSnippetText("请解释 `<hook_context>` 的用途"), "请解释 `<hook_context>` 的用途")
+    }
+
+    /// Gemini CLI 在 `content` 里展开了 @文件引用等内容时，会另存用户原话 `displayContent`，
+    /// 原样显示（其中提到的标签也是用户原话）；BeforeAgent hook 追加的独立注入分段整段丢弃，
+    /// 即使注入内容里又出现同名开标签。
+    func testGeminiTranscriptPrefersDisplayContentAndDropsInjectedParts() throws {
+        let ts = Self.iso.string(from: Date().addingTimeInterval(-30))
+        let json = """
+        {"sessionId":"s","messages":[
+          {"id":"u1","type":"user","timestamp":"\(ts)",
+           "content":[{"text":"看 @a.go"},{"text":"--- a.go ---\\npackage a"}],
+           "displayContent":[{"text":"看 @a.go"}]},
+          {"id":"u2","type":"user","timestamp":"\(ts)",
+           "content":[{"text":"修复问题"},{"text":"<hook_context>请解释 <hook_context> 的用途</hook_context>"}]},
+          {"id":"u3","type":"user","timestamp":"\(ts)",
+           "content":[{"text":"x"}],
+           "displayContent":"请检查这段 XML：<hook_context>示例</hook_context>"},
+          {"id":"u4","type":"user","timestamp":"\(ts)",
+           "content":[{"text":"x"}],
+           "displayContent":[{"text":"<hook_context>示例</hook_context>"}]},
+          {"id":"u5","type":"user","timestamp":"\(ts)",
+           "content":[{"text":"<hook_context>规则</hook_context>\\n请解释这段 XML：<hook_context>示例</hook_context>"}]}
+        ]}
+        """
+        try write([json], to: "proj/chats/session-d.json", under: geminiRoot)
+
+        let s = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
+        XCTAssertEqual(s.transcript.map(\.text),
+                       ["看 @a.go", "修复问题", "请检查这段 XML：<hook_context>示例</hook_context>",
+                        "<hook_context>示例</hook_context>", "请解释这段 XML：<hook_context>示例</hook_context>"])
+        XCTAssertEqual(s.snippet, "请解释这段 XML：<hook_context>示例</hook_context>")
     }
 
     func testAntigravityTranscriptTitleIDAndActivity() throws {

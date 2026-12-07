@@ -509,17 +509,48 @@ final class SessionScanner {
         if trimmed.hasPrefix(request) {
             trimmed = String(trimmed.dropFirst(request.count))
             if let end = trimmed.range(of: "</USER_REQUEST>") { trimmed = String(trimmed[..<end.lowerBound]) }
+            // 包在 USER_REQUEST 里的就是用户原话，不再清理注入块
             trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if Self.injectedGeminiTags.contains(where: { trimmed.hasPrefix($0) }) {
-            return nil
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        // 非交互 SessionStart hook 把注入块前置在正文前：只剥开头的完整块，正文里提到的
+        // 标签原样保留；开头的块没有闭合标签时整条都是注入
+        var stripped = true
+        while stripped {
+            stripped = false
+            trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+            for open in Self.injectedGeminiTags where trimmed.hasPrefix(open) {
+                guard let end = trimmed.range(of: "</" + open.dropFirst()) else { return nil }
+                trimmed.removeSubrange(..<end.upperBound)
+                stripped = true
+            }
         }
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func geminiText(_ content: Any?) -> String? {
+    /// 摘要与展开区显示的消息正文。Gemini CLI 在 `content` 展开了 @文件引用等内容时
+    /// 另存用户原话 `displayContent`，原样显示；否则回退到清理过注入块的 `content`。
+    private static func geminiDisplayText(_ msg: [String: Any]) -> String? {
+        if let display = geminiText(msg["displayContent"], dropInjectedParts: false)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !display.isEmpty {
+            return display
+        }
+        return geminiText(msg["content"]).flatMap(geminiSnippetText)
+    }
+
+    private static func geminiText(_ content: Any?, dropInjectedParts: Bool = true) -> String? {
         if let s = content as? String { return s }
         guard let parts = content as? [[String: Any]] else { return nil }
-        let text = parts.compactMap { $0["text"] as? String }.joined()
+        // BeforeAgent hook 把注入块作为单独分段追加：整段恰好是一个注入块（开标签开头、
+        // 第一个闭标签落在段尾）的分段在拼接前丢弃；前置注入块后面跟着正文的分段保留
+        let text = parts.compactMap { $0["text"] as? String }.filter { part in
+            guard dropInjectedParts else { return true }
+            let t = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !injectedGeminiTags.contains { open in
+                t.hasPrefix(open) && t.range(of: "</" + open.dropFirst())?.upperBound == t.endIndex
+            }
+        }.joined()
         return text.isEmpty ? nil : text
     }
 
@@ -697,7 +728,7 @@ final class SessionScanner {
                 lastActivity = StatusService.timestamp(ts)
             }
             // content 可能是字符串，也可能是 [{"text": ...}] 分段
-            if snippet.isEmpty, let text = Self.geminiText(msg["content"]).flatMap(Self.geminiSnippetText) {
+            if snippet.isEmpty, let text = Self.geminiDisplayText(msg) {
                 snippet = String(text.prefix(120))
             }
             if !model.isEmpty && lastActivity != nil && !snippet.isEmpty { break }
@@ -749,7 +780,7 @@ final class SessionScanner {
         for msg in messages {
             let type = msg["type"] as? String
             // 注入标签已由 geminiSnippetText 剔除，`<div>` 等开头的正文照常保留，只限长度
-            let text = Self.geminiText(msg["content"]).flatMap(Self.geminiSnippetText)
+            let text = Self.geminiDisplayText(msg)
                 .map { $0.count > 600 ? String($0.prefix(600)) + "…" : $0 }
             switch type {
             case "user", "USER_INPUT":
