@@ -509,6 +509,74 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(activity.timeIntervalSince1970, created.timeIntervalSince1970, accuracy: 1)
     }
 
+    func testGeminiCLITranscriptRowsMakeSessionExpandable() throws {
+        let ts = Self.iso.string(from: Date().addingTimeInterval(-30))
+        let json = """
+        {"sessionId":"s","messages":[
+          {"id":"i","type":"info","timestamp":"\(ts)","content":"Installing IDE companion..."},
+          {"id":"u","type":"user","timestamp":"\(ts)","content":[{"text":"code review"}]},
+          {"id":"g","type":"gemini","timestamp":"\(ts)","model":"gemini-3-pro","content":"看一下 go.mod",
+           "toolCalls":[{"id":"t","name":"read_file","args":{"file_path":"/repo/go.mod"}},
+                        {"id":"t2","name":"grep","args":{"pattern":"\\"exact phrase\\""}}]},
+          {"id":"g2","type":"gemini","timestamp":"\(ts)","content":"<div>结果</div>"}
+        ]}
+        """
+        try write([json], to: "proj/chats/session-x.json", under: geminiRoot)
+
+        let s = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
+        XCTAssertTrue(AgentSessionsCard.hasTranscript(s))
+        XCTAssertEqual(s.transcript.map(\.role), [.user, .assistant, .tool, .tool, .assistant])
+        // Gemini CLI 的参数是原样字符串，自带的引号不能被当成 JSON 编码剥掉；
+        // 以 `<div>` 开头的真实回复也要进展开区
+        XCTAssertEqual(s.transcript.map(\.text),
+                       ["code review", "看一下 go.mod", "go.mod", "\"exact phrase\"", "<div>结果</div>"])
+        XCTAssertEqual(s.transcript[2].title, "read_file")
+        XCTAssertEqual(Set(s.transcript.map(\.id)).count, s.transcript.count)
+    }
+
+    func testAntigravityTranscriptRowsUnwrapRequestAndSkipSystemAndToolOutput() throws {
+        let ts = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-30))
+        try write([
+            #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"\#(ts)","content":"<USER_REQUEST>\n/plan review MR\n</USER_REQUEST>\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>"}"#,
+            #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"\#(ts)","content":"先看代码","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls -la\"","toolSummary":"\"List repo root\""}},{"name":"view_file","args":{"AbsolutePath":"\"/repo/main.go\""}}]}"#,
+            #"{"step_index":2,"source":"MODEL","type":"GENERIC","created_at":"\#(ts)","content":"total 8\ndrwxr-xr-x"}"#,
+            #"{"step_index":3,"source":"SYSTEM","type":"SYSTEM_MESSAGE","created_at":"\#(ts)","content":"<SYSTEM_MESSAGE>"}"#,
+        ], to: "conv-2/.system_generated/logs/transcript.jsonl", under: antigravityRoot)
+
+        let s = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
+        XCTAssertEqual(s.transcript.map(\.role), [.user, .assistant, .tool, .tool])
+        XCTAssertEqual(s.transcript.map(\.text), ["/plan review MR", "先看代码", "List repo root", "/repo/main.go"])
+        XCTAssertEqual(s.transcript.map(\.title), ["", "", "run_command", "view_file"])
+    }
+
+    /// 列表按行尾显示的最近活动时间倒序，而不是文件 mtime：
+    /// away_summary 之类的系统写入会刷新 mtime，却不是对话活动。
+    func testSessionsSortByLastActivityNotFileMtime() throws {
+        let stale = Self.iso.string(from: Date().addingTimeInterval(-3 * 86400))
+        let fresh = Self.iso.string(from: Date().addingTimeInterval(-300))
+        try write([#"{"type":"user","message":{"content":"旧会话"},"timestamp":"\#(stale)"}"#],
+                  to: "-Users-me-a/old.jsonl", under: claudeRoot, mtime: Date().addingTimeInterval(-60))
+        try write([#"{"type":"user","message":{"content":"新会话"},"timestamp":"\#(fresh)"}"#],
+                  to: "-Users-me-b/new.jsonl", under: claudeRoot, mtime: Date().addingTimeInterval(-300))
+
+        let sessions = scanner().scan(live: [], claudeCwdCounts: [:])
+        XCTAssertEqual(sessions.map(\.prompt), ["新会话", "旧会话"])
+    }
+
+    /// 子任务刚有活动的父会话排在前面，行尾时间也要显示同一个时间，否则看起来没按时间排
+    func testParentTagShowsNewestChildActivity() {
+        UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.removeObject(forKey: AppLanguage.defaultsKey) }
+        let now = Date()
+        let child = AgentSession(id: "c", kind: .claude, title: "", snippet: "", model: "m",
+                                 lastModified: now, lastActivity: now.addingTimeInterval(-60))
+        let parent = AgentSession(id: "p", kind: .claude, title: "", snippet: "", model: "m",
+                                  lastModified: now, children: [child],
+                                  lastActivity: now.addingTimeInterval(-7200))
+        XCTAssertEqual(AgentSessionsCard.tagText(parent, now: now), "m · 1m")
+        XCTAssertEqual(AgentSessionsCard.subtitle(sessions: [parent], now: now), "1 session · last active 1m")
+    }
+
     func testAntigravityProcessCountMarksNewestTranscriptsLive() throws {
         let line = #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"hi"}"#
         try write([line], to: "old/.system_generated/logs/transcript.jsonl", under: antigravityRoot,
