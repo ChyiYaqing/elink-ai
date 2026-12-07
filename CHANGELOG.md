@@ -6,6 +6,32 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.26
+
+### Added
+
+- When Antigravity (`agy`) is installed, the Mac app reads Gemini and
+  Claude/GPT quota from `agy usage --json`, so the Gemini card shows live
+  limits without a statusLine hook and without the Code Assist `HTTP 403`
+  on personal Google accounts. It falls back to the statusLine cache and the
+  Code Assist API when `agy` is missing or fails.
+
+### Fixed
+
+- The Agent Sessions card lists sessions newest first by their last
+  conversation, matching the time shown on each row and in the card subtitle.
+  Previously a background write to an old session could move it to the top.
+- Gemini CLI and Antigravity sessions in the Agent Sessions card can now be
+  expanded to read their messages and tool calls. Context injected by Gemini
+  CLI hooks is no longer shown as your message or hides it.
+- An expanded agent session keeps scrolling to its newest entry while it is
+  working, also after the transcript reaches its 40-entry window.
+- The Antigravity statusLine hook now also protects the 5-hour Gemini and
+  Claude/GPT quota windows from stale sessions, and leaves `antigravity.json`
+  untouched when quota has not changed, so its freshness badge stays accurate.
+  The Mac app picks up a newer statusLine cache immediately instead of after
+  up to two minutes.
+
 ## 0.1.25
 
 ### Added
