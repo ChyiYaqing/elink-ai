@@ -136,6 +136,10 @@ struct AgentSession: Identifiable {
     var anyLive: Bool { isLive || children.contains { $0.isLive } }
     var anyBusy: Bool { isBusy || children.contains { $0.isBusy } }
     var effectiveLastModified: Date { children.reduce(lastModified) { max($0, $1.lastModified) } }
+    /// 列表排序键：与行尾显示的时间同源（最近一次对话活动），子任务更新时父会话随之上浮
+    var effectiveActivity: Date {
+        children.reduce(lastActivity ?? lastModified) { max($0, $1.lastActivity ?? $1.lastModified) }
+    }
 }
 
 // MARK: - 进程发现
@@ -387,7 +391,7 @@ final class SessionScanner {
     /// 会话是整份对话，长会话可达数 MB，不能每轮 poll 都整份重读。
     private typealias GeminiInfo = (title: String, sessionID: String, model: String,
                                     snippet: String, activity: Date?, rate: Double?,
-                                    metrics: SessionMetrics)
+                                    metrics: SessionMetrics, transcript: [TranscriptEntry])
     private var geminiCache: [String: (size: Int, mtime: Date, pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
     /// Antigravity 纯文本回复没有独立结束时间戳：在步骤落盘于文件末尾时记下
     /// 其 `mtime`，后续用户继续对话追加 `USER_INPUT` 后仍能保留已测样本。
@@ -431,7 +435,7 @@ final class SessionScanner {
         stateLock.lock()
         antigravityStepEnds = antigravityStepEnds.filter { touched.contains($0.key) }
         stateLock.unlock()
-        sessions.sort { $0.effectiveLastModified > $1.effectiveLastModified }
+        sessions.sort { $0.effectiveActivity > $1.effectiveActivity }
         return sessions
     }
 
@@ -478,6 +482,7 @@ final class SessionScanner {
                 snippet: info.snippet,
                 model: info.model,
                 lastModified: mtime,
+                transcript: info.transcript,
                 threadID: info.sessionID,
                 isLive: isLive,
                 lastActivity: info.activity ?? mtime,
@@ -504,17 +509,48 @@ final class SessionScanner {
         if trimmed.hasPrefix(request) {
             trimmed = String(trimmed.dropFirst(request.count))
             if let end = trimmed.range(of: "</USER_REQUEST>") { trimmed = String(trimmed[..<end.lowerBound]) }
+            // 包在 USER_REQUEST 里的就是用户原话，不再清理注入块
             trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
-        } else if Self.injectedGeminiTags.contains(where: { trimmed.hasPrefix($0) }) {
-            return nil
+            return trimmed.isEmpty ? nil : trimmed
+        }
+        // 非交互 SessionStart hook 把注入块前置在正文前：只剥开头的完整块，正文里提到的
+        // 标签原样保留；开头的块没有闭合标签时整条都是注入
+        var stripped = true
+        while stripped {
+            stripped = false
+            trimmed = trimmed.trimmingCharacters(in: .whitespacesAndNewlines)
+            for open in Self.injectedGeminiTags where trimmed.hasPrefix(open) {
+                guard let end = trimmed.range(of: "</" + open.dropFirst()) else { return nil }
+                trimmed.removeSubrange(..<end.upperBound)
+                stripped = true
+            }
         }
         return trimmed.isEmpty ? nil : trimmed
     }
 
-    private static func geminiText(_ content: Any?) -> String? {
+    /// 摘要与展开区显示的消息正文。Gemini CLI 在 `content` 展开了 @文件引用等内容时
+    /// 另存用户原话 `displayContent`，原样显示；否则回退到清理过注入块的 `content`。
+    private static func geminiDisplayText(_ msg: [String: Any]) -> String? {
+        if let display = geminiText(msg["displayContent"], dropInjectedParts: false)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !display.isEmpty {
+            return display
+        }
+        return geminiText(msg["content"]).flatMap(geminiSnippetText)
+    }
+
+    private static func geminiText(_ content: Any?, dropInjectedParts: Bool = true) -> String? {
         if let s = content as? String { return s }
         guard let parts = content as? [[String: Any]] else { return nil }
-        let text = parts.compactMap { $0["text"] as? String }.joined()
+        // BeforeAgent hook 把注入块作为单独分段追加：整段恰好是一个注入块（开标签开头、
+        // 第一个闭标签落在段尾）的分段在拼接前丢弃；前置注入块后面跟着正文的分段保留
+        let text = parts.compactMap { $0["text"] as? String }.filter { part in
+            guard dropInjectedParts else { return true }
+            let t = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            return !injectedGeminiTags.contains { open in
+                t.hasPrefix(open) && t.range(of: "</" + open.dropFirst())?.upperBound == t.endIndex
+            }
+        }.joined()
         return text.isEmpty ? nil : text
     }
 
@@ -647,7 +683,7 @@ final class SessionScanner {
                 .deletingLastPathComponent().lastPathComponent
             : file.deletingPathExtension().lastPathComponent
         guard let data = try? Data(contentsOf: file) else {
-            return (projectName, sessionID, "", "", nil, nil, SessionMetrics())
+            return (projectName, sessionID, "", "", nil, nil, SessionMetrics(), [])
         }
         // 读取后核对文件版本（新建 URL 绕过 Foundation 的 resourceValues 缓存），
         // 避免 stat 之后、读取之前落盘导致旧 mtime 被误缓存为新回复的结束时间
@@ -692,7 +728,7 @@ final class SessionScanner {
                 lastActivity = StatusService.timestamp(ts)
             }
             // content 可能是字符串，也可能是 [{"text": ...}] 分段
-            if snippet.isEmpty, let text = Self.geminiText(msg["content"]).flatMap(Self.geminiSnippetText) {
+            if snippet.isEmpty, let text = Self.geminiDisplayText(msg) {
                 snippet = String(text.prefix(120))
             }
             if !model.isEmpty && lastActivity != nil && !snippet.isEmpty { break }
@@ -732,7 +768,51 @@ final class SessionScanner {
                                             currentContextOverride: activeParsed.steps.last?.contextTokens,
                                             currentModelOverride: activeParsed.steps.last(where: { !$0.model.isEmpty })?.model,
                                             hasCurrentContextOverride: !antigravity)
-        return (projectName, sessionID, model, snippet, lastActivity, rate, metrics)
+        return (projectName, sessionID, model, snippet, lastActivity, rate, metrics,
+                geminiTranscript(messages, antigravity: antigravity))
+    }
+
+    /// 展开区条目：Gemini CLI 的 `user` / `gemini`（含 `toolCalls`）与 Antigravity 的
+    /// `USER_INPUT` / `PLANNER_RESPONSE`（含 `tool_calls`）。工具输出（Antigravity 的
+    /// `GENERIC`）与系统注入行不进滚动区，与 Claude/Codex 一致。
+    private func geminiTranscript(_ messages: [[String: Any]], antigravity: Bool) -> [TranscriptEntry] {
+        var rows: [TranscriptEntry] = []
+        for msg in messages {
+            let type = msg["type"] as? String
+            // 注入标签已由 geminiSnippetText 剔除，`<div>` 等开头的正文照常保留，只限长度
+            let text = Self.geminiDisplayText(msg)
+                .map { $0.count > 600 ? String($0.prefix(600)) + "…" : $0 }
+            switch type {
+            case "user", "USER_INPUT":
+                if let text { rows.append(TranscriptEntry(id: "", role: .user, title: "", text: text)) }
+            case "gemini", "PLANNER_RESPONSE":
+                if let text { rows.append(TranscriptEntry(id: "", role: .assistant, title: "", text: text)) }
+                let calls = (msg["toolCalls"] ?? msg["tool_calls"]) as? [[String: Any]] ?? []
+                for call in calls {
+                    // Antigravity 的参数值是 JSON 编码过的字符串（`"\"ls -la\""`），先解一层；
+                    // 它自带给人看的 toolSummary，有就优先用
+                    var input: [String: Any] = [:]
+                    for (k, v) in call["args"] as? [String: Any] ?? [:] {
+                        if antigravity, let s = v as? String, s.hasPrefix("\""),
+                           let decoded = try? JSONSerialization.jsonObject(
+                               with: Data(s.utf8), options: .fragmentsAllowed) as? String {
+                            input[k] = decoded
+                        } else {
+                            input[k] = v
+                        }
+                    }
+                    let summary = (input["toolSummary"] as? String).map(oneLine) ?? toolSummary(input)
+                    rows.append(TranscriptEntry(id: "", role: .tool,
+                                                title: (call["name"] as? String) ?? "tool", text: summary))
+                }
+            default:
+                continue
+            }
+        }
+        return rows.suffix(Self.maxTranscriptEntries).enumerated().map { i, e in
+            TranscriptEntry(id: "\(i)|\(e.role)|\(e.title)|\(e.text.prefix(24))",
+                            role: e.role, title: e.title, text: e.text)
+        }
     }
 
     /// 计算 Gemini CLI / Antigravity 会话最近响应的输出速率（output tokens / 秒）。

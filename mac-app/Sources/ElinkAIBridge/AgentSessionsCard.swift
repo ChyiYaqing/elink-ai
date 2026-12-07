@@ -290,7 +290,8 @@ struct AgentSessionsCard: View {
     static func tagText(_ session: AgentSession, now: Date = Date()) -> String {
         let name = session.model.isEmpty ? session.title : session.model
         let rate = session.tokensPerSecond.map { String(format: " · %.0f tok/s", $0) } ?? ""
-        return "\(name)\(rate) · \(relativeTime(session.lastActivity ?? session.lastModified, now: now))"
+        // 与列表排序键同源：子任务刚有活动的父会话显示子任务的时间
+        return "\(name)\(rate) · \(relativeTime(session.effectiveActivity, now: now))"
     }
 
     /// 会话行下方紧凑的实时监控摘要：上下文占用 · 缓存命中 · 等价成本。
@@ -330,7 +331,7 @@ struct AgentSessionsCard: View {
     static func subtitle(sessions: [AgentSession], now: Date = Date()) -> String {
         let count = tr("\(sessions.count) 个会话",
                        sessions.count == 1 ? "1 session" : "\(sessions.count) sessions")
-        guard let latest = sessions.map({ $0.lastActivity ?? $0.lastModified }).max() else {
+        guard let latest = sessions.map(\.effectiveActivity).max() else {
             return count
         }
         let ago = relativeTime(latest, now: now)
