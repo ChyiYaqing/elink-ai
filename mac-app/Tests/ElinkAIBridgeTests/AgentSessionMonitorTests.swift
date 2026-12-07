@@ -107,6 +107,25 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(again.transcript.map(\.id), s.transcript.map(\.id))
     }
 
+    /// 窗口满 40 条后条数不再变，新条目滑入时展开区的跟随键仍必须变，
+    /// 否则忙碌的会话不再贴底。正文前 24 字相同（id 序列滑动后不变）也一样。
+    func testFullTranscriptWindowStillTriggersScrollFollow() throws {
+        let now = Self.iso.string(from: Date())
+        let prefix = String(repeating: "同", count: 30)
+        func line(_ i: Int) -> String {
+            #"{"type":"assistant","message":{"content":"\#(prefix) 第 \#(i) 条"},"timestamp":"\#(now)"}"#
+        }
+        let lines = (0..<45).map(line)
+        try write(lines, to: "-Users-me-p/s.jsonl", under: claudeRoot)
+        let before = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first).transcript
+        try write(lines + [line(45)], to: "-Users-me-p/s.jsonl", under: claudeRoot)
+        let after = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first).transcript
+
+        XCTAssertEqual(before.count, after.count)
+        XCTAssertEqual(after.last?.text, "\(prefix) 第 45 条")
+        XCTAssertNotEqual(AgentSessionsCard.scrollFollowKey(before), AgentSessionsCard.scrollFollowKey(after))
+    }
+
     func testCodexTranscriptRows() throws {
         let now = Self.iso.string(from: Date())
         try write([
