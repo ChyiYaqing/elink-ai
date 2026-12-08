@@ -137,10 +137,11 @@ The successful run must have all of these results:
 
 - Swift tests pass in both architecture build jobs on the self-hosted runner;
 - the `arm64` and `x86_64` release binaries build successfully;
+- both `build-tui` jobs (`amd64`, `arm64`) build the Linux TUI;
 - the Universal Binary and DMG steps succeed;
 - the `Package agent` and `Sign update archive` steps succeed;
 - release notes are extracted from `CHANGELOG.md`; and
-- the `Publish DMG` step succeeds.
+- the `Publish release assets` step succeeds.
 
 Finally verify the published release:
 
@@ -153,12 +154,25 @@ The release must be published (not a draft or prerelease unless explicitly
 requested) and must contain exactly the expected versioned installer
 `elink-ai-vX.Y.Z.dmg`, the in-app update archive `elink-ai-vX.Y.Z.zip`, its
 signature `elink-ai-vX.Y.Z.zip.sig`, the device agent package
-`elink-agent-vX.Y.Z.tar.gz`, and its signature `elink-agent-vX.Y.Z.tar.gz.sig`.
+`elink-agent-vX.Y.Z.tar.gz`, its signature `elink-agent-vX.Y.Z.tar.gz.sig`,
+and the Linux TUI archives `elink-tui-vX.Y.Z-linux-amd64.tar.gz` and
+`elink-tui-vX.Y.Z-linux-arm64.tar.gz` (seven assets in all).
 
 Only then tell the user that the release succeeded, and include links to both
 the GitHub Release and the DMG asset. If the workflow fails, report the failing
 job and step, fix the underlying issue when it is in scope, and rerun the
 workflow. Do not rewrite an already-published tag to hide a failure.
+
+The `build-tui` jobs build inside Docker on `MacMiniM4`. If they fail with
+`failed to connect to the docker API`, Docker Desktop is usually not running
+there: start it (`ssh M4 'open -a Docker'`) and wait for `docker info` to
+succeed. Build artifacts expire one day after each job uploads them, and
+`--failed` does not rebuild jobs that succeeded. Check them with
+`gh api repos/ChyiYaqing/elink-ai/actions/runs/RUN_ID/artifacts --jq '.artifacts[] | [.name, .expired]'`:
+if every job that succeeded still has its artifact listed and not expired, run
+`gh run rerun RUN_ID --failed`; if any is missing or expired, run
+`gh run rerun RUN_ID`. The `release` job was skipped, so nothing was published
+and the tag stays as it is.
 
 ### Update signing key
 
