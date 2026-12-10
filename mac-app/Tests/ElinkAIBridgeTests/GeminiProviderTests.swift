@@ -522,4 +522,228 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertEqual(fallbackFetcher.gemini.weekly.percent ?? -1, 20.0, accuracy: 0.01)
         XCTAssertFalse(fallbackFetcher.gemini.isCached)
     }
+
+    func testAntigravityCLIUnusedGeminiBucketsUpdateFromExhaustedAccount() throws {
+        let now = Date(timeIntervalSince1970: 1_783_933_200) // 2026-07-13T09:00:00Z
+        let stalePastPayload: [String: Any] = [
+            "quota": [
+                "gemini-5h": [
+                    "remaining_fraction": 1.0,
+                    "reset_time": "2026-07-12T12:00:00Z",
+                ],
+                "gemini-weekly": [
+                    "remaining_fraction": 1.0,
+                    "reset_time": "2026-07-12T12:00:00Z",
+                ],
+            ]
+        ]
+        // 真实过期的历史窗口仍应丢弃，不能被当成未使用的 0%
+        let staleUsage = UsageFetcher.antigravityStatuslineGeminiUsage(
+            stalePastPayload, fetchedAt: now, now: now
+        )
+        XCTAssertNil(staleUsage.primary.percent)
+        XCTAssertNil(staleUsage.weekly.percent)
+
+        let futureWeeklyReset = ISO8601DateFormatter().string(
+            from: Date().addingTimeInterval(5 * 24 * 3600)
+        )
+        let exhaustedCLI = Data("""
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"id": "gemini-5h", "disabled": true, "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                    {"id": "gemini-weekly", "remaining_fraction": 0, "reset_time": "\(futureWeeklyReset)"}
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """.utf8)
+        let freshAccountCLI = Data("""
+        {
+          "status": "SUCCESS",
+          "command": {
+            "name": "usage",
+            "data": {
+              "groups": [
+                {
+                  "name": "Gemini Models",
+                  "buckets": [
+                    {"id": "gemini-5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                    {"id": "gemini-weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+                  ]
+                },
+                {
+                  "name": "Claude and GPT models",
+                  "buckets": [
+                    {"id": "3p-5h", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"},
+                    {"id": "3p-weekly", "remaining_fraction": 1, "reset_time": "1970-01-01T00:00:00Z"}
+                  ]
+                }
+              ]
+            }
+          }
+        }
+        """.utf8)
+
+        var currentCLI = exhaustedCLI
+        let missingPath = NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json"
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: missingPath,
+            antigravityUsageProvider: { currentCLI },
+            requestHandler: { _ in nil }
+        )
+
+        let first = expectation(description: "exhausted account")
+        fetcher.refresh(force: true) { first.fulfill() }
+        wait(for: [first], timeout: 5)
+        XCTAssertNil(fetcher.gemini.primary.percent)
+        XCTAssertEqual(fetcher.gemini.weekly.percent, 100)
+
+        // 切到未发过请求的新账号后，1970 零值重置时间应解析为 0%，覆盖旧账号的 100%
+        currentCLI = freshAccountCLI
+        let second = expectation(description: "fresh account")
+        fetcher.refresh(force: true) { second.fulfill() }
+        wait(for: [second], timeout: 5)
+        XCTAssertEqual(fetcher.gemini.primary, UsageWindow(percent: 0))
+        XCTAssertEqual(fetcher.gemini.weekly, UsageWindow(percent: 0))
+        XCTAssertEqual(fetcher.gemini.scopedLimits.map(\.id), ["3p-5h", "3p-weekly"])
+        XCTAssertFalse(fetcher.gemini.isCached)
+    }
+
+    func testGeminiAPIFallbackInvalidatesTokenAndProjectCacheOnAccountSwitch() throws {
+        let envKeys = [
+            "GEMINI_OAUTH_CLIENT_ID",
+            "GEMINI_OAUTH_CLIENT_SECRET",
+            "GOOGLE_CLOUD_PROJECT",
+            "GOOGLE_CLOUD_PROJECT_ID",
+        ]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+            }
+        }
+        setenv("GEMINI_OAUTH_CLIENT_ID", "test-client-id", 1)
+        setenv("GEMINI_OAUTH_CLIENT_SECRET", "test-client-secret", 1)
+        unsetenv("GOOGLE_CLOUD_PROJECT")
+        unsetenv("GOOGLE_CLOUD_PROJECT_ID")
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] {
+                    setenv(key, value, 1)
+                } else {
+                    unsetenv(key)
+                }
+            }
+        }
+
+        let expired = Date().addingTimeInterval(-3600)
+        let futureReset = ISO8601DateFormatter().string(
+            from: Date().addingTimeInterval(3 * 3600)
+        )
+        var currentCreds: Result<UsageFetcher.GeminiCredentials, UsageFetcher.CredentialError>? = .success(
+            UsageFetcher.GeminiCredentials(
+                accessToken: "expired-a",
+                refreshToken: "refresh-a",
+                expiresAt: expired
+            )
+        )
+
+        var tokenRefreshCalls: [String] = []
+        var loadCodeAssistAuths: [String] = []
+        var quotaCalls: [(auth: String, project: String?)] = []
+
+        let missingPath = NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json"
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            geminiCredentialsProvider: { currentCreds },
+            antigravityStatuslinePath: missingPath,
+            antigravityUsageProvider: { nil },
+            requestHandler: { request in
+                let url = request.url?.absoluteString ?? ""
+                if url == "https://oauth2.googleapis.com/token" {
+                    let body = String(data: request.httpBody ?? Data(), encoding: .utf8) ?? ""
+                    tokenRefreshCalls.append(body)
+                    let token = body.contains("refresh-b") ? "refreshed-b" : "refreshed-a"
+                    let data = Data(#"{"access_token":"\#(token)","expires_in":3600}"#.utf8)
+                    return UsageFetcher.HTTPOutcome(data: data, status: 200, retryAfter: nil)
+                }
+                if url.hasSuffix(":loadCodeAssist") {
+                    let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+                    loadCodeAssistAuths.append(auth)
+                    let project = auth == "Bearer refreshed-b" ? "project-b" : "project-a"
+                    let data = Data(#"{"cloudaicompanionProject":"\#(project)"}"#.utf8)
+                    return UsageFetcher.HTTPOutcome(data: data, status: 200, retryAfter: nil)
+                }
+                if url.hasSuffix(":retrieveUserQuota") {
+                    let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+                    let bodyJSON = request.httpBody
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    let project = bodyJSON?["project"] as? String
+                    quotaCalls.append((auth: auth, project: project))
+                    let remaining = (auth == "Bearer refreshed-b" && project == "project-b") ? 0.95 : 0.10
+                    let data = Data("""
+                    {
+                      "buckets": [
+                        {
+                          "modelId": "gemini-2.5-pro",
+                          "remainingFraction": \(remaining),
+                          "resetTime": "\(futureReset)",
+                          "window": "5h"
+                        }
+                      ]
+                    }
+                    """.utf8)
+                    return UsageFetcher.HTTPOutcome(data: data, status: 200, retryAfter: nil)
+                }
+                return nil
+            }
+        )
+
+        // 第 1 轮：账号 A 刷新 token 并解析 project-a
+        let r1 = expectation(description: "account A first")
+        fetcher.refresh(force: true) { r1.fulfill() }
+        wait(for: [r1], timeout: 5)
+        XCTAssertEqual(fetcher.gemini.primary.percent ?? -1, 90.0, accuracy: 0.01)
+        XCTAssertEqual(tokenRefreshCalls.count, 1)
+        XCTAssertEqual(loadCodeAssistAuths, ["Bearer refreshed-a"])
+        XCTAssertEqual(quotaCalls.last?.auth, "Bearer refreshed-a")
+        XCTAssertEqual(quotaCalls.last?.project, "project-a")
+
+        // 第 2 轮：仍是账号 A，复用内存里的 refreshed token 与 project-a
+        let r2 = expectation(description: "account A cached")
+        fetcher.refresh(force: true) { r2.fulfill() }
+        wait(for: [r2], timeout: 5)
+        XCTAssertEqual(tokenRefreshCalls.count, 1)
+        XCTAssertEqual(loadCodeAssistAuths, ["Bearer refreshed-a"])
+        XCTAssertEqual(quotaCalls.count, 2)
+        XCTAssertEqual(quotaCalls.last?.project, "project-a")
+
+        // 第 3 轮：切换到账号 B，立即失效旧 token / project 缓存并拉取账号 B 配额
+        currentCreds = .success(
+            UsageFetcher.GeminiCredentials(
+                accessToken: "expired-b",
+                refreshToken: "refresh-b",
+                expiresAt: expired
+            )
+        )
+        let r3 = expectation(description: "account B")
+        fetcher.refresh(force: true) { r3.fulfill() }
+        wait(for: [r3], timeout: 5)
+        XCTAssertEqual(fetcher.gemini.primary.percent ?? -1, 5.0, accuracy: 0.01)
+        XCTAssertEqual(tokenRefreshCalls.count, 2)
+        XCTAssertEqual(loadCodeAssistAuths, ["Bearer refreshed-a", "Bearer refreshed-b"])
+        XCTAssertEqual(quotaCalls.last?.auth, "Bearer refreshed-b")
+        XCTAssertEqual(quotaCalls.last?.project, "project-b")
+    }
 }

@@ -7,8 +7,8 @@ final class UsageFetcher {
     private var storedClaude = ProviderUsage()
     private var storedCodex = ProviderUsage()
     private var storedGemini = ProviderUsage()
-    private var geminiAccessTokenCache: (token: String, expiresAt: Date)?
-    private var geminiProjectIDCache: String?
+    private var geminiAccessTokenCache: (identity: String, token: String, expiresAt: Date)?
+    private var geminiProjectIDCache: (identity: String, projectID: String)?
     private var fetching = false
     private var pendingForcedRefresh = false
     private var nextAllowed = Date.distantPast
@@ -793,6 +793,12 @@ final class UsageFetcher {
         let refreshToken: String?
         let expiresAt: Date?
 
+        var cacheIdentity: String {
+            if let refreshToken, !refreshToken.isEmpty { return "refresh:\(refreshToken)" }
+            if let accessToken, !accessToken.isEmpty { return "access:\(accessToken)" }
+            return ""
+        }
+
         func accessTokenIsValid(at now: Date = Date()) -> Bool {
             guard let accessToken, !accessToken.isEmpty else { return false }
             guard let expiresAt else { return true }
@@ -834,19 +840,34 @@ final class UsageFetcher {
         return Self.geminiCredentials(fileData: data)
     }
 
-    private func resolveGeminiAccessToken(forceRefresh: Bool = false) -> Result<String, CredentialError>? {
+    private func resolveGeminiAccessToken(
+        forceRefresh: Bool = false
+    ) -> Result<(token: String, identity: String), CredentialError>? {
         let now = Date()
-        if !forceRefresh, let cached = geminiAccessTokenCache,
-           cached.expiresAt.timeIntervalSince(now) > 60 {
-            return .success(cached.token)
+        guard let diskResult = geminiCredentialsProvider() else {
+            geminiAccessTokenCache = nil
+            geminiProjectIDCache = nil
+            return nil
         }
-        guard let diskResult = geminiCredentialsProvider() else { return nil }
         switch diskResult {
         case let .failure(error):
+            geminiAccessTokenCache = nil
+            geminiProjectIDCache = nil
             return .failure(error)
         case let .success(creds):
+            let identity = creds.cacheIdentity
+            if geminiAccessTokenCache?.identity != identity {
+                geminiAccessTokenCache = nil
+            }
+            if geminiProjectIDCache?.identity != identity {
+                geminiProjectIDCache = nil
+            }
             if !forceRefresh, creds.accessTokenIsValid(at: now), let token = creds.accessToken {
-                return .success(token)
+                return .success((token, identity))
+            }
+            if !forceRefresh, let cached = geminiAccessTokenCache,
+               cached.expiresAt.timeIntervalSince(now) > 60 {
+                return .success((cached.token, identity))
             }
             guard let refreshToken = creds.refreshToken else {
                 return .failure(.expiredGeminiCredentials)
@@ -854,8 +875,12 @@ final class UsageFetcher {
             guard let refreshed = refreshGeminiOAuthToken(refreshToken: refreshToken) else {
                 return .failure(.expiredGeminiCredentials)
             }
-            geminiAccessTokenCache = refreshed
-            return .success(refreshed.token)
+            geminiAccessTokenCache = (
+                identity: identity,
+                token: refreshed.token,
+                expiresAt: refreshed.expiresAt
+            )
+            return .success((refreshed.token, identity))
         }
     }
 
@@ -887,14 +912,14 @@ final class UsageFetcher {
         return (token, Date().addingTimeInterval(expiresIn))
     }
 
-    private func resolveGeminiProjectID(token: String) -> String? {
+    private func resolveGeminiProjectID(token: String, identity: String) -> String? {
         for key in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
             if let envProject = ProcessInfo.processInfo.environment[key], !envProject.isEmpty {
                 return envProject
             }
         }
-        if let cached = geminiProjectIDCache, !cached.isEmpty {
-            return cached
+        if let cached = geminiProjectIDCache, cached.identity == identity, !cached.projectID.isEmpty {
+            return cached.projectID
         }
         var request = URLRequest(url: URL(string: "\(Self.geminiCodeAssistBaseURL):loadCodeAssist")!)
         request.httpMethod = "POST"
@@ -915,12 +940,12 @@ final class UsageFetcher {
             return nil
         }
         if let project = json["cloudaicompanionProject"] as? String, !project.isEmpty {
-            geminiProjectIDCache = project
+            geminiProjectIDCache = (identity: identity, projectID: project)
             return project
         }
         if let projectObj = json["cloudaicompanionProject"] as? [String: Any],
            let id = projectObj["id"] as? String, !id.isEmpty {
-            geminiProjectIDCache = id
+            geminiProjectIDCache = (identity: identity, projectID: id)
             return id
         }
         return nil
@@ -1067,20 +1092,25 @@ final class UsageFetcher {
             return ProviderUsage()
         }
         var token: String
+        var identity: String
         switch tokenResult {
         case let .success(value):
-            token = value
+            token = value.token
+            identity = value.identity
         case let .failure(error):
             return ProviderUsage(error: error.localizedDescription)
         }
-        let projectID = resolveGeminiProjectID(token: token)
+        let projectID = resolveGeminiProjectID(token: token, identity: identity)
         var outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
         if outcome?.status == 401 {
             if let retryResult = resolveGeminiAccessToken(forceRefresh: true) {
                 switch retryResult {
                 case let .success(refreshed):
-                    token = refreshed
-                    let retryProjectID = projectID ?? resolveGeminiProjectID(token: token)
+                    token = refreshed.token
+                    let sameAccount = refreshed.identity == identity
+                    identity = refreshed.identity
+                    let retryProjectID = (sameAccount ? projectID : nil)
+                        ?? resolveGeminiProjectID(token: token, identity: identity)
                     outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: retryProjectID))
                 case let .failure(error):
                     return ProviderUsage(error: error.localizedDescription)
@@ -1163,13 +1193,19 @@ final class UsageFetcher {
             if resetAt == nil, let seconds = resetInSeconds, seconds > 0 {
                 resetAt = fetchedAt.addingTimeInterval(seconds)
             }
-            let window = UsageWindow(
+            var window = UsageWindow(
                 percent: usedPercent,
                 resetMinutes: resetAt.flatMap {
                     Self.remainingMinutes(untilEpoch: $0.timeIntervalSince1970, now: now)
                 },
                 resetAt: resetAt
             ).discardingIfExpired(at: now)
+            // 没用过的窗口 agy 报 remaining 1、reset_time 1970（零值时间）：显示 0%、
+            // 无活跃窗口，避免换到未用过的新账号时被 keepLastGood 沿用旧账号配额。
+            if clampedRemaining == 1, window.percent == nil,
+               resetAt.map({ $0.timeIntervalSince1970 <= 0 }) ?? false {
+                window = UsageWindow(percent: 0)
+            }
             guard window.percent != nil else { continue }
 
             let isWeekly: Bool
