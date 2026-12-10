@@ -6,6 +6,17 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.27
+
+### Fixed
+
+- Switching to another Gemini account in the Mac app now immediately refreshes
+  quota for the new account instead of continuing to reuse the previous
+  account's cached OAuth token and project ID.
+- When switching to an unused Antigravity account whose `agy usage --json`
+  windows report 100% remaining with an unset reset time, the Gemini card now
+  resets to 0% used rather than retaining the previous account's quota.
+
 ## 0.1.26
 
 ### Added
