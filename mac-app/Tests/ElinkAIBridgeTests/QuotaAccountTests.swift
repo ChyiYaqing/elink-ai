@@ -320,6 +320,35 @@ final class QuotaAccountTests: XCTestCase {
         }
     }
 
+    func testSwitchingScopeWithTheSameOpaqueCredentialCannotReuseMemory() {
+        let key = "GOOGLE_CLOUD_PROJECT"
+        let previous = ProcessInfo.processInfo.environment[key]
+        defer {
+            if let previous { setenv(key, previous, 1) } else { unsetenv(key) }
+        }
+        var scope = "first"
+        setenv(key, scope, 1)
+        let fetcher = UsageFetcher(claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .success(("opaque", scope)) },
+            geminiCredentialsProvider: { .success(.init(accessToken: "opaque", refreshToken: nil, expiresAt: nil)) },
+            antigravityStatuslinePath: root.appendingPathComponent("none").path,
+            antigravityUsageProvider: { nil }, requestHandler: { [self] request in
+                guard scope == "first" else { return outcome("{}", 429) }
+                if request.url?.host == "chatgpt.com" {
+                    return outcome(#"{"rate_limit":{"primary_window":{"used_percent":53}}}"#)
+                }
+                return outcome(#"{"buckets":[{"modelId":"gemini-pro","window":"5h","remainingFraction":0.25,"resetTime":"2099-01-01T00:00:00Z"}]}"#)
+            })
+        _ = refresh(fetcher)
+        XCTAssertEqual(fetcher.codex.primary.percent, 53)
+        XCTAssertEqual(fetcher.gemini.primary.percent, 75)
+        scope = "second"
+        setenv(key, scope, 1)
+        _ = refresh(fetcher)
+        XCTAssertNil(fetcher.codex.primary.percent)
+        XCTAssertNil(fetcher.gemini.primary.percent)
+    }
+
     func testSwitchingAutomaticCodexAccountsCannotReuseOldWindowOrPool() throws {
         let firstToken = try jwt(["sub": "person-a"])
         let secondToken = try jwt(["sub": "person-b"])

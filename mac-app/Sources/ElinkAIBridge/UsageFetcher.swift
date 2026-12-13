@@ -111,8 +111,11 @@ final class UsageFetcher {
     /// The local owner includes the workspace, organization or project.
     /// Never store raw credentials or a stable, publicly guessable account ID.
     private func automaticUsage(_ usage: ProviderUsage, source: String, credential: String,
-                                localOwner: String?) -> ProviderUsage {
-        var value = QuotaIdentity.bound(usage, source: source, binding: credential,
+                                localOwner: String?, requestScope: String? = nil) -> ProviderUsage {
+        // An opaque token can access several workspaces. Even without a
+        // publishable owner, keepLastGood must distinguish those requests.
+        let binding = requestScope.map { credential + "\0" + $0 } ?? credential
+        var value = QuotaIdentity.bound(usage, source: source, binding: binding,
                                         ownerID: usage.quotaOwnerID ?? localOwner)
         guard let cacheStore, !credential.isEmpty, let localOwner,
               value.quotaOwnerID == localOwner else { return value }
@@ -611,7 +614,8 @@ final class UsageFetcher {
     private func automaticCodexUsage(_ usage: ProviderUsage,
                                      credentials: (token: String, account: String?)) -> ProviderUsage {
         let owner = Self.codexQuotaOwner(token: credentials.token, account: credentials.account)
-        return automaticUsage(usage, source: "codex-oauth", credential: credentials.token, localOwner: owner)
+        return automaticUsage(usage, source: "codex-oauth", credential: credentials.token,
+                              localOwner: owner, requestScope: credentials.account)
     }
 
     static func codexQuotaOwner(token: String, account: String?) -> String? {
@@ -1257,7 +1261,8 @@ final class UsageFetcher {
         func attributed(_ usage: ProviderUsage) -> ProviderUsage {
             guard useEnvironment else { return usage } // Explicit file profiles retain their own binding.
             let owner = QuotaIdentity.account("gemini-code-assist", parts: [quotaSubject, projectID])
-            return automaticUsage(usage, source: "gemini-code-assist", credential: identity, localOwner: owner)
+            return automaticUsage(usage, source: "gemini-code-assist", credential: identity,
+                                  localOwner: owner, requestScope: projectID)
         }
         guard let outcome else {
             return attributed(ProviderUsage(error: tr("Gemini 用量请求失败", "Gemini usage request failed")))
