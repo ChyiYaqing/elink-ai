@@ -25,6 +25,8 @@ final class UsageFetcher {
     private let antigravityStatuslineFilePath: String
     private let antigravityUsageProvider: () -> Data?
     private let requestHandler: (URLRequest) -> HTTPOutcome?
+    private let accountPollers: [String: [AccountPoller]]
+    let accountsInvalid: Bool
     var onUpdate: (() -> Void)?
 
     var claude: ProviderUsage { lock.holding { Self.discardingExpiredWindows(storedClaude) } }
@@ -52,7 +54,12 @@ final class UsageFetcher {
         return Self.discardingExpiredWindows(current, now: now)
     }
 
+    func accounts(for provider: String) -> [QuotaAccount]? {
+        accountPollers[provider]?.map { $0.snapshot }
+    }
+
     init(cacheStore: UsageStore? = nil,
+         accounts: QuotaConfiguration = QuotaConfiguration(),
          claudeTokenProvider: (() -> Result<String, CredentialError>)? = nil,
          claudeRefresher: ((Bool) -> Bool)? = nil,
          geminiCredentialsProvider: (() -> Result<GeminiCredentials, CredentialError>?)? = nil,
@@ -60,6 +67,15 @@ final class UsageFetcher {
          antigravityUsageProvider: (() -> Data?)? = nil,
          requestHandler: ((URLRequest) -> HTTPOutcome?)? = nil) {
         self.cacheStore = cacheStore
+        accountsInvalid = accounts.invalid
+        var pollers: [String: [AccountPoller]] = [:]
+        for (provider, profiles) in accounts.profiles {
+            pollers[provider] = profiles.map {
+                AccountPoller(provider: provider, profile: $0, cache: cacheStore,
+                              request: requestHandler ?? Self.request)
+            }
+        }
+        self.accountPollers = pollers
         self.claudeTokenProvider = claudeTokenProvider ?? Self.claudeToken
         self.claudeRefresher = claudeRefresher ?? { userInitiated in
             ClaudeDelegatedRefresh.attempt(
@@ -71,9 +87,9 @@ final class UsageFetcher {
         self.antigravityStatuslineFilePath = antigravityStatuslinePath
         self.antigravityUsageProvider = antigravityUsageProvider ?? Self.defaultAntigravityCLIUsageData
         self.requestHandler = requestHandler ?? Self.request
-        storedClaude = cacheStore?.cachedUsage(provider: "claude") ?? ProviderUsage()
-        storedCodex = cacheStore?.cachedUsage(provider: "codex") ?? ProviderUsage()
-        storedGemini = cacheStore?.cachedUsage(provider: "gemini") ?? ProviderUsage()
+        if pollers["claude"] == nil { storedClaude = cacheStore?.cachedUsage(provider: "claude") ?? ProviderUsage() }
+        if pollers["codex"] == nil { storedCodex = cacheStore?.cachedUsage(provider: "codex") ?? ProviderUsage() }
+        if pollers["gemini"] == nil { storedGemini = cacheStore?.cachedUsage(provider: "gemini") ?? ProviderUsage() }
     }
 
     func start() {
@@ -82,6 +98,27 @@ final class UsageFetcher {
     }
 
     func refresh(force: Bool = false, completion: (() -> Void)? = nil) {
+        guard !accountsInvalid else {
+            DispatchQueue.main.async { self.onUpdate?(); completion?() }
+            return
+        }
+        guard !accountPollers.isEmpty else {
+            refreshAutomatic(force: force, completion: completion)
+            return
+        }
+        // Each named account has a serial lane and its own Retry-After budget.
+        // Even if automatic discovery is backing off, the other accounts still poll.
+        let group = DispatchGroup()
+        for account in accountPollers.values.joined() { account.poll(force: force, group: group) }
+        group.enter()
+        refreshAutomatic(force: force) { group.leave() }
+        group.notify(queue: .main) { [weak self] in
+            self?.onUpdate?()
+            completion?()
+        }
+    }
+
+    private func refreshAutomatic(force: Bool, completion: (() -> Void)?) {
         var completeWithoutRefresh = false
         let shouldStart = lock.holding { () -> Bool in
             if fetching {
@@ -110,9 +147,9 @@ final class UsageFetcher {
     private func performRefresh(force: Bool = false) {
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self else { return }
-            let claude = self.fetchClaude(userInitiated: force)
-            let codex = self.fetchCodex()
-            let gemini = self.fetchGemini()
+            let claude = self.accountPollers["claude"] == nil ? self.fetchClaude(userInitiated: force) : ProviderUsage()
+            let codex = self.accountPollers["codex"] == nil ? self.fetchCodex() : ProviderUsage()
+            let gemini = self.accountPollers["gemini"] == nil ? self.fetchGemini() : ProviderUsage()
             if claude.error == nil || claude.primary.percent != nil || claude.weekly.percent != nil {
                 self.cacheStore?.cacheUsage(provider: "claude", usage: claude)
             }
@@ -151,7 +188,7 @@ final class UsageFetcher {
                 return (values, false)
             }
             DispatchQueue.main.async {
-                self.onUpdate?()
+                if self.accountPollers.isEmpty { self.onUpdate?() }
                 if result.refreshAgain {
                     // 补跑的这一轮就是那次强制刷新本身。
                     self.performRefresh(force: true)
@@ -213,7 +250,7 @@ final class UsageFetcher {
         return retained
     }
 
-    private static func discardingExpiredWindows(_ usage: ProviderUsage,
+    static func discardingExpiredWindows(_ usage: ProviderUsage,
                                                   now: Date = Date()) -> ProviderUsage {
         var value = usage
         value.primary = value.primary.discardingIfExpired(at: now)
@@ -226,6 +263,11 @@ final class UsageFetcher {
 
     /// 两家 provider 同轮都被限流时取更长的那个，避免为了迁就一家而顶着
     /// 另一家的窗口重试。
+    func takeRetryAfter() -> TimeInterval? {
+        defer { pendingRetryAfter = nil }
+        return pendingRetryAfter
+    }
+
     private func noteRetryAfter(_ outcome: HTTPOutcome) {
         guard let seconds = outcome.retryAfter else { return }
         pendingRetryAfter = max(pendingRetryAfter ?? 0, seconds)
@@ -257,16 +299,23 @@ final class UsageFetcher {
             }
             return ProviderUsage(error: error.localizedDescription)
         }
+        let usage = fetchClaude(token: token)
+        if let error = usage.error { return Self.claudeFallback(error: error) }
+        return usage
+    }
+
+    /// Explicit profiles must not fall back to the global statusline.
+    func fetchClaude(token: String) -> ProviderUsage {
         guard let outcome = requestHandler(Self.claudeUsageRequest(token: token)) else {
-            return Self.claudeFallback(error: tr("Claude 用量请求失败", "Claude usage request failed"))
+            return ProviderUsage(error: tr("Claude 用量请求失败", "Claude usage request failed"))
         }
         guard outcome.status == 200 else {
             noteRetryAfter(outcome)
-            return Self.claudeFallback(
+            return ProviderUsage(
                 error: tr("Claude 用量 HTTP \(outcome.status)", "Claude usage HTTP \(outcome.status)"))
         }
         guard let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any] else {
-            return Self.claudeFallback(error: tr("Claude 用量响应解析失败", "Failed to parse Claude usage response"))
+            return ProviderUsage(error: tr("Claude 用量响应解析失败", "Failed to parse Claude usage response"))
         }
         return Self.claudeUsage(json, fetchedAt: Date())
     }
@@ -434,6 +483,11 @@ final class UsageFetcher {
     }
 
     func acceptValidatedClaudeUsage(_ usage: ProviderUsage) {
+        if accountPollers["claude"] != nil {
+            // Reread only the configured sources; never relabel this token as the first account.
+            refresh(force: true)
+            return
+        }
         cacheStore?.cacheUsage(provider: "claude", usage: usage)
         lock.holding {
             storedClaude = usage
@@ -506,6 +560,10 @@ final class UsageFetcher {
         case let .success(value): credentials = value
         case let .failure(error): return ProviderUsage(error: error.localizedDescription)
         }
+        return fetchCodex(credentials: credentials)
+    }
+
+    func fetchCodex(credentials: (token: String, account: String?)) -> ProviderUsage {
         var request = URLRequest(url: URL(string: "https://chatgpt.com/backend-api/wham/usage")!)
         request.timeoutInterval = 20
         request.setValue("Bearer \(credentials.token)", forHTTPHeaderField: "Authorization")
@@ -912,9 +970,9 @@ final class UsageFetcher {
         return (token, Date().addingTimeInterval(expiresIn))
     }
 
-    private func resolveGeminiProjectID(token: String, identity: String) -> String? {
+    private func resolveGeminiProjectID(token: String, identity: String, useEnvironment: Bool) -> String? {
         for key in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
-            if let envProject = ProcessInfo.processInfo.environment[key], !envProject.isEmpty {
+            if useEnvironment, let envProject = ProcessInfo.processInfo.environment[key], !envProject.isEmpty {
                 return envProject
             }
         }
@@ -1087,7 +1145,7 @@ final class UsageFetcher {
         return usage
     }
 
-    private func fetchGeminiFromAPI() -> ProviderUsage {
+    func fetchGeminiFromAPI(useEnvironment: Bool = true) -> ProviderUsage {
         guard let tokenResult = resolveGeminiAccessToken() else {
             return ProviderUsage()
         }
@@ -1100,7 +1158,7 @@ final class UsageFetcher {
         case let .failure(error):
             return ProviderUsage(error: error.localizedDescription)
         }
-        let projectID = resolveGeminiProjectID(token: token, identity: identity)
+        let projectID = resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
         var outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
         if outcome?.status == 401 {
             if let retryResult = resolveGeminiAccessToken(forceRefresh: true) {
@@ -1110,7 +1168,7 @@ final class UsageFetcher {
                     let sameAccount = refreshed.identity == identity
                     identity = refreshed.identity
                     let retryProjectID = (sameAccount ? projectID : nil)
-                        ?? resolveGeminiProjectID(token: token, identity: identity)
+                        ?? resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
                     outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: retryProjectID))
                 case let .failure(error):
                     return ProviderUsage(error: error.localizedDescription)

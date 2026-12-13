@@ -140,6 +140,77 @@ long-lived token. Elink stores it only in the macOS login Keychain;
 it is never written to settings or logs. Removing it from Elink restores
 automatic Claude credential discovery and does not sign Claude Code out.
 
+### Compare multiple subscription accounts
+
+Elink can show separate quota windows for named Claude, Codex (GPT), and Gemini
+accounts. Configure only the providers you need; unconfigured providers keep
+automatic credential discovery. Accounts are local quota sources, not a new
+sign-in service. Sign each provider profile in separately and keep its credential
+or quota cache separate. Do not duplicate one profile file under two aliases.
+
+In the menu-bar settings, choose **Cloud accounts → Open folder**, then create
+`~/Library/Application Support/ElinkAI/accounts.json` with the paths to your
+existing profiles. For example, to compare two Antigravity/Gemini Pro
+accounts with separately maintained status-line caches:
+
+```json
+{
+  "gemini": [
+    {
+      "id": "gemini-home",
+      "label": "Home Pro",
+      "source": "statusline",
+      "path": "~/.cache/statusline/home/antigravity.json"
+    },
+    {
+      "id": "gemini-work",
+      "label": "Work Pro",
+      "source": "statusline",
+      "path": "~/.cache/statusline/work/antigravity.json"
+    }
+  ]
+}
+```
+
+The example paths are not created by Elink. Set a different
+`ELINK_STATUSLINE_DIR` on each profile's invocation of this repository's
+Antigravity status-line hook so it writes to the matching directory. Restart
+the macOS bridge after editing the file. The first entry supplies the legacy
+single-account display where needed. Configured accounts never borrow an
+unattributed quota reading when their own source is unavailable.
+
+Supported sources:
+
+| Provider key | `oauth` (path to the provider's existing file) | Other sources |
+| --- | --- | --- |
+| `claude` | Claude Code `.credentials.json` | `statusline` reads a quota snapshot with `rate_limits`; `keychain` reads Elink's existing dedicated token without a path |
+| `codex` | Codex `auth.json` from that login's own `CODEX_HOME` | |
+| `gemini` | Gemini CLI `oauth_creds.json` | `statusline` reads an Antigravity status-line cache or a per-account `agy usage --json` snapshot |
+
+Use a different credential file or exporter output for each account. Claude and
+Codex files must be kept current by their own login tools. Gemini CLI's OAuth
+can refresh in the bridge, but access to the provider's quota API depends on the
+signed-in profile; use an independently updated status-line cache when that API
+is unavailable. Old observations are marked cached and expired windows are not
+presented as current.
+
+Use an opaque ID and a short display alias, not an email or account credential.
+For paired Macs, use the same provider + ID only for the *same* cloud account;
+the bridge compares freshness for that ID without summing percentages. Token
+counts and estimated API costs remain provider-wide. Never commit local account
+configuration or credentials.
+
+The account comparison is also available on the Pi dashboard, through the
+existing MCP quota tool, and in the Linux TUI's remote mode. The Linux local
+scanner still uses its own current login.
+
+The daily API estimate applies the
+[GPT‑6.3 Astra Standard short-context rates](https://developers.openai.com/api/docs/models/gpt-6.3-astra):
+USD $8 input, $40 output, $0.40 cached input, and $10 for 30-minute cache writes
+per million tokens. The app's daily logs cannot reliably recover per-request
+context length, batch/Fast tier or cache retention, so this is an API-equivalent
+estimate, not the provider's bill or a subscription quota.
+
 ### Sync usage across hosts
 
 Open Settings → Multi-Host Sync on the first host and create a sync cluster.
@@ -155,8 +226,8 @@ day's hour-by-hour distribution so the day range can also be split by host.
 Hosts running an older version keep syncing; they simply contribute no hourly
 detail, which is reported as unknown rather than as zero. The dashboard and
 `/v1/status` return the cluster-wide sum, while quota windows use the freshest
-observation because quota percentages are account-level values and must not be
-added together. Pairing and sync never transfer OAuth credentials or raw logs.
+observation per named account because quota percentages must not be added
+together. Unnamed, legacy providers keep the single freshest observation. Pairing and sync never transfer OAuth credentials or raw logs.
 The node identity and cluster secret are stored in the local
 `~/Library/Application Support/ElinkAI/usage.db` SQLite database. The directory
 uses owner-only (`0700`) permissions and the database uses `0600`; elink-ai does

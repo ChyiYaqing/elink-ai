@@ -22,6 +22,7 @@ pub fn has_gemini_activity(snapshot: Option<&Snapshot>) -> bool {
             || s.gemini.weekly_pct.is_some()
             || s.gemini.tokens_today > 0
             || s.gemini.error.is_some()
+            || !s.gemini.accounts.is_empty()
     })
 }
 
@@ -106,11 +107,39 @@ pub fn compact_line(snapshot: &Snapshot) -> String {
                 .map(|value| format!("{value:.0}%"))
                 .unwrap_or_else(|| "-".to_string())
         };
-        let mut text = format!(
-            "{tag}{symbol} {}/{}",
-            pct(provider.primary_pct),
-            pct(provider.weekly_pct)
-        );
+        let mut text = if provider.accounts.is_empty() {
+            format!(
+                "{tag}{symbol} {}/{}",
+                pct(provider.primary_pct),
+                pct(provider.weekly_pct)
+            )
+        } else {
+            let shown: Vec<String> = provider
+                .accounts
+                .iter()
+                .take(2)
+                .map(|account| {
+                    let cached = if account.provider_usage_cached {
+                        "~"
+                    } else {
+                        ""
+                    };
+                    format!(
+                        "{}:{cached}{}/{}",
+                        account.label,
+                        pct(account.primary_pct),
+                        pct(account.weekly_pct)
+                    )
+                })
+                .collect();
+            let hidden = provider.accounts.len().saturating_sub(shown.len());
+            let more = if hidden == 0 {
+                String::new()
+            } else {
+                format!(" +{hidden}")
+            };
+            format!("{tag}{symbol} {}{more}", shown.join(" "))
+        };
         if provider.needs_input {
             text.push_str(" ⚠");
         }
@@ -270,7 +299,11 @@ fn provider_lines(
 ) -> Vec<Line<'static>> {
     let width = inner.width as usize;
     let mut lines = vec![two_column(
-        "Tokens today",
+        if provider.accounts.is_empty() {
+            "Tokens today"
+        } else {
+            "Provider tokens today"
+        },
         &format_tokens(provider.tokens_today),
         width,
         Style::new().bold(),
@@ -294,6 +327,73 @@ fn provider_lines(
         ));
     }
     lines.push(Line::raw(""));
+
+    if !provider.accounts.is_empty() {
+        let primary = if index == 2 { "Primary" } else { "5h" };
+        let weekly = if index == 0 { "7d" } else { "Week" };
+        let remaining = (inner.height as usize).saturating_sub(lines.len());
+        let detail = provider.accounts.len() * 5 <= remaining;
+        let shown = if detail || provider.accounts.len() <= remaining {
+            provider.accounts.len()
+        } else {
+            remaining.saturating_sub(1)
+        };
+        for account in provider.accounts.iter().take(shown) {
+            let state = if account.provider_usage_cached {
+                " [cached]"
+            } else if account.error.is_some()
+                || (account.primary_pct.is_none() && account.weekly_pct.is_none())
+            {
+                " [unavailable]"
+            } else {
+                ""
+            };
+            if !detail {
+                let pct = |value: Option<f64>| {
+                    value.map_or_else(|| "–".to_string(), |value| format!("{value:.0}%"))
+                };
+                lines.push(two_column(
+                    &format!("{}{state}", account.label),
+                    &format!(
+                        "{primary} {} · {weekly} {}",
+                        pct(account.primary_pct),
+                        pct(account.weekly_pct)
+                    ),
+                    width,
+                    Style::new(),
+                ));
+                continue;
+            }
+            lines.push(Line::styled(
+                truncated(&format!("{}{state}", account.label), width),
+                Style::new().bold(),
+            ));
+            lines.extend(quota_pair(
+                primary,
+                account.primary_pct,
+                account.primary_reset_min,
+                width,
+                account.provider_usage_cached,
+            ));
+            lines.extend(quota_pair(
+                weekly,
+                account.weekly_pct,
+                account.weekly_reset_min,
+                width,
+                account.provider_usage_cached,
+            ));
+        }
+        if shown < provider.accounts.len() {
+            lines.push(Line::styled(
+                format!(
+                    "+{} accounts · enlarge window",
+                    provider.accounts.len() - shown
+                ),
+                Style::new().dim(),
+            ));
+        }
+        return lines;
+    }
 
     // Quota, error, and the separating blank line occupy the bottom; the
     // model list gets the rest. Reserve another row for the overflow marker
@@ -1213,6 +1313,30 @@ mod tests {
         snapshot.codex.needs_input = true;
 
         assert_eq!(compact_line(&snapshot), "C● 43%/68% | X○ -/- ⚠ | G· -/-");
+    }
+
+    #[test]
+    fn remote_account_rows_do_not_repeat_the_legacy_quota() {
+        let snapshot: Snapshot =
+            serde_json::from_str(include_str!("../../fixtures/status-v1-accounts.json")).unwrap();
+        let gemini = provider_lines(&snapshot.gemini, 2, Rect::new(0, 0, 42, 18), 0);
+        let content = line_text(&gemini);
+        assert!(content.contains("Home Pro"));
+        assert!(content.contains("Work Pro [cached]"));
+        assert!(content.contains("39%"));
+        assert!(content.contains("86%"));
+        assert_eq!(content.matches("39%").count(), 1);
+        assert!(compact_line(&snapshot).contains("Work Pro:~86%/-"));
+        let small = provider_lines(&snapshot.gemini, 2, Rect::new(0, 0, 42, 5), 0);
+        let text = line_text(&small);
+        assert!(text.contains("Home Pro"));
+        assert!(text.contains("Work Pro"));
+        assert!(text.contains("86%"));
+        assert_eq!(snapshot.claude.accounts[0].primary_pct, Some(23.0));
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(wire["claude"]["accounts"][0]["five_hour_pct"], 23.0);
+        assert_eq!(wire["gemini"]["accounts"][1]["primary_pct"], 86.0);
+        assert_eq!(wire["gemini"]["account_id"], "gemini-home");
     }
 
     #[test]

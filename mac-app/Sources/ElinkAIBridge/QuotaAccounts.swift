@@ -1,0 +1,199 @@
+import Foundation
+
+/// Deliberately separate the cluster/wire type from the local input configuration.
+/// Only user-chosen public aliases travel with quota, never a profile path or login.
+struct QuotaAccount: Codable, Equatable, Identifiable {
+    let id: String
+    let label: String
+    var usage: ProviderUsage
+
+    var status: AgentStatus {
+        var value = AgentStatus()
+        value.quota = usage
+        return value
+    }
+
+    func current(at now: Date) -> Self {
+        var copy = self
+        copy.usage = UsageFetcher.discardingExpiredWindows(usage, now: now)
+        if let date = usage.fetchedAt {
+            let age = now.timeIntervalSince(date)
+            if age > UsageFetcher.antigravityCacheFreshness { copy.usage.isCached = true }
+            if age > 6 * 3600 {
+                if usage.primary.resetAt == nil { copy.usage.primary = UsageWindow() }
+                if usage.weekly.resetAt == nil { copy.usage.weekly = UsageWindow() }
+                copy.usage.scopedLimits.removeAll { $0.window.resetAt == nil }
+            }
+        }
+        return copy
+    }
+
+    static func valid(id: String, label: String) -> Bool {
+        (1...32).contains(id.count) && id.utf8.allSatisfy {
+            (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
+        } && (1...24).contains(label.count) && label == label.trimmingCharacters(in: .whitespaces)
+            && label.allSatisfy { $0.isLetter || $0.isNumber || " -_".contains($0) }
+    }
+}
+
+struct QuotaConfiguration {
+    struct Profile: Decodable {
+        let id: String
+        let label: String
+        let source: String
+        let path: String?
+
+        var file: String? {
+            path.map { ($0 as NSString).expandingTildeInPath }.map { ($0 as NSString).standardizingPath }
+        }
+    }
+
+    var profiles: [String: [Profile]] = [:]
+    var invalid = false
+
+    static let url = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+        .appendingPathComponent("ElinkAI/accounts.json")
+
+    /// Loaded once at launch. A broken opt-in file must not silently read the default login.
+    static func load(from url: URL = url) -> Self {
+        guard FileManager.default.fileExists(atPath: url.path) else { return Self() }
+        let failure = Self(invalid: true)
+        guard let data = try? Data(contentsOf: url),
+              let profiles = try? JSONDecoder().decode([String: [Profile]].self, from: data) else {
+            return failure
+        }
+        for (provider, rows) in profiles {
+            guard ["claude", "codex", "gemini"].contains(provider), (1...8).contains(rows.count),
+                  Set(rows.map(\.id)).count == rows.count,
+                  Set(rows.map { $0.file.map { URL(fileURLWithPath: $0).resolvingSymlinksInPath() } }).count == rows.count else { return failure }
+            for row in rows {
+                guard QuotaAccount.valid(id: row.id, label: row.label) else { return failure }
+                if row.source == "keychain", provider == "claude", row.path == nil { continue }
+                guard row.file?.hasPrefix("/") == true,
+                      row.source == "oauth" || (row.source == "statusline" && provider != "codex")
+                else { return failure }
+            }
+        }
+        return Self(profiles: profiles)
+    }
+}
+
+/// One serial client per profile. No token discovery, fallback or provider-global cache
+/// is consulted by this lane; in particular two Gemini logins can't share a project ID.
+final class AccountPoller {
+    private let provider: String
+    private let profile: QuotaConfiguration.Profile
+    private let cache: UsageStore?
+    private let queue = DispatchQueue(label: "ai.elink.account", qos: .utility)
+    private let lock = NSLock()
+    private var last = ProviderUsage()
+    private var nextAllowed = Date.distantPast
+    private let request: (URLRequest) -> UsageFetcher.HTTPOutcome?
+    private var client: UsageFetcher?
+    private var binding: String?
+
+    init(provider: String, profile: QuotaConfiguration.Profile, cache: UsageStore?,
+         request: @escaping (URLRequest) -> UsageFetcher.HTTPOutcome?) {
+        self.provider = provider
+        self.profile = profile
+        self.cache = cache
+        self.request = request
+    }
+
+    var snapshot: QuotaAccount {
+        QuotaAccount(id: profile.id, label: profile.label, usage: lock.holding { last }).current(at: Date())
+    }
+
+    func poll(force: Bool, group: DispatchGroup) {
+        queue.async(group: group) { [self] in
+            guard force || Date() >= nextAllowed else { return }
+            let fresh = read()
+            let delay = UsageFetcher.backoffInterval(retryAfter: client?.takeRetryAfter(),
+                                                      rateLimited: fresh.error?.contains("429") == true)
+            nextAllowed = Date().addingTimeInterval(delay)
+            lock.holding {
+                last = profile.source == "statusline" ? fresh : UsageFetcher.keepLastGood(old: last, new: fresh)
+            }
+            if let binding { cache?.cacheUsage(provider: binding, usage: fresh) }
+        }
+    }
+
+    private var unavailable: ProviderUsage {
+        ProviderUsage(error: tr("账号数据不可用", "Account data unavailable"))
+    }
+
+    private func read() -> ProviderUsage {
+        if profile.source == "keychain" {
+            guard let token = try? ElinkClaudeTokenStore.shared.token() else { return unavailable }
+            return authenticated(Data(token.utf8)).fetchClaude(token: token)
+        }
+        guard let file = profile.file,
+              let attrs = try? FileManager.default.attributesOfItem(atPath: file),
+              attrs[.type] as? FileAttributeType == .typeRegular,
+              let size = attrs[.size] as? Int, size <= 1_048_576,
+              let data = FileManager.default.contents(atPath: file) else { return unavailable }
+        if profile.source == "statusline" {
+            guard let date = attrs[.modificationDate] as? Date, date <= Date(),
+                  let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                return unavailable
+            }
+            return statusline(json, date: date)
+        }
+        let api = authenticated(data)
+        switch provider {
+        case "claude":
+            guard let credential = UsageFetcher.claudeCredential(data), credential.isValid() else {
+                return unavailable
+            }
+            return api.fetchClaude(token: credential.token)
+        case "codex":
+            guard let credentials = try? UsageFetcher.codexCredentials(fileData: data).get() else {
+                return unavailable
+            }
+            return api.fetchCodex(credentials: credentials)
+        default:
+            return api.fetchGeminiFromAPI(useEnvironment: false)
+        }
+    }
+
+    private func authenticated(_ data: Data) -> UsageFetcher {
+        // A login file can be replaced even under the same alias. A private, one-way
+        // cache key changes on replacement; raw credentials never enter SQLite or the wire.
+        let scope = [provider, profile.id, profile.source, profile.file ?? ""].joined(separator: "\0")
+        let key = "account:" + ClusterCrypto.sha256(Data(scope.utf8) + data).base64EncodedString()
+        if binding == key, let client { return client }
+        let cached = cache?.cachedUsage(provider: key) ?? ProviderUsage()
+        lock.holding { last = cached }
+        binding = key
+        let gemini = provider == "gemini" ? UsageFetcher.geminiCredentials(fileData: data) : nil
+        // A response cookie from another profile must not accompany the next bearer token.
+        let api = UsageFetcher(geminiCredentialsProvider: { gemini }, requestHandler: { [request] input in
+            var isolated = input
+            isolated.httpShouldHandleCookies = false
+            return request(isolated)
+        })
+        client = api
+        return api
+    }
+
+    private func statusline(_ json: [String: Any], date: Date) -> ProviderUsage {
+        // This file is already a persistent cache. Never backfill a switched account's
+        // partial buckets (or a renamed file) from the previous observation.
+        let age = Date().timeIntervalSince(date)
+        var usage: ProviderUsage
+        if provider == "claude" {
+            guard let value = UsageFetcher.claudeStatuslineUsage(json, fetchedAt: date) else {
+                return unavailable
+            }
+            usage = value
+        } else {
+            usage = UsageFetcher.antigravityCLIUsage(json, fetchedAt: date)
+                ?? UsageFetcher.antigravityStatuslineGeminiUsage(json, fetchedAt: date)
+        }
+        guard usage.primary.percent != nil || usage.weekly.percent != nil || !usage.scopedLimits.isEmpty,
+              age <= 6 * 3600 || usage.primary.resetAt != nil || usage.weekly.resetAt != nil
+        else { return unavailable }
+        usage.isCached = age > UsageFetcher.antigravityCacheFreshness
+        return usage
+    }
+}

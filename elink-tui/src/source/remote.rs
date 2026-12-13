@@ -41,7 +41,21 @@ fn validate(snapshot: &Snapshot) -> Result<(), String> {
             snapshot.schema_version
         ));
     }
-    for (name, provider) in [("claude", &snapshot.claude), ("codex", &snapshot.codex)] {
+    for (name, provider) in [
+        ("claude", &snapshot.claude),
+        ("codex", &snapshot.codex),
+        ("gemini", &snapshot.gemini),
+    ] {
+        if provider.accounts.len() > 32
+            || provider.accounts.iter().any(|account| {
+                account.id.is_empty()
+                    || account.id.len() > 96
+                    || account.label.len() > 96
+                    || account.label.chars().any(char::is_control)
+            })
+        {
+            return Err(format!("bridge {name} invalid quota account"));
+        }
         if provider.status.len() > MAX_STATUS_BYTES {
             return Err(format!(
                 "bridge {name} status exceeds {MAX_STATUS_BYTES} bytes"

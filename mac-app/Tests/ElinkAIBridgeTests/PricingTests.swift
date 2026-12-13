@@ -17,6 +17,8 @@ final class PricingTests: XCTestCase {
                        ModelPricing(input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5))
         XCTAssertEqual(table["claude-sonnet-5"],
                        ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5))
+        XCTAssertEqual(table["gpt-6.3-astra"],
+                       ModelPricing(input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10))
         XCTAssertEqual(table["gpt-6-astra"],
                        ModelPricing(input: 10, output: 50, cacheRead: 1.0, cacheWrite: 12.5))
         XCTAssertEqual(table["gpt-6-sol"],
@@ -25,6 +27,18 @@ final class PricingTests: XCTestCase {
                        ModelPricing(input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5))
         XCTAssertEqual(table["gpt-5.6-luna"],
                        ModelPricing(input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25))
+    }
+
+    func testCodexAstra63DailyCost() throws {
+        let events = StatusService.codexUsageEvents(lines: [
+            #"{"type":"turn_context","payload":{"model":"gpt-6.3-astra","effort":"ultra"}}"#,
+            #"{"timestamp":"2026-12-12T12:00:00.000Z","type":"event_msg","payload":{"type":"token_count","info":{"total_token_usage":{"input_tokens":100000,"cached_input_tokens":60000,"output_tokens":40000,"reasoning_output_tokens":10000,"total_tokens":140000}}}}"#,
+        ])
+        let days = StatusService.bucketCodexModelCategories(events, dayKey: StatusService.dayKey)
+        let result = StatusService.todayCost(try XCTUnwrap(days.values.first), prices: Pricing.builtIn)
+        // 40k 非缓存输入 + 60k 缓存读取 + 40k 输出（已含 10k 推理）
+        XCTAssertEqual(try XCTUnwrap(result.cost), 1.944, accuracy: 0.000_001)
+        XCTAssertTrue(result.unpriced.isEmpty)
     }
 
     /// 缓存读远比输入便宜，缓存写更贵。分类单价搞混会让总额差一个数量级

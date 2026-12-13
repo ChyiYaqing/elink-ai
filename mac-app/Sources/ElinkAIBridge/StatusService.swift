@@ -68,13 +68,18 @@ final class StatusService {
     }
 
     func localSnapshotForSync() -> BridgeSnapshot {
-        var value = logsLock.holding { () -> BridgeSnapshot in
+        let value = logsLock.holding { () -> BridgeSnapshot in
             if let cached, Date().timeIntervalSince(cachedAt) < 5 { return cached }
             let value = readLogs()
             cached = value
             cachedAt = Date()
             return value
         }
+        return applyingQuota(to: value)
+    }
+
+    func applyingQuota(to input: BridgeSnapshot) -> BridgeSnapshot {
+        var value = input
         return lock.holding {
             value.generatedAt = Date()
             value.claude = overlay(value.claude, provider: "claude", usage: usage.claude)
@@ -180,17 +185,26 @@ final class StatusService {
         return String(printable.prefix(limit))
     }
 
-    private func overlay(_ input: AgentStatus, provider: String, usage: ProviderUsage) -> AgentStatus {
+    private func overlay(_ input: AgentStatus, provider: String, usage: @autoclosure () -> ProviderUsage) -> AgentStatus {
         var value = input
-        value.primary = usage.primary.percent == nil ? value.primary : usage.primary
-        value.weekly = usage.weekly.percent == nil ? value.weekly : usage.weekly
-        value.scopedLimits = usage.scopedLimits
-        value.extraUsage = usage.extraUsage
-        value.creditBalance = usage.creditBalance
-        value.error = usage.error
-        if usage.primary.percent != nil || usage.weekly.percent != nil {
-            value.usageFetchedAt = usage.fetchedAt
-            value.usageCached = usage.isCached
+        if self.usage.accountsInvalid {
+            value.quota = ProviderUsage(error: tr("accounts.json 配置无效", "Invalid accounts.json"))
+        } else if let accounts = self.usage.accounts(for: provider), let first = accounts.first {
+            // Never fill a named account's missing windows from unattributed session logs.
+            value.accounts = accounts
+            value.quota = first.usage
+        } else {
+            let usage = usage()
+            value.primary = usage.primary.percent == nil ? value.primary : usage.primary
+            value.weekly = usage.weekly.percent == nil ? value.weekly : usage.weekly
+            value.scopedLimits = usage.scopedLimits
+            value.extraUsage = usage.extraUsage
+            value.creditBalance = usage.creditBalance
+            value.error = usage.error
+            if usage.primary.percent != nil || usage.weekly.percent != nil {
+                value.usageFetchedAt = usage.fetchedAt
+                value.usageCached = usage.isCached
+            }
         }
         if let hook = hooks[provider] {
             let age = Date().timeIntervalSince(hook.at)

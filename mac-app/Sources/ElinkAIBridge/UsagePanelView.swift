@@ -147,7 +147,7 @@ struct UsagePanelView: View {
                                 ProviderCard(name: "Gemini", pet: PixelPet.gemini,
                                              accent: PanelTheme.geminiColor(dark: theme.dark),
                                              status: model.gemini, theme: theme,
-                                             cost: model.geminiCost) {
+                                             cost: model.geminiCost, primaryIsFiveHour: false) {
                                     Log.user("open Gemini usage statistics")
                                     withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "gemini" }
                                 }
@@ -246,7 +246,8 @@ struct UsagePanelView: View {
     }
 
     private var showGeminiCard: Bool {
-        model.gemini.state != "offline"
+        model.gemini.accounts?.isEmpty == false
+            || model.gemini.state != "offline"
             || model.gemini.primary.percent != nil
             || model.gemini.weekly.percent != nil
             || model.gemini.tokensToday > 0
@@ -440,6 +441,7 @@ struct UsagePanelView: View {
                     languageSettings(theme)
                     themeSettings(theme)
                     agentSessionsSettings(theme)
+                    accountSettings(theme)
                     claudeCredentialSettings(theme)
                     clusterSettings(theme)
                     vpsSettings(theme)
@@ -641,6 +643,22 @@ struct UsagePanelView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(theme)
+    }
+
+    private func accountSettings(_ theme: PanelTheme) -> some View {
+        HStack(spacing: 8) {
+            settingsHeader(
+                theme, icon: "person.2.fill", color: theme.statusInfo,
+                title: tr("云端账号", "Cloud accounts"),
+                subtitle: tr("在 accounts.json 分别配置各账号的额度来源，重启后生效。",
+                             "Set each quota source in accounts.json, then restart the app.")
+            )
+            PillButton(title: tr("打开目录", "Open folder"), icon: "folder", theme: theme) {
+                NSWorkspace.shared.open(QuotaConfiguration.url.deletingLastPathComponent())
+            }
+        }
+        .padding(12)
         .glassCard(theme)
     }
 
@@ -1919,8 +1937,12 @@ enum UsagePresentation {
 
     private static let freshCacheAge: TimeInterval = 10 * 60
 
-    static func missingPrimaryText(_ status: AgentStatus) -> String {
-        if status.weekly.percent != nil { return tr("当前无活跃的 5 小时窗口", "No active 5h window") }
+    static func missingPrimaryText(_ status: AgentStatus, primaryIsFiveHour: Bool = true) -> String {
+        if status.weekly.percent != nil {
+            return primaryIsFiveHour
+                ? tr("当前无活跃的 5 小时窗口", "No active 5h window")
+                : tr("当前无活跃的主额度窗口", "No active primary window")
+        }
         if isRateLimited(status.error) { return tr("用量更新受限，稍后自动重试", "Usage updates are limited, retrying later") }
         return status.error ?? tr("暂无用量数据", "No usage data")
     }
@@ -1983,6 +2005,8 @@ struct ProviderCard: View {
     let status: AgentStatus
     let theme: PanelTheme
     var cost: CostSummary?
+    // Code Assist may report a daily quota while Antigravity reports a 5h pool.
+    var primaryIsFiveHour = true
     let onOpenStats: () -> Void
     @State private var hovering = false
 
@@ -2001,96 +2025,29 @@ struct ProviderCard: View {
                     .opacity(hovering ? 1 : 0)
                 StateBadge(text: stateText, color: stateColor)
             }
-            if let percent = status.primary.percent {
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text("\(Int(percent))")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                        .foregroundStyle(theme.textPrimary)
-                        .contentTransition(.numericText())
-                    Text("%")
-                        .font(.system(size: 15, weight: .medium, design: .rounded))
-                        .foregroundStyle(theme.textTertiary)
-                    Spacer()
-                    Text(tr("5 小时", "5h"))
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                }
-                UsageBar(percent: percent, theme: theme)
-                resetLine(status.primary.resetMinutes)
-            } else {
-                HStack(alignment: .firstTextBaseline, spacing: 2) {
-                    Text("—")
-                        .font(.system(size: 30, weight: .bold, design: .rounded))
-                        .foregroundStyle(theme.textTertiary)
-                    Spacer()
-                    Text(tr("5 小时", "5h"))
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                }
-                // 没有活跃窗口时也要占住进度条那一格。两张卡并排，这一段短了
-                // 一条进度条的高度，下面的 7 天进度条就会左右错开——一眼看得出来。
-                UsageBar(percent: 0, theme: theme).hidden()
-                footnote(UsagePresentation.missingPrimaryText(status))
-            }
-            if let weekly = status.weekly.percent {
-                HStack {
-                    Text(tr("7 天", "7d"))
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                    Spacer()
-                    Text("\(Int(weekly))%")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                        .contentTransition(.numericText())
-                }
-                UsageBar(percent: weekly, theme: theme)
-                resetLine(status.weekly.resetMinutes)
-            }
-            // 模型作用域的周限额挂在总周额度下面：它们是套在里面的子限额，
-            // 「总量还宽裕但 Opus 已经打满」必须能一眼看出来。
-            ForEach(status.scopedLimits, id: \.id) { limit in
-                if let percent = limit.window.percent {
-                    HStack {
-                        Text(limit.title)
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(theme.textSecondary)
+            if let accounts = status.accounts, !accounts.isEmpty {
+                ForEach(accounts) { account in
+                    Divider().opacity(0.45)
+                    HStack(spacing: 4) {
+                        Image(systemName: "person.crop.circle")
+                        Text(account.label)
                             .lineLimit(1)
-                        Spacer()
-                        Text("\(Int(percent))%")
-                            .font(.system(size: 9, weight: .semibold))
-                            .foregroundStyle(theme.textPrimary)
-                            .contentTransition(.numericText())
+                            .truncationMode(.middle)
+                        Spacer(minLength: 2)
+                        if accounts.filter({ $0.label == account.label }).count > 1 {
+                            Text(account.id)
+                                .font(.system(size: 9, design: .monospaced))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                        }
                     }
-                    UsageBar(percent: percent, theme: theme)
-                    resetLine(limit.window.resetMinutes)
+                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .foregroundStyle(accent)
+                    .help("\(account.label) · \(account.id)")
+                    quotaSection(account.status)
                 }
-            }
-            if status.extraUsage != nil || status.creditBalance != nil {
-                extraUsageSection(status.extraUsage, balance: status.creditBalance)
-            }
-            if let notice = UsagePresentation.notice(status) {
-                HStack(spacing: 3) {
-                    Image(systemName: notice.kind == .limit
-                          ? "hourglass"
-                          : "exclamationmark.triangle.fill")
-                        .font(.system(size: 7))
-                    Text(notice.text)
-                        .font(.system(size: 8, weight: .semibold))
-                        .lineLimit(2)
-                }
-                .foregroundStyle(notice.kind == .failure
-                                 ? theme.statusWarning
-                                 : theme.textSecondary)
-                .help(status.error ?? notice.text)
-            }
-            if let freshness = UsagePresentation.freshnessText(status) {
-                HStack(spacing: 3) {
-                    Image(systemName: status.usageCached ? "archivebox.fill" : "clock.fill")
-                        .font(.system(size: 7))
-                    Text(freshness)
-                        .font(.system(size: 8, weight: .medium))
-                }
-                .foregroundStyle(status.usageCached ? theme.statusWarning : theme.textTertiary)
+            } else {
+                quotaSection(status)
             }
             if let cost, !cost.isEmpty {
                 costSection(cost)
@@ -2127,6 +2084,101 @@ struct ProviderCard: View {
         .onHover { hovering = $0 }
         .contentShape(RoundedRectangle(cornerRadius: 14))
         .onTapGesture(perform: onOpenStats)
+    }
+
+    @ViewBuilder
+    private func quotaSection(_ status: AgentStatus) -> some View {
+        if let percent = status.primary.percent {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text("\(Int(percent))")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.textPrimary)
+                    .contentTransition(.numericText())
+                Text("%")
+                    .font(.system(size: 15, weight: .medium, design: .rounded))
+                    .foregroundStyle(theme.textTertiary)
+                Spacer()
+                Text(primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary"))
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            UsageBar(percent: percent, theme: theme)
+            resetLine(status.primary.resetMinutes)
+        } else {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text("—")
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .foregroundStyle(theme.textTertiary)
+                Spacer()
+                Text(primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary"))
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+            }
+            // 没有活跃窗口时也要占住进度条那一格。两张卡并排，这一段短了
+            // 一条进度条的高度，下面的 7 天进度条就会左右错开——一眼看得出来。
+            UsageBar(percent: 0, theme: theme).hidden()
+            footnote(UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: primaryIsFiveHour))
+        }
+        if let weekly = status.weekly.percent {
+            HStack {
+                Text(tr("7 天", "7d"))
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                Spacer()
+                Text("\(Int(weekly))%")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                    .contentTransition(.numericText())
+            }
+            UsageBar(percent: weekly, theme: theme)
+            resetLine(status.weekly.resetMinutes)
+        }
+        // 模型作用域的周限额挂在总周额度下面：它们是套在里面的子限额，
+        // 「总量还宽裕但 Opus 已经打满」必须能一眼看出来。
+        ForEach(status.scopedLimits, id: \.id) { limit in
+            if let percent = limit.window.percent {
+                HStack {
+                    Text(limit.title)
+                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                    Spacer()
+                    Text("\(Int(percent))%")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                        .contentTransition(.numericText())
+                }
+                UsageBar(percent: percent, theme: theme)
+                resetLine(limit.window.resetMinutes)
+            }
+        }
+        if status.extraUsage != nil || status.creditBalance != nil {
+            extraUsageSection(status.extraUsage, balance: status.creditBalance)
+        }
+        if let notice = UsagePresentation.notice(status) {
+            HStack(spacing: 3) {
+                Image(systemName: notice.kind == .limit
+                      ? "hourglass"
+                      : "exclamationmark.triangle.fill")
+                    .font(.system(size: 7))
+                Text(notice.text)
+                    .font(.system(size: 8, weight: .semibold))
+                    .lineLimit(2)
+            }
+            .foregroundStyle(notice.kind == .failure
+                             ? theme.statusWarning
+                             : theme.textSecondary)
+            .help(status.error ?? notice.text)
+        }
+        if let freshness = UsagePresentation.freshnessText(status) {
+            HStack(spacing: 3) {
+                Image(systemName: status.usageCached ? "archivebox.fill" : "clock.fill")
+                    .font(.system(size: 7))
+                Text(freshness)
+                    .font(.system(size: 8, weight: .medium))
+            }
+            .foregroundStyle(status.usageCached ? theme.statusWarning : theme.textTertiary)
+        }
     }
 
     /// 额外用量：订阅额度之外按量计费的池子，以及账号上还剩多少积分。

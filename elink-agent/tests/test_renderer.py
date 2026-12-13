@@ -582,3 +582,18 @@ def test_monitor_sparkline_scales_to_the_peak_so_idle_load_stays_visible():
     band = (hero[0], hero[1] + 208, hero[2], hero[1] + 286)
     assert idle.crop(band).getextrema()[0] == 0, "idle history drew nothing"
     assert idle.crop(band).tobytes() != flat.crop(band).tobytes()
+
+
+def test_second_account_change_remains_inside_its_own_provider_on_epaper():
+    baseline = StatusSnapshot.from_dict({"gemini": {"accounts": [
+        {"id": "one", "label": "Home Pro", "primary_pct": 17, "primary_reset_min": 40},
+        {"id": "two", "label": "Studio Pro", "primary_pct": 76, "primary_reset_min": 14},
+    ]}})
+    revised = replace(baseline, gemini=replace(baseline.gemini, accounts=[
+        baseline.gemini.accounts[0],
+        replace(baseline.gemini.accounts[1], primary_pct=91),
+    ]))
+    for mode in ("dashboard", "gemini"):
+        renderer, plan = _plan(baseline, revised, mode)
+        assert plan.kind == "region"
+        _assert_within(plan.regions, renderer.component_boxes(mode)["gemini"], renderer)

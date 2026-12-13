@@ -221,3 +221,30 @@ class TestExtraUsageAndScopedLimits:
     def test_missing_scoped_limits_default_empty(self):
         assert self._status().scoped_limits == []
         assert self._status(scoped_limits="opus").scoped_limits == []
+
+
+def test_quota_accounts_are_parsed_without_combining_provider_totals():
+    fixture = Path(__file__).parents[2] / "fixtures" / "status-v1-accounts.json"
+    snapshot = StatusSnapshot.from_dict(json.loads(fixture.read_text()))
+    assert snapshot.claude.primary_pct == 23
+    assert [row.weekly_pct for row in snapshot.claude.accounts] == [38, 72]
+    assert [row.primary_pct for row in snapshot.codex.accounts] == [15, 76]
+    home, work = snapshot.gemini.accounts
+    assert (home.label, home.primary_pct, home.primary_reset_min) == ("Home Pro", 39, 103)
+    assert (work.label, work.primary_pct, work.primary_reset_min) == ("Work Pro", 86, 22)
+    assert work.data_status == "CACHED"
+    assert home.weekly_pct is None
+    assert snapshot.gemini.account_id == home.id
+
+
+def test_missing_broken_and_duplicate_account_rows_do_not_leak_into_other_rows():
+    snapshot = StatusSnapshot.from_dict({"gemini": {"accounts": [
+        None, {"label": "No ID"}, {"id": "a", "label": "Same label", "primary_pct": 0},
+        {"id": "a", "primary_pct": 91},
+        {"id": "b", "label": "Same label", "primary_pct": None, "error": "unavailable"},
+    ]}, "claude": {"accounts": "malformed"}})
+    assert [(row.id, row.primary_pct) for row in snapshot.gemini.accounts] == [
+        ("a", 0), ("b", None),
+    ]
+    assert snapshot.gemini.accounts[1].data_status == "UNAVAILABLE"
+    assert snapshot.claude.accounts == []

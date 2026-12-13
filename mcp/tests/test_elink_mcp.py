@@ -210,3 +210,17 @@ def test_stdio_session_against_http_bridge():
     claude = responses[2]["result"]["structuredContent"]["providers"]["claude"]
     assert claude["primary"]["used_pct"] == 43.0
     assert responses[4]["error"]["code"] == -32700
+
+
+def test_account_quota_windows_do_not_use_the_legacy_account_reset():
+    status = json.loads((ROOT / "fixtures" / "status-v1-accounts.json").read_text())
+    now = status["generated_at"] + 60
+    providers = elink_mcp.usage_limits(status, None, now)["providers"]
+    gemini = providers["gemini"]
+    assert gemini["account_id"] == "gemini-home"
+    assert [(row["label"], row["primary"]["used_pct"], row["primary"]["resets_in_min"])
+            for row in gemini["accounts"]] == [("Home Pro", 39, 102), ("Work Pro", 86, 21)]
+    assert gemini["accounts"][1]["cached"]
+    assert gemini["accounts"][1]["data_age_s"] == 378
+    assert providers["claude"]["accounts"][1]["weekly"]["used_pct"] == 72
+    assert providers["codex"]["accounts"][1]["weekly"]["used_pct"] == 83

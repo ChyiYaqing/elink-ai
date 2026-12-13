@@ -85,6 +85,17 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
                 cache_write: 3.75,
             },
         ),
+        // Standard short context, 30m cache write (2026-12-13):
+        // https://developers.openai.com/api/docs/models/gpt-6.3-astra
+        (
+            "gpt-6.3-astra",
+            ModelPricing {
+                input: 8.0,
+                output: 40.0,
+                cache_read: 0.4,
+                cache_write: 10.0,
+            },
+        ),
         (
             "gpt-5.6-sol",
             ModelPricing {
@@ -347,6 +358,15 @@ mod tests {
         assert_eq!(table["claude-opus-5"].input, 5.0);
         assert_eq!(table["claude-opus-5"].cache_write, 6.25);
         assert_eq!(table["claude-sonnet-5"].output, 15.0);
+        assert_eq!(
+            table["gpt-6.3-astra"],
+            ModelPricing {
+                input: 8.0,
+                output: 40.0,
+                cache_read: 0.4,
+                cache_write: 10.0,
+            }
+        );
         assert_eq!(table["gpt-5.6-sol"].output, 30.0);
     }
 

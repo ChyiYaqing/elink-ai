@@ -74,9 +74,9 @@ final class MenuBarController: NSObject {
             guard let self else { return }
             let snapshot = self.status.snapshot()
             let percent = Self.menuBarWeeklyPercent(
-                claudeWeekly: snapshot.claude.weekly.percent,
-                codexWeekly: snapshot.codex.weekly.percent,
-                geminiWeekly: snapshot.gemini.weekly.percent
+                claudeWeekly: snapshot.claude.highestWeeklyPercent,
+                codexWeekly: snapshot.codex.highestWeeklyPercent,
+                geminiWeekly: snapshot.gemini.highestWeeklyPercent
             )
             DispatchQueue.main.async {
                 guard let button = self.item.button else { return }

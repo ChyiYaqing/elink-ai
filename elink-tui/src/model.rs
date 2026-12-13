@@ -45,6 +45,32 @@ pub struct ProviderStatus {
     /// credit pool at all, which is not the same as a balance of zero.
     #[serde(default)]
     pub credit_balance: Option<f64>,
+    pub accounts: Vec<QuotaAccount>,
+    pub account_id: Option<String>,
+}
+
+/// Account rows reported by a remote bridge. The Linux local scanner keeps
+/// using its own single authenticated context.
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
+pub struct QuotaAccount {
+    pub id: String,
+    pub label: String,
+    #[serde(alias = "five_hour_pct")]
+    pub primary_pct: Option<f64>,
+    #[serde(alias = "five_hour_reset_min")]
+    pub primary_reset_min: Option<i64>,
+    #[serde(alias = "seven_day_pct")]
+    pub weekly_pct: Option<f64>,
+    #[serde(alias = "seven_day_reset_min")]
+    pub weekly_reset_min: Option<i64>,
+    #[serde(default)]
+    pub provider_usage_cached: bool,
+    pub provider_usage_fetched_at: Option<i64>,
+    #[serde(default)]
+    pub scoped_limits: Vec<ScopedLimitStatus>,
+    pub extra_usage: Option<ExtraUsageStatus>,
+    pub credit_balance: Option<f64>,
+    pub error: Option<String>,
 }
 
 /// One model-scoped weekly limit as it crosses the bridge.
@@ -98,6 +124,8 @@ impl Default for ProviderStatus {
             scoped_limits: Vec::new(),
             extra_usage: None,
             credit_balance: None,
+            accounts: Vec::new(),
+            account_id: None,
         }
     }
 }
@@ -158,6 +186,8 @@ struct ProviderWire<'a> {
     scoped_limits: &'a [ScopedLimitStatus],
     extra_usage: &'a Option<ExtraUsageStatus>,
     credit_balance: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    account_id: &'a Option<String>,
 }
 
 impl<'a> From<&'a ProviderStatus> for ProviderWire<'a> {
@@ -175,6 +205,7 @@ impl<'a> From<&'a ProviderStatus> for ProviderWire<'a> {
             scoped_limits: &value.scoped_limits,
             extra_usage: &value.extra_usage,
             credit_balance: value.credit_balance,
+            account_id: &value.account_id,
         }
     }
 }
@@ -187,6 +218,8 @@ struct ClaudeProviderWire<'a> {
     five_hour_reset_min: Option<i64>,
     seven_day_pct: Option<f64>,
     seven_day_reset_min: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    accounts: Vec<serde_json::Value>,
 }
 
 #[derive(Serialize)]
@@ -197,6 +230,30 @@ struct CodexProviderWire<'a> {
     primary_reset_min: Option<i64>,
     weekly_pct: Option<f64>,
     weekly_reset_min: Option<i64>,
+    #[serde(skip_serializing_if = "<[QuotaAccount]>::is_empty")]
+    accounts: &'a [QuotaAccount],
+}
+
+fn claude_accounts(accounts: &[QuotaAccount]) -> Vec<serde_json::Value> {
+    accounts
+        .iter()
+        .filter_map(|account| {
+            let serde_json::Value::Object(mut wire) = serde_json::to_value(account).ok()? else {
+                return None;
+            };
+            for (local, remote) in [
+                ("primary_pct", "five_hour_pct"),
+                ("primary_reset_min", "five_hour_reset_min"),
+                ("weekly_pct", "seven_day_pct"),
+                ("weekly_reset_min", "seven_day_reset_min"),
+            ] {
+                if let Some(value) = wire.remove(local) {
+                    wire.insert(remote.to_string(), value);
+                }
+            }
+            Some(serde_json::Value::Object(wire))
+        })
+        .collect()
 }
 
 impl Serialize for Snapshot {
@@ -226,6 +283,7 @@ impl Serialize for Snapshot {
                 five_hour_reset_min: self.claude.primary_reset_min,
                 seven_day_pct: self.claude.weekly_pct,
                 seven_day_reset_min: self.claude.weekly_reset_min,
+                accounts: claude_accounts(&self.claude.accounts),
             },
             codex: CodexProviderWire {
                 provider: (&self.codex).into(),
@@ -233,6 +291,7 @@ impl Serialize for Snapshot {
                 primary_reset_min: self.codex.primary_reset_min,
                 weekly_pct: self.codex.weekly_pct,
                 weekly_reset_min: self.codex.weekly_reset_min,
+                accounts: &self.codex.accounts,
             },
             gemini: CodexProviderWire {
                 provider: (&self.gemini).into(),
@@ -240,6 +299,7 @@ impl Serialize for Snapshot {
                 primary_reset_min: self.gemini.primary_reset_min,
                 weekly_pct: self.gemini.weekly_pct,
                 weekly_reset_min: self.gemini.weekly_reset_min,
+                accounts: &self.gemini.accounts,
             },
         }
         .serialize(serializer)
