@@ -1,4 +1,5 @@
 import CoreFoundation
+import CryptoKit
 import Foundation
 
 final class UsageFetcher {
@@ -97,9 +98,37 @@ final class UsageFetcher {
         self.antigravityStatuslineFilePath = antigravityStatuslinePath
         self.antigravityUsageProvider = antigravityUsageProvider ?? Self.defaultAntigravityCLIUsageData
         self.requestHandler = requestHandler ?? Self.request
-        if pollers["claude"] == nil { storedClaude = cacheStore?.cachedUsage(provider: "claude") ?? ProviderUsage() }
-        if pollers["codex"] == nil { storedCodex = cacheStore?.cachedUsage(provider: "codex") ?? ProviderUsage() }
-        if pollers["gemini"] == nil { storedGemini = cacheStore?.cachedUsage(provider: "gemini") ?? ProviderUsage() }
+        // Never load legacy provider-only rows into an unknown login. Codex
+        // has a local file; Claude (Keychain) and Gemini (project lookup)
+        // must wait for the background refresh to establish their scope.
+        if !accountsInvalid, cacheStore != nil, pollers["codex"] == nil,
+           case let .success(credentials) = self.codexCredentialsProvider() {
+            let restored = automaticCodexUsage(ProviderUsage(), credentials: credentials)
+            if restored.isCached { storedCodex = restored }
+        }
+    }
+
+    /// The local owner includes the workspace, organization or project.
+    /// Never store raw credentials or a stable, publicly guessable account ID.
+    private func automaticUsage(_ usage: ProviderUsage, source: String, credential: String,
+                                localOwner: String?) -> ProviderUsage {
+        var value = QuotaIdentity.bound(usage, source: source, binding: credential,
+                                        ownerID: usage.quotaOwnerID ?? localOwner)
+        guard let cacheStore, !credential.isEmpty, let localOwner,
+              value.quotaOwnerID == localOwner else { return value }
+        let key = SymmetricKey(data: Data(credential.utf8))
+        let scope = Data("automatic-quota-v1\0\(source)\0\(localOwner)".utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: scope, using: key)
+        let cacheID = "automatic:" + Data(mac).base64EncodedString()
+        if value.hasWindows {
+            cacheStore.cacheUsage(provider: cacheID, usage: value)
+        } else if let cached = cacheStore.cachedUsage(provider: cacheID) {
+            value.primary = cached.primary
+            value.weekly = cached.weekly
+            value.fetchedAt = cached.fetchedAt
+            value.isCached = true
+        }
+        return value
     }
 
     func start() {
@@ -160,15 +189,6 @@ final class UsageFetcher {
             let claude = self.accountPollers["claude"] == nil ? self.fetchClaude(userInitiated: force) : ProviderUsage()
             let codex = self.accountPollers["codex"] == nil ? self.fetchCodex() : ProviderUsage()
             let gemini = self.accountPollers["gemini"] == nil ? self.fetchGemini() : ProviderUsage()
-            if claude.error == nil || claude.primary.percent != nil || claude.weekly.percent != nil {
-                self.cacheStore?.cacheUsage(provider: "claude", usage: claude)
-            }
-            if codex.error == nil || codex.primary.percent != nil || codex.weekly.percent != nil {
-                self.cacheStore?.cacheUsage(provider: "codex", usage: codex)
-            }
-            if gemini.error == nil || gemini.primary.percent != nil || gemini.weekly.percent != nil {
-                self.cacheStore?.cacheUsage(provider: "gemini", usage: gemini)
-            }
             let result = self.lock.holding { () -> (completions: [() -> Void], refreshAgain: Bool) in
                 self.storedClaude = Self.keepLastGood(old: self.storedClaude, new: claude)
                 self.storedCodex = Self.keepLastGood(old: self.storedCodex, new: codex)
@@ -309,16 +329,16 @@ final class UsageFetcher {
         case let .failure(error):
             return Self.claudeFallback(error: error.localizedDescription)
         }
-        let usage = fetchClaude(token: credential.token)
-        if let error = usage.error, let cached = Self.cachedClaudeUsage() {
+        let usage = automaticUsage(fetchClaude(token: credential.token), source: "claude-oauth",
+                                   credential: credential.token, localOwner: credential.quotaOwnerID)
+        if !usage.hasWindows, let error = usage.error, let cached = Self.cachedClaudeUsage() {
             // The fallback may come from a different shell login. It is a
             // separate observation, not an authenticated substitute.
             var fallback = cached
             fallback.error = error
             return fallback
         }
-        return QuotaIdentity.bound(usage, source: "claude-oauth", binding: credential.token,
-                                   ownerID: usage.quotaOwnerID ?? credential.quotaOwnerID)
+        return usage
     }
 
     /// Explicit profiles must not fall back to the global statusline.
@@ -582,12 +602,16 @@ final class UsageFetcher {
         switch codexCredentialsProvider() {
         case let .success(credentials):
             let usage = fetchCodex(credentials: credentials, identify: true)
-            return QuotaIdentity.bound(usage, source: "codex-oauth", binding: credentials.token,
-                ownerID: usage.quotaOwnerID
-                    ?? Self.codexQuotaOwner(token: credentials.token, account: credentials.account))
+            return automaticCodexUsage(usage, credentials: credentials)
         case let .failure(error):
             return QuotaIdentity.bound(ProviderUsage(error: error.localizedDescription), source: "codex-unavailable")
         }
+    }
+
+    private func automaticCodexUsage(_ usage: ProviderUsage,
+                                     credentials: (token: String, account: String?)) -> ProviderUsage {
+        let owner = Self.codexQuotaOwner(token: credentials.token, account: credentials.account)
+        return automaticUsage(usage, source: "codex-oauth", credential: credentials.token, localOwner: owner)
     }
 
     static func codexQuotaOwner(token: String, account: String?) -> String? {
@@ -1233,7 +1257,7 @@ final class UsageFetcher {
         func attributed(_ usage: ProviderUsage) -> ProviderUsage {
             guard useEnvironment else { return usage } // Explicit file profiles retain their own binding.
             let owner = QuotaIdentity.account("gemini-code-assist", parts: [quotaSubject, projectID])
-            return QuotaIdentity.bound(usage, source: "gemini-code-assist", binding: identity, ownerID: owner)
+            return automaticUsage(usage, source: "gemini-code-assist", credential: identity, localOwner: owner)
         }
         guard let outcome else {
             return attributed(ProviderUsage(error: tr("Gemini 用量请求失败", "Gemini usage request failed")))
@@ -1243,9 +1267,9 @@ final class UsageFetcher {
         }
         guard outcome.status == 200 else {
             noteRetryAfter(outcome)
-            return ProviderUsage(
+            return attributed(ProviderUsage(
                 error: tr("Gemini 用量 HTTP \(outcome.status)", "Gemini usage HTTP \(outcome.status)")
-            )
+            ))
         }
         guard let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any] else {
             return attributed(ProviderUsage(error: tr("Gemini 用量响应解析失败", "Failed to parse Gemini usage response")))

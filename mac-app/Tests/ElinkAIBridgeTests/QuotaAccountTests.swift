@@ -253,6 +253,73 @@ final class QuotaAccountTests: XCTestCase {
                           ClusterCrypto.protectedQuotaID(rawGemini, clusterKey: otherCluster))
     }
 
+    func testAutomaticRestartRestoresOnlyTheSameCredentialAndScopeOnRateLimit() throws {
+        let projectVariables = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        let environment = ProcessInfo.processInfo.environment
+        for key in projectVariables { unsetenv(key) }
+        defer {
+            for key in projectVariables {
+                if let previous = environment[key] { setenv(key, previous, 1) }
+            }
+        }
+        let path = root.appendingPathComponent("automatic.db").path
+        let token = try jwt(["sub": "private-test-user"])
+        let reset = Int(Date().timeIntervalSince1970) + 3600
+        func make(_ status: Int, token: String, scope: String = "first") -> UsageFetcher {
+            UsageFetcher(cacheStore: UsageStore(path: path), claudeCredentialProvider: {
+                .success(.init(token: "claude-test-token", expiresAt: nil, quotaOwnerID:
+                    QuotaIdentity.account("claude-oauth", parts: ["test-account", scope])))
+            }, codexCredentialsProvider: { .success((token, scope)) },
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "gemini-test-token", refreshToken: nil,
+                               expiresAt: nil, quotaSubject: "test-subject"))
+            }, antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { nil }, requestHandler: { [self] request in
+                if request.url?.path.hasSuffix(":loadCodeAssist") == true {
+                    return outcome(#"{"cloudaicompanionProject":"\#(scope)"}"#)
+                }
+                guard status == 200 else { return outcome("{}", status) }
+                switch request.url?.host {
+                case "api.anthropic.com": return outcome(#"{"five_hour":{"utilization":31}}"#)
+                case "chatgpt.com":
+                    return outcome(#"{"rate_limit":{"primary_window":{"used_percent":57,"reset_at":\#(reset)}}}"#)
+                default:
+                    return outcome(#"{"buckets":[{"modelId":"gemini-pro","window":"5h","remainingFraction":0.25,"resetTime":"2099-01-01T00:00:00Z"}]}"#)
+                }
+            })
+        }
+
+        let first = make(200, token: token)
+        _ = refresh(first)
+        let cached = make(429, token: token)
+        XCTAssertEqual(cached.codex.primary.percent, 57)
+        _ = refresh(cached)
+        for (original, restored) in zip([first.claude, first.codex, first.gemini],
+                                       [cached.claude, cached.codex, cached.gemini]) {
+            XCTAssertNotNil(original.primary.percent)
+            XCTAssertEqual(restored.primary.percent, original.primary.percent)
+            XCTAssertNotNil(restored.quotaOwnerID)
+            XCTAssertEqual(restored.quotaOwnerID, original.quotaOwnerID)
+            XCTAssertEqual(try XCTUnwrap(restored.fetchedAt).timeIntervalSince1970,
+                           try XCTUnwrap(original.fetchedAt).timeIntervalSince1970, accuracy: 0.001)
+            XCTAssertTrue(restored.isCached)
+            XCTAssertTrue(restored.error?.contains("429") == true)
+        }
+
+        let switched = make(429, token: token, scope: "second")
+        XCTAssertNil(switched.codex.primary.percent)
+        _ = refresh(switched)
+        XCTAssertNil(switched.claude.primary.percent)
+        XCTAssertNil(switched.codex.primary.percent)
+        XCTAssertNil(switched.gemini.primary.percent)
+        for other in [try jwt(["sub": "another-user"]), token + "-rotated", "unknown"] {
+            let replaced = make(429, token: other)
+            XCTAssertNil(replaced.codex.primary.percent)
+            _ = refresh(replaced)
+            XCTAssertNil(replaced.codex.primary.percent)
+        }
+    }
+
     func testSwitchingAutomaticCodexAccountsCannotReuseOldWindowOrPool() throws {
         let firstToken = try jwt(["sub": "person-a"])
         let secondToken = try jwt(["sub": "person-b"])
