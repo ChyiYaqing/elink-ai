@@ -6,6 +6,30 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.29
+
+### Added
+
+- Multi-Host Sync automatically groups Claude, Codex, and Gemini quota by
+  account where the local login can be verified. No named cloud profiles are
+  required. The same account on multiple Macs uses the freshest usable
+  observation; different accounts stay separate. When identity is unavailable,
+  quota remains attributed to its source device.
+
+### Changed
+
+- Linux TUI relays preserve account quota rows when forwarding cluster status.
+  Upgrade any Linux relay in the sync path as well as the reporting Macs.
+  Token counts and API-equivalent costs remain provider-wide.
+
+### Fixed
+
+- A current observation with a missing quota window no longer fills it with
+  another login's historical data. After a restart, a rate-limited refresh may
+  restore unexpired quota only for the verified matching login and scope.
+- Narrow quota cards keep unknown-account and activity labels readable.
+  Reported usage with no reset timestamp now says the reset time is unknown.
+
 ## 0.1.28
 
 ### Added
