@@ -1956,14 +1956,12 @@ enum UsagePresentation {
             visibleName = accounts.contains { $0.id != account.id && $0.label == account.label }
                 ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
                 : account.label
-            heading = account.unidentified == true
-                ? account.label
-                : [account.label, account.sourceNode].compactMap { $0 }.joined(separator: " · ")
+            heading = account.label
             identityCaption = account.unidentified == true
                 ? tr("账号未识别", "Account unknown") : nil
             fullName = account.unidentified == true
                 ? tr("账号未识别 · \(account.label)", "Account unknown · \(account.label)")
-                : [account.label, account.sourceNode, account.id].compactMap { $0 }.joined(separator: " · ")
+                : "\(account.label) · \(account.id)"
         }
     }
 

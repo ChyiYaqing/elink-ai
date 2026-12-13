@@ -523,6 +523,66 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertFalse(fallbackFetcher.gemini.isCached)
     }
 
+    func testAnonymousAntigravityCLIUsesOnlyFreshSelfIdentifyingStatuslineSnapshot() throws {
+        let path = NSTemporaryDirectory() + "elink-agy-owner-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let now = Date()
+        let reset = ISO8601DateFormatter().string(from: now.addingTimeInterval(3600))
+        let cli = """
+        {"status":"SUCCESS","command":{"name":"usage","data":{"groups":[{"buckets":[
+          {"id":"gemini-5h","remaining_fraction":0.6,"reset_time":"\(reset)"},
+          {"id":"gemini-weekly","remaining_fraction":0.1,"reset_time":"\(reset)"}
+        ]}]}}}
+        """
+        var cliJSON = cli
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: path,
+            antigravityUsageProvider: { Data(cliJSON.utf8) },
+            requestHandler: { _ in nil }
+        )
+        func update() -> ProviderUsage {
+            let done = expectation(description: "Gemini update")
+            fetcher.refresh(force: true) { done.fulfill() }
+            wait(for: [done], timeout: 5)
+            return fetcher.gemini
+        }
+        func write(email: String, modified: Date) throws {
+            let body = """
+            {"email":"\(email)","quota":{"gemini-weekly":{"remaining_fraction":0.75,"reset_time":"\(reset)"}}}
+            """
+            try Data(body.utf8).write(to: URL(fileURLWithPath: path), options: .atomic)
+            try FileManager.default.setAttributes([.modificationDate: modified], ofItemAtPath: path)
+        }
+        let fresh = now.addingTimeInterval(-60)
+        try write(email: "work@example.test", modified: fresh)
+        let attributed = update()
+        XCTAssertEqual(attributed.quotaOwnerID, QuotaIdentity.antigravity(email: "work@example.test"))
+        XCTAssertEqual(attributed.weekly.percent ?? -1, 25, accuracy: 0.001)
+        XCTAssertNil(attributed.primary.percent, "Never borrow the anonymous CLI's 5h window")
+        XCTAssertEqual(try XCTUnwrap(attributed.fetchedAt).timeIntervalSince1970,
+                       fresh.timeIntervalSince1970, accuracy: 0.01)
+        XCTAssertTrue(attributed.isCached)
+        let snapshot = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot())
+        XCTAssertNotNil(snapshot.gemini.accounts?.first)
+        XCTAssertFalse(String(decoding: snapshot.jsonData(), as: UTF8.self).contains("work@example.test"))
+
+        try write(email: "work@example.test", modified: now.addingTimeInterval(-900))
+        let stale = update()
+        XCTAssertNil(stale.quotaOwnerID)
+        XCTAssertEqual(stale.weekly.percent ?? -1, 90, accuracy: 0.001)
+
+        try write(email: "work@example.test", modified: fresh)
+        cliJSON = cli.replacingOccurrences(of: #"{"status":"SUCCESS","#,
+                                           with: #"{"email":"personal@example.test","status":"SUCCESS","#)
+        let identifiedLive = update()
+        XCTAssertEqual(identifiedLive.quotaOwnerID, QuotaIdentity.antigravity(email: "personal@example.test"))
+        XCTAssertEqual(identifiedLive.weekly.percent ?? -1, 90, accuracy: 0.001)
+        XCTAssertFalse(identifiedLive.isCached)
+    }
+
     func testAntigravityCLIUnusedGeminiBucketsUpdateFromExhaustedAccount() throws {
         let now = Date(timeIntervalSince1970: 1_783_933_200) // 2026-07-13T09:00:00Z
         let stalePastPayload: [String: Any] = [

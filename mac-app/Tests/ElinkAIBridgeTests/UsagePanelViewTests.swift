@@ -460,6 +460,18 @@ final class UsagePanelViewTests: XCTestCase {
         XCTAssertNil(regular.identityCaption)
     }
 
+    func testQuotaOwnerDoesNotAppendSourceNodeToRecognizedAccount() {
+        let nodeName = "A very long MacBook Air device name"
+        let identified = QuotaAccount(id: "auto-work", label: "Account E4BD4F",
+                                      usage: ProviderUsage(), sourceNode: nodeName)
+        let owner = UsagePresentation.QuotaOwner(identified)
+        XCTAssertEqual(owner.heading, "Account E4BD4F")
+        XCTAssertEqual(owner.visibleName, "Account E4BD4F")
+        XCTAssertEqual(owner.fullName, "Account E4BD4F · auto-work")
+        XCTAssertNil(owner.identityCaption)
+        XCTAssertEqual(identified.sourceNode, nodeName, "Keep provenance on the quota data")
+    }
+
     func testReportedQuotaDoesNotCallAnUnknownResetAnInactiveWindow() {
         XCTAssertEqual(UsagePresentation.quotaResetText(nil), "重置时间未知")
         XCTAssertEqual(UsagePresentation.quotaResetText(25), "25m 后重置")

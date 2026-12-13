@@ -1088,9 +1088,21 @@ final class UsageFetcher {
         // 1. 优先调用官方子命令 `agy usage --json`：直接拿实时权威的 4 组配额
         //    （gemini-5h / gemini-weekly / 3p-5h / 3p-weekly），不依赖 statusLine
         //    配置，也不受旧 Gemini CLI 个人账号 403 限制。
-        if let cliUsage = fetchGeminiFromAntigravityCLI() { return cliUsage }
-        // 2. 未安装 agy 或命令失败时，退回本地 statusLine 缓存与 Code Assist API。
+        let cliUsage = fetchGeminiFromAntigravityCLI()
+        if let cliUsage, cliUsage.quotaOwnerID != nil { return cliUsage }
         let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath)
+        if let cliUsage {
+            // Standalone agy often omits identity. Prefer a recent complete
+            // observation that carried its own identity instead of assigning
+            // the status line's account to the CLI's separate quota windows.
+            guard let cached, cached.fresh, cached.usage.quotaOwnerID != nil else {
+                return cliUsage
+            }
+            var observed = cached.usage
+            observed.isCached = true
+            return observed
+        }
+        // 2. 未安装 agy 或命令失败时，退回本地 statusLine 缓存与 Code Assist API。
         if let cached, cached.fresh { return cached.usage }
         var live = fetchGeminiFromAPI()
         if live.quotaSource == nil {
