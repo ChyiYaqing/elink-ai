@@ -2215,6 +2215,8 @@ impl ClusterAgentStatus {
             scoped_limits: Vec::new(),
             extra_usage: None,
             credit_balance: None,
+            accounts: Vec::new(),
+            account_id: None,
         }
     }
 }

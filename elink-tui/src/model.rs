@@ -45,6 +45,27 @@ pub struct ProviderStatus {
     /// credit pool at all, which is not the same as a balance of zero.
     #[serde(default)]
     pub credit_balance: Option<f64>,
+    pub accounts: Vec<QuotaAccount>,
+    pub account_id: Option<String>,
+}
+
+/// Account rows reported by a remote bridge. The Linux local scanner keeps
+/// using its own single authenticated context.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+pub struct QuotaAccount {
+    pub id: String,
+    pub label: String,
+    #[serde(alias = "five_hour_pct")]
+    pub primary_pct: Option<f64>,
+    #[serde(alias = "five_hour_reset_min")]
+    pub primary_reset_min: Option<i64>,
+    #[serde(alias = "seven_day_pct")]
+    pub weekly_pct: Option<f64>,
+    #[serde(alias = "seven_day_reset_min")]
+    pub weekly_reset_min: Option<i64>,
+    #[serde(default)]
+    pub provider_usage_cached: bool,
+    pub error: Option<String>,
 }
 
 /// One model-scoped weekly limit as it crosses the bridge.
@@ -98,6 +119,8 @@ impl Default for ProviderStatus {
             scoped_limits: Vec::new(),
             extra_usage: None,
             credit_balance: None,
+            accounts: Vec::new(),
+            account_id: None,
         }
     }
 }
