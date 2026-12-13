@@ -374,8 +374,8 @@ class DashboardRenderer:
         small = self._font(11, bold=True)
         body = self._font(11)
         medium = self._font(14, bold=True)
-        footer = "TODAY TOKENS · ALL LOCAL USAGE   " + self._compact(provider.tokens_today)
-        draw.text((left, y0 + 369), footer, font=small, fill=0)
+        footer = "TODAY TOKENS · PROVIDER TOTAL   " + self._compact(provider.tokens_today)
+        draw.text((left, y0 + 354), footer, font=small, fill=0)
         draw.text((left, y0 + 76), "ACCOUNT", font=small, fill=0)
         draw.text((primary_x, y0 + 76), self._primary_window_label(name, compact=True) + " · USED",
                   font=small, fill=0)
@@ -396,7 +396,7 @@ class DashboardRenderer:
                 self._progress(draw, x + 56, top + 14, x + 180, pct, height=9)
                 draw.text((x, top + 29), self._reset(reset).upper(), font=body, fill=0)
         if len(accounts) > 5:
-            draw.text((right, y0 + 369), f"+{len(accounts) - 5} MORE · SEE MAC APP",
+            draw.text((right, y0 + 354), f"+{len(accounts) - 5} MORE · SEE MAC APP",
                       anchor="ra", font=small, fill=0)
 
     def _badge_box(self, box: tuple[int, int, int, int],
