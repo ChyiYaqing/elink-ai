@@ -8,7 +8,7 @@ do {
     Log.warning("refresh launch at login failed: \(error.localizedDescription)", category: "startup")
 }
 let usageStore = UsageStore.shared
-let usage = UsageFetcher(cacheStore: usageStore)
+let usage = UsageFetcher(cacheStore: usageStore, accounts: .load())
 let cluster = ClusterManager(store: usageStore)
 let status = StatusService(usage: usage, store: usageStore, cluster: cluster)
 let bridgeSessionMonitor = AgentSessionMonitor()

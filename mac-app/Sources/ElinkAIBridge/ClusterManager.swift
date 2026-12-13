@@ -387,6 +387,10 @@ final class ClusterManager: ObservableObject {
         let online = statuses.filter { now.timeIntervalSince($0.0) < 90 }
         let preferred = Self.preferredUsageStatus(statuses, now: now)
         var value = preferred ?? AgentStatus()
+        if let accounts = Self.mergeAccounts(statuses, now: now), let first = accounts.first {
+            value.accounts = accounts
+            value.quota = first.usage
+        }
         value.tokensToday = sortedModels.reduce(0) { $0 + $1.tokens }
         value.modelUsageToday = sortedModels
         if online.contains(where: { $0.1.state == "working" }) { value.state = "working" }
@@ -396,6 +400,27 @@ final class ClusterManager: ObservableObject {
         value.primary = value.primary.discardingIfExpired(at: now)
         value.weekly = value.weekly.discardingIfExpired(at: now)
         return value
+    }
+
+    /// Called separately for each provider. Keep local configuration order (the local
+    /// status is appended last), then deterministic order for remote-only accounts.
+    static func mergeAccounts(_ statuses: [(Date, AgentStatus)], now: Date) -> [QuotaAccount]? {
+        var candidates: [String: [(Date, AgentStatus)]] = [:]
+        var labels: [String: String] = [:]
+        for (date, status) in statuses {
+            for account in status.accounts ?? [] where QuotaAccount.valid(id: account.id, label: account.label) {
+                candidates[account.id, default: []].append((date, account.current(at: now).status))
+                labels[account.id] = account.label
+            }
+        }
+        guard !candidates.isEmpty else { return nil }
+        let local = statuses.last?.1.accounts?.map(\.id) ?? []
+        let ids = local + candidates.keys.filter { !local.contains($0) }.sorted()
+        return ids.prefix(32).compactMap { id in
+            guard let label = labels[id], let rows = candidates[id],
+                  let status = preferredUsageStatus(rows, now: now) else { return nil }
+            return QuotaAccount(id: id, label: label, usage: status.quota)
+        }
     }
 
     static func preferredUsageStatus(_ statuses: [(Date, AgentStatus)], now: Date,

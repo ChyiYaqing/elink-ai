@@ -105,6 +105,30 @@ struct AgentStatus: Codable, Equatable {
     var error: String?
     var usageFetchedAt: Date?
     var usageCached = false
+    /// nil keeps pre-account cluster peers and single-provider clients compatible.
+    var accounts: [QuotaAccount]?
+
+    var quota: ProviderUsage {
+        get {
+            ProviderUsage(primary: primary, weekly: weekly, scopedLimits: scopedLimits,
+                          extraUsage: extraUsage, creditBalance: creditBalance, error: error,
+                          fetchedAt: usageFetchedAt, isCached: usageCached)
+        }
+        set {
+            primary = newValue.primary
+            weekly = newValue.weekly
+            scopedLimits = newValue.scopedLimits
+            extraUsage = newValue.extraUsage
+            creditBalance = newValue.creditBalance
+            error = newValue.error
+            usageFetchedAt = newValue.fetchedAt
+            usageCached = newValue.isCached
+        }
+    }
+
+    var highestWeeklyPercent: Double? {
+        accounts?.compactMap { $0.usage.weekly.percent }.max() ?? weekly.percent
+    }
 }
 
 struct ClusterSummary: Codable, Equatable {
@@ -126,19 +150,13 @@ struct BridgeSnapshot: Codable {
 
     func jsonData() -> Data {
         func nullable(_ value: Any?) -> Any { value ?? NSNull() }
-        func provider(_ value: AgentStatus, claude: Bool) -> [String: Any] {
+        func quota(_ value: ProviderUsage, claude: Bool) -> [String: Any] {
             var result: [String: Any] = [
-                "status": value.state,
-                "tokens_today": value.tokensToday,
-                "model_usage_today": value.modelUsageToday.map {
-                    ["model": $0.model, "tokens": $0.tokens]
-                },
-                "needs_input": value.needsInput,
                 "error": nullable(value.error),
-                "provider_usage_fetched_at": nullable(value.usageFetchedAt.map {
+                "provider_usage_fetched_at": nullable(value.fetchedAt.map {
                     Int($0.timeIntervalSince1970)
                 }),
-                "provider_usage_cached": value.usageCached,
+                "provider_usage_cached": value.isCached,
             ]
             let primary = claude ? "five_hour" : "primary"
             let weekly = claude ? "seven_day" : "weekly"
@@ -156,8 +174,6 @@ struct BridgeSnapshot: Codable {
                     "reset_min": nullable($0.window.resetMinutes),
                 ] as [String: Any]
             }
-            result["cost_today"] = nullable(value.costToday)
-            result["unpriced_models"] = value.unpricedModels
             result["extra_usage"] = value.extraUsage.map {
                 [
                     "used": $0.used,
@@ -167,6 +183,29 @@ struct BridgeSnapshot: Codable {
                 ] as [String: Any]
             } ?? NSNull()
             result["credit_balance"] = nullable(value.creditBalance)
+            return result
+        }
+        func provider(_ value: AgentStatus, claude: Bool) -> [String: Any] {
+            var result: [String: Any] = [
+                "status": value.state,
+                "tokens_today": value.tokensToday,
+                "model_usage_today": value.modelUsageToday.map {
+                    ["model": $0.model, "tokens": $0.tokens]
+                },
+                "needs_input": value.needsInput,
+            ]
+            result.merge(quota(value.quota, claude: claude)) { _, right in right }
+            if let accounts = value.accounts, let first = accounts.first {
+                result["account_id"] = first.id
+                result["accounts"] = accounts.map { account in
+                    var row = quota(account.usage, claude: claude)
+                    row["id"] = account.id
+                    row["label"] = account.label
+                    return row
+                }
+            }
+            result["cost_today"] = nullable(value.costToday)
+            result["unpriced_models"] = value.unpricedModels
             return result
         }
         let object: [String: Any] = [
