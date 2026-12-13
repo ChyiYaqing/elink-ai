@@ -207,4 +207,111 @@ final class QuotaAccountTests: XCTestCase {
         let data = try ClusterCrypto.encoder.encode(local)
         XCTAssertEqual(try ClusterCrypto.decoder.decode(AgentStatus.self, from: data).accounts?.map(\.id), ["b", "a"])
     }
+
+    private func jwt(_ claims: [String: Any]) throws -> String {
+        let data = try JSONSerialization.data(withJSONObject: claims).base64EncodedString()
+            .replacingOccurrences(of: "=", with: "")
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+        return "test.\(data).signature"
+    }
+
+    func testAutomaticCollectsThreeAccountsWithoutConfigurationAndDoesNotExportSecrets() throws {
+        let token = try jwt(["sub": "test-codex-user", "email": "private@example.test"])
+        let agy = Data(#"{"email":"private@example.test","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.30}]}]}}}"#.utf8)
+        let emptyCache = root.appendingPathComponent("missing-antigravity").path
+        let fetcher = UsageFetcher(claudeCredentialProvider: {
+            .success(UsageFetcher.ClaudeCredential(token: "private-token", expiresAt: nil,
+                quotaOwnerID: QuotaIdentity.account("claude-oauth", parts: ["private-account", "private-org"])))
+        }, codexCredentialsProvider: {
+            .success((token, "private-workspace"))
+        }, antigravityStatuslinePath: emptyCache, antigravityUsageProvider: { agy },
+        requestHandler: { [self] request in
+            switch request.url?.host {
+            case "api.anthropic.com": return outcome(#"{"five_hour":{"utilization":20}}"#)
+            case "chatgpt.com": return outcome(#"{"rate_limit":{"primary_window":{"used_percent":35}}}"#)
+            default: XCTFail("unexpected upstream"); return nil
+            }
+        })
+        let snapshot = refresh(fetcher)
+        XCTAssertEqual(snapshot.claude.accounts?.first?.usage.primary.percent, 20)
+        XCTAssertEqual(snapshot.codex.accounts?.first?.usage.primary.percent, 35)
+        XCTAssertNil(snapshot.codex.accounts?.first?.usage.weekly.percent, "Do not attach the legacy log's weekly window")
+        XCTAssertEqual(snapshot.gemini.accounts?.first?.usage.weekly.percent, 70)
+        let publicJSON = String(decoding: snapshot.jsonData(), as: UTF8.self)
+        let wire = String(decoding: try ClusterCrypto.encoder.encode(snapshot), as: UTF8.self)
+        for forbidden in ["private", "quotaSource", "quotaOwnerID", "test-codex-user", token] {
+            XCTAssertFalse(publicJSON.contains(forbidden), "LAN JSON must not expose \(forbidden)")
+            XCTAssertFalse(wire.contains(forbidden), "Cluster wire must not expose unprotected account material")
+        }
+        let rawGemini = try XCTUnwrap(QuotaIdentity.antigravity(email: "private@example.test"))
+        XCTAssertNotEqual(rawGemini, snapshot.gemini.accounts?.first?.id)
+        XCTAssertEqual(snapshot.gemini.accounts?.first?.id, ClusterCrypto.protectedQuotaID(rawGemini))
+        let otherCluster = try ClusterCrypto.clusterKey(ClusterCredentials(nodeID: "example", nodeName: "Example",
+            clusterID: "other", clusterSecret: Data(repeating: 17, count: 32).base64EncodedString(), timezone: nil))
+        XCTAssertNotEqual(snapshot.gemini.accounts?.first?.id,
+                          ClusterCrypto.protectedQuotaID(rawGemini, clusterKey: otherCluster))
+    }
+
+    func testSwitchingAutomaticCodexAccountsCannotReuseOldWindowOrPool() throws {
+        let firstToken = try jwt(["sub": "person-a"])
+        let secondToken = try jwt(["sub": "person-b"])
+        var token = firstToken
+        let fetcher = UsageFetcher(claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .success((token, "shared-team")) },
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: root.appendingPathComponent("none").path,
+            antigravityUsageProvider: { nil },
+            requestHandler: { [self] request in
+                request.value(forHTTPHeaderField: "Authorization") == "Bearer \(firstToken)"
+                    ? outcome(#"{"rate_limit":{"primary_window":{"used_percent":87}},"credits":{"balance":"20"}}"#)
+                    : outcome("{}", 429)
+            })
+        let original = try XCTUnwrap(refresh(fetcher).codex.accounts?.first)
+        XCTAssertEqual(original.usage.primary.percent, 87)
+        token = secondToken
+        let switched = try XCTUnwrap(refresh(fetcher).codex.accounts?.first)
+        XCTAssertNotEqual(switched.id, original.id, "Workspace ID alone is not an account identity")
+        XCTAssertNil(switched.usage.primary.percent)
+        XCTAssertNil(switched.usage.creditBalance)
+        XCTAssertFalse(switched.usage.isCached)
+    }
+
+    func testMultiHostQuotasDeduplicateOnlyByAccountAndKeepUnknownMachinesSeparate() throws {
+        let now = Date()
+        let clusterKey = try ClusterCrypto.clusterKey(ClusterCredentials(nodeID: "test", nodeName: "test",
+            clusterID: "c", clusterSecret: Data(repeating: 42, count: 32).base64EncodedString(), timezone: nil))
+        func known(_ subject: String, _ pct: Double, _ age: Double) -> AgentStatus {
+            var status = AgentStatus()
+            let identity = QuotaIdentity.account("codex-oauth", parts: [subject, "workspace"])!
+            let usage = ProviderUsage(primary: UsageWindow(percent: pct), fetchedAt: now.addingTimeInterval(-age))
+            status.accounts = [QuotaAccount(id: ClusterCrypto.protectedQuotaID(identity, clusterKey: clusterKey),
+                                             label: "Pro", usage: usage)]
+            status.quota = usage
+            return status
+        }
+        func peer(_ id: String, _ codex: AgentStatus, _ gemini: AgentStatus?) -> ClusterLiveStatus {
+            ClusterLiveStatus(nodeID: id, nodeName: "Same Name", observedAt: now,
+                              claude: AgentStatus(), codex: codex, gemini: gemini)
+        }
+        let nodes = [
+            peer("a", known("work", 80, 15), AgentStatus(primary: UsageWindow(percent: 19))),
+            peer("b", known("personal", 32, 20), AgentStatus(primary: UsageWindow(percent: 91))),
+            peer("c", known("work", 42, 70), nil),
+            peer("d", AgentStatus(primary: UsageWindow(percent: 59)), nil),
+        ]
+        let synced = try ClusterCrypto.decoder.decode([ClusterLiveStatus].self,
+                                                       from: ClusterCrypto.encoder.encode(nodes))
+        let codex = try XCTUnwrap(ClusterManager.mergeAccounts(
+            ClusterManager.quotaObservations("codex", from: synced), now: now))
+        XCTAssertEqual(codex.count, 3)
+        XCTAssertEqual(Set(codex.compactMap(\.usage.primary.percent)), Set([80, 32, 59]))
+        XCTAssertEqual(codex.filter { $0.unidentified == true }.count, 1)
+        XCTAssertEqual(codex.first(where: { $0.usage.primary.percent == 80 })?.sourceNode, "Same Name")
+        let gemini = try XCTUnwrap(ClusterManager.mergeAccounts(
+            ClusterManager.quotaObservations("gemini", from: synced), now: now))
+        XCTAssertEqual(gemini.count, 2)
+        XCTAssertEqual(Set(gemini.map(\.id)).count, 2)
+        XCTAssertTrue(gemini.allSatisfy { $0.unidentified == true })
+    }
+
 }

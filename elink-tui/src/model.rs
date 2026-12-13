@@ -55,6 +55,8 @@ pub struct ProviderStatus {
 pub struct QuotaAccount {
     pub id: String,
     pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub identity_known: Option<bool>,
     #[serde(alias = "five_hour_pct")]
     pub primary_pct: Option<f64>,
     #[serde(alias = "five_hour_reset_min")]

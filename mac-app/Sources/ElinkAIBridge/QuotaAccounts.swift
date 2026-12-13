@@ -1,11 +1,13 @@
 import Foundation
 
 /// Deliberately separate the cluster/wire type from the local input configuration.
-/// Only user-chosen public aliases travel with quota, never a profile path or login.
+/// Only a safe label and opaque ID travel with quota, never an email, path or login.
 struct QuotaAccount: Codable, Equatable, Identifiable {
     let id: String
     let label: String
     var usage: ProviderUsage
+    var unidentified: Bool? = nil
+    var sourceNode: String? = nil
 
     var status: AgentStatus {
         var value = AgentStatus()
@@ -33,6 +35,64 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
             (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0) || $0 == 45 || $0 == 95
         } && (1...24).contains(label.count) && label == label.trimmingCharacters(in: .whitespaces)
             && label.allSatisfy { $0.isLetter || $0.isNumber || " -_".contains($0) }
+    }
+}
+
+enum QuotaIdentity {
+    // Keep identity and token binding separate. Different credentials for the
+    // same authenticated account can produce the same published account ID.
+    static func account(_ source: String, parts: [String?]) -> String? {
+        let ids = parts.compactMap { $0 }
+        guard ids.count == parts.count, !ids.isEmpty,
+              ids.allSatisfy({ part in
+                  (1...160).contains(part.utf8.count) && part.utf8.allSatisfy {
+                      (48...57).contains($0) || (65...90).contains($0) || (97...122).contains($0)
+                          || [45, 46, 58, 95, 124].contains($0)
+                  }
+              }) else { return nil }
+        return "auto-" + fingerprint([source] + ids)
+    }
+
+    static func antigravity(email: String?) -> String? {
+        guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              (3...254).contains(email.utf8.count), email.filter({ $0 == "@" }).count == 1,
+              !email.contains(where: { $0.isWhitespace || $0.isNewline }) else { return nil }
+        // The e-mail is present in the same quota snapshot. Its temporary digest
+        // is protected with the cluster key before any publication.
+        return fingerprint(["antigravity", email])
+    }
+
+    static func fingerprint(_ parts: [String]) -> String {
+        ClusterCrypto.sha256(Data(parts.joined(separator: "\0").utf8))
+            .prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func bound(_ usage: ProviderUsage, source: String, binding: String? = nil,
+                      ownerID: String? = nil) -> ProviderUsage {
+        var value = usage
+        value.quotaOwnerID = ownerID
+        value.quotaSource = source + (binding.map { ":" + fingerprint([$0]) } ?? "")
+        return value
+    }
+
+    static func automatic(_ usage: ProviderUsage,
+                          protect: (String) -> String) -> QuotaAccount? {
+        guard let identity = usage.quotaOwnerID else { return nil }
+        let id = protect(identity)
+        let label = tr("账号 \(id.suffix(6).uppercased())", "Account \(id.suffix(6).uppercased())")
+        return QuotaAccount(id: id, label: label, usage: usage)
+    }
+
+    static func nodeLabel(_ nodeID: String, name: String) -> String {
+        let safe = name.contains("@") ? "" : String(name.map {
+            $0.isLetter || $0.isNumber || " -_".contains($0) ? $0 : " "
+        }.prefix(24)).trimmingCharacters(in: .whitespaces)
+        return safe.isEmpty ? "Node \(fingerprint([nodeID]).suffix(6))" : safe
+    }
+
+    static func node(_ nodeID: String, name: String, usage: ProviderUsage) -> QuotaAccount {
+        QuotaAccount(id: "node-" + fingerprint([nodeID]), label: nodeLabel(nodeID, name: name),
+                     usage: usage, unidentified: true)
     }
 }
 

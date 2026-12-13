@@ -248,3 +248,13 @@ def test_missing_broken_and_duplicate_account_rows_do_not_leak_into_other_rows()
     ]
     assert snapshot.gemini.accounts[1].data_status == "UNAVAILABLE"
     assert snapshot.claude.accounts == []
+
+
+def test_unattributed_quota_is_bound_to_named_machine():
+    snapshot = StatusSnapshot.from_dict({"codex": {"accounts": [
+        {"id": "node-1", "label": "Mac Mini", "identity_known": False, "primary_pct": 36},
+    ]}})
+    row, = snapshot.codex.accounts
+    assert row.label == "Mac Mini"
+    assert not row.identity_known
+    assert row.primary_pct == 36

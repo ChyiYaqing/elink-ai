@@ -346,7 +346,8 @@ class DashboardRenderer:
         small = self._font(10, bold=True)
         body = self._font(10)
         count = len(accounts)
-        draw.text((left, y0 + 8), f"QUOTA USED · {count} ACCOUNT{'S' if count != 1 else ''}",
+        noun = "ACCOUNT" if all(account.identity_known for account in accounts) else "SOURCE"
+        draw.text((left, y0 + 8), f"QUOTA USED · {count} {noun}{'S' if count != 1 else ''}",
                   font=small, fill=0)
         for i, account in enumerate(accounts[:2]):
             top = y0 + 25 + 39 * i
@@ -359,6 +360,8 @@ class DashboardRenderer:
             self._progress(draw, left, top + 16, right, account.primary_pct, height=8)
             reset = self._reset(account.primary_reset_min).upper()
             status = (f"CACHED · {reset}" if account.cached else account.data_status or reset)
+            if not account.identity_known:
+                status = f"NODE ONLY · {status}"
             draw.text((left, top + 26), status, font=body, fill=0)
         if count > 2:
             text = f"+{count - 2} IN PROVIDER VIEW"
@@ -376,7 +379,7 @@ class DashboardRenderer:
         medium = self._font(14, bold=True)
         footer = "TODAY TOKENS · PROVIDER TOTAL   " + self._compact(provider.tokens_today)
         draw.text((left, y0 + 354), footer, font=small, fill=0)
-        draw.text((left, y0 + 76), "ACCOUNT", font=small, fill=0)
+        draw.text((left, y0 + 76), "ACCOUNT / NODE", font=small, fill=0)
         draw.text((primary_x, y0 + 76), self._primary_window_label(name, compact=True) + " · USED",
                   font=small, fill=0)
         draw.text((weekly_x, y0 + 76), "WEEKLY · USED", font=small, fill=0)
@@ -386,8 +389,11 @@ class DashboardRenderer:
             draw.text((left, top + 9),
                       self._truncate(draw, account.label, medium, primary_x - left - 12),
                       font=medium, fill=0)
-            if account.data_status:
-                draw.text((left, top + 29), account.data_status, font=small, fill=0)
+            state = " · ".join(v for v in (
+                "NODE ONLY" if not account.identity_known else "", account.data_status,
+            ) if v)
+            if state:
+                draw.text((left, top + 29), state, font=small, fill=0)
             for x, pct, reset in (
                 (primary_x, account.primary_pct, account.primary_reset_min),
                 (weekly_x, account.weekly_pct, account.weekly_reset_min),

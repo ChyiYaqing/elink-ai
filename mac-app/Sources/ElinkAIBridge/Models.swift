@@ -63,6 +63,21 @@ struct ProviderUsage: Codable, Equatable {
     var error: String?
     var fetchedAt: Date?
     var isCached = false
+
+    // Collector-only attribution. The raw credential is never stored here;
+    // even its transient fingerprint is excluded from sync and persistence.
+    var quotaOwnerID: String?
+    var quotaSource: String?
+
+    enum CodingKeys: String, CodingKey {
+        case primary, weekly, scopedLimits, extraUsage, creditBalance, error, fetchedAt, isCached
+    }
+
+    var hasWindows: Bool {
+        primary.percent != nil || weekly.percent != nil
+            || scopedLimits.contains { $0.window.percent != nil }
+            || extraUsage != nil || creditBalance != nil
+    }
 }
 
 struct ModelUsage: Codable, Equatable {
@@ -196,11 +211,12 @@ struct BridgeSnapshot: Codable {
             ]
             result.merge(quota(value.quota, claude: claude)) { _, right in right }
             if let accounts = value.accounts, let first = accounts.first {
-                result["account_id"] = first.id
+                if first.unidentified != true { result["account_id"] = first.id }
                 result["accounts"] = accounts.map { account in
                     var row = quota(account.usage, claude: claude)
                     row["id"] = account.id
                     row["label"] = account.label
+                    if account.unidentified == true { row["identity_known"] = false }
                     return row
                 }
             }

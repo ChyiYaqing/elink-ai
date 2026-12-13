@@ -125,6 +125,7 @@ def provider_limits(name: str, raw, anchor, now: float) -> dict:
             "id": account_id,
             "label": label if isinstance(label, str) and label else account_id,
             "cached": entry.get("provider_usage_cached") is True,
+            **({"identity_known": False} if entry.get("identity_known") is False else {}),
             **quota_fields(name, entry, anchor, now),
         }
     result["accounts"] = list(accounts.values())

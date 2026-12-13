@@ -224,3 +224,11 @@ def test_account_quota_windows_do_not_use_the_legacy_account_reset():
     assert gemini["accounts"][1]["data_age_s"] == 378
     assert providers["claude"]["accounts"][1]["weekly"]["used_pct"] == 72
     assert providers["codex"]["accounts"][1]["weekly"]["used_pct"] == 83
+
+
+def test_machine_quota_keeps_unknown_account_flag():
+    result = elink_mcp.provider_limits("gemini", {"accounts": [
+        {"id": "node-123", "label": "Mac Mini", "identity_known": False, "primary_pct": 42},
+    ]}, None, 0)
+    assert result["accounts"][0]["identity_known"] is False
+    assert "account_id" not in result

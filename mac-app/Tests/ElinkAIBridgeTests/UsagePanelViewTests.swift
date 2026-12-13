@@ -453,6 +453,8 @@ final class UsagePanelViewTests: XCTestCase {
         XCTAssertEqual(UsagePresentation.QuotaOwner(work, among: [work, personal]).visibleName, "work")
         XCTAssertEqual(UsagePresentation.QuotaOwner(personal, among: [work, personal]).visibleName, "personal")
         XCTAssertEqual(UsagePresentation.QuotaOwner(nil).visibleName, "账号未标识")
+        let fallback = QuotaIdentity.node("node-b", name: "Mac mini", usage: ProviderUsage())
+        XCTAssertEqual(UsagePresentation.QuotaOwner(fallback).heading, "Mac mini · 账号未识别")
     }
 
     @MainActor

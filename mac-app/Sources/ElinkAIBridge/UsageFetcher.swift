@@ -18,8 +18,9 @@ final class UsageFetcher {
     /// 本轮 fetch 中服务端要求的最长等待。只在 refresh 的串行 async 块里写，
     /// 在同一块末尾读出并清空，因此不需要额外加锁。
     private var pendingRetryAfter: TimeInterval?
-    private let claudeTokenProvider: () -> Result<String, CredentialError>
+    private let claudeCredentialProvider: () -> Result<ClaudeCredential, CredentialError>
     /// 入参是「这轮刷新是否由用户主动触发」，返回是否观察到凭据续上。
+    private let codexCredentialsProvider: () -> Result<(token: String, account: String?), CredentialError>
     private let claudeRefresher: (Bool) -> Bool
     private let geminiCredentialsProvider: () -> Result<GeminiCredentials, CredentialError>?
     private let antigravityStatuslineFilePath: String
@@ -61,6 +62,8 @@ final class UsageFetcher {
     init(cacheStore: UsageStore? = nil,
          accounts: QuotaConfiguration = QuotaConfiguration(),
          claudeTokenProvider: (() -> Result<String, CredentialError>)? = nil,
+         claudeCredentialProvider: (() -> Result<ClaudeCredential, CredentialError>)? = nil,
+         codexCredentialsProvider: (() -> Result<(token: String, account: String?), CredentialError>)? = nil,
          claudeRefresher: ((Bool) -> Bool)? = nil,
          geminiCredentialsProvider: (() -> Result<GeminiCredentials, CredentialError>?)? = nil,
          antigravityStatuslinePath: String = UsageFetcher.antigravityStatuslinePath,
@@ -76,7 +79,14 @@ final class UsageFetcher {
             }
         }
         self.accountPollers = pollers
-        self.claudeTokenProvider = claudeTokenProvider ?? Self.claudeToken
+        if let claudeCredentialProvider {
+            self.claudeCredentialProvider = claudeCredentialProvider
+        } else if let claudeTokenProvider {
+            self.claudeCredentialProvider = { claudeTokenProvider().map { ClaudeCredential(token: $0, expiresAt: nil) } }
+        } else {
+            self.claudeCredentialProvider = Self.defaultClaudeCredential
+        }
+        self.codexCredentialsProvider = codexCredentialsProvider ?? Self.codexCredentials
         self.claudeRefresher = claudeRefresher ?? { userInitiated in
             ClaudeDelegatedRefresh.attempt(
                 userInitiated: userInitiated,
@@ -214,6 +224,11 @@ final class UsageFetcher {
 
     static func keepLastGood(old: ProviderUsage, new: ProviderUsage) -> ProviderUsage {
         let now = Date()
+        // A provider is not a cache key. Do not inherit old windows or paid
+        // pools when the CLI, credential or verified account changed.
+        guard old.quotaSource == new.quotaSource, old.quotaOwnerID == new.quotaOwnerID else {
+            return discardingExpiredWindows(new, now: now)
+        }
         var current = new
         // statusline 缓存里没有额外用量和作用域限额，它落地时不该把上一轮真正
         // 取到的那份抹掉——卡片此时已经标了「缓存」，整块消失只会让人以为
@@ -276,32 +291,34 @@ final class UsageFetcher {
     /// Claude Code 只在自己发请求时才续期，空闲会话不会：凭据过期时先让它自己
     /// 刷新一次，再重新读。观察不到续上就别白发一次注定 401 的请求——401 之后的
     /// 重试会被限流，429 的退避最长能拖到一小时。
-    private func claudeTokenRenewingIfExpired(
+    private func claudeCredentialRenewingIfExpired(
         userInitiated: Bool
-    ) -> Result<String, CredentialError> {
-        let result = claudeTokenProvider()
+    ) -> Result<ClaudeCredential, CredentialError> {
+        let result = claudeCredentialProvider()
         guard case let .failure(error) = result,
               error == .expiredClaudeCredentials,
               claudeRefresher(userInitiated) else { return result }
-        return claudeTokenProvider()
+        return claudeCredentialProvider()
     }
 
     private func fetchClaude(userInitiated: Bool) -> ProviderUsage {
-        let token: String
-        switch claudeTokenRenewingIfExpired(userInitiated: userInitiated) {
+        let credential: ClaudeCredential
+        switch claudeCredentialRenewingIfExpired(userInitiated: userInitiated) {
         case let .success(value):
-            token = value
+            credential = value
         case let .failure(error):
-            if var cached = Self.cachedClaudeUsage() {
-                cached.error = tr("\(error.localizedDescription)，显示状态栏缓存",
-                                  "\(error.localizedDescription) — showing status bar cache")
-                return cached
-            }
-            return ProviderUsage(error: error.localizedDescription)
+            return Self.claudeFallback(error: error.localizedDescription)
         }
-        let usage = fetchClaude(token: token)
-        if let error = usage.error { return Self.claudeFallback(error: error) }
-        return usage
+        let usage = fetchClaude(token: credential.token)
+        if let error = usage.error, let cached = Self.cachedClaudeUsage() {
+            // The fallback may come from a different shell login. It is a
+            // separate observation, not an authenticated substitute.
+            var fallback = cached
+            fallback.error = error
+            return fallback
+        }
+        return QuotaIdentity.bound(usage, source: "claude-oauth", binding: credential.token,
+                                   ownerID: usage.quotaOwnerID ?? credential.quotaOwnerID)
     }
 
     /// Explicit profiles must not fall back to the global statusline.
@@ -317,7 +334,12 @@ final class UsageFetcher {
         guard let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any] else {
             return ProviderUsage(error: tr("Claude 用量响应解析失败", "Failed to parse Claude usage response"))
         }
-        return Self.claudeUsage(json, fetchedAt: Date())
+        var usage = Self.claudeUsage(json, fetchedAt: Date())
+        if let account = json["account"] as? [String: Any], let org = json["organization"] as? [String: Any] {
+            usage.quotaOwnerID = QuotaIdentity.account("claude-oauth",
+                parts: [account["uuid"] as? String, org["uuid"] as? String])
+        }
+        return usage
     }
 
     /// 用量端点是 Claude Code 的私有接口，只认它自己的那套请求头。
@@ -503,7 +525,9 @@ final class UsageFetcher {
     }
 
     private static func claudeFallback(error: String) -> ProviderUsage {
-        guard var cached = cachedClaudeUsage() else { return ProviderUsage(error: error) }
+        guard var cached = cachedClaudeUsage() else {
+            return QuotaIdentity.bound(ProviderUsage(error: error), source: "claude-unavailable")
+        }
         cached.error = error
         return cached
     }
@@ -521,7 +545,7 @@ final class UsageFetcher {
         let hasResetTime = usage.primary.resetAt != nil || usage.weekly.resetAt != nil
         guard hasResetTime || now.timeIntervalSince(modified) <= 6 * 60 * 60 else { return nil }
         usage.isCached = true
-        return usage
+        return QuotaIdentity.bound(usage, source: "claude-statusline")
     }
 
     static func claudeStatuslineUsage(_ json: [String: Any], fetchedAt: Date,
@@ -555,15 +579,27 @@ final class UsageFetcher {
     }
 
     private func fetchCodex() -> ProviderUsage {
-        let credentials: (token: String, account: String?)
-        switch Self.codexCredentials() {
-        case let .success(value): credentials = value
-        case let .failure(error): return ProviderUsage(error: error.localizedDescription)
+        switch codexCredentialsProvider() {
+        case let .success(credentials):
+            let usage = fetchCodex(credentials: credentials, identify: true)
+            return QuotaIdentity.bound(usage, source: "codex-oauth", binding: credentials.token,
+                ownerID: usage.quotaOwnerID
+                    ?? Self.codexQuotaOwner(token: credentials.token, account: credentials.account))
+        case let .failure(error):
+            return QuotaIdentity.bound(ProviderUsage(error: error.localizedDescription), source: "codex-unavailable")
         }
-        return fetchCodex(credentials: credentials)
     }
 
-    func fetchCodex(credentials: (token: String, account: String?)) -> ProviderUsage {
+    static func codexQuotaOwner(token: String, account: String?) -> String? {
+        let claims = jwtClaims(token)
+        let auth = claims?["https://api.openai.com/auth"] as? [String: Any]
+        let user = auth?["chatgpt_user_id"] as? String ?? auth?["user_id"] as? String ?? claims?["sub"] as? String
+        let workspace = account ?? auth?["chatgpt_account_id"] as? String
+        // The workspace ID can be shared by several users.
+        return QuotaIdentity.account("codex-oauth", parts: [user, workspace])
+    }
+
+    func fetchCodex(credentials: (token: String, account: String?), identify: Bool = false) -> ProviderUsage {
         var request = URLRequest(url: URL(string: "https://chatgpt.com/backend-api/wham/usage")!)
         request.timeoutInterval = 20
         request.setValue("Bearer \(credentials.token)", forHTTPHeaderField: "Authorization")
@@ -588,7 +624,12 @@ final class UsageFetcher {
               json["rate_limit"] is [String: Any] else {
             return ProviderUsage(error: tr("Codex 用量响应解析失败", "Failed to parse Codex usage response"))
         }
-        return Self.codexUsage(json, fetchedAt: Date())
+        var usage = Self.codexUsage(json, fetchedAt: Date())
+        if identify {
+            usage.quotaOwnerID = QuotaIdentity.account("codex-oauth",
+                parts: [json["user_id"] as? String, json["account_id"] as? String ?? credentials.account])
+        }
+        return usage
     }
 
     static func codexUsage(_ json: [String: Any], fetchedAt: Date,
@@ -850,6 +891,7 @@ final class UsageFetcher {
         let accessToken: String?
         let refreshToken: String?
         let expiresAt: Date?
+        var quotaSubject: String? = nil
 
         var cacheIdentity: String {
             if let refreshToken, !refreshToken.isEmpty { return "refresh:\(refreshToken)" }
@@ -878,10 +920,15 @@ final class UsageFetcher {
             let seconds = rawExpiry > 10_000_000_000 ? rawExpiry / 1000 : rawExpiry
             expiresAt = Date(timeIntervalSince1970: seconds)
         }
+        let claims = (json["id_token"] as? String).flatMap(jwtClaims)
+        let issuer = claims?["iss"] as? String
+        let subject = (issuer == "https://accounts.google.com" || issuer == "accounts.google.com")
+            ? claims?["sub"] as? String : nil
         return .success(GeminiCredentials(
             accessToken: accessToken,
             refreshToken: refreshToken,
-            expiresAt: expiresAt
+            expiresAt: expiresAt,
+            quotaSubject: subject
         ))
     }
 
@@ -900,7 +947,7 @@ final class UsageFetcher {
 
     private func resolveGeminiAccessToken(
         forceRefresh: Bool = false
-    ) -> Result<(token: String, identity: String), CredentialError>? {
+    ) -> Result<(token: String, identity: String, quotaSubject: String?), CredentialError>? {
         let now = Date()
         guard let diskResult = geminiCredentialsProvider() else {
             geminiAccessTokenCache = nil
@@ -921,11 +968,11 @@ final class UsageFetcher {
                 geminiProjectIDCache = nil
             }
             if !forceRefresh, creds.accessTokenIsValid(at: now), let token = creds.accessToken {
-                return .success((token, identity))
+                return .success((token, identity, creds.quotaSubject))
             }
             if !forceRefresh, let cached = geminiAccessTokenCache,
                cached.expiresAt.timeIntervalSince(now) > 60 {
-                return .success((cached.token, identity))
+                return .success((cached.token, identity, creds.quotaSubject))
             }
             guard let refreshToken = creds.refreshToken else {
                 return .failure(.expiredGeminiCredentials)
@@ -938,7 +985,7 @@ final class UsageFetcher {
                 token: refreshed.token,
                 expiresAt: refreshed.expiresAt
             )
-            return .success((refreshed.token, identity))
+            return .success((refreshed.token, identity, creds.quotaSubject))
         }
     }
 
@@ -1017,7 +1064,11 @@ final class UsageFetcher {
         // 2. 未安装 agy 或命令失败时，退回本地 statusLine 缓存与 Code Assist API。
         let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath)
         if let cached, cached.fresh { return cached.usage }
-        return Self.mergeGeminiFallback(live: fetchGeminiFromAPI(), stale: cached?.usage)
+        var live = fetchGeminiFromAPI()
+        if live.quotaSource == nil {
+            live = QuotaIdentity.bound(live, source: "gemini-unavailable")
+        }
+        return Self.mergeGeminiFallback(live: live, stale: cached?.usage)
     }
 
     private func fetchGeminiFromAntigravityCLI() -> ProviderUsage? {
@@ -1121,7 +1172,13 @@ final class UsageFetcher {
             || !usage.scopedLimits.isEmpty else {
             return nil
         }
-        return usage
+        let ownerIDs = Set([
+            QuotaIdentity.antigravity(email: json["email"] as? String),
+            QuotaIdentity.antigravity(email: data["email"] as? String),
+            QuotaIdentity.antigravity(email: (data["account"] as? [String: Any])?["email"] as? String),
+        ].compactMap { $0 })
+        return QuotaIdentity.bound(usage, source: "antigravity-live",
+                                   ownerID: ownerIDs.count == 1 ? ownerIDs.first : nil)
     }
 
     /// API 拿到任一窗口就整份用 API 的：两个来源各窗口的采集时间不同，而
@@ -1130,15 +1187,10 @@ final class UsageFetcher {
     /// 值），并保留 API 的错误，429 退避靠它识别；但个人账号调 Code Assist
     /// 固定返回 HTTP 403，有 statusLine 缓存兜底时不挂这条常驻报错。
     ///
-    /// Claude/GPT（`3p-*`）额度只有 statusLine 缓存里有，API 不返回，缓存就是
-    /// 能拿到的最新值，所以 API 胜出时也带上，免得这两行随 agy 是否在跑忽隐忽现。
+    /// 不把另一个登录来源的 Claude/GPT 桶拼进 API 的账号额度。
     static func mergeGeminiFallback(live: ProviderUsage, stale: ProviderUsage?) -> ProviderUsage {
         guard let stale else { return live }
-        guard live.primary.percent == nil, live.weekly.percent == nil else {
-            var usage = live
-            usage.scopedLimits += stale.scopedLimits.filter { $0.id.hasPrefix("3p-") }
-            return usage
-        }
+        guard !live.hasWindows else { return live }
         var usage = stale
         usage.isCached = true
         usage.error = live.error?.contains("HTTP 403") == true ? nil : live.error
@@ -1151,14 +1203,16 @@ final class UsageFetcher {
         }
         var token: String
         var identity: String
+        var quotaSubject: String?
         switch tokenResult {
         case let .success(value):
             token = value.token
             identity = value.identity
+            quotaSubject = value.quotaSubject
         case let .failure(error):
             return ProviderUsage(error: error.localizedDescription)
         }
-        let projectID = resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
+        var projectID = resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
         var outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
         if outcome?.status == 401 {
             if let retryResult = resolveGeminiAccessToken(forceRefresh: true) {
@@ -1167,19 +1221,25 @@ final class UsageFetcher {
                     token = refreshed.token
                     let sameAccount = refreshed.identity == identity
                     identity = refreshed.identity
-                    let retryProjectID = (sameAccount ? projectID : nil)
+                    quotaSubject = refreshed.quotaSubject
+                    projectID = (sameAccount ? projectID : nil)
                         ?? resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
-                    outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: retryProjectID))
+                    outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
                 case let .failure(error):
                     return ProviderUsage(error: error.localizedDescription)
                 }
             }
         }
+        func attributed(_ usage: ProviderUsage) -> ProviderUsage {
+            guard useEnvironment else { return usage } // Explicit file profiles retain their own binding.
+            let owner = QuotaIdentity.account("gemini-code-assist", parts: [quotaSubject, projectID])
+            return QuotaIdentity.bound(usage, source: "gemini-code-assist", binding: identity, ownerID: owner)
+        }
         guard let outcome else {
-            return ProviderUsage(error: tr("Gemini 用量请求失败", "Gemini usage request failed"))
+            return attributed(ProviderUsage(error: tr("Gemini 用量请求失败", "Gemini usage request failed")))
         }
         if outcome.status == 401 {
-            return ProviderUsage(error: CredentialError.expiredGeminiCredentials.localizedDescription)
+            return attributed(ProviderUsage(error: CredentialError.expiredGeminiCredentials.localizedDescription))
         }
         guard outcome.status == 200 else {
             noteRetryAfter(outcome)
@@ -1188,9 +1248,9 @@ final class UsageFetcher {
             )
         }
         guard let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any] else {
-            return ProviderUsage(error: tr("Gemini 用量响应解析失败", "Failed to parse Gemini usage response"))
+            return attributed(ProviderUsage(error: tr("Gemini 用量响应解析失败", "Failed to parse Gemini usage response")))
         }
-        return Self.geminiUsage(json, fetchedAt: Date())
+        return attributed(Self.geminiUsage(json, fetchedAt: Date()))
     }
 
     static var antigravityStatuslinePath: String {
@@ -1217,7 +1277,9 @@ final class UsageFetcher {
         let hasReset = usage.primary.resetAt != nil || usage.weekly.resetAt != nil
         let age = now.timeIntervalSince(modified)
         if !hasReset && age > 6 * 3600 { return nil }
-        return (usage, age <= antigravityCacheFreshness)
+        return (QuotaIdentity.bound(usage, source: "antigravity-statusline",
+                                    ownerID: QuotaIdentity.antigravity(email: json["email"] as? String)),
+                age <= antigravityCacheFreshness)
     }
 
     /// 解析 Antigravity CLI `statusLine` 管道输出的 JSON：
@@ -1489,7 +1551,7 @@ final class UsageFetcher {
         return (lower, cleaned)
     }
 
-    private static func claudeToken() -> Result<String, CredentialError> {
+    private static func defaultClaudeCredential() -> Result<ClaudeCredential, CredentialError> {
         let elinkToken: String?
         do {
             elinkToken = try ElinkClaudeTokenStore.shared.token()
@@ -1501,7 +1563,7 @@ final class UsageFetcher {
         // macOS 上刷新的是 Keychain 条目。只有文件里的 token 仍然有效时才用它，
         // 否则继续回落到 Keychain，否则用量接口会一直 401 直到被限流。
         let file = ("~/.claude/.credentials.json" as NSString).expandingTildeInPath
-        return claudeToken(
+        return selectClaudeCredential(
             elinkToken: elinkToken,
             environmentToken: environmentToken,
             fileData: FileManager.default.contents(atPath: file),
@@ -1517,21 +1579,33 @@ final class UsageFetcher {
         keychainData: () -> Result<Data, CredentialError>,
         shellToken: () -> String?
     ) -> Result<String, CredentialError> {
+        selectClaudeCredential(elinkToken: elinkToken, environmentToken: environmentToken,
+                               fileData: fileData, keychainData: keychainData,
+                               shellToken: shellToken).map(\.token)
+    }
+
+    private static func selectClaudeCredential(
+        elinkToken: String? = nil,
+        environmentToken: String?,
+        fileData: Data?,
+        keychainData: () -> Result<Data, CredentialError>,
+        shellToken: () -> String?
+    ) -> Result<ClaudeCredential, CredentialError> {
         if let elinkToken, !elinkToken.isEmpty {
-            return .success(elinkToken)
+            return .success(ClaudeCredential(token: elinkToken, expiresAt: nil))
         }
         if let environmentToken, !environmentToken.isEmpty {
-            return .success(environmentToken)
+            return .success(ClaudeCredential(token: environmentToken, expiresAt: nil))
         }
 
         var sawExpiredCredential = false
-        func usableToken(from data: Data?) -> String? {
+        func usableToken(from data: Data?) -> ClaudeCredential? {
             guard let data, let credential = claudeCredential(data) else { return nil }
             guard credential.isValid() else {
                 sawExpiredCredential = true
                 return nil
             }
-            return credential.token
+            return credential
         }
 
         if let token = usableToken(from: fileData) { return .success(token) }
@@ -1540,13 +1614,13 @@ final class UsageFetcher {
         case let .success(data):
             if let token = usableToken(from: data) { return .success(token) }
         case let .failure(error):
-            if let token = shellToken() { return .success(token) }
+            if let token = shellToken() { return .success(ClaudeCredential(token: token, expiresAt: nil)) }
             return .failure(sawExpiredCredential ? .expiredClaudeCredentials : error)
         }
 
         // 已知过期的 token 不值得再发一次请求：401 之后的重试会被限流，而 429
         // 的退避最长能拖到一小时，面板只能一直显示 statusline 缓存。
-        if let token = shellToken() { return .success(token) }
+        if let token = shellToken() { return .success(ClaudeCredential(token: token, expiresAt: nil)) }
         return .failure(sawExpiredCredential ? .expiredClaudeCredentials : .invalidClaudeCredentials)
     }
 
@@ -1576,6 +1650,7 @@ final class UsageFetcher {
     struct ClaudeCredential {
         let token: String
         let expiresAt: Date?
+        var quotaOwnerID: String? = nil
 
         /// 缺少 `expiresAt` 时视为有效——旧格式没有该字段，不能因此丢弃唯一的
         /// 凭据。预留 60 秒余量，避免卡在过期边界上白费一轮请求。
@@ -1597,7 +1672,10 @@ final class UsageFetcher {
         } else {
             expiresAt = nil
         }
-        return ClaudeCredential(token: token, expiresAt: expiresAt)
+        return ClaudeCredential(token: token, expiresAt: expiresAt,
+                                quotaOwnerID: QuotaIdentity.account("claude-oauth",
+                                    parts: [oauth["accountUuid"] as? String,
+                                            oauth["organizationUuid"] as? String]))
     }
 
     // The menu-bar app launched via LaunchAgent does not inherit shell

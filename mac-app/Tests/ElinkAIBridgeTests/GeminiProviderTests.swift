@@ -254,7 +254,7 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertEqual(usage.scopedLimits[1].window.resetMinutes, 5 * 24 * 60)
     }
 
-    func testGeminiAPIResultKeepsClaudeGPTQuotaFromStatuslineCache() {
+    func testGeminiAPIResultDoesNotBorrowClaudeGPTQuotaFromAnUnboundStatusline() {
         let now = Date()
         let window = UsageWindow(percent: 20, resetMinutes: 60, resetAt: now.addingTimeInterval(3600))
         let thirdParty = ScopedLimit(id: "3p-weekly", title: "Claude/GPT 7d", window: window)
@@ -267,7 +267,7 @@ final class GeminiProviderTests: XCTestCase {
             live: ProviderUsage(primary: window, fetchedAt: now), stale: stale)
 
         XCTAssertNil(merged.weekly.percent)
-        XCTAssertEqual(merged.scopedLimits, [thirdParty])
+        XCTAssertTrue(merged.scopedLimits.isEmpty)
         XCTAssertFalse(merged.isCached)
     }
 

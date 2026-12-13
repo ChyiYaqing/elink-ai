@@ -651,8 +651,8 @@ struct UsagePanelView: View {
             settingsHeader(
                 theme, icon: "person.2.fill", color: theme.statusInfo,
                 title: tr("云端账号", "Cloud accounts"),
-                subtitle: tr("在 accounts.json 分别配置各账号的额度来源，重启后生效。",
-                             "Set each quota source in accounts.json, then restart the app.")
+                subtitle: tr("多机同步自动识别账号；仅单机多个登录时需要额外配置。",
+                             "Paired Macs identify their own accounts. Configure only for multiple logins on this Mac.")
             )
             PillButton(title: tr("打开目录", "Open folder"), icon: "folder", theme: theme) {
                 NSWorkspace.shared.open(QuotaConfiguration.url.deletingLastPathComponent())
@@ -1939,19 +1939,27 @@ enum UsagePresentation {
 
     struct QuotaOwner: Equatable {
         let visibleName: String
+        let heading: String
         let fullName: String
 
         init(_ account: QuotaAccount?, among accounts: [QuotaAccount] = []) {
             guard let account else {
                 visibleName = tr("账号未标识", "Account unknown")
+                heading = visibleName
                 fullName = visibleName
                 return
             }
             // Identical labels can occur across paired Macs. The configured ID
             // is safe to show and stays distinct even when the aliases collide.
             visibleName = accounts.contains { $0.id != account.id && $0.label == account.label }
-                ? account.id : account.label
-            fullName = "\(account.label) · \(account.id)"
+                ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
+                : account.label
+            heading = account.unidentified == true
+                ? tr("\(account.label) · 账号未识别", "\(account.label) · Account unknown")
+                : [account.label, account.sourceNode].compactMap { $0 }.joined(separator: " · ")
+            fullName = account.unidentified == true
+                ? tr("账号未识别 · \(account.label)", "Account unknown · \(account.label)")
+                : [account.label, account.sourceNode, account.id].compactMap { $0 }.joined(separator: " · ")
         }
     }
 
@@ -2045,15 +2053,16 @@ struct ProviderCard: View {
             }
             if let accounts = status.accounts, !accounts.isEmpty {
                 ForEach(accounts) { account in
+                    let owner = UsagePresentation.QuotaOwner(account, among: accounts)
                     Divider().opacity(0.45)
                     HStack(spacing: 4) {
-                        Image(systemName: "person.crop.circle")
-                        Text(account.label)
+                        Image(systemName: account.unidentified == true ? "desktopcomputer" : "person.crop.circle")
+                        Text(owner.heading)
                             .lineLimit(1)
                             .truncationMode(.middle)
                         Spacer(minLength: 2)
                         if accounts.filter({ $0.label == account.label }).count > 1 {
-                            Text(account.id)
+                            Text(account.id.suffix(6).uppercased())
                                 .font(.system(size: 9, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -2061,8 +2070,8 @@ struct ProviderCard: View {
                     }
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(accent)
-                    .help("\(account.label) · \(account.id)")
-                    quotaSection(account.status, owner: .init(account, among: accounts))
+                    .help(owner.fullName)
+                    quotaSection(account.status, owner: owner)
                 }
             } else {
                 quotaSection(status, owner: .init(nil))
