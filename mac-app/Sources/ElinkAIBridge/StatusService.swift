@@ -195,24 +195,17 @@ final class StatusService {
             value.quota = first.usage
         } else {
             let usage = usage()
-            if let account = QuotaIdentity.automatic(usage, protect: { identity in
+            let account = QuotaIdentity.automatic(usage, protect: { identity in
                 cluster?.protectedQuotaID(identity) ?? ClusterCrypto.protectedQuotaID(identity)
-            }) {
-                // Session logs may contain a previously signed-in account.
-                // Do not fill holes in an authenticated observation from logs.
-                value.accounts = [account]
+            })
+            value.accounts = account.map { [$0] }
+            // Logs may belong to a previous login. Keep each observation whole,
+            // including its timestamp, even when the current owner is unknown.
+            if account != nil || usage.hasWindows {
                 value.quota = usage
             } else {
-                value.primary = usage.primary.percent == nil ? value.primary : usage.primary
-                value.weekly = usage.weekly.percent == nil ? value.weekly : usage.weekly
-                value.scopedLimits = usage.scopedLimits
-                value.extraUsage = usage.extraUsage
-                value.creditBalance = usage.creditBalance
+                // No identified account or quota: keep the log snapshot as-is.
                 value.error = usage.error
-                if usage.primary.percent != nil || usage.weekly.percent != nil {
-                    value.usageFetchedAt = usage.fetchedAt
-                    value.usageCached = usage.isCached
-                }
             }
         }
         if let hook = hooks[provider] {
