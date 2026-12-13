@@ -299,7 +299,11 @@ fn provider_lines(
 ) -> Vec<Line<'static>> {
     let width = inner.width as usize;
     let mut lines = vec![two_column(
-        "Tokens today",
+        if provider.accounts.is_empty() {
+            "Tokens today"
+        } else {
+            "Provider tokens today"
+        },
         &format_tokens(provider.tokens_today),
         width,
         Style::new().bold(),
