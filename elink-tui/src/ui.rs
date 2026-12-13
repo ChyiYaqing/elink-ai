@@ -1307,6 +1307,10 @@ mod tests {
         assert_eq!(content.matches("39%").count(), 1);
         assert!(compact_line(&snapshot).contains("Work Pro:~86%/-"));
         assert_eq!(snapshot.claude.accounts[0].primary_pct, Some(23.0));
+        let wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(wire["claude"]["accounts"][0]["five_hour_pct"], 23.0);
+        assert_eq!(wire["gemini"]["accounts"][1]["primary_pct"], 86.0);
+        assert_eq!(wire["gemini"]["account_id"], "gemini-home");
     }
 
     #[test]
