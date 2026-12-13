@@ -44,6 +44,8 @@ enum Pricing {
         "claude-opus-5": ModelPricing(input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25),
         "claude-opus-4-8": ModelPricing(input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25),
         "claude-sonnet-5": ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5),
+        // 2026-12-13，Standard 短上下文、30 分钟写入：https://developers.openai.com/api/docs/models/gpt-6.3-astra
+        "gpt-6.3-astra": ModelPricing(input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10),
         "gpt-6-astra": ModelPricing(input: 10, output: 50, cacheRead: 1.0, cacheWrite: 12.5),
         "gpt-6-sol": ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5),
         "gpt-5.6-sol": ModelPricing(input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5),
