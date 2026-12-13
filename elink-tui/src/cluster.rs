@@ -20,7 +20,10 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use rusqlite::types::Value as SqlValue;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::model::{Cluster, ModelUsage, ProviderStatus, Snapshot};
+use crate::model::{
+    Cluster, ExtraUsageStatus, ModelUsage, ProviderStatus, QuotaAccount, ScopedLimitStatus,
+    Snapshot,
+};
 use crate::source::local::db::open_db;
 
 /// NAT classification beat; independent of the 15-second sync interval.
@@ -42,6 +45,9 @@ const LIVE_RETENTION_SECONDS: i64 = 7 * 24 * 60 * 60;
 const REPLAY_RETENTION_SECONDS: i64 = 5 * 60;
 const SIGNATURE_CLOCK_SKEW_SECONDS: i64 = 60;
 const USAGE_ERROR_TOLERANCE_SECONDS: i64 = 10 * 60;
+const ACCOUNT_CAP: usize = 32;
+const ACCOUNT_CACHE_SECONDS: i64 = 10 * 60;
+const ACCOUNT_NO_RESET_SECONDS: i64 = 6 * 60 * 60;
 const PAIRING_ALPHABET: &[u8] = b"ABCDEFGHJKMNPQRSTVWXYZ23456789";
 
 #[derive(Debug, Subcommand)]
@@ -120,18 +126,86 @@ struct ClusterUsageWindow {
     reset_at: Option<f64>,
 }
 
+// Swift cluster v2 carries nested, absolute-time quota data. Do not forward
+// arbitrary JSON here: collector-only owner, credential and path fields must
+// never be relayed, even when a newer peer sends extra keys.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ClusterScopedLimit {
+    id: String,
+    title: String,
+    window: ClusterUsageWindow,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+struct ClusterExtraUsage {
+    used: f64,
+    limit: f64,
+    percent: f64,
+    unit: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+struct ClusterQuota {
+    primary: ClusterUsageWindow,
+    weekly: ClusterUsageWindow,
+    scoped_limits: Vec<ClusterScopedLimit>,
+    extra_usage: Option<ClusterExtraUsage>,
+    credit_balance: Option<f64>,
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default, rename_all = "camelCase")]
+struct ClusterAccountUsage {
+    #[serde(flatten)]
+    quota: ClusterQuota,
+    fetched_at: Option<f64>,
+    is_cached: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+struct ClusterQuotaAccount {
+    id: String,
+    label: String,
+    usage: ClusterAccountUsage,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    unidentified: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    source_node: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default, rename_all = "camelCase")]
 struct ClusterAgentStatus {
     state: String,
     tokens_today: i64,
     model_usage_today: Vec<ClusterModelUsage>,
-    primary: ClusterUsageWindow,
-    weekly: ClusterUsageWindow,
+    // Swift's synthesized Codable requires this array, even when not pricing.
+    unpriced_models: Vec<String>,
+    #[serde(flatten)]
+    quota: ClusterQuota,
     needs_input: bool,
-    error: Option<String>,
     usage_fetched_at: Option<f64>,
     usage_cached: bool,
+    #[serde(
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_accounts"
+    )]
+    accounts: Option<Vec<ClusterQuotaAccount>>,
+}
+
+fn decode_accounts<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<Vec<ClusterQuotaAccount>>, D::Error> {
+    let accounts = Option::<Vec<ClusterQuotaAccount>>::deserialize(d)?;
+    Ok(accounts.map(|rows| {
+        rows.into_iter()
+            .filter_map(ClusterQuotaAccount::sanitized)
+            .take(ACCOUNT_CAP)
+            .collect()
+    }))
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -1971,30 +2045,36 @@ impl ClusterService {
             let _ = self.save_locked(&state);
         }
 
-        let live: Vec<ClusterLiveStatus> = state.live_statuses.values().cloned().collect();
+        let mut live: Vec<_> = state
+            .live_statuses
+            .values()
+            .filter(|node| now as f64 - node.observed_at < LIVE_RETENTION_SECONDS as f64)
+            .collect();
+        // Stable tie-break for identical fetch times across nodes.
+        live.sort_unstable_by(|a, b| a.node_id.cmp(&b.node_id));
         let mut result = local.clone();
         result.claude = aggregate_provider(
             "claude",
             &today,
             &state.stored.snapshots,
-            live.iter()
-                .map(|status| (status.observed_at, &status.claude)),
+            &live,
+            &credentials.node_id,
             now,
         );
         result.codex = aggregate_provider(
             "codex",
             &today,
             &state.stored.snapshots,
-            live.iter()
-                .map(|status| (status.observed_at, &status.codex)),
+            &live,
+            &credentials.node_id,
             now,
         );
         result.gemini = aggregate_provider(
             "gemini",
             &today,
             &state.stored.snapshots,
-            live.iter()
-                .filter_map(|status| status.gemini.as_ref().map(|g| (status.observed_at, g))),
+            &live,
+            &credentials.node_id,
             now,
         );
         result.usage_fetched_at = [
@@ -2150,13 +2230,83 @@ impl ClusterService {
     }
 }
 
-impl ClusterAgentStatus {
-    fn from_provider(provider: &ProviderStatus, now: i64) -> Self {
-        let window = |percent: Option<f64>, reset_minutes: Option<i64>| ClusterUsageWindow {
+impl ClusterQuota {
+    fn from_fields(
+        primary: (Option<f64>, Option<i64>),
+        weekly: (Option<f64>, Option<i64>),
+        scoped_limits: &[ScopedLimitStatus],
+        extra: Option<&ExtraUsageStatus>,
+        credit_balance: Option<f64>,
+        error: Option<String>,
+        now: i64,
+    ) -> Self {
+        let window = |(percent, reset_minutes): (Option<f64>, Option<i64>)| ClusterUsageWindow {
             percent,
             reset_minutes,
-            reset_at: reset_minutes.map(|minutes| (now + minutes.saturating_mul(60)) as f64),
+            reset_at: reset_minutes
+                .map(|minutes| now.saturating_add(minutes.saturating_mul(60)) as f64),
         };
+        Self {
+            primary: window(primary),
+            weekly: window(weekly),
+            scoped_limits: scoped_limits
+                .iter()
+                .map(|limit| ClusterScopedLimit {
+                    id: limit.id.clone(),
+                    title: limit.title.clone(),
+                    window: window((limit.pct, limit.reset_min)),
+                })
+                .collect(),
+            extra_usage: extra.map(|pool| ClusterExtraUsage {
+                used: pool.used,
+                limit: pool.limit,
+                percent: pool.pct,
+                unit: pool.unit.clone(),
+            }),
+            credit_balance,
+            error,
+        }
+    }
+
+    fn has_windows(&self) -> bool {
+        self.primary.percent.is_some()
+            || self.weekly.percent.is_some()
+            || self
+                .scoped_limits
+                .iter()
+                .any(|limit| limit.window.percent.is_some())
+            || self.extra_usage.is_some()
+            || self.credit_balance.is_some()
+    }
+}
+
+impl ClusterAgentStatus {
+    fn from_provider(provider: &ProviderStatus, now: i64) -> Self {
+        let accounts = provider
+            .accounts
+            .iter()
+            .map(|row| ClusterQuotaAccount {
+                id: row.id.clone(),
+                label: row.label.clone(),
+                usage: ClusterAccountUsage {
+                    quota: ClusterQuota::from_fields(
+                        (row.primary_pct, row.primary_reset_min),
+                        (row.weekly_pct, row.weekly_reset_min),
+                        &row.scoped_limits,
+                        row.extra_usage.as_ref(),
+                        row.credit_balance,
+                        row.error.clone(),
+                        now,
+                    ),
+                    fetched_at: row.provider_usage_fetched_at.map(|value| value as f64),
+                    is_cached: row.provider_usage_cached,
+                },
+                unidentified: (row.identity_known == Some(false)).then_some(true),
+                source_node: None,
+            })
+            .filter_map(ClusterQuotaAccount::sanitized)
+            .take(ACCOUNT_CAP)
+            .collect::<Vec<_>>();
         Self {
             state: provider.status.clone(),
             tokens_today: i64::try_from(provider.tokens_today).unwrap_or(i64::MAX),
@@ -2168,56 +2318,136 @@ impl ClusterAgentStatus {
                     tokens: i64::try_from(usage.tokens).unwrap_or(i64::MAX),
                 })
                 .collect(),
-            primary: window(provider.primary_pct, provider.primary_reset_min),
-            weekly: window(provider.weekly_pct, provider.weekly_reset_min),
+            unpriced_models: Vec::new(),
+            quota: ClusterQuota::from_fields(
+                (provider.primary_pct, provider.primary_reset_min),
+                (provider.weekly_pct, provider.weekly_reset_min),
+                &provider.scoped_limits,
+                provider.extra_usage.as_ref(),
+                provider.credit_balance,
+                provider.error.clone(),
+                now,
+            ),
             needs_input: provider.needs_input,
-            error: provider.error.clone(),
             usage_fetched_at: provider.provider_usage_fetched_at.map(|value| value as f64),
             usage_cached: provider.provider_usage_cached,
+            accounts: (!accounts.is_empty()).then_some(accounts),
+        }
+    }
+}
+
+fn label_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, ' ' | '-' | '_')
+}
+
+fn valid_label(label: &str) -> bool {
+    (1..=24).contains(&label.chars().count())
+        && label.trim() == label
+        && label.chars().all(label_char)
+}
+
+impl ClusterQuotaAccount {
+    fn sanitized(mut self) -> Option<Self> {
+        if !(1..=32).contains(&self.id.len())
+            || !self
+                .id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+        {
+            return None;
+        }
+        // Swift checks graphemes, Rust checks scalar values. A name that
+        // doesn't pass here must neither leak nor discard a valid quota ID.
+        if !valid_label(&self.label) {
+            let hash = sha256(self.id.as_bytes());
+            self.label = format!("Account {:02X}{:02X}{:02X}", hash[0], hash[1], hash[2]);
+        }
+        self.source_node = self.source_node.filter(|name| valid_label(name));
+        Some(self)
+    }
+
+    // Match Swift QuotaIdentity.node. Never infer a shared identity from a
+    // hostname, a display label or an unattributed row's incoming ID.
+    fn unidentified(node: &ClusterLiveStatus, usage: ClusterAccountUsage) -> Self {
+        let fingerprint: String = sha256(node.node_id.as_bytes())[..12]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let safe: String = node
+            .node_name
+            .chars()
+            .take(24)
+            .map(|c| if label_char(c) { c } else { ' ' })
+            .collect();
+        let label = if node.node_name.contains('@') || safe.trim().is_empty() {
+            format!("Node {}", &fingerprint[18..])
+        } else {
+            safe.trim().to_string()
+        };
+        Self {
+            id: format!("node-{fingerprint}"),
+            label,
+            usage,
+            unidentified: Some(true),
+            source_node: None,
         }
     }
 
-    fn into_provider(mut self, now: i64) -> ProviderStatus {
-        discard_expired(&mut self.primary, now);
-        discard_expired(&mut self.weekly, now);
-        let models = self
-            .model_usage_today
-            .into_iter()
-            .filter(|usage| usage.tokens > 0)
-            .map(|usage| ModelUsage {
-                model: usage.model,
-                tokens: usage.tokens as u64,
-            })
-            .collect();
-        ProviderStatus {
-            status: if self.state.is_empty() {
-                "offline".to_string()
-            } else {
-                self.state
-            },
-            tokens_today: self.tokens_today.max(0) as u64,
-            model_usage_today: models,
-            primary_pct: self.primary.percent,
-            primary_reset_min: self.primary.reset_minutes,
-            weekly_pct: self.weekly.percent,
-            weekly_reset_min: self.weekly.reset_minutes,
-            needs_input: self.needs_input,
-            error: self.error,
-            provider_usage_fetched_at: self.usage_fetched_at.map(|value| value as i64),
-            provider_usage_cached: self.usage_cached,
-            // Cost is derived locally from each node's own price table rather
-            // than shipped over the wire, so a remote snapshot carries none.
-            cost_today: None,
-            unpriced_models: Vec::new(),
-            // Cluster snapshots carry aggregated token counts, not the
-            // account-level quota extras; those belong to whoever holds the
-            // credentials and are only meaningful for the local account.
-            scoped_limits: Vec::new(),
-            extra_usage: None,
-            credit_balance: None,
-            accounts: Vec::new(),
-            account_id: None,
+    fn into_public(self) -> QuotaAccount {
+        let quota = self.usage.quota;
+        QuotaAccount {
+            id: self.id,
+            label: self.label,
+            identity_known: (self.unidentified == Some(true)).then_some(false),
+            primary_pct: quota.primary.percent,
+            primary_reset_min: quota.primary.reset_minutes,
+            weekly_pct: quota.weekly.percent,
+            weekly_reset_min: quota.weekly.reset_minutes,
+            provider_usage_fetched_at: self.usage.fetched_at.map(|value| value as i64),
+            provider_usage_cached: self.usage.is_cached,
+            scoped_limits: quota
+                .scoped_limits
+                .into_iter()
+                .map(|limit| ScopedLimitStatus {
+                    id: limit.id,
+                    title: limit.title,
+                    pct: limit.window.percent,
+                    reset_min: limit.window.reset_minutes,
+                })
+                .collect(),
+            extra_usage: quota.extra_usage.map(|pool| ExtraUsageStatus {
+                used: pool.used,
+                limit: pool.limit,
+                pct: pool.percent,
+                unit: pool.unit,
+            }),
+            credit_balance: quota.credit_balance,
+            error: quota.error,
         }
+    }
+}
+
+impl ClusterAccountUsage {
+    fn advance(&mut self, now: i64, observed: f64) {
+        let age = now as f64 - self.fetched_at.unwrap_or(observed);
+        self.is_cached |= age > ACCOUNT_CACHE_SECONDS as f64;
+        let update = |window: &mut ClusterUsageWindow| {
+            if let Some(reset) = window.reset_at {
+                if reset <= now as f64 {
+                    *window = ClusterUsageWindow::default();
+                } else {
+                    window.reset_minutes = Some(((reset - now as f64) / 60.0) as i64);
+                }
+            } else if age > ACCOUNT_NO_RESET_SECONDS as f64 {
+                *window = ClusterUsageWindow::default();
+            }
+        };
+        update(&mut self.quota.primary);
+        update(&mut self.quota.weekly);
+        self.quota.scoped_limits.retain_mut(|limit| {
+            update(&mut limit.window);
+            limit.window.percent.is_some()
+        });
     }
 }
 
@@ -2284,15 +2514,24 @@ fn update_local_snapshots(
     changed
 }
 
-fn aggregate_provider<'a>(
+fn aggregate_provider(
     provider: &str,
     today: &str,
     snapshots: &[ClusterUsageSnapshot],
-    statuses: impl Iterator<Item = (f64, &'a ClusterAgentStatus)>,
+    live: &[&ClusterLiveStatus],
+    local_id: &str,
     now: i64,
 ) -> ProviderStatus {
-    let statuses: Vec<(f64, ClusterAgentStatus)> = statuses
-        .map(|(observed, status)| (observed, status.clone()))
+    let statuses: Vec<_> = live
+        .iter()
+        .filter_map(|&node| {
+            let status = match provider {
+                "claude" => &node.claude,
+                "codex" => &node.codex,
+                _ => node.gemini.as_ref()?,
+            };
+            Some((node, status))
+        })
         .collect();
     let mut models: HashMap<String, u64> = HashMap::new();
     for snapshot in snapshots {
@@ -2307,14 +2546,12 @@ fn aggregate_provider<'a>(
     }
     let model_usage_today = crate::source::local::sessions::sorted_models(models);
     let tokens_today = model_usage_today.iter().map(|usage| usage.tokens).sum();
-    let online: Vec<&ClusterAgentStatus> = statuses
+    let online: Vec<_> = statuses
         .iter()
-        .filter(|(observed, _)| now as f64 - *observed < ONLINE_SECONDS as f64)
-        .map(|(_, status)| status)
+        .filter(|(node, _)| now as f64 - node.observed_at < ONLINE_SECONDS as f64)
+        .map(|(_, status)| *status)
         .collect();
-    let mut result = preferred_usage_status(&statuses, now)
-        .unwrap_or_default()
-        .into_provider(now);
+    let mut result = aggregate_quota(&statuses, local_id, now);
     result.tokens_today = tokens_today;
     result.model_usage_today = model_usage_today;
     result.status = if online.iter().any(|status| status.state == "working") {
@@ -2329,64 +2566,109 @@ fn aggregate_provider<'a>(
     result
 }
 
-fn preferred_usage_status(
-    statuses: &[(f64, ClusterAgentStatus)],
+fn aggregate_quota(
+    statuses: &[(&ClusterLiveStatus, &ClusterAgentStatus)],
+    local_id: &str,
     now: i64,
-) -> Option<ClusterAgentStatus> {
-    let normalized: Vec<(f64, ClusterAgentStatus)> = statuses
-        .iter()
-        .map(|(observed, status)| {
-            let mut status = status.clone();
-            discard_expired(&mut status.primary, now);
-            discard_expired(&mut status.weekly, now);
-            (*observed, status)
-        })
-        .collect();
-    let with_usage: Vec<&(f64, ClusterAgentStatus)> = normalized
-        .iter()
-        .filter(|(_, status)| status.primary.percent.is_some() || status.weekly.percent.is_some())
-        .collect();
-    let candidates: Vec<&(f64, ClusterAgentStatus)> = if with_usage.is_empty() {
-        normalized.iter().collect()
-    } else {
-        with_usage
-    };
-    let newest = candidates
-        .iter()
-        .map(|(observed, status)| status.usage_fetched_at.unwrap_or(*observed))
-        .max_by(f64::total_cmp)?;
-    let recent: Vec<&(f64, ClusterAgentStatus)> = candidates
-        .into_iter()
-        .filter(|(observed, status)| {
-            newest - status.usage_fetched_at.unwrap_or(*observed)
-                <= USAGE_ERROR_TOLERANCE_SECONDS as f64
-        })
-        .collect();
-    let error_free: Vec<&(f64, ClusterAgentStatus)> = recent
-        .iter()
-        .copied()
-        .filter(|(_, status)| status.error.is_none())
-        .collect();
-    let preferred = if error_free.is_empty() {
-        recent
-    } else {
-        error_free
-    };
-    preferred
-        .into_iter()
-        .max_by(|(left_observed, left), (right_observed, right)| {
-            left.usage_fetched_at
-                .unwrap_or(*left_observed)
-                .total_cmp(&right.usage_fetched_at.unwrap_or(*right_observed))
-        })
-        .map(|(_, status)| status.clone())
-}
-
-fn discard_expired(window: &mut ClusterUsageWindow, now: i64) {
-    if window.reset_at.is_some_and(|reset| reset <= now as f64) {
-        window.percent = None;
-        window.reset_minutes = None;
+) -> ProviderStatus {
+    let mut local = Vec::new();
+    let mut best = BTreeMap::<String, (f64, ClusterQuotaAccount)>::new();
+    for &(node, status) in statuses {
+        let mut rows = status.accounts.clone().unwrap_or_default();
+        if rows.is_empty() && status.quota.has_windows() {
+            rows.push(ClusterQuotaAccount::unidentified(
+                node,
+                ClusterAccountUsage {
+                    quota: status.quota.clone(),
+                    fetched_at: status.usage_fetched_at,
+                    is_cached: status.usage_cached,
+                },
+            ));
+        } else {
+            for row in &mut rows {
+                if row.unidentified == Some(true) {
+                    *row = ClusterQuotaAccount::unidentified(node, std::mem::take(&mut row.usage));
+                }
+            }
+        }
+        for mut row in rows {
+            if node.node_id == local_id {
+                local.push(row.id.clone());
+            }
+            row.usage.advance(now, node.observed_at);
+            let fetched = row.usage.fetched_at.unwrap_or(node.observed_at);
+            // Compare whole observations, never individual windows. A failed
+            // poll without usable quota cannot evict another node's good data.
+            let rank = |time: f64, value: &ClusterQuotaAccount| {
+                (
+                    value.usage.quota.has_windows(),
+                    time,
+                    value.usage.quota.error.is_none(),
+                )
+            };
+            if best
+                .get(&row.id)
+                .is_none_or(|(time, old)| rank(fetched, &row) > rank(*time, old))
+            {
+                best.insert(row.id.clone(), (fetched, row));
+            }
+        }
     }
+    let mut ordered = Vec::new();
+    for id in local {
+        if let Some(entry) = best.remove(&id) {
+            ordered.push(entry);
+        }
+    }
+    ordered.extend(best.into_values());
+    let accounts: Vec<_> = ordered
+        .into_iter()
+        .take(ACCOUNT_CAP)
+        .map(|(_, row)| row.into_public())
+        .collect();
+    if let Some(first) = accounts.first() {
+        return ProviderStatus {
+            primary_pct: first.primary_pct,
+            primary_reset_min: first.primary_reset_min,
+            weekly_pct: first.weekly_pct,
+            weekly_reset_min: first.weekly_reset_min,
+            scoped_limits: first.scoped_limits.clone(),
+            extra_usage: first.extra_usage.clone(),
+            credit_balance: first.credit_balance,
+            error: first.error.clone(),
+            provider_usage_fetched_at: first.provider_usage_fetched_at,
+            provider_usage_cached: first.provider_usage_cached,
+            account_id: (first.identity_known != Some(false)).then(|| first.id.clone()),
+            accounts,
+            ..ProviderStatus::default()
+        };
+    }
+    // No windows and no account rows: keep the legacy error/cache fallback.
+    let fetched = |(node, status): &(&ClusterLiveStatus, &ClusterAgentStatus)| {
+        status.usage_fetched_at.unwrap_or(node.observed_at)
+    };
+    let newest = statuses
+        .iter()
+        .map(fetched)
+        .max_by(f64::total_cmp)
+        .unwrap_or_default();
+    let mut result = ProviderStatus::default();
+    if let Some((_, status)) = statuses
+        .iter()
+        .filter(|row| newest - fetched(row) <= USAGE_ERROR_TOLERANCE_SECONDS as f64)
+        .max_by(|a, b| {
+            a.1.quota
+                .error
+                .is_none()
+                .cmp(&b.1.quota.error.is_none())
+                .then_with(|| fetched(a).total_cmp(&fetched(b)))
+        })
+    {
+        result.error = status.quota.error.clone();
+        result.provider_usage_fetched_at = status.usage_fetched_at.map(|value| value as i64);
+        result.provider_usage_cached = status.usage_cached;
+    }
+    result
 }
 
 #[cfg(test)]
@@ -2846,10 +3128,162 @@ mod tests {
         assert_eq!(host.view().cluster_id, joiner.view().cluster_id);
         assert_eq!(aggregate.claude.tokens_today, 150);
         assert_eq!(aggregate.claude.primary_pct, Some(40.0));
+        assert_eq!(aggregate.claude.accounts.len(), 2);
+        assert!(aggregate.claude.account_id.is_none());
         assert_eq!(
             aggregate.cluster.as_ref().map(|value| value.node_count),
             Some(2)
         );
+    }
+
+    #[test]
+    fn swift_account_rows_survive_relay_without_private_fields() {
+        let value = serde_json::json!({
+            "nodeID": "macbook", "nodeName": "MacBook", "observedAt": 1797150000.0,
+            "claude": {"weekly":{"percent": 72.0}}, "gemini": null,
+            "codex": {
+                "primary": {"percent": 25.0},
+                "accounts": [
+                    {"id": "auto-1111", "label": "Mac A", "sourceNode": "MacBook", "usage": {
+                        "primary": {"percent": 25.0, "resetMinutes": 50, "resetAt": 1797153000.0},
+                        "weekly": {"percent": 42.0, "resetMinutes": 120, "resetAt": 1797157200.0},
+                        "scopedLimits": [{"id":"opus", "title":"Opus", "window": {
+                            "percent": 64.0, "resetMinutes": 100, "resetAt": 1797156000.0
+                        }}],
+                        "extraUsage": {"used": 5.0, "limit": 20.0, "percent": 25.0, "unit": "credits"},
+                        "creditBalance": 0.0, "fetchedAt": 1797149999.5, "isCached": true, "error": "429"
+                    }},
+                    {"id": "node-2", "label": "Mac B", "unidentified": true,
+                     "path": "/private/file", "usage": {"primary": {"percent": 95.0},
+                        "quotaSource":"private-token", "quotaOwnerID":"private-user"}},
+                    {"id":"auto-3333", "label":"private@example.com", "sourceNode":"private@host", "usage":{}},
+                    {"id":"invalid@id", "label":"Invalid", "usage":{}}
+                ]
+            }
+        });
+        let decoded: ClusterLiveStatus = serde_json::from_value(value.clone()).unwrap();
+        let relayed = serde_json::to_value(decoded).unwrap();
+        assert_eq!(relayed["codex"]["primary"]["percent"], 25.0);
+        let rows = relayed["codex"]["accounts"].as_array().unwrap();
+        assert_eq!(rows.len(), 3);
+        assert_eq!(rows[2]["id"], "auto-3333");
+        assert!(rows[2]["label"].as_str().unwrap().starts_with("Account "));
+        assert_eq!(rows[0], value["codex"]["accounts"][0]);
+        assert_eq!(rows[1]["unidentified"], true);
+        assert_eq!(rows[1]["usage"]["primary"]["percent"], 95.0);
+        assert!(!relayed.to_string().contains("private"));
+        // Old Linux agents omit accounts and the arrays Swift requires.
+        assert!(relayed["claude"].get("accounts").is_none());
+        assert_eq!(relayed["claude"]["weekly"]["percent"], 72.0);
+        assert_eq!(relayed["claude"]["scopedLimits"], serde_json::json!([]));
+        assert_eq!(relayed["claude"]["unpricedModels"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn authenticated_relay_keeps_newest_usable_quota_per_provider_account() {
+        let host = service("relay");
+        host.create_cluster().unwrap();
+        let now = epoch_now();
+        // Two original Macs behind a relay. A later heartbeat is not a later fetch.
+        let mac_a: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeID":"a", "nodeName":"Mac", "observedAt": now,
+            "claude":{"accounts":[{"id":"auto-a", "label":"A","usage":{"primary":{"percent":51.0}}}]},
+            "codex":{"primary":{"percent":12.0}, "accounts":[
+                {"id":"auto-a","label":"A","usage":{"primary":{"percent":12.0},
+                    "weekly":{"percent":14.0}, "fetchedAt":now-50}},
+                {"id":"auto-b","label":"B","usage":{"primary":{"percent":95.0}, "fetchedAt":now-20}}
+            ]},
+            "gemini":{"accounts":[{"id":"auto-a", "label":"A","usage":{"weekly":{"percent":71.0}}}]}
+        })).unwrap();
+        let mac_b: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeID":"b", "nodeName":"Mac", "observedAt": now-1, "claude":{},
+            "codex":{"accounts":[
+                {"id":"auto-a","label":"A new","usage":{"primary":{"percent":25.0},
+                    "scopedLimits":[{"id":"pool","title":"Pool","window":{"percent":80.0}}],
+                    "extraUsage":{"used":2.0,"limit":4.0,"percent":50.0,"unit":"credits"},
+                    "creditBalance":0.0, "fetchedAt":now-10, "isCached":true}},
+                {"id":"auto-b","label":"B","usage":{"error":"429", "fetchedAt":now-2}}
+            ]}
+        }))
+        .unwrap();
+        for node in [mac_a, mac_b] {
+            host.lock().live_statuses.insert(node.node_id.clone(), node);
+        }
+        let code = host.start_pairing().unwrap();
+        let listener = hooks::spawn_listener(
+            "127.0.0.1:0",
+            Arc::new(HookRegistry::default()),
+            SharedStatus::default(),
+            Arc::clone(&host),
+        )
+        .unwrap();
+        let endpoint = format!("http://{}", listener.local_addr());
+        let client = service("Linux");
+        client.join_cluster(&endpoint, &code).unwrap();
+        client
+            .sync_peer(&network_agent(Duration::from_secs(5)), &endpoint)
+            .unwrap();
+        let mut local = snapshot("sonnet", 100, 10.0, now);
+        local.claude.primary_pct = None;
+        local.claude.weekly_pct = None;
+        let aggregate = client.aggregate(&local, None);
+        let wire = serde_json::to_value(aggregate).unwrap();
+        assert_eq!(wire["claude"]["tokens_today"], 100);
+        assert_eq!(wire["claude"]["accounts"][0]["five_hour_pct"], 51.0);
+        assert_eq!(wire["gemini"]["accounts"][0]["weekly_pct"], 71.0);
+        let codex = &wire["codex"];
+        assert_eq!(codex["accounts"].as_array().unwrap().len(), 2);
+        assert_eq!(codex["account_id"], "auto-a");
+        assert_eq!(codex["primary_pct"], 25.0);
+        assert!(codex["weekly_pct"].is_null());
+        assert_eq!(codex["scoped_limits"][0]["pct"], 80.0);
+        assert_eq!(codex["extra_usage"]["pct"], 50.0);
+        assert_eq!(codex["credit_balance"], 0.0);
+        assert_eq!(codex["provider_usage_cached"], true);
+        assert_eq!(codex["accounts"][0]["label"], "A new");
+        assert_eq!(codex["accounts"][0]["provider_usage_fetched_at"], now - 10);
+        assert_eq!(codex["accounts"][1]["primary_pct"], 95.0);
+        assert!(codex["accounts"][1]["error"].is_null());
+        assert!(codex["accounts"][1].get("tokens_today").is_none());
+    }
+
+    #[test]
+    fn legacy_and_unidentified_rows_follow_origin_not_display_name_or_alias() {
+        let now = 1_797_150_000;
+        let mac: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeID":"macbook","nodeName":"Mac","observedAt": now-120,
+            "claude": {"primary":{"percent":2.0,"resetAt":now-1},
+                       "weekly":{"percent":0.0,"resetMinutes":99,"resetAt":now+420},
+                       "usageFetchedAt":now-800,
+                       "scopedLimits":[{"id":"expired","title":"Expired","window":{"percent":9.0,"resetAt":now}},
+                           {"id":"alive","title":"Alive","window":{"percent":10.0,"resetAt":now+300}}]},
+            "codex":{"accounts":null}
+        })).unwrap();
+        let other: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeID":"other","nodeName":"Mac","observedAt":now,
+            "claude":{"accounts":[{"id":"shared", "label":"Same", "unidentified":true,
+                "usage":{"primary":{"percent":3.0},"fetchedAt":now-22000}}]},
+            "codex":{}
+        }))
+        .unwrap();
+        let mut third = other.clone();
+        third.node_id = "third".into();
+        third.node_name = "private@example.com".into();
+        let result = aggregate_provider("claude", "", &[], &[&mac, &other, &third], "macbook", now);
+        assert_eq!(result.accounts.len(), 3);
+        assert!(result
+            .accounts
+            .iter()
+            .all(|a| a.identity_known == Some(false) && !a.label.contains('@')));
+        assert_eq!(result.accounts[0].id, "node-26b47209413e5776b8a32b9e");
+        assert_ne!(result.accounts[1].id, result.accounts[2].id);
+        assert!(result.account_id.is_none());
+        assert!(result.provider_usage_cached);
+        assert_eq!(result.weekly_pct, Some(0.0));
+        assert_eq!(result.weekly_reset_min, Some(7));
+        assert_eq!(result.scoped_limits.len(), 1);
+        assert_eq!(result.scoped_limits[0].reset_min, Some(5));
+        assert!(result.accounts.iter().all(|a| a.primary_pct.is_none()));
     }
 
     #[test]
