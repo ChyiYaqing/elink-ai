@@ -147,7 +147,7 @@ struct UsagePanelView: View {
                                 ProviderCard(name: "Gemini", pet: PixelPet.gemini,
                                              accent: PanelTheme.geminiColor(dark: theme.dark),
                                              status: model.gemini, theme: theme,
-                                             cost: model.geminiCost) {
+                                             cost: model.geminiCost, primaryIsFiveHour: false) {
                                     Log.user("open Gemini usage statistics")
                                     withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "gemini" }
                                 }
@@ -1937,8 +1937,12 @@ enum UsagePresentation {
 
     private static let freshCacheAge: TimeInterval = 10 * 60
 
-    static func missingPrimaryText(_ status: AgentStatus) -> String {
-        if status.weekly.percent != nil { return tr("当前无活跃的 5 小时窗口", "No active 5h window") }
+    static func missingPrimaryText(_ status: AgentStatus, primaryIsFiveHour: Bool = true) -> String {
+        if status.weekly.percent != nil {
+            return primaryIsFiveHour
+                ? tr("当前无活跃的 5 小时窗口", "No active 5h window")
+                : tr("当前无活跃的主额度窗口", "No active primary window")
+        }
         if isRateLimited(status.error) { return tr("用量更新受限，稍后自动重试", "Usage updates are limited, retrying later") }
         return status.error ?? tr("暂无用量数据", "No usage data")
     }
@@ -2001,6 +2005,8 @@ struct ProviderCard: View {
     let status: AgentStatus
     let theme: PanelTheme
     var cost: CostSummary?
+    // Code Assist may report a daily quota while Antigravity reports a 5h pool.
+    var primaryIsFiveHour = true
     let onOpenStats: () -> Void
     @State private var hovering = false
 
@@ -2092,7 +2098,7 @@ struct ProviderCard: View {
                     .font(.system(size: 15, weight: .medium, design: .rounded))
                     .foregroundStyle(theme.textTertiary)
                 Spacer()
-                Text(tr("5 小时", "5h"))
+                Text(primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary"))
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
             }
@@ -2104,14 +2110,14 @@ struct ProviderCard: View {
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.textTertiary)
                 Spacer()
-                Text(tr("5 小时", "5h"))
+                Text(primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary"))
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
             }
             // 没有活跃窗口时也要占住进度条那一格。两张卡并排，这一段短了
             // 一条进度条的高度，下面的 7 天进度条就会左右错开——一眼看得出来。
             UsageBar(percent: 0, theme: theme).hidden()
-            footnote(UsagePresentation.missingPrimaryText(status))
+            footnote(UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: primaryIsFiveHour))
         }
         if let weekly = status.weekly.percent {
             HStack {

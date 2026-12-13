@@ -55,6 +55,7 @@ final class QuotaAccountTests: XCTestCase {
         }, antigravityUsageProvider: {
             XCTFail("unexpected global Antigravity"); return nil
         }, requestHandler: { [self] request in
+            XCTAssertFalse(request.httpShouldHandleCookies)
             let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
             let profile = auth.hasSuffix("-home") ? "home" : "work"
             let path = request.url?.path ?? ""

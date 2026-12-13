@@ -166,7 +166,12 @@ final class AccountPoller {
         lock.holding { last = cached }
         binding = key
         let gemini = provider == "gemini" ? UsageFetcher.geminiCredentials(fileData: data) : nil
-        let api = UsageFetcher(geminiCredentialsProvider: { gemini }, requestHandler: request)
+        // A response cookie from another profile must not accompany the next bearer token.
+        let api = UsageFetcher(geminiCredentialsProvider: { gemini }, requestHandler: { [request] input in
+            var isolated = input
+            isolated.httpShouldHandleCookies = false
+            return request(isolated)
+        })
         client = api
         return api
     }
