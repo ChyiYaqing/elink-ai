@@ -342,9 +342,11 @@ final class ClusterManager: ObservableObject {
         let rows = store.clusterUsage(provider: "claude", since: today)
             + store.clusterUsage(provider: "codex", since: today)
             + store.clusterUsage(provider: "gemini", since: today)
-        let live = lock.holding { Array(liveStatuses.values) }
-            + [ClusterLiveStatus(
-                nodeID: nodeID,
+        let localID = nodeID
+        let live = lock.holding {
+            Self.quotaPeers(Array(liveStatuses.values), excluding: localID, now: now)
+        } + [ClusterLiveStatus(
+                nodeID: localID,
                 nodeName: nodeName,
                 observedAt: now,
                 claude: local.claude,
@@ -376,6 +378,13 @@ final class ClusterManager: ObservableObject {
             lastSyncedAt: records.compactMap(\.lastSyncAt).max()
         )
         return result
+    }
+
+    static func quotaPeers(_ statuses: [ClusterLiveStatus], excluding localID: String, now: Date)
+        -> [ClusterLiveStatus] {
+        // Manifests relay observations from other nodes, including our own older
+        // state. Never let that echo reintroduce accounts removed from this Mac.
+        statuses.filter { $0.nodeID != localID && now.timeIntervalSince($0.observedAt) < 7 * 86400 }
     }
 
     private func aggregateProvider(_ provider: String, rows: [DailyModelUsage],

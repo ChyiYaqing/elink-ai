@@ -177,6 +177,19 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertFalse(QuotaConfiguration.load(from: root.appendingPathComponent("absent")).invalid)
     }
 
+    func testClusterDoesNotReviveRemovedLocalAccountsFromPeerEchoes() {
+        let now = Date()
+        func status(_ id: String, age: TimeInterval) -> ClusterLiveStatus {
+            ClusterLiveStatus(nodeID: id, nodeName: id, observedAt: now.addingTimeInterval(-age),
+                              claude: AgentStatus(), codex: AgentStatus(), gemini: AgentStatus())
+        }
+        let peers = ClusterManager.quotaPeers(
+            [status("local", age: 30), status("peer", age: 20), status("expired", age: 8 * 86400)],
+            excluding: "local", now: now
+        )
+        XCTAssertEqual(peers.map(\.nodeID), ["peer"])
+    }
+
     func testClusterOnlyChoosesFresherValuesWithinOneID() throws {
         let now = Date()
         func row(_ id: String, _ used: Double, _ age: Double) -> QuotaAccount {
