@@ -155,6 +155,26 @@ snapshots. Daily tokens and API-equivalent costs are still provider totals,
 not account-level billing figures. Claude or Gemini sources that omit safe
 identity information still work as machine-specific quota rows.
 
+#### Antigravity (Gemini Pro) account identity
+
+Some Antigravity versions return quota without the signed-in account from
+`agy usage --json`. Elink can instead display a recent Antigravity
+[status-line snapshot](https://antigravity.google/docs/cli/statusline/)
+that contains both the login and its own quota, marked as cached. It does
+not copy the login onto the standalone command's separate quota. When
+no recent account-bearing snapshot is available, the live numbers still
+appear under the reporting device.
+
+On each Mac using Antigravity, the repository's
+[`hooks/antigravity-statusline.sh`](hooks/antigravity-statusline.sh)
+can be used as the status-line command (use its absolute path). If you
+already have a custom status-line command, keep it and forward the same
+JSON input to the Elink hook as well. Open `/usage` in the signed-in
+Antigravity session to refresh the quota observation. No Elink cloud
+profile is required. The capture works while Antigravity is producing
+its status-line snapshots; it does not identify an idle machine from
+old cache data.
+
 #### Optional: more than one login on a single Mac
 
 Use named sources only if one Mac needs to poll several independent logins.
