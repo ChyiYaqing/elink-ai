@@ -148,8 +148,9 @@ automatic credential discovery. Accounts are local quota sources, not a new
 sign-in service. Sign each provider profile in separately and keep its credential
 or quota cache separate. Do not duplicate one profile file under two aliases.
 
-Create `~/Library/Application Support/ElinkAI/accounts.json` with the paths to
-your existing profiles. For example, to compare two Antigravity/Gemini Pro
+In the menu-bar settings, choose **Cloud accounts → Open folder**, then create
+`~/Library/Application Support/ElinkAI/accounts.json` with the paths to your
+existing profiles. For example, to compare two Antigravity/Gemini Pro
 accounts with separately maintained status-line caches:
 
 ```json
