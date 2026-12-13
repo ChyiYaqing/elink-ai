@@ -6,6 +6,21 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.30
+
+### Changed
+
+- Recognized quota accounts show their account label without the source
+  device name. Unidentified rows continue to show the reporting device.
+
+### Fixed
+
+- When Antigravity's standalone quota command omits identity, Elink can
+  use a recent status-line snapshot that contains its own signed-in
+  identity and quota. It shows that snapshot as cached and does not
+  combine it with unrelated live quota. Hosts without a recent
+  account-bearing snapshot still show their live quota by device.
+
 ## 0.1.29
 
 ### Added
