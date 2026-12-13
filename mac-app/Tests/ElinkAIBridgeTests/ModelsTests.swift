@@ -914,12 +914,16 @@ final class ModelsTests: XCTestCase {
             fetchedAt: now.addingTimeInterval(-90)
         ))
 
-        let restartedFetcher = UsageFetcher(cacheStore: store)
-        XCTAssertEqual(restartedFetcher.claude.primary.percent, 31)
-        XCTAssertEqual(restartedFetcher.claude.weekly.percent, 62)
-        XCTAssertTrue(restartedFetcher.claude.isCached)
-        XCTAssertTrue((58...60).contains(
-            try XCTUnwrap(restartedFetcher.claude.primary.resetMinutes)))
+        let restored = try XCTUnwrap(UsageStore(path: path).cachedUsage(provider: "claude"))
+        XCTAssertEqual(restored.primary.percent, 31)
+        XCTAssertEqual(restored.weekly.percent, 62)
+        XCTAssertTrue(restored.isCached)
+        XCTAssertTrue((58...60).contains(try XCTUnwrap(restored.primary.resetMinutes)))
+
+        // A legacy provider-only row is readable but cannot establish the active login.
+        let fetcher = UsageFetcher(cacheStore: store, codexCredentialsProvider: { .failure(.missingCodexFile) })
+        XCTAssertNil(fetcher.claude.primary.percent)
+        XCTAssertNil(fetcher.claude.weekly.percent)
     }
 
     func testWindowlessResponseDoesNotWipePersistedProviderCache() {

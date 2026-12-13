@@ -32,11 +32,13 @@ as the whole. Older producers omit all five, and clients must treat that as
 "no scoped limits", "no pool", "no credits", and "no cost figure" respectively.
 
 A provider can also carry an optional `account_id` and `accounts` array. Each
-account contains an opaque, user-chosen `id`, a display `label`, and that
+account contains an opaque `id`, a display `label`, and that
 account's quota fields (the provider's existing field names for percentages and
 reset times, model-scoped limits, extra usage, credits, fetch time, cache flag
-and error). Account IDs are scoped to a provider and are never inferred from a
-display label, email or token. An account's reset countdown uses the parent
+and error). Account IDs are scoped to a provider. Automatically recognized accounts use
+an opaque identifier scoped to the cluster, never the raw identity or token.
+An account row with `identity_known: false` represents a machine's unattributed
+observation rather than a deduplicated account. An account's reset countdown uses the parent
 snapshot's `generated_at`; a missing value is unknown, not zero.
 
 Top-level provider quota stays available to older callers; `account_id` names

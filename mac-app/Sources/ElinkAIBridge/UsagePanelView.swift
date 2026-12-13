@@ -651,8 +651,8 @@ struct UsagePanelView: View {
             settingsHeader(
                 theme, icon: "person.2.fill", color: theme.statusInfo,
                 title: tr("云端账号", "Cloud accounts"),
-                subtitle: tr("在 accounts.json 分别配置各账号的额度来源，重启后生效。",
-                             "Set each quota source in accounts.json, then restart the app.")
+                subtitle: tr("多机同步自动识别账号；仅单机多个登录时需要额外配置。",
+                             "Paired Macs identify their own accounts. Configure only for multiple logins on this Mac.")
             )
             PillButton(title: tr("打开目录", "Open folder"), icon: "folder", theme: theme) {
                 NSWorkspace.shared.open(QuotaConfiguration.url.deletingLastPathComponent())
@@ -1937,6 +1937,44 @@ enum UsagePresentation {
 
     private static let freshCacheAge: TimeInterval = 10 * 60
 
+    struct QuotaOwner: Equatable {
+        let visibleName: String
+        let heading: String
+        let identityCaption: String?
+        let fullName: String
+
+        init(_ account: QuotaAccount?, among accounts: [QuotaAccount] = []) {
+            guard let account else {
+                visibleName = tr("账号未标识", "Account unknown")
+                heading = visibleName
+                identityCaption = nil
+                fullName = visibleName
+                return
+            }
+            // Identical labels can occur across paired Macs. The configured ID
+            // is safe to show and stays distinct even when the aliases collide.
+            visibleName = accounts.contains { $0.id != account.id && $0.label == account.label }
+                ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
+                : account.label
+            heading = account.unidentified == true
+                ? account.label
+                : [account.label, account.sourceNode].compactMap { $0 }.joined(separator: " · ")
+            identityCaption = account.unidentified == true
+                ? tr("账号未识别", "Account unknown") : nil
+            fullName = account.unidentified == true
+                ? tr("账号未识别 · \(account.label)", "Account unknown · \(account.label)")
+                : [account.label, account.sourceNode, account.id].compactMap { $0 }.joined(separator: " · ")
+        }
+    }
+
+    static func quotaResetText(_ minutes: Int?) -> String {
+        if let minutes {
+            let duration = MenuBarController.formatMinutes(minutes)
+            return tr("\(duration) 后重置", "resets in \(duration)")
+        }
+        return tr("重置时间未知", "Reset time unknown")
+    }
+
     static func missingPrimaryText(_ status: AgentStatus, primaryIsFiveHour: Bool = true) -> String {
         if status.weekly.percent != nil {
             return primaryIsFiveHour
@@ -2024,18 +2062,28 @@ struct ProviderCard: View {
                     .foregroundStyle(theme.textTertiary)
                     .opacity(hovering ? 1 : 0)
                 StateBadge(text: stateText, color: stateColor)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             if let accounts = status.accounts, !accounts.isEmpty {
                 ForEach(accounts) { account in
+                    let owner = UsagePresentation.QuotaOwner(account, among: accounts)
                     Divider().opacity(0.45)
                     HStack(spacing: 4) {
-                        Image(systemName: "person.crop.circle")
-                        Text(account.label)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        Image(systemName: account.unidentified == true ? "desktopcomputer" : "person.crop.circle")
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(owner.heading)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if let caption = owner.identityCaption {
+                                Text(caption)
+                                    .font(.system(size: 8, weight: .medium))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                         Spacer(minLength: 2)
                         if accounts.filter({ $0.label == account.label }).count > 1 {
-                            Text(account.id)
+                            Text(account.id.suffix(6).uppercased())
                                 .font(.system(size: 9, design: .monospaced))
                                 .lineLimit(1)
                                 .truncationMode(.middle)
@@ -2043,11 +2091,11 @@ struct ProviderCard: View {
                     }
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(accent)
-                    .help("\(account.label) · \(account.id)")
-                    quotaSection(account.status)
+                    .help(owner.fullName)
+                    quotaSection(account.status, owner: owner)
                 }
             } else {
-                quotaSection(status)
+                quotaSection(status, owner: .init(nil))
             }
             if let cost, !cost.isEmpty {
                 costSection(cost)
@@ -2087,20 +2135,21 @@ struct ProviderCard: View {
     }
 
     @ViewBuilder
-    private func quotaSection(_ status: AgentStatus) -> some View {
+    private func quotaSection(_ status: AgentStatus, owner: UsagePresentation.QuotaOwner) -> some View {
+        let primaryLabel = primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary")
         if let percent = status.primary.percent {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text("\(Int(percent))")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.textPrimary)
                     .contentTransition(.numericText())
+                    .fixedSize()
                 Text("%")
                     .font(.system(size: 15, weight: .medium, design: .rounded))
                     .foregroundStyle(theme.textTertiary)
-                Spacer()
-                Text(primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary"))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize()
+                Spacer(minLength: 3)
+                quotaTitle(primaryLabel, owner: owner)
             }
             UsageBar(percent: percent, theme: theme)
             resetLine(status.primary.resetMinutes)
@@ -2109,10 +2158,9 @@ struct ProviderCard: View {
                 Text("—")
                     .font(.system(size: 30, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.textTertiary)
-                Spacer()
-                Text(primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary"))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize()
+                Spacer(minLength: 3)
+                quotaTitle(primaryLabel, owner: owner)
             }
             // 没有活跃窗口时也要占住进度条那一格。两张卡并排，这一段短了
             // 一条进度条的高度，下面的 7 天进度条就会左右错开——一眼看得出来。
@@ -2121,10 +2169,8 @@ struct ProviderCard: View {
         }
         if let weekly = status.weekly.percent {
             HStack {
-                Text(tr("7 天", "7d"))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
-                Spacer()
+                quotaTitle(tr("7 天", "7d"), owner: owner)
+                Spacer(minLength: 3)
                 Text("\(Int(weekly))%")
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
@@ -2138,11 +2184,8 @@ struct ProviderCard: View {
         ForEach(status.scopedLimits, id: \.id) { limit in
             if let percent = limit.window.percent {
                 HStack {
-                    Text(limit.title)
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(1)
-                    Spacer()
+                    quotaTitle(limit.title, owner: owner)
+                    Spacer(minLength: 3)
                     Text("\(Int(percent))%")
                         .font(.system(size: 9, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
@@ -2153,7 +2196,7 @@ struct ProviderCard: View {
             }
         }
         if status.extraUsage != nil || status.creditBalance != nil {
-            extraUsageSection(status.extraUsage, balance: status.creditBalance)
+            extraUsageSection(status.extraUsage, balance: status.creditBalance, owner: owner)
         }
         if let notice = UsagePresentation.notice(status) {
             HStack(spacing: 3) {
@@ -2181,25 +2224,43 @@ struct ProviderCard: View {
         }
     }
 
+    private func quotaTitle(_ title: String, owner: UsagePresentation.QuotaOwner) -> some View {
+        HStack(spacing: 4) {
+            Text(title)
+                .font(.system(size: 9, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
+                .lineLimit(1)
+            Text(owner.visibleName)
+                .font(.system(size: 9, weight: .semibold))
+                .foregroundStyle(accent)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .padding(.horizontal, 4)
+                .padding(.vertical, 1)
+                .background(accent.opacity(0.10), in: Capsule())
+                .layoutPriority(1)
+        }
+        .help("\(title) · \(owner.fullName)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Text("\(title) · \(owner.fullName)"))
+    }
+
     /// 额外用量：订阅额度之外按量计费的池子，以及账号上还剩多少积分。
     /// 数已经换算好、单位也跟着数走，这里只负责显示。
     ///
     /// 两者可以各自单独出现：有的账号只有积分余额没有月度上限，反过来也有。
-    private func extraUsageSection(_ extra: ExtraUsage?, balance: Double?) -> some View {
+    private func extraUsageSection(_ extra: ExtraUsage?, balance: Double?,
+                                   owner: UsagePresentation.QuotaOwner) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Divider().opacity(0.3)
-            HStack {
-                Text(tr("额外用量", "Extra usage"))
-                    .font(.system(size: 9, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                Spacer()
-                if let extra {
+            if let extra {
+                HStack {
+                    quotaTitle(tr("额外用量", "Extra usage"), owner: owner)
+                    Spacer(minLength: 3)
                     Text(tr("已用 \(Int(extra.percent))%", "\(Int(extra.percent))% used"))
                         .font(.system(size: 9, weight: .medium))
                         .foregroundStyle(theme.textSecondary)
                 }
-            }
-            if let extra {
                 UsageBar(percent: extra.percent, theme: theme)
                 let pair = UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit)
                 Text(tr("本月：\(pair)", "This month: \(pair)"))
@@ -2207,10 +2268,13 @@ struct ProviderCard: View {
                     .foregroundStyle(theme.textTertiary)
             }
             if let balance {
-                Text(tr("积分余额：\(UsageFormat.credits(balance))",
-                        "Credit balance: \(UsageFormat.credits(balance))"))
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(theme.textTertiary)
+                HStack {
+                    quotaTitle(tr("积分余额", "Credit balance"), owner: owner)
+                    Spacer(minLength: 3)
+                    Text(UsageFormat.credits(balance))
+                        .font(.system(size: 8, weight: .medium))
+                        .foregroundStyle(theme.textTertiary)
+                }
             }
         }
     }
@@ -2253,7 +2317,7 @@ struct ProviderCard: View {
     }
 
     private func resetLine(_ minutes: Int?) -> some View {
-        footnote(minutes.map { tr("\(MenuBarController.formatMinutes($0)) 后重置", "resets in \(MenuBarController.formatMinutes($0))") } ?? tr("无活跃窗口", "No active window"))
+        footnote(UsagePresentation.quotaResetText(minutes))
     }
 
     /// 进度条底下那行小字。重置时间和「没有活跃窗口」都走这里：它们是同一类信息，

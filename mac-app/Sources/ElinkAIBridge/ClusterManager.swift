@@ -328,6 +328,11 @@ final class ClusterManager: ObservableObject {
         }
     }
 
+    func protectedQuotaID(_ identity: String) -> String {
+        let key = lock.holding { try? ClusterCrypto.clusterKey(credentials) }
+        return ClusterCrypto.protectedQuotaID(identity, clusterKey: key)
+    }
+
     func aggregate(local: BridgeSnapshot, now: Date = Date()) -> BridgeSnapshot {
         guard isClusteredNow else { return local }
         store.upsertClusterNode(ClusterNodeRecord(
@@ -353,17 +358,9 @@ final class ClusterManager: ObservableObject {
                 codex: local.codex,
                 gemini: local.gemini
             )]
-        result.claude = aggregateProvider(
-            "claude", rows: rows, statuses: live.map { ($0.observedAt, $0.claude) }, now: now
-        )
-        result.codex = aggregateProvider(
-            "codex", rows: rows, statuses: live.map { ($0.observedAt, $0.codex) }, now: now
-        )
-        result.gemini = aggregateProvider(
-            "gemini", rows: rows, statuses: live.compactMap { entry in
-                entry.gemini.map { (entry.observedAt, $0) }
-            }, now: now
-        )
+        result.claude = aggregateProvider("claude", rows: rows, live: live, now: now)
+        result.codex = aggregateProvider("codex", rows: rows, live: live, now: now)
+        result.gemini = aggregateProvider("gemini", rows: rows, live: live, now: now)
         result.usageFetchedAt = StatusService.latestUsageFetchedAt(
             claude: result.claude.usageFetchedAt,
             codex: result.codex.usageFetchedAt,
@@ -388,7 +385,8 @@ final class ClusterManager: ObservableObject {
     }
 
     private func aggregateProvider(_ provider: String, rows: [DailyModelUsage],
-                                   statuses: [(Date, AgentStatus)], now: Date) -> AgentStatus {
+                                   live: [ClusterLiveStatus], now: Date) -> AgentStatus {
+        let statuses = Self.quotaObservations(provider, from: live)
         var models: [String: Int] = [:]
         for row in rows where row.provider == provider { models[row.model, default: 0] += row.tokens }
         let sortedModels = models.map { ModelUsage(model: $0.key, tokens: $0.value) }
@@ -411,24 +409,52 @@ final class ClusterManager: ObservableObject {
         return value
     }
 
+    static func quotaObservations(_ provider: String, from live: [ClusterLiveStatus])
+        -> [(Date, AgentStatus)] {
+        live.compactMap { node in
+            let input: AgentStatus?
+            switch provider {
+            case "claude": input = node.claude
+            case "codex": input = node.codex
+            default: input = node.gemini // Legacy peers may not report Gemini.
+            }
+            guard var status = input else { return nil }
+            if status.accounts?.isEmpty != false, status.quota.hasWindows {
+                // Never collapse unattributed values just because they came
+                // from the same provider or two Macs share a display name.
+                status.accounts = [QuotaIdentity.node(node.nodeID, name: node.nodeName, usage: status.quota)]
+            } else {
+                let source = QuotaIdentity.nodeLabel(node.nodeID, name: node.nodeName)
+                status.accounts = status.accounts?.map {
+                    var row = $0
+                    row.sourceNode = source
+                    return row
+                }
+            }
+            return (node.observedAt, status)
+        }
+    }
+
     /// Called separately for each provider. Keep local configuration order (the local
     /// status is appended last), then deterministic order for remote-only accounts.
     static func mergeAccounts(_ statuses: [(Date, AgentStatus)], now: Date) -> [QuotaAccount]? {
-        var candidates: [String: [(Date, AgentStatus)]] = [:]
-        var labels: [String: String] = [:]
+        var candidates: [String: [(date: Date, account: QuotaAccount)]] = [:]
         for (date, status) in statuses {
             for account in status.accounts ?? [] where QuotaAccount.valid(id: account.id, label: account.label) {
-                candidates[account.id, default: []].append((date, account.current(at: now).status))
-                labels[account.id] = account.label
+                candidates[account.id, default: []].append((date, account.current(at: now)))
             }
         }
         guard !candidates.isEmpty else { return nil }
         let local = statuses.last?.1.accounts?.map(\.id) ?? []
         let ids = local + candidates.keys.filter { !local.contains($0) }.sorted()
         return ids.prefix(32).compactMap { id in
-            guard let label = labels[id], let rows = candidates[id],
-                  let status = preferredUsageStatus(rows, now: now) else { return nil }
-            return QuotaAccount(id: id, label: label, usage: status.quota)
+            guard let rows = candidates[id],
+                  let status = preferredUsageStatus(rows.map { ($0.date, $0.account.status) },
+                                                    now: now, errorFreeTolerance: 0) else { return nil }
+            // Carry the name of the node that supplied the chosen observation.
+            return rows.filter { $0.account.status.quota == status.quota }
+                .sorted { ($0.account.sourceNode ?? "") < ($1.account.sourceNode ?? "") }
+                .first?.account
         }
     }
 
@@ -446,7 +472,7 @@ final class ClusterManager: ObservableObject {
             return (candidate.0, value)
         }
         let withUsage = normalized.filter {
-            $0.1.primary.percent != nil || $0.1.weekly.percent != nil
+            $0.1.quota.hasWindows
         }
         let candidates = withUsage.isEmpty ? normalized : withUsage
         guard let newest = candidates.map({ $0.1.usageFetchedAt ?? $0.0 }).max() else {

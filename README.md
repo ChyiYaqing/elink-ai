@@ -140,13 +140,25 @@ long-lived token. Elink stores it only in the macOS login Keychain;
 it is never written to settings or logs. Removing it from Elink restores
 automatic Claude credential discovery and does not sign Claude Code out.
 
-### Compare multiple subscription accounts
+### Compare subscription quotas across Macs
 
-Elink can show separate quota windows for named Claude, Codex (GPT), and Gemini
-accounts. Configure only the providers you need; unconfigured providers keep
-automatic credential discovery. Accounts are local quota sources, not a new
-sign-in service. Sign each provider profile in separately and keep its credential
-or quota cache separate. Do not duplicate one profile file under two aliases.
+When paired Macs are signed in to different accounts, their quota windows
+appear separately without configuring named profiles. Elink identifies an
+account only when it can link the identity to that host's actual quota
+source. The same account on multiple Macs shows its newest usable observation,
+not a sum. When Elink cannot identify the account (including older bridges),
+it keeps that Mac's quota separate and labels it as unrecognized.
+
+The cluster uses opaque account IDs derived with its own key. Credentials,
+emails, raw account IDs and profile paths are never included in quota
+snapshots. Daily tokens and API-equivalent costs are still provider totals,
+not account-level billing figures. Claude or Gemini sources that omit safe
+identity information still work as machine-specific quota rows.
+
+#### Optional: more than one login on a single Mac
+
+Use named sources only if one Mac needs to poll several independent logins.
+They are not needed when paired Macs each use their usual account.
 
 In the menu-bar settings, choose **Cloud accounts → Open folder**, then create
 `~/Library/Application Support/ElinkAI/accounts.json` with the paths to your
@@ -200,6 +212,11 @@ the bridge compares freshness for that ID without summing percentages. Token
 counts and estimated API costs remain provider-wide. Never commit local account
 configuration or credentials.
 
+On macOS, each quota line shows its account alias, opaque account label, or
+source Mac beside its window, including model-specific limits, extra usage,
+and credits when available. Unrecognized accounts are not attributed to any
+known account.
+
 The account comparison is also available on the Pi dashboard, through the
 existing MCP quota tool, and in the Linux TUI's remote mode. The Linux local
 scanner still uses its own current login.
@@ -226,8 +243,9 @@ day's hour-by-hour distribution so the day range can also be split by host.
 Hosts running an older version keep syncing; they simply contribute no hourly
 detail, which is reported as unknown rather than as zero. The dashboard and
 `/v1/status` return the cluster-wide sum, while quota windows use the freshest
-observation per named account because quota percentages must not be added
-together. Unnamed, legacy providers keep the single freshest observation. Pairing and sync never transfer OAuth credentials or raw logs.
+observation independently for each identified account, or separately per Mac
+when the account is unrecognized. Quota percentages are never added together.
+Pairing and sync never transfer OAuth credentials or raw logs.
 The node identity and cluster secret are stored in the local
 `~/Library/Application Support/ElinkAI/usage.db` SQLite database. The directory
 uses owner-only (`0700`) permissions and the database uses `0600`; elink-ai does

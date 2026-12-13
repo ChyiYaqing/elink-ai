@@ -57,6 +57,14 @@ enum ClusterCrypto {
         )
     }
 
+    private static let localQuotaKey = SymmetricKey(size: .bits256)
+
+    static func protectedQuotaID(_ identity: String, clusterKey: SymmetricKey? = nil) -> String {
+        let key = derivedKey(clusterKey ?? localQuotaKey, purpose: "quota-account-identity")
+        let mac = HMAC<SHA256>.authenticationCode(for: Data(identity.utf8), using: key)
+        return "auto-" + mac.prefix(12).map { String(format: "%02x", $0) }.joined()
+    }
+
     // 配对码 16 字符（~78 bit 熵），只在两台主机的屏幕间带外传递、绝不上网线：
     // 它同时充当 ECDH 密钥的盐和入群证明的 HMAC 密钥，主动中间人替换公钥后
     // 也无法在可行时间内离线暴破出会话密钥

@@ -348,12 +348,18 @@ fn provider_lines(
             } else {
                 ""
             };
+            let source = if account.identity_known == Some(false) {
+                " [node]"
+            } else {
+                ""
+            };
+            let owner_label = format!("{}{source}{state}", account.label);
             if !detail {
                 let pct = |value: Option<f64>| {
                     value.map_or_else(|| "–".to_string(), |value| format!("{value:.0}%"))
                 };
                 lines.push(two_column(
-                    &format!("{}{state}", account.label),
+                    &owner_label,
                     &format!(
                         "{primary} {} · {weekly} {}",
                         pct(account.primary_pct),
@@ -365,7 +371,7 @@ fn provider_lines(
                 continue;
             }
             lines.push(Line::styled(
-                truncated(&format!("{}{state}", account.label), width),
+                truncated(&owner_label, width),
                 Style::new().bold(),
             ));
             lines.extend(quota_pair(
@@ -1317,7 +1323,7 @@ mod tests {
 
     #[test]
     fn remote_account_rows_do_not_repeat_the_legacy_quota() {
-        let snapshot: Snapshot =
+        let mut snapshot: Snapshot =
             serde_json::from_str(include_str!("../../fixtures/status-v1-accounts.json")).unwrap();
         let gemini = provider_lines(&snapshot.gemini, 2, Rect::new(0, 0, 42, 18), 0);
         let content = line_text(&gemini);
@@ -1333,7 +1339,11 @@ mod tests {
         assert!(text.contains("Work Pro"));
         assert!(text.contains("86%"));
         assert_eq!(snapshot.claude.accounts[0].primary_pct, Some(23.0));
+        snapshot.gemini.accounts[1].identity_known = Some(false);
+        let node = provider_lines(&snapshot.gemini, 2, Rect::new(0, 0, 44, 18), 0);
+        assert!(line_text(&node).contains("Work Pro [node] [cached]"));
         let wire = serde_json::to_value(&snapshot).unwrap();
+        assert_eq!(wire["gemini"]["accounts"][1]["identity_known"], false);
         assert_eq!(wire["claude"]["accounts"][0]["five_hour_pct"], 23.0);
         assert_eq!(wire["gemini"]["accounts"][1]["primary_pct"], 86.0);
         assert_eq!(wire["gemini"]["account_id"], "gemini-home");

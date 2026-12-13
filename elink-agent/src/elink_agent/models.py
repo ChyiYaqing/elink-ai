@@ -140,6 +140,7 @@ class AccountQuota:
     weekly_reset_min: int | None
     cached: bool
     unavailable: bool
+    identity_known: bool = True
 
     @classmethod
     def from_dict(cls, value: Any, *, provider: str) -> "AccountQuota | None":
@@ -160,6 +161,7 @@ class AccountQuota:
             weekly_reset_min=_int(value.get(f"{long}_reset_min")),
             cached=value.get("provider_usage_cached") is True,
             unavailable=bool(value.get("error")) or value.get("status") == "offline",
+            identity_known=value.get("identity_known") is not False,
         )
 
     @property
