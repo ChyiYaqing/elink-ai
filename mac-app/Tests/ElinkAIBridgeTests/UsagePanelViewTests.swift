@@ -444,6 +444,41 @@ final class UsagePanelViewTests: XCTestCase {
                        "只有被点击的节点会展开")
     }
 
+    func testQuotaOwnerUsesAliasesAndDisambiguatesDuplicatesWithoutGuessing() {
+        let work = QuotaAccount(id: "work", label: "Pro", usage: ProviderUsage())
+        let personal = QuotaAccount(id: "personal", label: "Pro", usage: ProviderUsage())
+        let regular = UsagePresentation.QuotaOwner(work, among: [work])
+        XCTAssertEqual(regular.visibleName, "Pro")
+        XCTAssertEqual(regular.fullName, "Pro · work")
+        XCTAssertEqual(UsagePresentation.QuotaOwner(work, among: [work, personal]).visibleName, "work")
+        XCTAssertEqual(UsagePresentation.QuotaOwner(personal, among: [work, personal]).visibleName, "personal")
+        XCTAssertEqual(UsagePresentation.QuotaOwner(nil).visibleName, "账号未标识")
+    }
+
+    @MainActor
+    func testNamedQuotaWindowsFitAThreeProviderCard() {
+        let work = QuotaAccount(id: "work", label: "一个比较长的工作账号别名",
+            usage: ProviderUsage(primary: UsageWindow(percent: 100, resetMinutes: 25),
+                                 weekly: UsageWindow(percent: 95, resetMinutes: 3_000),
+                                 scopedLimits: [ScopedLimit(id: "opus", title: "Opus 订阅模型",
+                                    window: UsageWindow(percent: 100, resetMinutes: 200))],
+                                 extraUsage: ExtraUsage(used: 10, limit: 20, percent: 50, unit: "USD"),
+                                 creditBalance: 244))
+        let card = ProviderCard(name: "Claude", pet: PixelPet.claude,
+                                accent: PanelTheme.claudeColor(dark: false),
+                                status: AgentStatus(state: "idle", accounts: [work]),
+                                theme: PanelTheme(.light)) {}
+        let host = NSHostingView(rootView: card.frame(width: 196, alignment: .leading))
+        host.frame = NSRect(x: 0, y: 0, width: 196, height: 1)
+        host.frame.size.height = host.fittingSize.height
+        host.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(host.fittingSize.width, 196.5)
+        for view in host.descendants {
+            let frame = host.convert(view.bounds, from: view)
+            XCTAssertLessThanOrEqual(frame.maxX, 196.5)
+        }
+    }
+
     /// Claude 和 Codex 并排，两张卡的 7 天进度条必须在同一水平线上。
     ///
     /// 它们之所以会错开，是因为上面那段 5 小时窗口有两个分支：有用量时画

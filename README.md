@@ -200,6 +200,12 @@ the bridge compares freshness for that ID without summing percentages. Token
 counts and estimated API costs remain provider-wide. Never commit local account
 configuration or credentials.
 
+On macOS, each quota line shows its account alias beside its window, including
+model-specific limits, extra usage, and credits when available. When two
+aliases match, the line shows the distinct configured ID. Older or automatic
+quota readings without an associated profile are labeled as unknown rather
+than assigned to a guessed account.
+
 The account comparison is also available on the Pi dashboard, through the
 existing MCP quota tool, and in the Linux TUI's remote mode. The Linux local
 scanner still uses its own current login.
