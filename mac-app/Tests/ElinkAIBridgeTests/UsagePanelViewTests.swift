@@ -454,7 +454,17 @@ final class UsagePanelViewTests: XCTestCase {
         XCTAssertEqual(UsagePresentation.QuotaOwner(personal, among: [work, personal]).visibleName, "personal")
         XCTAssertEqual(UsagePresentation.QuotaOwner(nil).visibleName, "账号未标识")
         let fallback = QuotaIdentity.node("node-b", name: "Mac mini", usage: ProviderUsage())
-        XCTAssertEqual(UsagePresentation.QuotaOwner(fallback).heading, "Mac mini · 账号未识别")
+        let unidentified = UsagePresentation.QuotaOwner(fallback)
+        XCTAssertEqual(unidentified.heading, "Mac mini")
+        XCTAssertEqual(unidentified.identityCaption, "账号未识别")
+        XCTAssertNil(regular.identityCaption)
+    }
+
+    func testReportedQuotaDoesNotCallAnUnknownResetAnInactiveWindow() {
+        XCTAssertEqual(UsagePresentation.quotaResetText(nil), "重置时间未知")
+        XCTAssertEqual(UsagePresentation.quotaResetText(25), "25m 后重置")
+        let weeklyOnly = AgentStatus(weekly: UsageWindow(percent: 10))
+        XCTAssertEqual(UsagePresentation.missingPrimaryText(weeklyOnly), "当前无活跃的 5 小时窗口")
     }
 
     @MainActor

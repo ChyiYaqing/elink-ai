@@ -1940,12 +1940,14 @@ enum UsagePresentation {
     struct QuotaOwner: Equatable {
         let visibleName: String
         let heading: String
+        let identityCaption: String?
         let fullName: String
 
         init(_ account: QuotaAccount?, among accounts: [QuotaAccount] = []) {
             guard let account else {
                 visibleName = tr("账号未标识", "Account unknown")
                 heading = visibleName
+                identityCaption = nil
                 fullName = visibleName
                 return
             }
@@ -1955,12 +1957,22 @@ enum UsagePresentation {
                 ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
                 : account.label
             heading = account.unidentified == true
-                ? tr("\(account.label) · 账号未识别", "\(account.label) · Account unknown")
+                ? account.label
                 : [account.label, account.sourceNode].compactMap { $0 }.joined(separator: " · ")
+            identityCaption = account.unidentified == true
+                ? tr("账号未识别", "Account unknown") : nil
             fullName = account.unidentified == true
                 ? tr("账号未识别 · \(account.label)", "Account unknown · \(account.label)")
                 : [account.label, account.sourceNode, account.id].compactMap { $0 }.joined(separator: " · ")
         }
+    }
+
+    static func quotaResetText(_ minutes: Int?) -> String {
+        if let minutes {
+            let duration = MenuBarController.formatMinutes(minutes)
+            return tr("\(duration) 后重置", "resets in \(duration)")
+        }
+        return tr("重置时间未知", "Reset time unknown")
     }
 
     static func missingPrimaryText(_ status: AgentStatus, primaryIsFiveHour: Bool = true) -> String {
@@ -2050,6 +2062,7 @@ struct ProviderCard: View {
                     .foregroundStyle(theme.textTertiary)
                     .opacity(hovering ? 1 : 0)
                 StateBadge(text: stateText, color: stateColor)
+                    .fixedSize(horizontal: true, vertical: false)
             }
             if let accounts = status.accounts, !accounts.isEmpty {
                 ForEach(accounts) { account in
@@ -2057,9 +2070,17 @@ struct ProviderCard: View {
                     Divider().opacity(0.45)
                     HStack(spacing: 4) {
                         Image(systemName: account.unidentified == true ? "desktopcomputer" : "person.crop.circle")
-                        Text(owner.heading)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(owner.heading)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            if let caption = owner.identityCaption {
+                                Text(caption)
+                                    .font(.system(size: 8, weight: .medium))
+                                    .foregroundStyle(theme.textSecondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                        }
                         Spacer(minLength: 2)
                         if accounts.filter({ $0.label == account.label }).count > 1 {
                             Text(account.id.suffix(6).uppercased())
@@ -2296,7 +2317,7 @@ struct ProviderCard: View {
     }
 
     private func resetLine(_ minutes: Int?) -> some View {
-        footnote(minutes.map { tr("\(MenuBarController.formatMinutes($0)) 后重置", "resets in \(MenuBarController.formatMinutes($0))") } ?? tr("无活跃窗口", "No active window"))
+        footnote(UsagePresentation.quotaResetText(minutes))
     }
 
     /// 进度条底下那行小字。重置时间和「没有活跃窗口」都走这里：它们是同一类信息，
