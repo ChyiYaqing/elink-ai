@@ -332,10 +332,11 @@ fn provider_lines(
         let primary = if index == 2 { "Primary" } else { "5h" };
         let weekly = if index == 0 { "7d" } else { "Week" };
         let remaining = (inner.height as usize).saturating_sub(lines.len());
-        let shown = if provider.accounts.len() * 5 <= remaining {
+        let detail = provider.accounts.len() * 5 <= remaining;
+        let shown = if detail || provider.accounts.len() <= remaining {
             provider.accounts.len()
         } else {
-            remaining.saturating_sub(1) / 5
+            remaining.saturating_sub(1)
         };
         for account in provider.accounts.iter().take(shown) {
             let state = if account.provider_usage_cached {
@@ -347,6 +348,22 @@ fn provider_lines(
             } else {
                 ""
             };
+            if !detail {
+                let pct = |value: Option<f64>| {
+                    value.map_or_else(|| "–".to_string(), |value| format!("{value:.0}%"))
+                };
+                lines.push(two_column(
+                    &format!("{}{state}", account.label),
+                    &format!(
+                        "{primary} {} · {weekly} {}",
+                        pct(account.primary_pct),
+                        pct(account.weekly_pct)
+                    ),
+                    width,
+                    Style::new(),
+                ));
+                continue;
+            }
             lines.push(Line::styled(
                 truncated(&format!("{}{state}", account.label), width),
                 Style::new().bold(),
@@ -1310,6 +1327,11 @@ mod tests {
         assert!(content.contains("86%"));
         assert_eq!(content.matches("39%").count(), 1);
         assert!(compact_line(&snapshot).contains("Work Pro:~86%/-"));
+        let small = provider_lines(&snapshot.gemini, 2, Rect::new(0, 0, 42, 5), 0);
+        let text = line_text(&small);
+        assert!(text.contains("Home Pro"));
+        assert!(text.contains("Work Pro"));
+        assert!(text.contains("86%"));
         assert_eq!(snapshot.claude.accounts[0].primary_pct, Some(23.0));
         let wire = serde_json::to_value(&snapshot).unwrap();
         assert_eq!(wire["claude"]["accounts"][0]["five_hour_pct"], 23.0);
