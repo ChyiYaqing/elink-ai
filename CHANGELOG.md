@@ -6,6 +6,32 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.28
+
+### Added
+
+- Configure multiple named Claude, Codex (GPT), and Gemini accounts under
+  Cloud accounts in the Mac app. Each account shows its own quota windows,
+  reset times, and freshness. The e-paper dashboard, remote TUI, and MCP
+  also show the separate accounts. Credentials and profile paths stay
+  on the Mac; the bridge sends only display aliases, IDs, and quota data.
+- Daily API-equivalent estimates include GPT-6.3 Astra at OpenAI's Standard
+  short-context rates. The estimate is not a bill or a subscription quota.
+
+### Changed
+
+- Paired Macs choose the freshest quota observation per provider and account
+  ID without adding percentages across accounts. Token counts and cost
+  estimates remain provider-wide. Legacy single-account clients still work.
+- Gemini shows a primary window without assuming every profile uses a
+  five-hour window.
+
+### Fixed
+
+- A rate-limited account may show its own cached quota but cannot borrow
+  another account's data. Paired Macs do not restore removed local accounts
+  from older echoed snapshots.
+
 ## 0.1.27
 
 ### Fixed
