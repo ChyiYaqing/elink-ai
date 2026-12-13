@@ -1,0 +1,121 @@
+{
+  "schema_version": 1,
+  "generated_at": 1797100800,
+  "claude": {
+    "five_hour_pct": 23,
+    "five_hour_reset_min": 125,
+    "seven_day_pct": 38,
+    "seven_day_reset_min": 2820,
+    "provider_usage_cached": false,
+    "provider_usage_fetched_at": 1797100792,
+    "status": "idle",
+    "tokens_today": 245700,
+    "account_id": "claude-personal",
+    "accounts": [
+      {
+        "id": "claude-personal",
+        "label": "Personal",
+        "five_hour_pct": 23,
+        "five_hour_reset_min": 125,
+        "seven_day_pct": 38,
+        "seven_day_reset_min": 2820,
+        "provider_usage_cached": false,
+        "provider_usage_fetched_at": 1797100792
+      },
+      {
+        "id": "claude-team",
+        "label": "Studio",
+        "five_hour_pct": 61,
+        "five_hour_reset_min": 47,
+        "seven_day_pct": 72,
+        "seven_day_reset_min": 1530,
+        "provider_usage_cached": false,
+        "provider_usage_fetched_at": 1797100792
+      }
+    ],
+    "model_usage_today": [
+      {
+        "model": "claude-sonnet",
+        "tokens": 245700
+      }
+    ]
+  },
+  "codex": {
+    "primary_pct": 15,
+    "primary_reset_min": 209,
+    "weekly_pct": 48,
+    "weekly_reset_min": 3620,
+    "provider_usage_cached": false,
+    "provider_usage_fetched_at": 1797100792,
+    "status": "idle",
+    "tokens_today": 391600,
+    "account_id": "codex-personal",
+    "accounts": [
+      {
+        "id": "codex-personal",
+        "label": "Personal",
+        "primary_pct": 15,
+        "primary_reset_min": 209,
+        "weekly_pct": 48,
+        "weekly_reset_min": 3620,
+        "provider_usage_cached": false,
+        "provider_usage_fetched_at": 1797100792
+      },
+      {
+        "id": "codex-team",
+        "label": "Studio",
+        "primary_pct": 76,
+        "primary_reset_min": 58,
+        "weekly_pct": 83,
+        "weekly_reset_min": 970,
+        "provider_usage_cached": false,
+        "provider_usage_fetched_at": 1797100792
+      }
+    ],
+    "model_usage_today": [
+      {
+        "model": "gpt-6.3-astra",
+        "tokens": 391600
+      }
+    ]
+  },
+  "gemini": {
+    "primary_pct": 39,
+    "primary_reset_min": 103,
+    "weekly_pct": null,
+    "weekly_reset_min": null,
+    "provider_usage_cached": false,
+    "provider_usage_fetched_at": 1797100792,
+    "status": "idle",
+    "tokens_today": 137900,
+    "account_id": "gemini-home",
+    "accounts": [
+      {
+        "id": "gemini-home",
+        "label": "Home Pro",
+        "primary_pct": 39,
+        "primary_reset_min": 103,
+        "weekly_pct": null,
+        "weekly_reset_min": null,
+        "provider_usage_cached": false,
+        "provider_usage_fetched_at": 1797100792
+      },
+      {
+        "id": "gemini-work",
+        "label": "Work Pro",
+        "primary_pct": 86,
+        "primary_reset_min": 22,
+        "weekly_pct": null,
+        "weekly_reset_min": null,
+        "provider_usage_cached": true,
+        "provider_usage_fetched_at": 1797100482
+      }
+    ],
+    "model_usage_today": [
+      {
+        "model": "gemini-3.1-pro",
+        "tokens": 137900
+      }
+    ]
+  }
+}

@@ -7,7 +7,7 @@ from pathlib import Path
 from PIL import Image, ImageDraw, ImageFont
 
 from . import __version__
-from .models import ProviderStatus, RecentEvent, SessionSummary, StatusSnapshot
+from .models import AccountQuota, ProviderStatus, RecentEvent, SessionSummary, StatusSnapshot
 
 _CPU_CORES = os.cpu_count() or 1
 
@@ -181,6 +181,10 @@ class DashboardRenderer:
                   font=self._font(title_size, bold=True), fill=0)
         self._status_badge(draw, box, provider, large)
 
+        if provider.accounts:
+            self._account_panel(draw, box, name, provider)
+            return
+
         pct = self._percentage(provider.primary_pct)
         label_x = x0 + (250 if large else 168)
         draw.text((x0 + 16, y0 + 67), self._primary_window_label(name, compact=False),
@@ -256,34 +260,37 @@ class DashboardRenderer:
         # 中区：主窗口 + 周限额（Gemini 的主窗口可能是日配额，不写死 5 小时）
         mid_left = div1 + 12
         mid_right = div2 - 12
-        draw.text((mid_left, y0 + 8), self._primary_window_label(name, compact=True),
-                  font=self._font(10, bold=True), fill=0)
-        pct = self._percentage(provider.primary_pct)
-        bar_y = y0 + 53
-        label_x = mid_left + 104
-        pct_font = self._fit_font(draw, pct, preferred=32, minimum=20,
-                                  max_width=label_x - mid_left - 8,
-                                  max_height=bar_y - 4 - (y0 + 19), bold=True)
-        draw.text((mid_left, y0 + 19), pct, font=pct_font, fill=0)
-        draw.text((label_x, y0 + 21), "USED", font=self._font(11, bold=True), fill=0)
-        reset = self._reset(provider.primary_reset_min).replace("reset ", "")
-        reset_font = self._font(11)
-        reset_text = self._truncate(draw, f"RESET {reset.upper()}", reset_font,
-                                    mid_right - label_x)
-        draw.text((label_x, y0 + 36), reset_text, font=reset_font, fill=0)
-        self._progress(draw, mid_left, bar_y, mid_right, provider.primary_pct, height=13)
+        if provider.accounts:
+            self._account_strip(draw, mid_left, mid_right, y0, provider.accounts)
+        else:
+            draw.text((mid_left, y0 + 8), self._primary_window_label(name, compact=True),
+                      font=self._font(10, bold=True), fill=0)
+            pct = self._percentage(provider.primary_pct)
+            bar_y = y0 + 53
+            label_x = mid_left + 104
+            pct_font = self._fit_font(draw, pct, preferred=32, minimum=20,
+                                      max_width=label_x - mid_left - 8,
+                                      max_height=bar_y - 4 - (y0 + 19), bold=True)
+            draw.text((mid_left, y0 + 19), pct, font=pct_font, fill=0)
+            draw.text((label_x, y0 + 21), "USED", font=self._font(11, bold=True), fill=0)
+            reset = self._reset(provider.primary_reset_min).replace("reset ", "")
+            reset_font = self._font(11)
+            reset_text = self._truncate(draw, f"RESET {reset.upper()}", reset_font,
+                                        mid_right - label_x)
+            draw.text((label_x, y0 + 36), reset_text, font=reset_font, fill=0)
+            self._progress(draw, mid_left, bar_y, mid_right, provider.primary_pct, height=13)
 
-        weekly_y = y0 + 75
-        weekly = self._percentage(provider.weekly_pct)
-        wf = self._font(16, bold=True)
-        ww = draw.textbbox((0, 0), weekly, font=wf)[2]
-        draw.text((mid_right - ww, weekly_y - 4), weekly, font=wf, fill=0)
-        weekly_label = f"WEEKLY · {self._reset(provider.weekly_reset_min).upper()}"
-        wl_font = self._font(10, bold=True)
-        draw.text((mid_left, weekly_y),
-                  self._truncate(draw, weekly_label, wl_font, mid_right - ww - mid_left - 8),
-                  font=wl_font, fill=0)
-        self._progress(draw, mid_left, y0 + 94, mid_right, provider.weekly_pct, height=10)
+            weekly_y = y0 + 75
+            weekly = self._percentage(provider.weekly_pct)
+            wf = self._font(16, bold=True)
+            ww = draw.textbbox((0, 0), weekly, font=wf)[2]
+            draw.text((mid_right - ww, weekly_y - 4), weekly, font=wf, fill=0)
+            weekly_label = f"WEEKLY · {self._reset(provider.weekly_reset_min).upper()}"
+            wl_font = self._font(10, bold=True)
+            draw.text((mid_left, weekly_y),
+                      self._truncate(draw, weekly_label, wl_font, mid_right - ww - mid_left - 8),
+                      font=wl_font, fill=0)
+            self._progress(draw, mid_left, y0 + 94, mid_right, provider.weekly_pct, height=10)
 
         # 右区：今日 Tokens + 固定 4 行模型拆分
         right_left = div2 + 12
@@ -333,6 +340,64 @@ class DashboardRenderer:
                 text += f" · {self._age(now, item.occurred_at)}"
             x0, y0, x1, _ = self._strip_activity_box(box, 1)
             draw.text((x0, y0), self._truncate(draw, text, font, x1 - x0), font=font, fill=0)
+
+    def _account_strip(self, draw: ImageDraw.ImageDraw, left: int, right: int,
+                       y0: int, accounts: list[AccountQuota]) -> None:
+        small = self._font(10, bold=True)
+        body = self._font(10)
+        count = len(accounts)
+        draw.text((left, y0 + 8), f"QUOTA USED · {count} ACCOUNT{'S' if count != 1 else ''}",
+                  font=small, fill=0)
+        for i, account in enumerate(accounts[:2]):
+            top = y0 + 25 + 39 * i
+            usage = self._percentage(account.primary_pct)
+            usage_font = self._font(15, bold=True)
+            edge = right - int(draw.textlength(usage, font=usage_font))
+            draw.text((edge, top - 2), usage, font=usage_font, fill=0)
+            draw.text((left, top), self._truncate(draw, account.label, small, edge - left - 8),
+                      font=small, fill=0)
+            self._progress(draw, left, top + 16, right, account.primary_pct, height=8)
+            reset = self._reset(account.primary_reset_min).upper()
+            status = (f"CACHED · {reset}" if account.cached else account.data_status or reset)
+            draw.text((left, top + 26), status, font=body, fill=0)
+        if count > 2:
+            text = f"+{count - 2} IN PROVIDER VIEW"
+            draw.text((right, y0 + 100), text, anchor="ra", font=small, fill=0)
+
+    def _account_panel(self, draw: ImageDraw.ImageDraw, box: tuple[int, int, int, int],
+                       name: str, provider: ProviderStatus) -> None:
+        accounts = provider.accounts
+        x0, y0, x1, _ = box
+        left, right = x0 + 16, x1 - 16
+        primary_x = x0 + 190
+        weekly_x = x0 + 398
+        small = self._font(11, bold=True)
+        body = self._font(11)
+        medium = self._font(14, bold=True)
+        footer = "TODAY TOKENS · ALL LOCAL USAGE   " + self._compact(provider.tokens_today)
+        draw.text((left, y0 + 369), footer, font=small, fill=0)
+        draw.text((left, y0 + 76), "ACCOUNT", font=small, fill=0)
+        draw.text((primary_x, y0 + 76), self._primary_window_label(name, compact=True) + " · USED",
+                  font=small, fill=0)
+        draw.text((weekly_x, y0 + 76), "WEEKLY · USED", font=small, fill=0)
+        for index, account in enumerate(accounts[:5]):
+            top = y0 + 98 + 53 * index
+            draw.line((left, top, right, top), fill=0, width=1)
+            draw.text((left, top + 9),
+                      self._truncate(draw, account.label, medium, primary_x - left - 12),
+                      font=medium, fill=0)
+            if account.data_status:
+                draw.text((left, top + 29), account.data_status, font=small, fill=0)
+            for x, pct, reset in (
+                (primary_x, account.primary_pct, account.primary_reset_min),
+                (weekly_x, account.weekly_pct, account.weekly_reset_min),
+            ):
+                draw.text((x, top + 8), self._percentage(pct), font=medium, fill=0)
+                self._progress(draw, x + 56, top + 14, x + 180, pct, height=9)
+                draw.text((x, top + 29), self._reset(reset).upper(), font=body, fill=0)
+        if len(accounts) > 5:
+            draw.text((right, y0 + 369), f"+{len(accounts) - 5} MORE · SEE MAC APP",
+                      anchor="ra", font=small, fill=0)
 
     def _badge_box(self, box: tuple[int, int, int, int],
                    large: bool) -> tuple[int, int, int, int]:

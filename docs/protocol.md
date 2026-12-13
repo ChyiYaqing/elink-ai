@@ -31,6 +31,25 @@ must word it as a conversion. Models with no published price are named in
 as the whole. Older producers omit all five, and clients must treat that as
 "no scoped limits", "no pool", "no credits", and "no cost figure" respectively.
 
+A provider can also carry an optional `account_id` and `accounts` array. Each
+account contains an opaque, user-chosen `id`, a display `label`, and that
+account's quota fields (the provider's existing field names for percentages and
+reset times, model-scoped limits, extra usage, credits, fetch time, cache flag
+and error). Account IDs are scoped to a provider and are never inferred from a
+display label, email or token. An account's reset countdown uses the parent
+snapshot's `generated_at`; a missing value is unknown, not zero.
+
+Top-level provider quota stays available to older callers; `account_id` names
+the account represented by that compatibility view when known. Neither the
+compatibility view nor any listed account is a sum across accounts. Provider
+token counts, costs and activity remain host-wide and are not attributed to
+an account. Clients can use the horizontal account comparison in the dashboard
+and the single-provider page for more account detail. The MCP tool returns the
+accounts individually alongside its legacy quota fields. See the synthetic
+`fixtures/status-v1-accounts.json` example. Keep local profile paths and
+credentials off the wire; use non-sensitive aliases because anyone with access
+to the bridge's LAN port can read the labels.
+
 The optional additive `current_sessions` array contains at most three display
 summaries with `id`, `provider`, `project`, `model`, `state`, and `updated_at`.
 The optional `recent_events` array contains at most three state transitions

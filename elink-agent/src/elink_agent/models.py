@@ -131,6 +131,57 @@ class ExtraUsage:
 
 
 @dataclass(slots=True)
+class AccountQuota:
+    id: str
+    label: str
+    primary_pct: float | None
+    primary_reset_min: int | None
+    weekly_pct: float | None
+    weekly_reset_min: int | None
+    cached: bool
+    unavailable: bool
+
+    @classmethod
+    def from_dict(cls, value: Any, *, provider: str) -> "AccountQuota | None":
+        if not isinstance(value, dict):
+            return None
+        account_id = _text(value.get("id"), 96)
+        label = _text(value.get("label"), 48) or account_id
+        if not account_id:
+            return None
+        short = "five_hour" if provider == "claude" else "primary"
+        long = "seven_day" if provider == "claude" else "weekly"
+        return cls(
+            id=account_id,
+            label=label,
+            primary_pct=_pct(value.get(f"{short}_pct")),
+            primary_reset_min=_int(value.get(f"{short}_reset_min")),
+            weekly_pct=_pct(value.get(f"{long}_pct")),
+            weekly_reset_min=_int(value.get(f"{long}_reset_min")),
+            cached=value.get("provider_usage_cached") is True,
+            unavailable=bool(value.get("error")) or value.get("status") == "offline",
+        )
+
+    @property
+    def data_status(self) -> str:
+        if self.cached:
+            return "CACHED"
+        if self.unavailable or (self.primary_pct is None and self.weekly_pct is None):
+            return "UNAVAILABLE"
+        return ""
+
+
+def _accounts(value: Any, provider: str) -> list[AccountQuota]:
+    if not isinstance(value, list):
+        return []
+    accounts: dict[str, AccountQuota] = {}
+    for entry in value[:32]:
+        if account := AccountQuota.from_dict(entry, provider=provider):
+            accounts.setdefault(account.id, account)
+    return list(accounts.values())
+
+
+@dataclass(slots=True)
 class ProviderStatus:
     status: str = "offline"
     tokens_today: int = 0
@@ -147,6 +198,8 @@ class ProviderStatus:
     needs_input: bool = False
     error: str | None = None
     usage_cached: bool = False
+    accounts: list[AccountQuota] = field(default_factory=list)
+    account_id: str | None = None
 
     @property
     def usage_is_stale(self) -> bool:
@@ -199,6 +252,8 @@ class ProviderStatus:
             needs_input=bool(obj.get("needs_input", False)),
             error=obj.get("error") if isinstance(obj.get("error"), str) else None,
             usage_cached=bool(obj.get("provider_usage_cached", False)),
+            accounts=_accounts(obj.get("accounts"), provider),
+            account_id=_text(obj.get("account_id"), 96) or None,
         )
 
 

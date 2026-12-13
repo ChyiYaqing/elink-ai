@@ -31,8 +31,8 @@ TOOL = {
     "name": "get_usage_limits",
     "description": (
         "Current subscription quota for Claude, Codex and Gemini, as reported by "
-        "the elink-ai bridge. With Multi-Host Sync the figures may come from another "
-        "host, which may be signed in to a different account. Each provider has a primary window "
+        "the elink-ai bridge. When accounts are reported, compare named accounts individually; "
+        "the top-level numbers are a legacy view, not combined quota. Each account has a primary window "
         "(the short rolling limit: five hours for Claude and Codex, five hours or "
         "a day for Gemini) and a weekly window, each with used_pct (percent "
         "already used; 100 or more means exhausted) and an approximate reset time. Use it when asked how much quota is left, or before choosing "
@@ -85,7 +85,7 @@ def window(pct, reset_min, anchor, now: float) -> dict:
     }
 
 
-def provider_limits(name: str, raw, anchor, now: float) -> dict:
+def quota_fields(name: str, raw, anchor, now: float) -> dict:
     if not isinstance(raw, dict):
         # Older bridges omit gemini: same shape, every value unknown.
         raw = {"error": "provider not reported by this bridge"}
@@ -101,13 +101,36 @@ def provider_limits(name: str, raw, anchor, now: float) -> dict:
             {"title": item.get("title"), **window(item.get("pct"), item.get("reset_min"), anchor, now)}
             for item in raw.get("scoped_limits") or []
         ],
-        "extra_usage": None if extra is None else {
+        "extra_usage": None if not isinstance(extra, dict) else {
             "used": extra.get("used"), "limit": extra.get("limit"),
             "used_pct": extra.get("pct"), "unit": extra.get("unit"),
         },
         "credit_balance": raw.get("credit_balance"),
         "error": raw.get("error"),
     }
+
+
+def provider_limits(name: str, raw, anchor, now: float) -> dict:
+    result = quota_fields(name, raw, anchor, now)
+    entries = raw.get("accounts") if isinstance(raw, dict) else None
+    if not isinstance(entries, list):
+        return result
+    accounts = {}
+    for entry in entries[:32]:
+        account_id = entry.get("id") if isinstance(entry, dict) else None
+        if not isinstance(account_id, str) or not account_id or account_id in accounts:
+            continue
+        label = entry.get("label")
+        accounts[account_id] = {
+            "id": account_id,
+            "label": label if isinstance(label, str) and label else account_id,
+            "cached": entry.get("provider_usage_cached") is True,
+            **quota_fields(name, entry, anchor, now),
+        }
+    result["accounts"] = list(accounts.values())
+    if isinstance((selected := raw.get("account_id")), str) and selected in accounts:
+        result["account_id"] = selected
+    return result
 
 
 def usage_limits(status: dict, provider: str | None, now: float) -> dict:
