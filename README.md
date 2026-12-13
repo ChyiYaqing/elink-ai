@@ -246,7 +246,7 @@ Build an ad-hoc-signed DMG installer with:
 ```bash
 cd mac-app
 sh build-dmg.sh
-open .build/elink-ai-v0.1.27.dmg
+open .build/elink-ai-v0.1.28.dmg
 ```
 
 Pushing a `v*` tag runs the release workflow, creates the matching GitHub
