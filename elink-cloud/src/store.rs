@@ -1,0 +1,505 @@
+use std::path::Path;
+
+use anyhow::Result;
+use ring::digest;
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
+use serde::Serialize;
+
+pub const CODE_TTL_SECONDS: i64 = 15 * 60;
+const CODE_ATTEMPTS: i64 = 5;
+const MAX_DEVICES: i64 = 50;
+/// Writing `last_seen_at` on every request would turn each read into a write.
+const LAST_SEEN_STEP_SECONDS: i64 = 60;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Purpose {
+    Register,
+    Reset,
+}
+
+impl Purpose {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Register => "register",
+            Self::Reset => "reset",
+        }
+    }
+}
+
+/// What the password protects. The server can replace it but never read it.
+pub struct Secret<'a> {
+    pub auth_key: &'a [u8],
+    pub kdf_version: u32,
+    pub wrapped: &'a str,
+}
+
+/// `id` is the client's own node ID, so logging in again replaces the old row.
+pub struct NewDevice<'a> {
+    pub id: &'a str,
+    pub name: &'a str,
+    pub token: &'a str,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Session {
+    pub account_id: i64,
+    pub device_id: String,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct Login {
+    pub account_id: i64,
+    pub kdf_version: u32,
+    pub wrapped: String,
+}
+
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Device {
+    pub id: String,
+    pub name: String,
+    pub created_at: i64,
+    pub last_seen_at: i64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum AddDevice {
+    Added,
+    TooMany,
+}
+
+pub struct Store {
+    conn: Connection,
+}
+
+fn hash(value: &[u8]) -> Vec<u8> {
+    digest::digest(&digest::SHA256, value).as_ref().to_vec()
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        Self::prepare(Connection::open(path)?)
+    }
+
+    pub fn in_memory() -> Result<Self> {
+        Self::prepare(Connection::open_in_memory()?)
+    }
+
+    fn prepare(conn: Connection) -> Result<Self> {
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "foreign_keys", true)?;
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS accounts (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               email TEXT NOT NULL UNIQUE,
+               auth_hash BLOB NOT NULL,
+               kdf_version INTEGER NOT NULL,
+               wrapped TEXT NOT NULL,
+               created_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS devices (
+               account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+               id TEXT NOT NULL,
+               name TEXT NOT NULL,
+               token_hash BLOB NOT NULL UNIQUE,
+               created_at INTEGER NOT NULL,
+               last_seen_at INTEGER NOT NULL,
+               PRIMARY KEY (account_id, id)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS email_codes (
+               email TEXT NOT NULL,
+               purpose TEXT NOT NULL,
+               code_hash BLOB NOT NULL,
+               expires_at INTEGER NOT NULL,
+               attempts INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY (email, purpose)
+             ) STRICT;
+             CREATE TRIGGER IF NOT EXISTS clear_account_codes
+             AFTER DELETE ON accounts BEGIN
+               DELETE FROM email_codes WHERE email = OLD.email;
+             END;
+             CREATE TRIGGER IF NOT EXISTS clear_reset_code
+             AFTER UPDATE OF auth_hash ON accounts BEGIN
+               DELETE FROM email_codes WHERE email = OLD.email AND purpose = 'reset';
+             END;",
+        )?;
+        Ok(Self { conn })
+    }
+
+    fn write(&mut self) -> Result<Transaction<'_>> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
+    pub fn account_exists(&self, email: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS (SELECT 1 FROM accounts WHERE email = ?)",
+            [email],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub fn put_code(&mut self, email: &str, purpose: Purpose, code: &str, now: i64) -> Result<()> {
+        let tx = self.write()?;
+        tx.execute("DELETE FROM email_codes WHERE expires_at <= ?", [now])?;
+        tx.execute(
+            "INSERT OR REPLACE INTO email_codes (email, purpose, code_hash, expires_at)
+             VALUES (?, ?, ?, ?)",
+            params![
+                email,
+                purpose.as_str(),
+                hash(code.as_bytes()),
+                now + CODE_TTL_SECONDS
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Spends one attempt, and the code itself when it matches.
+    pub fn take_code(
+        &mut self,
+        email: &str,
+        purpose: Purpose,
+        code: &str,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self.write()?;
+        let expected: Option<Vec<u8>> = tx
+            .query_row(
+                "UPDATE email_codes SET attempts = attempts + 1
+                 WHERE email = ? AND purpose = ? AND expires_at > ? AND attempts < ?
+                 RETURNING code_hash",
+                params![email, purpose.as_str(), now, CODE_ATTEMPTS],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let matches = expected.is_some_and(|value| value == hash(code.as_bytes()));
+        if matches {
+            tx.execute(
+                "DELETE FROM email_codes WHERE email = ? AND purpose = ?",
+                params![email, purpose.as_str()],
+            )?;
+        }
+        tx.commit()?;
+        Ok(matches)
+    }
+
+    /// `false` when the email already has an account.
+    pub fn register(
+        &mut self,
+        email: &str,
+        secret: &Secret,
+        device: &NewDevice,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self.write()?;
+        let created = tx.execute(
+            "INSERT INTO accounts (email, auth_hash, kdf_version, wrapped, created_at)
+             VALUES (?, ?, ?, ?, ?) ON CONFLICT (email) DO NOTHING",
+            params![
+                email,
+                hash(secret.auth_key),
+                secret.kdf_version,
+                secret.wrapped,
+                now
+            ],
+        )?;
+        if created == 0 {
+            return Ok(false);
+        }
+        let account_id = tx.last_insert_rowid();
+        insert_device(&tx, account_id, device, now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn login(&self, email: &str, auth_key: &[u8]) -> Result<Option<Login>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, kdf_version, wrapped FROM accounts WHERE email = ? AND auth_hash = ?",
+                params![email, hash(auth_key)],
+                |row| {
+                    Ok(Login {
+                        account_id: row.get(0)?,
+                        kdf_version: row.get(1)?,
+                        wrapped: row.get(2)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub fn add_device(
+        &mut self,
+        account_id: i64,
+        device: &NewDevice,
+        now: i64,
+    ) -> Result<AddDevice> {
+        let tx = self.write()?;
+        let others: i64 = tx.query_row(
+            "SELECT COUNT(*) FROM devices WHERE account_id = ? AND id != ?",
+            params![account_id, device.id],
+            |row| row.get(0),
+        )?;
+        if others >= MAX_DEVICES {
+            return Ok(AddDevice::TooMany);
+        }
+        insert_device(&tx, account_id, device, now)?;
+        tx.commit()?;
+        Ok(AddDevice::Added)
+    }
+
+    pub fn authenticate(&self, token: &str, now: i64) -> Result<Option<Session>> {
+        let token_hash = hash(token.as_bytes());
+        let found = self
+            .conn
+            .query_row(
+                "SELECT account_id, id, last_seen_at FROM devices WHERE token_hash = ?",
+                [&token_hash],
+                |row| {
+                    let session = Session {
+                        account_id: row.get(0)?,
+                        device_id: row.get(1)?,
+                    };
+                    Ok((session, row.get::<_, i64>(2)?))
+                },
+            )
+            .optional()?;
+        let Some((session, last_seen)) = found else {
+            return Ok(None);
+        };
+        if now - last_seen >= LAST_SEEN_STEP_SECONDS {
+            self.conn.execute(
+                "UPDATE devices SET last_seen_at = ? WHERE token_hash = ?",
+                params![now, token_hash],
+            )?;
+        }
+        Ok(Some(session))
+    }
+
+    pub fn devices(&self, account_id: i64) -> Result<Vec<Device>> {
+        let mut statement = self.conn.prepare(
+            "SELECT id, name, created_at, last_seen_at FROM devices
+             WHERE account_id = ? ORDER BY created_at, id",
+        )?;
+        let rows = statement.query_map([account_id], |row| {
+            Ok(Device {
+                id: row.get(0)?,
+                name: row.get(1)?,
+                created_at: row.get(2)?,
+                last_seen_at: row.get(3)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn remove_device(&self, account_id: i64, device_id: &str) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM devices WHERE account_id = ? AND id = ?",
+            params![account_id, device_id],
+        )?;
+        Ok(())
+    }
+
+    /// Replaces the password from a signed-in device and signs out the others.
+    /// `current` is the old password's key; `None` means an email code proved it.
+    pub fn change_password(
+        &mut self,
+        session: &Session,
+        current: Option<&[u8]>,
+        secret: &Secret,
+    ) -> Result<bool> {
+        let tx = self.write()?;
+        let changed = tx.execute(
+            "UPDATE accounts SET auth_hash = ?1, kdf_version = ?2, wrapped = ?3
+             WHERE id = ?4 AND (?5 IS NULL OR auth_hash = ?5)",
+            params![
+                hash(secret.auth_key),
+                secret.kdf_version,
+                secret.wrapped,
+                session.account_id,
+                current.map(hash)
+            ],
+        )?;
+        if changed == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM devices WHERE account_id = ? AND id != ?",
+            params![session.account_id, session.device_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    /// Starts the account over: the old wrapped key is gone, so nothing the
+    /// account stored can be read again.
+    pub fn erase_and_reset(
+        &mut self,
+        email: &str,
+        secret: &Secret,
+        device: &NewDevice,
+        now: i64,
+    ) -> Result<bool> {
+        let tx = self.write()?;
+        // Deleting the row cascades to everything the account owns.
+        if tx.execute("DELETE FROM accounts WHERE email = ?", [email])? == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "INSERT INTO accounts (email, auth_hash, kdf_version, wrapped, created_at)
+             VALUES (?, ?, ?, ?, ?)",
+            params![
+                email,
+                hash(secret.auth_key),
+                secret.kdf_version,
+                secret.wrapped,
+                now
+            ],
+        )?;
+        let account_id = tx.last_insert_rowid();
+        insert_device(&tx, account_id, device, now)?;
+        tx.commit()?;
+        Ok(true)
+    }
+
+    pub fn email(&self, account_id: i64) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT email FROM accounts WHERE id = ?",
+                [account_id],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub fn delete_account(&self, account_id: i64, auth_key: &[u8]) -> Result<bool> {
+        Ok(self.conn.execute(
+            "DELETE FROM accounts WHERE id = ? AND auth_hash = ?",
+            params![account_id, hash(auth_key)],
+        )? > 0)
+    }
+}
+
+fn insert_device(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    device: &NewDevice,
+    now: i64,
+) -> Result<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO devices (account_id, id, name, token_hash, created_at, last_seen_at)
+         VALUES (?, ?, ?, ?, ?, ?)",
+        params![
+            account_id,
+            device.id,
+            device.name,
+            hash(device.token.as_bytes()),
+            now,
+            now
+        ],
+    )?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const EMAIL: &str = "me@example.test";
+
+    fn secret(key: &[u8]) -> Secret<'_> {
+        Secret {
+            auth_key: key,
+            kdf_version: 1,
+            wrapped: "wrapped",
+        }
+    }
+
+    fn device<'a>(id: &'a str, token: &'a str) -> NewDevice<'a> {
+        NewDevice {
+            id,
+            name: "Mac",
+            token,
+        }
+    }
+
+    #[test]
+    fn code_expires_and_works_once() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .put_code(EMAIL, Purpose::Register, "123456", 0)
+            .unwrap();
+        assert!(!store.take_code(EMAIL, Purpose::Reset, "123456", 1).unwrap());
+        assert!(!store
+            .take_code(EMAIL, Purpose::Register, "123456", CODE_TTL_SECONDS)
+            .unwrap());
+        assert!(store
+            .take_code(EMAIL, Purpose::Register, "123456", CODE_TTL_SECONDS - 1)
+            .unwrap());
+        assert!(!store
+            .take_code(EMAIL, Purpose::Register, "123456", 1)
+            .unwrap());
+    }
+
+    #[test]
+    fn right_code_is_refused_after_too_many_guesses() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .put_code(EMAIL, Purpose::Register, "123456", 0)
+            .unwrap();
+        for _ in 0..CODE_ATTEMPTS {
+            assert!(!store
+                .take_code(EMAIL, Purpose::Register, "000000", 1)
+                .unwrap());
+        }
+        assert!(!store
+            .take_code(EMAIL, Purpose::Register, "123456", 1)
+            .unwrap());
+    }
+
+    #[test]
+    fn device_limit_ignores_a_device_that_signs_in_again() {
+        let mut store = Store::in_memory().unwrap();
+        store
+            .register(EMAIL, &secret(b"key"), &device("d0", "t0"), 0)
+            .unwrap();
+        let account = store.login(EMAIL, b"key").unwrap().unwrap().account_id;
+        for n in 1..MAX_DEVICES {
+            let (id, token) = (format!("d{n}"), format!("t{n}"));
+            let added = store.add_device(account, &device(&id, &token), 0).unwrap();
+            assert_eq!(added, AddDevice::Added);
+        }
+        assert_eq!(
+            store.add_device(account, &device("new", "x"), 0).unwrap(),
+            AddDevice::TooMany
+        );
+        assert_eq!(
+            store
+                .add_device(account, &device("d1", "again"), 0)
+                .unwrap(),
+            AddDevice::Added
+        );
+        assert!(store.authenticate("t1", 0).unwrap().is_none());
+        assert!(store.authenticate("again", 0).unwrap().is_some());
+    }
+
+    #[test]
+    fn data_survives_reopening_the_file() {
+        let path = std::env::temp_dir().join(format!("elink-cloud-{}.db", std::process::id()));
+        Store::open(&path)
+            .unwrap()
+            .register(EMAIL, &secret(b"key"), &device("d", "t"), 0)
+            .unwrap();
+        let store = Store::open(&path).unwrap();
+        assert!(store.login(EMAIL, b"key").unwrap().is_some());
+        assert!(store.authenticate("t", 0).unwrap().is_some());
+        drop(store);
+        for suffix in ["", "-wal", "-shm"] {
+            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        }
+    }
+}

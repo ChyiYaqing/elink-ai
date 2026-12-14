@@ -1,0 +1,192 @@
+# 云端账户同步计划
+
+## 目标
+
+新增一台机器时，只在这台机器上登录账户，就能与其他机器同步。其他机器不做任何操作。
+
+完成标准：两台机器位于不同网络、互相无法访问。A 已登录，B 新装后登录同一账户。A 上不做任何操作，60 秒内两边都显示对方的用量，并且合计相同。
+
+## 已确定的选择
+
+| 问题 | 决定 |
+|---|---|
+| 数据加密 | 端到端加密，服务器只存密文 |
+| 登录方式 | 邮箱 + 密码 |
+| 部署位置 | 自己的 VPS：Rust 单程序、SQLite、Docker、Caddy |
+| 旧的配对同步 | 完全替换，最后删除 |
+
+## 为什么替换而不是扩展
+
+现在的同步以机器直连为前提，问题都由此而来：
+
+- 加机器要在已入群的机器上生成 120 秒有效的配对码。
+- 机器必须互相可达，跨网络要靠 VPN 和手填地址。
+- 全群共用一个密钥，无法单独移除一台机器。
+
+统计数据的模型不用改。每条快照由 `(机器, 日期, 服务商)` 唯一确定，带递增的 `revision`，内容是完整值。重复、乱序、中转都能得到同样的结果。`UsageStore.mergeClusterSnapshots` 和 `ClusterManager.aggregate` 继续使用，只更换数据的来源。
+
+## 数据结构
+
+### 密钥
+
+```text
+salt       = SHA256("elink-ai-account-v1\0" + 小写邮箱)
+master     = PBKDF2-HMAC-SHA256(NFKC(密码), salt, 600000 次)
+authKey    = HKDF(master, "auth")    发给服务器，服务器只存它的 SHA-256
+wrapKey    = HKDF(master, "wrap")    不离开本机
+accountKey = 32 字节随机数           不离开本机
+idKey      = HKDF(accountKey, "record-id")
+dataKey    = HKDF(accountKey, "record")   加密记录
+wrapped    = AES-GCM(wrapKey, {accountKey, timezone})   存在服务器
+```
+
+HKDF 使用 SHA-256，盐为 `elink-ai-account-v1`，输出 32 字节。新机器用密码算出 `wrapKey`，解开 `wrapped`，得到 `accountKey`。这就是其他机器不用参与的原因。
+
+`accountKey` 取代现在的 `clusterSecret`。凭据仍存在 `usage.db` 的 `cluster_credentials`，不使用 Keychain，与现有约定一致。
+
+### 服务器的表
+
+```text
+accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at, next_seq)
+email_codes(email, purpose, code_hash, expires_at, attempts, PRIMARY KEY(email, purpose))
+devices(account_id, id, name, token_hash, created_at, last_seen_at, PRIMARY KEY(account_id, id))
+records(account_id, record_id, revision, sealed, seq, PRIMARY KEY(account_id, record_id))
+```
+
+- `record_id = HMAC-SHA256(idKey, "usage\0机器\0日期\0服务商")`。服务器不知道某条记录属于哪天或哪家服务商。
+- 实时状态也是一条记录：`record_id = HMAC-SHA256(idKey, "live\0机器")`，`revision` 是毫秒时间戳。不另设接口。
+- 加密时把 `record_id` 和 `revision` 作为附加认证数据，服务器无法调换记录或伪造版本。
+
+### 接口
+
+| 接口 | 作用 |
+|---|---|
+| `POST /v1/codes` | 发送注册或找回用的邮箱验证码 |
+| `POST /v1/register` | 提交验证码、`authKey`、`wrapped`，创建账户并返回设备 token |
+| `POST /v1/login` | 返回设备 token 和 `wrapped` |
+| `POST /v1/sync` | 上传变更，并取回 `cursor` 之后的变更 |
+| `GET /v1/devices`、`DELETE /v1/devices/{id}` | 查看和移除机器 |
+| `POST /v1/password` | 更换 `authKey` 和 `wrapped`，其他机器需重新登录 |
+| `POST /v1/reset` | 用邮箱验证码找回，见下文 |
+| `DELETE /v1/account` | 删除账户和全部云端数据 |
+
+没有“未验证账户”这种状态：验证码和密码在同一次请求里提交。否则别人可以先用你的邮箱提交他的密码，等你输入验证码后激活的就是他的密码。
+
+`/v1/sync` 是唯一的同步接口。`revision` 更大时才写入，并分配账户内递增的 `seq`。客户端只保存一个 `cursor`，中断后重试不会产生重复。
+
+客户端每 30 秒同步一次，本地数据变化后 2 秒内补一次。在线判定仍为 90 秒。
+
+### 忘记密码
+
+| 情况 | 处理 |
+|---|---|
+| 有机器仍登录 | 在那台机器上用邮箱验证码设新密码，重新加密 `accountKey`。数据不变 |
+| 没有机器登录 | 用邮箱验证码重置。云端密文清空，各机器重新登录后从本地历史补传 |
+
+## 安全边界
+
+- 服务器能看到邮箱、设备名、IP、记录数量、大小和时间，看不到用量内容。
+- 弱密码仍可能被拿到数据库的人离线猜解。注册时要求密码至少 12 个字符。
+- 被移除的机器立刻失去访问权，但它已下载的数据和密钥收不回。需要彻底隔离时，走“没有机器登录”的重置流程。
+- 服务器可以扣住数据不发。客户端显示每台机器的最后同步时间，用户能发现。
+- 登录、注册、验证码接口按 IP 和邮箱限流。注册和找回的响应不透露邮箱是否已注册。
+- 每账户上限：50 台机器、20 MB、单条记录 64 KB。
+
+## 从旧集群迁移
+
+1. 第一台机器注册后，上传它知道的所有快照，包括已离线机器的历史。
+2. 其他机器升级后登录同一账户，上传各自的快照。相同记录按 `revision` 去重。
+3. 从配对集群切换到账户时保留本地的远端数据；从一个账户换到另一个账户时必须清除，避免数据混入。
+
+旧版本和新版本不互相同步。迁移期间，没升级的机器继续显示它最后已知的数据。
+
+## 已验证
+
+- Swift（CommonCrypto + CryptoKit）和 Rust（`ring`）用含中文的同一密码得到相同的 `authKey`，并能互相解开对方的密文。Rust 端为统一密码的 Unicode 写法新增了 `unicode-normalization`，Swift 端没有新依赖。
+- 派生一次密钥：本机 Intel Mac 约 340 毫秒，M4 约 85 毫秒。只在登录时执行。
+- 当前真实数据：5 台机器、196 天、441 条快照，明文约 107 KB。首次同步一两次请求就能完成。
+
+## PR 顺序
+
+```text
+P1 账户服务 + P4 客户端加密 ──> P2 同步接口 ──> P3 部署 ──┬──> P5 macOS ──┬──> P7 删除旧同步
+                                                            └──> P6 Linux ──┘
+```
+
+P1 和 P4 合在第一个 PR 里。PR 审查和合并遵循 [AGENTS.md](../AGENTS.md)。P5 和 P6 可以并行。P3 和 P5 需要你确认后才能继续。
+
+### P1 账户服务
+
+- 依赖：无
+- 文件：新增 `elink-cloud/`，修改 `.github/workflows/ci.yml`
+- [x] 注册、邮箱验证、登录、设备列表、移除设备、改密码、找回、删除账户
+- [x] 发信使用 SMTP 配置；测试用内存收件箱
+- [x] 单元：验证码过期和超次、错误密码、已移除设备的 token 被拒、限流
+- [x] 实测：启动真实程序和本地 SMTP 收信程序，走完注册、登录、移除，移除后再请求返回 401
+- [x] 性能：登录请求在 M4 上 p95 低于 50 毫秒，两轮各 500 次顺序请求，实测 20 和 25 毫秒
+
+### P2 同步接口
+
+- 依赖：P1
+- 文件：`elink-cloud/`、`docs/protocol.md`
+- [ ] `POST /v1/sync`，包含分页和各项上限
+- [ ] 单元：低 `revision` 不覆盖、重复上传不增加 `seq`、分页不丢不重、两个账户互不可见
+- [ ] 实测：两个客户端脚本并发上传 500 条，最终 `cursor` 和内容一致；中途杀掉服务后重启，重试结果不变
+- [ ] 性能：首次拉取 441 条低于 500 毫秒；空同步 p95 低于 20 毫秒
+
+### P3 部署
+
+- 依赖：P2，以及你提供的 VPS、域名和 SMTP 账号
+- 文件：`elink-cloud/Dockerfile`、`elink-cloud/compose.yml`、`elink-cloud/Caddyfile`、部署文档
+- [ ] Caddy 自动 HTTPS，程序不直接暴露端口
+- [ ] SQLite 每日备份，保留 14 天
+- [ ] 实测：从外网用 HTTPS 完成注册并收到邮件；从备份恢复到新容器后仍能登录
+- [ ] **执行部署前等你确认**
+
+### P4 客户端加密
+
+- 依赖：无
+- 文件：新增 `AccountCrypto.swift`、`elink-tui/src/account_crypto.rs`、`fixtures/account-crypto-v1.json`
+- [x] 两端实现密钥派生、`wrapped`、`record_id` 和记录加密
+- [x] 单元：两端读取同一份测试向量，覆盖中文密码、邮箱大小写和被篡改的密文。向量由独立的 Python 实现生成
+- [x] 实测：Swift 加密的内容由 Rust 解开，反向也成立（原型阶段完成）
+- [x] 性能：本机派生一次低于 1 秒，实测约 340 毫秒
+
+### P5 macOS 登录与同步
+
+- 依赖：P3、P4
+- 文件：新增 `CloudAccount.swift`，修改 `ClusterManager.swift`、`UsageStore.swift`、`UsagePanelView.swift`、`PreviewPopover.swift`
+- [ ] 设置页的“多机同步”改为登录、注册、设备列表、退出
+- [ ] 断网时照常显示本地数据，恢复后自动补齐
+- [ ] 登录失效时提示重新登录，不清除本地历史
+- [ ] 单元：断网重试、换账户时清除旧数据、旧集群迁移时保留数据、`cursor` 保存
+- [ ] 实测：本机与 M4 用测试账户完成“完成标准”；移除一台后，它在一个同步周期内提示已退出
+- [ ] 性能：空闲时同步带来的 CPU 不高于现有的 15 秒直连同步，改动前先测基线
+- [ ] **合并前由你试用界面**
+
+### P6 Linux TUI 登录与同步
+
+- 依赖：P3、P4
+- 文件：`elink-tui/src/cluster.rs`、新增 `elink-tui/src/cloud.rs`
+- [ ] `elink-tui account register|login|logout|devices`，密码不回显，也不接受命令行参数传入
+- [ ] 单元：与 P5 相同的断网、换账户和迁移场景
+- [ ] 实测：Docker 里的 Linux TUI 与 Mac 显示相同的合计
+- [ ] 性能：首次拉取 441 条低于 2 秒
+
+### P7 删除旧同步
+
+- 依赖：P5、P6
+- 文件：两端的配对、直连、自动发现代码，`main.swift` 路由、`README.md`、`docs/protocol.md`
+- [ ] 删除配对码、`/v2/cluster/*`、`/v3/cluster/*`、Bonjour 发现和手动地址
+- [ ] 保留 `/v1/status` 的 `cluster` 字段，电子纸屏幕和 MCP 不受影响
+- [ ] 单元：现有的合并和汇总测试不改断言仍然通过
+- [ ] 实测：两端和电子纸用真实数据各看一遍；从 v0.1.31 升级后历史合计不变
+- [ ] 性能：与 P5 相同的空闲 CPU 测量，不高于 P5 的结果
+
+P5 到 P7 放在同一个版本发布，避免用户同时看到两套同步。
+
+## 需要你提供
+
+1. 一台 VPS 的 SSH 访问方式，和一个指向它的域名。
+2. 一个 SMTP 发信账号。多数 VPS 封锁 25 端口，不能直接发信。
+3. 是否允许任何人注册。这个应用是公开发布的，开放注册意味着你要为其他用户承担存储、发信和滥用处理。

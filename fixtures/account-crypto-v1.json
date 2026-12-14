@@ -1,0 +1,25 @@
+{
+  "email": "me@example.test",
+  "password": "correct caf\u00e9 \u7535\u6c60 \ufb01ve",
+  "passwordDecomposed": "correct cafe\u0301 \u7535\u6c60 \ufb01ve",
+  "authKey": "B2DnLYw//8pgtLYeqBk67g4BtM0C3haf7XZaQSoSbc8=",
+  "accountKey": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=",
+  "timezone": "Asia/Shanghai",
+  "wrapped": "AQEBAQEBAQEBAQEBW2wRvgzcMH/RozvYCFYBHa4ivdFFVSByxfg39GcghPQ+6r+BJS+xt512qXUT4du+IMv+ovmajNHDFlOnMwLrU1Rshs47jYpZhALA2sp0sjyrwVE60emtYyI/cy6d8Z/ZuqFU7YD6dr5bNZI=",
+  "usage": {
+    "node": "node-a",
+    "day": "2026-12-14",
+    "provider": "claude",
+    "recordId": "8a39bcf91e261ebe83f4df8116bbf40dbf06a4969c6b25b977603d8a1eff83aa",
+    "revision": 7,
+    "plaintext": "{\"models\":{\"\u6a21\u578b\":42}}",
+    "sealed": "AgICAgICAgICAgICuFwKLdMyY1PDgl6QqKoDWd4JGBhYsaowOxmFaZM7+WGhDV/Yj7iUVA=="
+  },
+  "live": {
+    "node": "node-a",
+    "recordId": "25571ba3a8a5dbe52dd731ffdd091ae6b139b11602b1a7e9facdbf4c569321ea",
+    "revision": 1797218476000,
+    "plaintext": "{\"state\":\"idle\"}",
+    "sealed": "AwMDAwMDAwMDAwMDF0sH+pAaL73cExDADYF5tFF/z8DNr7YJCwPDe7NkpJs="
+  }
+}
