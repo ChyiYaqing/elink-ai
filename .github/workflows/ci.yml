@@ -153,6 +153,9 @@ jobs:
       - name: Test cloud server
         run: cargo test --locked
 
+      - name: Test live SQLite backups
+        run: python3 -m unittest discover -s tests -p 'test_backup.py'
+
   mac-app:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, macOS, ARM64, elink-ci]

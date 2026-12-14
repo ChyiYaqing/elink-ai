@@ -28,22 +28,28 @@ const KDF_VERSION: u32 = 1;
 
 pub enum Registration {
     Open,
+    Gmail,
     Only(HashSet<String>),
 }
 
 impl Registration {
-    /// `open`, or a comma-separated list of addresses.
+    /// `open`, `gmail`, or a comma-separated list of addresses.
     pub fn parse(value: &str) -> Option<Self> {
-        if value.trim() == "open" {
-            return Some(Self::Open);
+        match value.trim() {
+            "open" => Some(Self::Open),
+            "gmail" => Some(Self::Gmail),
+            list => list
+                .split(',')
+                .map(normalize_email)
+                .collect::<Option<_>>()
+                .map(Self::Only),
         }
-        let emails: Option<HashSet<_>> = value.split(',').map(normalize_email).collect();
-        emails.map(Self::Only)
     }
 
     fn allows(&self, email: &str) -> bool {
         match self {
             Self::Open => true,
+            Self::Gmail => email.ends_with("@gmail.com"),
             Self::Only(emails) => emails.contains(email),
         }
     }
@@ -319,12 +325,13 @@ async fn send_code(
     let email = parse_email(&request.email)?;
     app.limit(format!("code-ip:{source}"), 20, 3600)?;
     app.limit(format!("code-email:{email}"), 5, 3600)?;
+    if matches!(request.purpose, PurposeBody::Register) && !app.registration.allows(&email) {
+        return Ok(StatusCode::ACCEPTED);
+    }
     let mail = {
         let mut store = app.store();
         let (purpose, intro) = match (request.purpose, store.account_exists(&email)?) {
-            (PurposeBody::Register, false) if app.registration.allows(&email) => {
-                (Purpose::Register, "create your Elink AI account")
-            }
+            (PurposeBody::Register, false) => (Purpose::Register, "create your Elink AI account"),
             (PurposeBody::Reset, true) => (Purpose::Reset, "reset your Elink AI password"),
             (PurposeBody::Register, true) => {
                 let mail = Mail {
@@ -392,7 +399,8 @@ async fn register(
     app.limit(format!("verify-ip:{source}"), 30, 900)?;
     let token = new_token()?;
     let mut store = app.store();
-    let created = store.take_code(&email, Purpose::Register, &request.code, now())?
+    let created = app.registration.allows(&email)
+        && store.take_code(&email, Purpose::Register, &request.code, now())?
         && store.register(
             &email,
             &Secret {
@@ -713,6 +721,11 @@ mod tests {
     #[test]
     fn registration_list_must_hold_only_valid_addresses() {
         assert!(Registration::parse("open").unwrap().allows("a@x"));
+        assert!(Registration::parse(" gmail ")
+            .unwrap()
+            .allows("a@gmail.com"));
+        assert!(Registration::parse("gmail,a@x.test").is_none());
+        assert!(Registration::parse("gmail.com").is_none());
         let only = Registration::parse("A@x.test, b@x.test").unwrap();
         assert!(only.allows("a@x.test") && !only.allows("c@x.test"));
         assert!(Registration::parse("").is_none());
