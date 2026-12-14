@@ -6,6 +6,17 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.31
+
+### Changed
+
+- The macOS panel shows the signed-in email address on Claude, Codex, and
+  Antigravity quota cards instead of a label such as `Account 9E718F`. The
+  email appears only when it matches the account that owns the quota, and it
+  stays on that Mac: the LAN JSON and Multi-Host Sync keep the opaque label.
+- Quota rows no longer repeat the account label when the card heading already
+  shows the email, so window names stay readable on narrow cards.
+
 ## 0.1.30
 
 ### Changed
