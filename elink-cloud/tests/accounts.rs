@@ -289,3 +289,104 @@ async fn guessing_is_limited_and_bad_input_is_named() {
     let (status, _) = server.call("POST /v1/login", None, json!([])).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
+
+#[tokio::test]
+async fn reset_codes_expire_on_password_change_and_account_replacement() {
+    let server = Server::new("open");
+    let first = server.register(EMAIL, 1, "a").await;
+    let code = server.code(EMAIL, "reset").await;
+    let change =
+        json!({"current_auth_key": key(1), "auth_key": key(2), "kdf_version": 1, "wrapped": "w2"});
+    assert_eq!(
+        server
+            .call("POST /v1/password", Some(&first), change)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let mut erase = secret(EMAIL, &code, 3, "a");
+    erase["data"] = json!("erase");
+    assert_eq!(
+        server.call("POST /v1/reset", None, erase.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    erase["code"] = json!(server.code(EMAIL, "reset").await);
+    assert_eq!(
+        server
+            .call(
+                "DELETE /v1/account",
+                Some(&first),
+                json!({"auth_key":key(2)})
+            )
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    let next = server.register(EMAIL, 4, "a").await;
+    assert_eq!(
+        server.call("POST /v1/reset", None, erase).await.0,
+        StatusCode::FORBIDDEN
+    );
+    assert!(server.signed_in(&next).await);
+}
+
+#[tokio::test]
+async fn revocation_while_reading_the_body_prevents_deletion() {
+    let server = Server::new("open");
+    let first = server.register(EMAIL, 1, "a").await;
+    let second = server.login(EMAIL, 1, "b").await.1;
+    let (mut tx, body) =
+        http_body_util::channel::Channel::<axum::body::Bytes, std::convert::Infallible>::new(1);
+    let request = Request::delete("/v1/account")
+        .header("content-type", "application/json")
+        .header(
+            "authorization",
+            format!("Bearer {}", second["token"].as_str().unwrap()),
+        )
+        .body(Body::new(body))
+        .unwrap();
+    let mut pending = std::pin::pin!(server.router.clone().oneshot(request));
+    tokio::select! {
+        biased;
+        _ = &mut pending => panic!("expected the request to wait for the body"),
+        _ = std::future::ready(()) => {}
+    }
+    assert_eq!(
+        server
+            .call("DELETE /v1/devices/b", Some(&first), Value::Null)
+            .await
+            .0,
+        StatusCode::NO_CONTENT
+    );
+    tx.send_data(json!({"auth_key":key(1)}).to_string().into())
+        .await
+        .unwrap();
+    drop(tx);
+    assert_eq!(pending.await.unwrap().status(), StatusCode::UNAUTHORIZED);
+    assert!(server.signed_in(&first).await);
+}
+
+#[tokio::test]
+async fn failed_account_changes_preserve_a_pending_reset() {
+    let server = Server::new("open");
+    let token = server.register(EMAIL, 1, "a").await;
+    let code = server.code(EMAIL, "reset").await;
+    let change =
+        json!({"current_auth_key": key(9), "auth_key": key(2), "kdf_version": 1, "wrapped": "w2"});
+    for (line, body) in [
+        ("POST /v1/password", change),
+        ("DELETE /v1/account", json!({"auth_key":key(9)})),
+    ] {
+        assert_eq!(
+            server.call(line, Some(&token), body).await.0,
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let mut keep = secret(EMAIL, &code, 3, "a");
+    keep["data"] = json!("keep");
+    assert_eq!(
+        server.call("POST /v1/reset", Some(&token), keep).await.0,
+        StatusCode::OK
+    );
+}
