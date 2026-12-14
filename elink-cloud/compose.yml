@@ -1,0 +1,24 @@
+services:
+  cloud:
+    build: .
+    restart: unless-stopped
+    user: "${ELINK_UID:?}:${ELINK_GID:?}"
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    ports:
+      - "127.0.0.1:8787:8787"
+    volumes:
+      - type: bind
+        source: ./data
+        target: /data
+        bind:
+          create_host_path: false
+    extra_hosts:
+      - "${ELINK_SMTP_HOST:?}=${ELINK_SMTP_IP:?}"
+    environment:
+      ELINK_CLOUD_LISTEN: "0.0.0.0:8787"
+      ELINK_CLOUD_DB: /data/usage.db
+      ELINK_CLOUD_REGISTRATION: gmail
+      ELINK_CLOUD_MAIL_FROM: "${ELINK_SMTP_FROM:?}"
+      ELINK_CLOUD_SMTP_URL: "smtp://${ELINK_SMTP_USER:?}:${ELINK_SMTP_PASSWORD:?}@${ELINK_SMTP_HOST:?}:587?tls=required"

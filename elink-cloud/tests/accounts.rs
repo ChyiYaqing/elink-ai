@@ -26,9 +26,13 @@ fn key(byte: u8) -> String {
 
 impl Server {
     fn new(registration: &str) -> Self {
+        Self::with_store(registration, Store::in_memory().unwrap())
+    }
+
+    fn with_store(registration: &str, store: Store) -> Self {
         let inbox = Arc::new(Mutex::new(Vec::new()));
         let app = App::new(
-            Store::in_memory().unwrap(),
+            store,
             Mailer::Memory(inbox.clone()),
             Registration::parse(registration).unwrap(),
         );
@@ -188,6 +192,49 @@ async fn an_allowlist_mails_only_listed_addresses() {
         .await
         .is_none());
     server.register(EMAIL, 1, "a").await;
+}
+
+#[tokio::test]
+async fn gmail_registration_accepts_only_the_exact_domain() {
+    let server = Server::new("gmail");
+    server.register("Me+Test@GMail.Com", 1, "a").await;
+    for denied in [
+        "a@notgmail.com",
+        "a@sub.gmail.com",
+        "a@gmail.com.example",
+        "a@googlemail.com",
+    ] {
+        assert!(server.mail_after_code(denied, "register").await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn switching_to_gmail_blocks_pending_registrations_but_keeps_existing_accounts() {
+    let path = std::env::temp_dir().join(format!("elink-gmail-{}.db", std::process::id()));
+    std::fs::File::create_new(&path).unwrap();
+    let server = Server::with_store("open", Store::open(&path).unwrap());
+    server.register(EMAIL, 1, "a").await;
+    let pending = "pending@example.test";
+    let code = server.code(pending, "register").await;
+    drop(server);
+
+    let server = Server::with_store("gmail", Store::open(&path).unwrap());
+    let request = secret(pending, &code, 2, "b");
+    assert_eq!(
+        server.call("POST /v1/register", None, request).await,
+        (StatusCode::FORBIDDEN, json!({"error":"invalid_code"}))
+    );
+    assert!(server.mail_after_code(EMAIL, "register").await.is_none());
+    assert_eq!(server.login(EMAIL, 1, "b").await.0, StatusCode::OK);
+    let code = server.code(EMAIL, "reset").await;
+    let mut reset = secret(EMAIL, &code, 3, "c");
+    reset["data"] = json!("erase");
+    assert_eq!(
+        server.call("POST /v1/reset", None, reset).await.0,
+        StatusCode::OK
+    );
+    drop(server);
+    std::fs::remove_file(path).unwrap();
 }
 
 #[tokio::test]

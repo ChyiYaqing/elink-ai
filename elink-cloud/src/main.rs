@@ -19,8 +19,9 @@ async fn main() -> Result<()> {
         &required("ELINK_CLOUD_SMTP_URL")?,
         &required("ELINK_CLOUD_MAIL_FROM")?,
     )?;
-    let registration = Registration::parse(&required("ELINK_CLOUD_REGISTRATION")?)
-        .context("ELINK_CLOUD_REGISTRATION must be `open` or a list of email addresses")?;
+    let registration = Registration::parse(&required("ELINK_CLOUD_REGISTRATION")?).context(
+        "ELINK_CLOUD_REGISTRATION must be `open`, `gmail`, or a list of email addresses",
+    )?;
     let app = App::new(store, mailer, registration);
     let listener = tokio::net::TcpListener::bind(&listen)
         .await

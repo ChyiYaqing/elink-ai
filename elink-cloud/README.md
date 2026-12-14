@@ -9,6 +9,8 @@ The password never reaches the server. Clients derive one key to sign in and a
 second key to unlock the account's data key. The server stores a hash of the
 first and cannot compute the second.
 
+For Docker behind an existing Nginx server, see [Deployment](DEPLOY.md).
+
 ## Configuration
 
 | Variable | Meaning |
@@ -16,7 +18,7 @@ first and cannot compute the second.
 | `ELINK_CLOUD_DB` | Path to the SQLite database |
 | `ELINK_CLOUD_SMTP_URL` | `smtps://user:pass@host` or `smtp://user:pass@host:587?tls=required` |
 | `ELINK_CLOUD_MAIL_FROM` | Sender, such as `Elink AI <noreply@example.com>` |
-| `ELINK_CLOUD_REGISTRATION` | `open`, or the only addresses that may register, separated by commas |
+| `ELINK_CLOUD_REGISTRATION` | `open`, `gmail` for the exact `gmail.com` domain, or a comma-separated list of addresses |
 | `ELINK_CLOUD_LISTEN` | Listen address. Default `127.0.0.1:8787` |
 
 Run the server behind one HTTPS reverse proxy that sets `X-Forwarded-For`, and

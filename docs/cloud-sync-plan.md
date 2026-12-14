@@ -12,7 +12,7 @@
 |---|---|
 | 数据加密 | 端到端加密，服务器只存密文 |
 | 登录方式 | 邮箱 + 密码 |
-| 部署位置 | 自己的 VPS：Rust 单程序、SQLite、Docker、Caddy |
+| 部署位置 | 自己的 VPS：Rust 单程序、SQLite、Docker、现有 Nginx 和 Certbot |
 | 旧的配对同步 | 完全替换，最后删除 |
 
 ## 为什么替换而不是扩展
@@ -146,10 +146,12 @@ P1 和 P4 合在第一个 PR 里。PR 审查和合并遵循 [AGENTS.md](../AGENT
 ### P3 部署
 
 - 依赖：P2，以及你提供的 VPS、域名和 SMTP 账号
-- 文件：`elink-cloud/Dockerfile`、`elink-cloud/compose.yml`、`elink-cloud/Caddyfile`、部署文档
-- [ ] Caddy 自动 HTTPS，程序不直接暴露端口
-- [ ] SQLite 每日备份，保留 14 天
-- [ ] 实测：从外网用 HTTPS 完成注册并收到邮件；从备份恢复到新容器后仍能登录
+- 文件：`elink-cloud/Dockerfile`、`elink-cloud/compose.yml`、`elink-cloud/nginx.conf`、`elink-cloud/backup.py`、[部署文档](../elink-cloud/DEPLOY.md)
+- [x] 仅允许 `@gmail.com` 注册，发码和提交时都检查
+- [ ] Nginx 独立站点与 Certbot 自动 HTTPS，程序仅绑定宿主机回环端口
+- [x] 本地验证 SQLite 在线备份、同日重试和保留 14 天。使用模拟验证码注册后，在新容器中恢复备份并重新登录，同步记录一致
+- [ ] 在 VPS 启用并核对每日备份任务
+- [ ] 实测：从外网用 HTTPS 完成注册并收到邮件
 - [ ] **执行部署前等你确认**
 
 ### P4 客户端加密
@@ -194,8 +196,8 @@ P1 和 P4 合在第一个 PR 里。PR 审查和合并遵循 [AGENTS.md](../AGENT
 
 P5 到 P7 放在同一个版本发布，避免用户同时看到两套同步。
 
-## 需要你提供
+## 部署前确认
 
-1. 一台 VPS 的 SSH 访问方式，和一个指向它的域名。
-2. 一个 SMTP 发信账号。多数 VPS 封锁 25 端口，不能直接发信。
-3. 是否允许任何人注册。这个应用是公开发布的，开放注册意味着你要为其他用户承担存储、发信和滥用处理。
+- VPS 和域名已提供。保留现有站点，单独配置 Nginx 和 Certbot。
+- SMTP 使用 587 端口和 STARTTLS。部署前需要受信任的邮件服务器证书、匹配的主机名和在服务器上配置的发信凭据。
+- 已选定仅允许 Gmail 注册。所有能接收验证码的 Gmail 用户均可注册。
