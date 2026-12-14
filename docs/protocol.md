@@ -208,6 +208,18 @@ revision and a standard Base64 string. The decoded bytes contain the AES-GCM
 nonce, ciphertext and tag. Clients authenticate the ID and revision when
 decrypting. The server treats the contents as opaque.
 
+The encrypted plaintext is UTF-8 JSON with one of two outer keys.
+
+| Plaintext shape | Record key input | Revision |
+| --- | --- | --- |
+| `{"usage":{"snapshot":…}}` | `usage\0<originNodeID>\0<day>\0<provider>` | The snapshot’s positive revision |
+| `{"live":{"status":…}}` | `live\0<nodeID>` | `observedAt` in milliseconds, rounded to the nearest integer |
+
+Each `\0` denotes one zero byte. The nested fields match
+`ClusterUsageSnapshot` and `ClusterLiveStatus` from the direct sync protocol.
+Dates use Unix seconds with fractional precision. After decryption, recompute
+the record ID and revision from the payload before applying the page.
+
 The server applies the batch in order. Only a new ID or a higher revision
 gets a new sequence number within the account. Each ID retains its latest
 version. Retrying the same upload leaves the sequence unchanged.

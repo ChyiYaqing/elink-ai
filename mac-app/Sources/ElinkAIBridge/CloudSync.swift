@@ -1,0 +1,155 @@
+import Foundation
+
+struct CloudSync {
+    let store: UsageStore
+    let api: CloudAPI
+
+    func run(session: CloudSession, epoch: Int, live: ClusterLiveStatus?) async throws -> [ClusterLiveStatus] {
+        let cipher = try AccountCrypto.RecordCipher(session.secret)
+        let pending = try store.cloudPending(ifEpoch: epoch)
+        var cursor = pending.cursor
+        var received: [ClusterLiveStatus] = []
+        var batch = Batch()
+
+        func exchange() async throws {
+            while true {
+                try Task.checkCancellation()
+                guard store.clusterDataEpoch() == epoch else { throw CancellationError() }
+                let page = try await api.sync(cursor: cursor, records: batch.records, token: session.token)
+                try Task.checkCancellation()
+                let decoded = try decode(page, after: cursor, cipher: cipher)
+                let remote = decoded.live.filter { $0.nodeID != live?.nodeID }
+                try store.applyCloudPage(cursor: page.cursor, snapshots: decoded.snapshots, live: remote,
+                                         acknowledged: batch.acknowledged, ifEpoch: epoch)
+                received.append(contentsOf: remote)
+                cursor = page.cursor
+                batch = Batch()
+                if !page.hasMore { return }
+            }
+        }
+
+        if let live {
+            let record = try Payload.live(status: live).seal(cipher)
+            batch.append(record)
+        }
+        let keys = pending.descriptors.map(\.key)
+        for offset in stride(from: 0, to: keys.count, by: 256) {
+            let chunk = Array(keys[offset...].prefix(256))
+            for snapshot in try store.cloudSnapshots(keys: chunk, ifEpoch: epoch) {
+                let record = try Payload.usage(snapshot: snapshot).seal(cipher)
+                if !batch.fits(record) { try await exchange() }
+                batch.append(record)
+                batch.acknowledged.append(snapshot.descriptor)
+            }
+        }
+        try await exchange()
+        return received
+    }
+
+    private struct Batch {
+        var records: [CloudRecord] = []
+        var acknowledged: [ClusterSnapshotDescriptor] = []
+        // CloudAPI 不转义斜杠。预留游标和外层 JSON 64 字节，每条另含 ID、版本和标点。
+        private var bytes = 64
+        private let recordOverhead = 128
+
+        func fits(_ record: CloudRecord) -> Bool {
+            records.count < 256 && bytes + record.sealed.utf8.count + recordOverhead <= 1_048_576
+        }
+
+        mutating func append(_ record: CloudRecord) {
+            bytes += record.sealed.utf8.count + recordOverhead
+            records.append(record)
+        }
+    }
+
+    private func decode(_ page: CloudPage, after cursor: Int64, cipher: AccountCrypto.RecordCipher) throws
+        -> (snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus]) {
+        guard page.records.count <= 256, page.cursor >= cursor,
+              page.records.isEmpty ? (page.cursor == cursor && !page.hasMore)
+                                   : page.cursor - cursor >= Int64(page.records.count) else {
+            throw CloudAPIError.invalidResponse
+        }
+        var snapshots: [ClusterUsageSnapshot] = []
+        var live: [ClusterLiveStatus] = []
+        var bytes = 0
+        for record in page.records {
+            guard record.revision > 0, record.recordID.utf8.count == 64, record.sealed.utf8.count <= 87_384,
+                  let data = try? cipher.open(record.sealed, recordID: record.recordID, revision: record.revision),
+                  data.count + 28 <= 65_536,
+                  let payload = try? ClusterCrypto.decoder.decode(Payload.self, from: data),
+                  let identity = payload.identity, identity.revision == record.revision,
+                  cipher.recordID(identity.kind) == record.recordID else { throw CloudAPIError.invalidResponse }
+            bytes += data.count + 28
+            guard bytes <= 768 * 1024 else { throw CloudAPIError.invalidResponse }
+            switch payload {
+            case .usage(let snapshot): snapshots.append(snapshot)
+            case .live(let status): live.append(status)
+            }
+        }
+        return (snapshots, live)
+    }
+
+    private enum Payload: Codable {
+        case usage(snapshot: ClusterUsageSnapshot)
+        case live(status: ClusterLiveStatus)
+
+        func seal(_ cipher: AccountCrypto.RecordCipher) throws -> CloudRecord {
+            guard let identity else { throw CloudAPIError.invalidResponse }
+            let id = cipher.recordID(identity.kind)
+            let data = try ClusterCrypto.encoder.encode(self)
+            guard data.count + 28 <= 65_536 else { throw CloudAPIError.quotaExceeded }
+            let sealed = try cipher.seal(data, recordID: id, revision: identity.revision)
+            return CloudRecord(recordID: id, revision: identity.revision, sealed: sealed)
+        }
+
+        var identity: (kind: AccountCrypto.RecordKind, revision: Int64)? {
+            switch self {
+            case .usage(let snapshot):
+                let key = snapshot.key
+                let format = Date.ISO8601FormatStyle().year().month().day()
+                guard Self.validName(key.originNodeID), snapshot.revision > 0, Self.validDate(snapshot.observedAt),
+                      ["claude", "codex", "gemini"].contains(key.provider),
+                      key.day.utf8.count == 10, let day = try? format.parse(key.day), format.format(day) == key.day,
+                      Self.validCounts(snapshot.models),
+                      snapshot.hours?.allSatisfy({ hour, models in
+                          guard let h = Int(hour), (0...23).contains(h), String(h) == hour else { return false }
+                          return Self.validCounts(models)
+                      }) ?? true,
+                      snapshot.categories?.allSatisfy({ Self.validName($0.key) && Self.validCounts($0.value) }) ?? true
+                else { return nil }
+                return (.usage(node: key.originNodeID, day: key.day, provider: key.provider), snapshot.revision)
+            case .live(let status):
+                guard Self.validName(status.nodeID), Self.validName(status.nodeName), Self.validDate(status.observedAt),
+                      let revision = Int64(exactly: (status.observedAt.timeIntervalSince1970 * 1000).rounded()),
+                      revision > 0,
+                      [status.claude, status.codex, status.gemini].compactMap({ $0 }).allSatisfy({ agent in
+                          Self.validQuota(agent.quota) && (agent.accounts?.allSatisfy { Self.validQuota($0.usage) } ?? true)
+                      }) else { return nil }
+                return (.live(node: status.nodeID), revision)
+            }
+        }
+
+        private static func validName(_ value: String) -> Bool {
+            !value.isEmpty && !value.utf8.contains(0)
+        }
+
+        private static func validCounts(_ counts: [String: Int]) -> Bool {
+            // 即使整个 20 MiB 账户都只含计数，合计也不能溢出。
+            let maximum = Int.max / (20 * 1024 * 1024)
+            return counts.allSatisfy { validName($0.key) && (0...maximum).contains($0.value) }
+        }
+
+        private static func validDate(_ date: Date) -> Bool {
+            (Date.distantPast...Date.distantFuture).contains(date)
+        }
+
+        private static func validQuota(_ quota: ProviderUsage) -> Bool {
+            let windows = [quota.primary, quota.weekly] + quota.scopedLimits.map(\.window)
+            let dates = windows.compactMap(\.resetAt) + [quota.fetchedAt].compactMap { $0 }
+            let percents = windows.compactMap(\.percent) + [quota.extraUsage?.percent].compactMap { $0 }
+            return dates.allSatisfy(validDate)
+                && percents.allSatisfy { Int(exactly: $0.rounded()) != nil }
+        }
+    }
+}

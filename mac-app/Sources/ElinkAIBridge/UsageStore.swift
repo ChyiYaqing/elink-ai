@@ -127,6 +127,7 @@ final class UsageStore {
     private static let bucketLegacyUnknownMetadataKey = "usage_bucket_legacy_unknown"
     private static let parserVersionMetadataKey = "usage_parser_version"
     private static let lastExternalEndpointKey = "link_last_external_endpoint"
+    var onLocalDetailsChange: (() -> Void)?
     var onClusterUsageChange: (([ClusterSnapshotDescriptor]) -> Void)?
 
     static var defaultPath: String {
@@ -270,7 +271,7 @@ final class UsageStore {
         }
     }
 
-    /// 覆盖写入某天某 provider 的小时分布（仅本机，不参与集群同步/残差/迁移）。
+    /// 小时分布与日总量可能分两次到达。
     /// 空集只会来自暂时读不到日志的场景，直接忽略，避免清掉已有小时数据。
     func recordHourly(day: String, provider: String, hours: [Int: [String: Int]],
                       expectedBucketTimeZone: String?) {
@@ -333,11 +334,14 @@ final class UsageStore {
             if succeeded, let nodeID = clusterNodeID {
                 succeeded = replaceClusterHourlyLocked(
                     nodeID: nodeID, day: day, provider: provider, hours: Self.hourBuckets(rows)
-                )
+                ) && bumpDetailsLocked(nodeID: nodeID, provider: provider, day: day)
             }
             return finishTransactionLocked(succeeded)
         }
-        if changed { Self.notifyDataChanged() }
+        if changed {
+            onLocalDetailsChange?()
+            Self.notifyDataChanged()
+        }
     }
 
     /// 小时行 → `"0"…"23"` → 模型 → token。协议里用字符串键，JSON 字典别无选择。
@@ -611,11 +615,14 @@ final class UsageStore {
             if succeeded, let nodeID = clusterNodeID {
                 succeeded = replaceClusterCategoriesLocked(
                     nodeID: nodeID, day: day, provider: provider, categories: rows
-                )
+                ) && bumpDetailsLocked(nodeID: nodeID, provider: provider, day: day)
             }
             return finishTransactionLocked(succeeded)
         }
-        if changed { Self.notifyDataChanged() }
+        if changed {
+            onLocalDetailsChange?()
+            Self.notifyDataChanged()
+        }
     }
 
     /// 回填多天的 模型×分类 用量（历史重扫的产物）。
@@ -629,6 +636,7 @@ final class UsageStore {
     @discardableResult
     func backfillModelCategories(expectedTimeZone: String?,
                                  usage: [String: DayModelCategories]) -> Bool {
+        var revised = false
         let changed: Bool = queue.sync {
             guard db != nil,
                   sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return false }
@@ -684,6 +692,11 @@ final class UsageStore {
                 // 组了集群就得同时补一份到集群表：读路径走的是那张表，只写本机表
                 // 等于白填——本机今天没用过的 provider 会一整年都没有金额。
                 if succeeded, let nodeID = clusterNodeID {
+                    guard bumpDetailsLocked(nodeID: nodeID, provider: provider, day: nil) else {
+                        succeeded = false
+                        break
+                    }
+                    if sqlite3_changes(db) > 0 { revised = true }
                     succeeded = replaceClusterCategoryHistoryLocked(
                         nodeID: nodeID, provider: provider, days: days
                     )
@@ -691,6 +704,7 @@ final class UsageStore {
             }
             return finishTransactionLocked(succeeded)
         }
+        if changed && revised { onLocalDetailsChange?() }
         if changed { Self.notifyDataChanged() }
         return changed
     }
@@ -1636,7 +1650,8 @@ final class UsageStore {
 
     private func resetRemoteRowsLocked(localNodeID: String) -> Bool {
         var succeeded = true
-        for table in ["cluster_model_usage", "cluster_usage_snapshots"] {
+        for table in ["cluster_model_usage", "cluster_hourly_usage", "cluster_model_category_usage",
+                      "cluster_usage_snapshots"] {
             var statement: OpaquePointer?
             let sql = "DELETE FROM \(table) WHERE origin_node_id != ?"
             if sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK {
@@ -1693,33 +1708,153 @@ final class UsageStore {
     }
 
     func clusterManifest() -> [ClusterSnapshotDescriptor] {
-        queue.sync {
-            guard db != nil else { return [] }
-            let sql = """
-            SELECT origin_node_id, day, provider, revision, content_hash
-            FROM cluster_usage_snapshots ORDER BY origin_node_id, day, provider
-            """
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return [] }
-            defer { sqlite3_finalize(statement) }
-            var result: [ClusterSnapshotDescriptor] = []
-            while sqlite3_step(statement) == SQLITE_ROW,
-                  let origin = sqlite3_column_text(statement, 0),
+        queue.sync { (try? manifestLocked(pendingOnly: false)) ?? [] }
+    }
+
+    private func manifestLocked(pendingOnly: Bool) throws -> [ClusterSnapshotDescriptor] {
+        let filter = pendingOnly ? """
+        WHERE NOT EXISTS (SELECT 1 FROM cloud_ack a
+            WHERE a.origin_node_id = s.origin_node_id AND a.day = s.day
+              AND a.provider = s.provider AND a.revision >= s.revision)
+        """ : ""
+        let sql = """
+        SELECT origin_node_id, day, provider, revision, content_hash
+        FROM cluster_usage_snapshots s \(filter) ORDER BY origin_node_id, day, provider
+        """
+        var statement: OpaquePointer?
+        guard db != nil, sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else {
+            throw Self.cloudStoreError
+        }
+        defer { sqlite3_finalize(statement) }
+        var result: [ClusterSnapshotDescriptor] = []
+        while true {
+            let step = sqlite3_step(statement)
+            if step == SQLITE_DONE { return result }
+            guard step == SQLITE_ROW, let origin = sqlite3_column_text(statement, 0),
                   let day = sqlite3_column_text(statement, 1),
                   let provider = sqlite3_column_text(statement, 2),
-                  let hash = sqlite3_column_text(statement, 4) {
-                result.append(ClusterSnapshotDescriptor(
-                    key: ClusterSnapshotKey(
-                        originNodeID: String(cString: origin),
-                        day: String(cString: day),
-                        provider: String(cString: provider)
-                    ),
-                    revision: sqlite3_column_int64(statement, 3),
-                    contentHash: String(cString: hash)
-                ))
-            }
-            return result
+                  let hash = sqlite3_column_text(statement, 4) else { throw Self.cloudStoreError }
+            result.append(ClusterSnapshotDescriptor(
+                key: ClusterSnapshotKey(originNodeID: String(cString: origin), day: String(cString: day),
+                                        provider: String(cString: provider)),
+                revision: sqlite3_column_int64(statement, 3), contentHash: String(cString: hash)
+            ))
         }
+    }
+
+    private static var cloudStoreError: BridgeError {
+        .message(tr("无法读写本地同步数据", "Could not read or save local sync data."))
+    }
+
+    func saveCloudCredentials(_ data: Data, resetRemote: Bool, resetProgress: Bool) throws {
+        try queue.sync {
+            guard let node = clusterNodeID, db != nil, !data.isEmpty,
+                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+                throw Self.cloudStoreError
+            }
+            let saved = upsertCredentialsLocked(data)
+                && (!resetRemote || resetRemoteRowsLocked(localNodeID: node))
+                && (!resetProgress || (sqlite3_exec(db, "DELETE FROM cloud_ack", nil, nil, nil) == SQLITE_OK
+                                       && setMetadataValueLocked("cloud_cursor", value: "0")))
+            guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
+            clusterDataEpochValue += 1
+        }
+        Self.protectDatabaseFiles(at: databasePath)
+        Self.notifyDataChanged()
+    }
+
+    func cloudPending(ifEpoch epoch: Int) throws -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor]) {
+        try queue.sync {
+            guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
+            let result = metadataValueLocked("cloud_cursor")
+            guard result.succeeded, let cursor = Int64(result.value ?? "0"), cursor >= 0 else {
+                throw Self.cloudStoreError
+            }
+            return (cursor, try manifestLocked(pendingOnly: true))
+        }
+    }
+
+    func cloudSnapshots(keys: [ClusterSnapshotKey], ifEpoch epoch: Int) throws -> [ClusterUsageSnapshot] {
+        try queue.sync {
+            guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
+            return try keys.map {
+                guard let snapshot = snapshotLocked($0) else { throw Self.cloudStoreError }
+                return snapshot
+            }
+        }
+    }
+
+    func applyCloudPage(cursor: Int64, snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus],
+                        acknowledged: [ClusterSnapshotDescriptor], ifEpoch epoch: Int) throws {
+        let changed = try queue.sync { () -> Bool in
+            guard db != nil, epoch == clusterDataEpochValue,
+                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+                throw Self.cloudStoreError
+            }
+            var changed = false
+            let received = snapshots.filter { $0.key.originNodeID != clusterNodeID }
+            for snapshot in received {
+                if let existing = snapshotLocked(snapshot.key), existing.revision >= snapshot.revision { continue }
+                guard writeSnapshotBodyLocked(snapshot) else {
+                    _ = finishTransactionLocked(false)
+                    throw Self.cloudStoreError
+                }
+                changed = true
+            }
+            let saved = live.allSatisfy { status in
+                upsertNodeLocked(ClusterNodeRecord(nodeID: status.nodeID, name: status.nodeName, endpoint: nil,
+                                                   lastSeenAt: status.observedAt, lastSyncAt: status.observedAt))
+            } && acknowledgeLocked(acknowledged + received.map(\.descriptor))
+                && setMetadataValueLocked("cloud_cursor", value: String(cursor))
+            guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
+            return changed
+        }
+        if changed { Self.notifyDataChanged() }
+    }
+
+    private func bumpDetailsLocked(nodeID: String, provider: String, day: String?) -> Bool {
+        // 回填时只更新新旧两张分类表有差异的日期。相同的行在两侧各出现一次。
+        let filter = day != nil ? "day = ?3" : """
+        day IN (
+          SELECT day FROM (
+            SELECT day, model, category, tokens FROM daily_model_category_usage WHERE provider = ?2
+            UNION ALL
+            SELECT day, model, category, tokens FROM cluster_model_category_usage
+            WHERE origin_node_id = ?1 AND provider = ?2
+          ) GROUP BY day, model, category, tokens HAVING COUNT(*) = 1
+        )
+        """
+        let sql = """
+        UPDATE cluster_usage_snapshots SET revision = revision + 1
+        WHERE origin_node_id = ?1 AND provider = ?2 AND \(filter)
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, nodeID, -1, Self.transient)
+        sqlite3_bind_text(stmt, 2, provider, -1, Self.transient)
+        if let day { sqlite3_bind_text(stmt, 3, day, -1, Self.transient) }
+        return sqlite3_step(stmt) == SQLITE_DONE
+    }
+
+    private func acknowledgeLocked(_ descriptors: [ClusterSnapshotDescriptor]) -> Bool {
+        guard !descriptors.isEmpty else { return true }
+        let sql = """
+        INSERT INTO cloud_ack (origin_node_id, day, provider, revision) VALUES (?, ?, ?, ?)
+        ON CONFLICT(origin_node_id, day, provider) DO UPDATE SET revision = MAX(revision, excluded.revision)
+        """
+        var stmt: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        for value in descriptors {
+            sqlite3_bind_text(stmt, 1, value.key.originNodeID, -1, Self.transient)
+            sqlite3_bind_text(stmt, 2, value.key.day, -1, Self.transient)
+            sqlite3_bind_text(stmt, 3, value.key.provider, -1, Self.transient)
+            sqlite3_bind_int64(stmt, 4, value.revision)
+            guard sqlite3_step(stmt) == SQLITE_DONE else { return false }
+            sqlite3_reset(stmt)
+        }
+        return true
     }
 
     func clusterSnapshots(keys: [ClusterSnapshotKey]) -> [ClusterUsageSnapshot] {
@@ -2369,6 +2504,13 @@ final class UsageStore {
           category TEXT NOT NULL,
           tokens INTEGER NOT NULL,
           PRIMARY KEY (origin_node_id, day, provider, model, category)
+        );
+        CREATE TABLE IF NOT EXISTS cloud_ack (
+          origin_node_id TEXT NOT NULL,
+          day TEXT NOT NULL,
+          provider TEXT NOT NULL,
+          revision INTEGER NOT NULL,
+          PRIMARY KEY (origin_node_id, day, provider)
         );
         CREATE TABLE IF NOT EXISTS cluster_credentials (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
