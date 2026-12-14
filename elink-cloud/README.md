@@ -57,3 +57,13 @@ databases and loopback ports. It sends no email.
 cargo build --release --locked
 python3 tests/check_sync.py
 ```
+
+Each of five rounds pulls 441 records, then measures 100 empty syncs on a
+reused connection and 100 on new connections. For new connections the script
+reports the p95 of TCP setup, the HTTP round trip after setup, and the full
+request. It computes each percentile from individual samples. The HTTP timing
+includes JSON encoding and decoding.
+
+The script fails if the pull takes 500 ms or more or the reused connection
+reaches 20 ms at p95. It reports a separate warning if new connections reach
+20 ms at p95. Check this warning even when the script exits successfully.

@@ -91,23 +91,38 @@ def benchmark(clients, tokens, records):
     sync(a, tokens[0], 0, records[:256])
     sync(a, tokens[0], 256, records[256:])
     first, empty, cold = [], [], []
+    tcp, http = [], []
+    expected = dict(cursor=441, records=[], has_more=False)
     for _ in range(5):
         b.close()
         start = time.perf_counter()
         page = pull(b, tokens[1])
         first.append((time.perf_counter() - start) * 1000)
         assert page == (441, records)
-        for results in (empty, cold):
-            samples = []
-            for _ in range(100):
-                if results is cold:
-                    b.close()
-                start = time.perf_counter()
-                page = sync(b, tokens[1], 441)
-                samples.append((time.perf_counter() - start) * 1000)
-                assert page == dict(cursor=441, records=[], has_more=False)
-            results.append(sorted(samples)[94])
+        reused = []
+        for _ in range(100):
+            start = time.perf_counter()
+            page = sync(b, tokens[1], 441)
+            reused.append((time.perf_counter() - start) * 1000)
+            assert page == expected
+        empty.append(sorted(reused)[94])
+        connects, requests, totals = [], [], []
+        for _ in range(100):
+            b.close()
+            start = time.perf_counter()
+            b.connect()
+            connected = time.perf_counter()
+            page = sync(b, tokens[1], 441)
+            end = time.perf_counter()
+            assert page == expected
+            connects.append((connected - start) * 1000)
+            requests.append((end - connected) * 1000)
+            totals.append((end - start) * 1000)
+        tcp.append(sorted(connects)[94])
+        http.append(sorted(requests)[94])
+        cold.append(sorted(totals)[94])
     for label, values in [("441 records", first), ("empty p95 keep-alive", empty),
+                          ("TCP connect p95", tcp), ("empty p95 after connect", http),
                           ("empty p95 new connection", cold)]:
         print(f"{label} ms: median {median(values):.3f}, range {min(values):.3f}..{max(values):.3f}")
     if max(cold) >= 20:
