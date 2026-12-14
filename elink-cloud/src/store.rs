@@ -141,7 +141,15 @@ impl Store {
                expires_at INTEGER NOT NULL,
                attempts INTEGER NOT NULL DEFAULT 0,
                PRIMARY KEY (email, purpose)
-             ) STRICT;",
+             ) STRICT;
+             CREATE TRIGGER IF NOT EXISTS clear_account_codes
+             AFTER DELETE ON accounts BEGIN
+               DELETE FROM email_codes WHERE email = OLD.email;
+             END;
+             CREATE TRIGGER IF NOT EXISTS clear_reset_code
+             AFTER UPDATE OF auth_hash ON accounts BEGIN
+               DELETE FROM email_codes WHERE email = OLD.email AND purpose = 'reset';
+             END;",
         )?;
         if !tx.column_exists(None, "accounts", "sealed_bytes")? {
             tx.execute_batch(
