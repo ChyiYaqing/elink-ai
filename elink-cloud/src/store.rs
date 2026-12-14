@@ -8,6 +8,9 @@ use serde::Serialize;
 pub const CODE_TTL_SECONDS: i64 = 15 * 60;
 const CODE_ATTEMPTS: i64 = 5;
 const MAX_DEVICES: i64 = 50;
+pub(crate) const MAX_SYNC_RECORDS: usize = 256;
+const MAX_PAGE_BYTES: usize = 768 * 1024;
+const MAX_ACCOUNT_BYTES: i64 = 20 * 1024 * 1024;
 /// Writing `last_seen_at` on every request would turn each read into a write.
 const LAST_SEEN_STEP_SECONDS: i64 = 60;
 
@@ -67,6 +70,22 @@ pub enum AddDevice {
     TooMany,
 }
 
+pub(crate) struct Record {
+    pub record_id: String,
+    pub revision: i64,
+    pub sealed: Vec<u8>,
+}
+
+pub(crate) enum SyncResult {
+    Page {
+        cursor: i64,
+        records: Vec<Record>,
+        has_more: bool,
+    },
+    InvalidCursor,
+    QuotaExceeded,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -84,10 +103,11 @@ impl Store {
         Self::prepare(Connection::open_in_memory()?)
     }
 
-    fn prepare(conn: Connection) -> Result<Self> {
+    fn prepare(mut conn: Connection) -> Result<Self> {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", true)?;
-        conn.execute_batch(
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute_batch(
             "CREATE TABLE IF NOT EXISTS accounts (
                id INTEGER PRIMARY KEY AUTOINCREMENT,
                email TEXT NOT NULL UNIQUE,
@@ -104,6 +124,15 @@ impl Store {
                created_at INTEGER NOT NULL,
                last_seen_at INTEGER NOT NULL,
                PRIMARY KEY (account_id, id)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS records (
+               account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+               record_id TEXT NOT NULL,
+               revision INTEGER NOT NULL,
+               sealed BLOB NOT NULL,
+               seq INTEGER NOT NULL,
+               PRIMARY KEY (account_id, record_id),
+               UNIQUE (account_id, seq)
              ) STRICT;
              CREATE TABLE IF NOT EXISTS email_codes (
                email TEXT NOT NULL,
@@ -122,6 +151,25 @@ impl Store {
                DELETE FROM email_codes WHERE email = OLD.email AND purpose = 'reset';
              END;",
         )?;
+        if !tx.column_exists(None, "accounts", "sealed_bytes")? {
+            tx.execute_batch(
+                "ALTER TABLE accounts ADD COLUMN sealed_bytes INTEGER NOT NULL DEFAULT 0;
+                 UPDATE accounts SET sealed_bytes = (
+                   SELECT COALESCE(SUM(length(sealed)), 0)
+                   FROM records WHERE account_id = accounts.id
+                 );
+                 CREATE TRIGGER records_insert_bytes AFTER INSERT ON records BEGIN
+                   UPDATE accounts SET sealed_bytes = sealed_bytes + length(NEW.sealed)
+                   WHERE id = NEW.account_id;
+                 END;
+                 CREATE TRIGGER records_update_bytes AFTER UPDATE OF sealed ON records
+                 WHEN length(NEW.sealed) != length(OLD.sealed) BEGIN
+                   UPDATE accounts SET sealed_bytes = sealed_bytes + length(NEW.sealed) - length(OLD.sealed)
+                   WHERE id = NEW.account_id;
+                 END;",
+            )?;
+        }
+        tx.commit()?;
         Ok(Self { conn })
     }
 
@@ -279,6 +327,56 @@ impl Store {
         Ok(Some(session))
     }
 
+    pub(crate) fn sync(
+        &mut self,
+        account_id: i64,
+        cursor: i64,
+        records: &[Record],
+    ) -> Result<SyncResult> {
+        let tx = self.write()?;
+        let latest: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM records WHERE account_id = ?",
+            [account_id],
+            |row| row.get(0),
+        )?;
+        if !(0..=latest).contains(&cursor) {
+            return Ok(SyncResult::InvalidCursor);
+        }
+        let mut seq = latest;
+        if !records.is_empty() {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO records (account_id, record_id, revision, sealed, seq)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (account_id, record_id) DO UPDATE SET
+                   revision = excluded.revision, sealed = excluded.sealed, seq = excluded.seq
+                 WHERE excluded.revision > records.revision",
+            )?;
+            for record in records {
+                let changed = upsert.execute(params![
+                    account_id,
+                    record.record_id,
+                    record.revision,
+                    record.sealed,
+                    seq + 1
+                ])?;
+                seq += changed as i64;
+            }
+        }
+        if seq != latest {
+            let bytes: i64 = tx.query_row(
+                "SELECT sealed_bytes FROM accounts WHERE id = ?",
+                [account_id],
+                |row| row.get(0),
+            )?;
+            if bytes > MAX_ACCOUNT_BYTES {
+                return Ok(SyncResult::QuotaExceeded);
+            }
+        }
+        let page = sync_page(&tx, account_id, cursor, seq)?;
+        tx.commit()?;
+        Ok(page)
+    }
+
     pub fn devices(&self, account_id: i64) -> Result<Vec<Device>> {
         let mut statement = self.conn.prepare(
             "SELECT id, name, created_at, last_seen_at FROM devices
@@ -384,6 +482,39 @@ impl Store {
     }
 }
 
+fn sync_page(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    mut cursor: i64,
+    latest: i64,
+) -> Result<SyncResult> {
+    let mut statement = tx.prepare_cached(
+        "SELECT seq, record_id, revision, sealed FROM records
+         WHERE account_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+    )?;
+    let mut rows = statement.query([account_id, cursor, MAX_SYNC_RECORDS as i64])?;
+    let mut records = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = rows.next()? {
+        let sealed: Vec<u8> = row.get(3)?;
+        bytes += sealed.len();
+        if bytes > MAX_PAGE_BYTES {
+            break;
+        }
+        cursor = row.get(0)?;
+        records.push(Record {
+            record_id: row.get(1)?,
+            revision: row.get(2)?,
+            sealed,
+        });
+    }
+    Ok(SyncResult::Page {
+        cursor,
+        records,
+        has_more: cursor < latest,
+    })
+}
+
 fn insert_device(
     tx: &Transaction<'_>,
     account_id: i64,
@@ -485,6 +616,49 @@ mod tests {
         );
         assert!(store.authenticate("t1", 0).unwrap().is_none());
         assert!(store.authenticate("again", 0).unwrap().is_some());
+    }
+
+    #[test]
+    fn opening_a_legacy_database_counts_existing_records_per_account() -> Result<()> {
+        let conn = Connection::open_in_memory()?;
+        conn.execute_batch(
+            "CREATE TABLE accounts (
+               id INTEGER PRIMARY KEY AUTOINCREMENT, email TEXT NOT NULL UNIQUE,
+               auth_hash BLOB NOT NULL, kdf_version INTEGER NOT NULL,
+               wrapped TEXT NOT NULL, created_at INTEGER NOT NULL
+             ) STRICT;
+             CREATE TABLE records (
+               account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+               record_id TEXT NOT NULL, revision INTEGER NOT NULL, sealed BLOB NOT NULL,
+               seq INTEGER NOT NULL, PRIMARY KEY (account_id, record_id), UNIQUE (account_id, seq)
+             ) STRICT;
+             INSERT INTO accounts VALUES (1, 'a@example.test', x'01', 1, 'a', 0),
+                                         (2, 'b@example.test', x'02', 1, 'b', 0);
+             WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 320)
+             INSERT INTO records SELECT 1, printf('%064x', i), 1, zeroblob(65536), i FROM ids;",
+        )?;
+        let store = Store::prepare(conn)?;
+        let mut store = Store::prepare(store.conn)?;
+        let upload = [Record {
+            record_id: "0".repeat(64),
+            revision: 1,
+            sealed: vec![1; 28],
+        }];
+        assert!(matches!(
+            store.sync(1, 320, &upload)?,
+            SyncResult::QuotaExceeded
+        ));
+        assert!(matches!(
+            store.sync(2, 0, &upload)?,
+            SyncResult::Page { cursor: 1, .. }
+        ));
+        let bytes: i64 = store.conn.query_row(
+            "SELECT sealed_bytes FROM accounts WHERE id = 1",
+            [],
+            |row| row.get(0),
+        )?;
+        assert_eq!(bytes, MAX_ACCOUNT_BYTES);
+        Ok(())
     }
 
     #[test]

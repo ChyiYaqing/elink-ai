@@ -16,9 +16,13 @@ use serde_json::json;
 
 use crate::limit::{source_key, Limiter};
 use crate::mail::{Mail, Mailer};
-use crate::store::{AddDevice, NewDevice, Purpose, Secret, Session, Store};
+use crate::store::{
+    AddDevice, NewDevice, Purpose, Record, Secret, Session, Store, SyncResult, MAX_SYNC_RECORDS,
+};
 
 const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_SYNC_BODY_BYTES: usize = 1024 * 1024;
+const MAX_SEALED_BYTES: usize = 64 * 1024;
 const MAX_WRAPPED_BYTES: usize = 4 * 1024;
 const KDF_VERSION: u32 = 1;
 
@@ -87,6 +91,10 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/devices/{id}", delete(remove_device))
         .route("/v1/account", delete(delete_account))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .route(
+            "/v1/sync",
+            post(sync).layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES)),
+        )
         .with_state(app)
 }
 
@@ -96,6 +104,7 @@ pub enum ApiError {
     Unauthorized,
     InvalidCode,
     TooManyDevices,
+    QuotaExceeded,
     TooMany,
     Internal(anyhow::Error),
 }
@@ -116,6 +125,7 @@ impl IntoResponse for ApiError {
             Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
             Self::InvalidCode => (StatusCode::FORBIDDEN, "invalid_code"),
             Self::TooManyDevices => (StatusCode::CONFLICT, "too_many_devices"),
+            Self::QuotaExceeded => (StatusCode::PAYLOAD_TOO_LARGE, "quota_exceeded"),
             Self::TooMany => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
             Self::Internal(error) => {
                 eprintln!("internal error: {error:#}");
@@ -437,6 +447,92 @@ async fn login(
             wrapped: found.wrapped,
         })),
         AddDevice::TooMany => Err(ApiError::TooManyDevices),
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+struct RecordBody {
+    record_id: String,
+    revision: i64,
+    sealed: String,
+}
+
+impl RecordBody {
+    fn parse(self) -> Result<Record, ApiError> {
+        if self.record_id.len() != 64
+            || !self
+                .record_id
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        {
+            return Err(ApiError::Invalid("record_id"));
+        }
+        if self.revision <= 0 {
+            return Err(ApiError::Invalid("revision"));
+        }
+        let sealed = BASE64_STANDARD
+            .decode(self.sealed)
+            .ok()
+            .filter(|data| (28..=MAX_SEALED_BYTES).contains(&data.len()))
+            .ok_or(ApiError::Invalid("sealed"))?;
+        Ok(Record {
+            record_id: self.record_id,
+            revision: self.revision,
+            sealed,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct SyncRequest {
+    cursor: i64,
+    records: Vec<RecordBody>,
+}
+
+#[derive(Serialize)]
+struct SyncPage {
+    cursor: i64,
+    records: Vec<RecordBody>,
+    has_more: bool,
+}
+
+async fn sync(
+    State(app): State<Arc<App>>,
+    headers: HeaderMap,
+    Body(request): Body<SyncRequest>,
+) -> Result<axum::Json<SyncPage>, ApiError> {
+    if request.records.len() > MAX_SYNC_RECORDS {
+        return Err(ApiError::Invalid("records"));
+    }
+    let records = request
+        .records
+        .into_iter()
+        .map(RecordBody::parse)
+        .collect::<Result<Vec<_>, _>>()?;
+    let result = {
+        let mut store = app.store();
+        let session = authenticate(&store, &headers)?;
+        store.sync(session.account_id, request.cursor, &records)?
+    };
+    match result {
+        SyncResult::InvalidCursor => Err(ApiError::Invalid("cursor")),
+        SyncResult::QuotaExceeded => Err(ApiError::QuotaExceeded),
+        SyncResult::Page {
+            cursor,
+            records,
+            has_more,
+        } => Ok(axum::Json(SyncPage {
+            cursor,
+            records: records
+                .into_iter()
+                .map(|record| RecordBody {
+                    record_id: record.record_id,
+                    revision: record.revision,
+                    sealed: BASE64_STANDARD.encode(record.sealed),
+                })
+                .collect(),
+            has_more,
+        })),
     }
 }
 

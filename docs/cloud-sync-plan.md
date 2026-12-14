@@ -47,12 +47,14 @@ HKDF 使用 SHA-256，盐为 `elink-ai-account-v1`，输出 32 字节。新机�
 ### 服务器的表
 
 ```text
-accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at, next_seq)
+accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at, sealed_bytes)
 email_codes(email, purpose, code_hash, expires_at, attempts, PRIMARY KEY(email, purpose))
 devices(account_id, id, name, token_hash, created_at, last_seen_at, PRIMARY KEY(account_id, id))
 records(account_id, record_id, revision, sealed, seq, PRIMARY KEY(account_id, record_id))
 ```
 
+- `sealed_bytes` 统计账户内当前密文解码后的总字节数。升级时按账户回填一次，后续随记录变更在同一事务内增减，批末超限则整批回滚。
+- 账户内不单独删除记录，因此最新的 `seq` 始终保留在表中。写事务从该账户的最大 `seq` 开始分配序号。
 - `record_id = HMAC-SHA256(idKey, "usage\0机器\0日期\0服务商")`。服务器不知道某条记录属于哪天或哪家服务商。
 - 实时状态也是一条记录：`record_id = HMAC-SHA256(idKey, "live\0机器")`，`revision` 是毫秒时间戳。不另设接口。
 - 加密时把 `record_id` 和 `revision` 作为附加认证数据，服务器无法调换记录或伪造版本。
@@ -129,10 +131,17 @@ P1 和 P4 合在第一个 PR 里。PR 审查和合并遵循 [AGENTS.md](../AGENT
 
 - 依赖：P1
 - 文件：`elink-cloud/`、`docs/protocol.md`
-- [ ] `POST /v1/sync`，包含分页和各项上限
-- [ ] 单元：低 `revision` 不覆盖、重复上传不增加 `seq`、分页不丢不重、两个账户互不可见
-- [ ] 实测：两个客户端脚本并发上传 500 条，最终 `cursor` 和内容一致；中途杀掉服务后重启，重试结果不变
-- [ ] 性能：首次拉取 441 条低于 500 毫秒；空同步 p95 低于 20 毫秒
+- [x] `POST /v1/sync`，包含分页和各项上限
+- [x] 单元：低 `revision` 不覆盖、重复上传不增加 `seq`、分页不丢不重、两个账户互不可见
+- [x] 实测：两个客户端各上传 500 条。在合计 500 条时强制终止服务，重启后重传同一批，内容和游标不变。第二批发出后，客户端还没读取响应就再次终止服务并重试。重传前检查每批记录全部存在或全部缺失。重传后两端的 1,000 条记录逐条相同，`cursor` 均为 1,000。再更新第一条记录，从零拉取仍有 1,000 条，游标为 1,001
+- [x] 首次拉取 441 条低于 500 毫秒。含建连和两页响应，中位数 60.2 毫秒，范围 50.9 至 86.6 毫秒
+- [ ] 空同步 p95 低于 20 毫秒。复用连接时中位数 0.22 毫秒，范围 0.17 至 0.88 毫秒。每次新建连接时中位数 85.2 毫秒，范围 81.8 至 93.1 毫秒，仍超标
+
+[本机复测步骤](../elink-cloud/README.md#test)使用 release 程序和回环 HTTP。共测五轮，每轮首次拉取一次，每种连接方式各测 100 次空同步。尚未测外网 HTTPS。
+
+对每次新连接分段计时，TCP 建连 p95 中位数为 68.0 毫秒，范围 58.9 至 74.2 毫秒。建连后的首次 HTTP 往返含 JSON 编解码，p95 中位数为 25.5 毫秒，范围 22.5 至 26.2 毫秒。各段独立计算分位数。
+
+另用双账户测量配额检查对其他请求的影响。账户 A 有 30 万条各 64 字节的合成记录。A 发起单条更新后 2 毫秒，账户 B 发起空同步。预热后各测五轮，B 的耗时中位数从 30.76 毫秒降至 0.18 毫秒，范围分别为 29.44 至 64.89 毫秒、0.18 至 0.22 毫秒。此项测量复用连接。
 
 ### P3 部署
 
