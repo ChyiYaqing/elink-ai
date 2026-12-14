@@ -45,12 +45,13 @@ wrapped    = AES-GCM(wrapKey, {accountKey, timezone})   存在服务器
 ### 服务器的表
 
 ```text
-accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at)
+accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at, sealed_bytes)
 email_codes(email, purpose, code_hash, expires_at, attempts, PRIMARY KEY(email, purpose))
 devices(account_id, id, name, token_hash, created_at, last_seen_at, PRIMARY KEY(account_id, id))
 records(account_id, record_id, revision, sealed, seq, PRIMARY KEY(account_id, record_id))
 ```
 
+- `sealed_bytes` 统计账户内当前密文解码后的总字节数。升级时按账户回填一次，后续随记录变更在同一事务内增减，批末超限则整批回滚。
 - 账户内不单独删除记录，因此最新的 `seq` 始终保留在表中。写事务从该账户的最大 `seq` 开始分配序号。
 - `record_id = HMAC(accountKey, 机器|日期|服务商)`。服务器不知道某条记录属于哪天或哪家服务商。
 - 实时状态也是一条记录：`record_id = HMAC(accountKey, "live|" + 机器)`，`revision` 是毫秒时间戳。不另设接口。

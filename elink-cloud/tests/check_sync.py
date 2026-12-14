@@ -78,12 +78,14 @@ def pull(conn, token, cursor=0):
     records = []
     while True:
         page = sync(conn, token, cursor)
+        if not page["records"]:
+            assert page["cursor"] == cursor and not page["has_more"]
+            return cursor, records
+        assert page["cursor"] > cursor
         records.extend(page["records"])
-        assert page["cursor"] == cursor + len(page["records"])
         cursor = page["cursor"]
         if not page["has_more"]:
             return cursor, records
-        assert page["records"]
 
 
 def benchmark(clients, tokens, records):
@@ -142,18 +144,26 @@ def check(directory):
             checkpoint = pull(clients[0], tokens[0])
             assert checkpoint[0] == 500
         with server(db) as clients:
+            assert pull(clients[1], tokens[1]) == checkpoint
             list(pool.map(sync, clients, tokens, [0, 0], batches))
             assert pull(clients[1], tokens[1]) == checkpoint
             batches = [records[250:500], records[750:]]
             for conn, token, batch in zip(clients, tokens, batches):
                 send(conn, "sync", dict(cursor=500, records=batch), token)
         with server(db) as clients:
+            cursor, recovered = pull(clients[0], tokens[0], 500)
+            first, second = batches
+            assert recovered in ([], first, second, first + second, second + first)
+            assert cursor == 500 + len(recovered)
             list(pool.map(sync, clients, tokens, [500, 500], batches))
             a, b = pool.map(pull, clients, tokens)
             assert a == b and a[0] == 1000
             assert sorted(a[1], key=lambda r: r["record_id"]) == records
             assert pull(clients[0], tokens[0], 500) == (1000, a[1][500:])
             print("SIGKILL + replay: identical checkpoint and final records, cursor 1000")
+            updated = dict(a[1][0], revision=2, sealed=base64.b64encode(os.urandom(276)).decode())
+            sync(clients[0], tokens[0], 1000, [updated])
+            assert pull(clients[1], tokens[1]) == (1001, a[1][1:] + [updated])
 
     db = directory / "bench.db"
     with server(db) as clients:

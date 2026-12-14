@@ -424,4 +424,18 @@ async fn sync_limits_page_bytes_and_rolls_back_an_over_quota_batch() {
     assert_eq!(server.sync(&token, 320, &[]).await["records"], json!([]));
     let batch = [record(320, 1, 28), record(0, 2, 65508)];
     assert_eq!(server.sync(&token, 320, &batch).await["cursor"], 322);
+    let batch = [
+        record(320, 2, 100),
+        record(320, 3, 28),
+        record(320, 2, 65536),
+    ];
+    assert_eq!(
+        server.sync(&token, 322, &batch).await,
+        json!({"cursor":324,"records":[record(320,3,28)],"has_more":false})
+    );
+    let excess = json!({"cursor":324,"records":[record(320,4,29)]});
+    assert_eq!(
+        server.call("POST /v1/sync", Some(&token), excess).await.0,
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
 }
