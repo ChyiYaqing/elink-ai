@@ -10,4 +10,5 @@ build/
 last-frame.png
 state.json
 .vscode/
+elink-cloud/target/
 elink-tui/target/

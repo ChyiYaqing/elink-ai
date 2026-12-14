@@ -1,0 +1,642 @@
+use std::collections::HashSet;
+use std::net::{IpAddr, SocketAddr};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Path, State};
+use axum::http::{header, request::Parts, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{delete, get, post};
+use axum::Router;
+use base64::prelude::*;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use crate::limit::{source_key, Limiter};
+use crate::mail::{Mail, Mailer};
+use crate::store::{AddDevice, NewDevice, Purpose, Secret, Session, Store};
+
+const MAX_BODY_BYTES: usize = 16 * 1024;
+const MAX_WRAPPED_BYTES: usize = 4 * 1024;
+const KDF_VERSION: u32 = 1;
+
+pub enum Registration {
+    Open,
+    Only(HashSet<String>),
+}
+
+impl Registration {
+    /// `open`, or a comma-separated list of addresses.
+    pub fn parse(value: &str) -> Option<Self> {
+        if value.trim() == "open" {
+            return Some(Self::Open);
+        }
+        let emails: Option<HashSet<_>> = value.split(',').map(normalize_email).collect();
+        emails.map(Self::Only)
+    }
+
+    fn allows(&self, email: &str) -> bool {
+        match self {
+            Self::Open => true,
+            Self::Only(emails) => emails.contains(email),
+        }
+    }
+}
+
+pub struct App {
+    store: Mutex<Store>,
+    mailer: Mailer,
+    registration: Registration,
+    limiter: Limiter,
+}
+
+impl App {
+    pub fn new(store: Store, mailer: Mailer, registration: Registration) -> Arc<Self> {
+        Arc::new(Self {
+            store: Mutex::new(store),
+            mailer,
+            registration,
+            limiter: Limiter::default(),
+        })
+    }
+
+    fn store(&self) -> MutexGuard<'_, Store> {
+        self.store.lock().expect("store lock")
+    }
+
+    fn limit(&self, key: String, max: u32, window: i64) -> Result<(), ApiError> {
+        if self.limiter.allow(key, max, window, now()) {
+            Ok(())
+        } else {
+            Err(ApiError::TooMany)
+        }
+    }
+}
+
+pub fn router(app: Arc<App>) -> Router {
+    Router::new()
+        .route("/v1/health", get(|| async { "ok" }))
+        .route("/v1/codes", post(send_code))
+        .route("/v1/register", post(register))
+        .route("/v1/login", post(login))
+        .route("/v1/password", post(change_password))
+        .route("/v1/reset", post(reset))
+        .route("/v1/devices", get(devices))
+        .route("/v1/devices/{id}", delete(remove_device))
+        .route("/v1/account", delete(delete_account))
+        .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
+        .with_state(app)
+}
+
+#[derive(Debug)]
+pub enum ApiError {
+    Invalid(&'static str),
+    Unauthorized,
+    InvalidCode,
+    TooManyDevices,
+    TooMany,
+    Internal(anyhow::Error),
+}
+
+impl<E: Into<anyhow::Error>> From<E> for ApiError {
+    fn from(error: E) -> Self {
+        Self::Internal(error.into())
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let (status, code) = match self {
+            Self::Invalid(field) => {
+                let body = json!({"error": "invalid_request", "field": field});
+                return (StatusCode::BAD_REQUEST, axum::Json(body)).into_response();
+            }
+            Self::Unauthorized => (StatusCode::UNAUTHORIZED, "unauthorized"),
+            Self::InvalidCode => (StatusCode::FORBIDDEN, "invalid_code"),
+            Self::TooManyDevices => (StatusCode::CONFLICT, "too_many_devices"),
+            Self::TooMany => (StatusCode::TOO_MANY_REQUESTS, "rate_limited"),
+            Self::Internal(error) => {
+                eprintln!("internal error: {error:#}");
+                (StatusCode::INTERNAL_SERVER_ERROR, "internal")
+            }
+        };
+        (status, axum::Json(json!({"error": code}))).into_response()
+    }
+}
+
+/// Like `axum::Json`, but a bad body gets the same error shape as the rest.
+struct Body<T>(T);
+
+impl<T, S> FromRequest<S> for Body<T>
+where
+    axum::Json<T>: FromRequest<S, Rejection = JsonRejection>,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(
+        request: axum::extract::Request,
+        state: &S,
+    ) -> Result<Self, Self::Rejection> {
+        match axum::Json::<T>::from_request(request, state).await {
+            Ok(axum::Json(value)) => Ok(Self(value)),
+            Err(_) => Err(ApiError::Invalid("body")),
+        }
+    }
+}
+
+impl FromRequestParts<Arc<App>> for Session {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        app: &Arc<App>,
+    ) -> Result<Self, Self::Rejection> {
+        let token = parts
+            .headers
+            .get(header::AUTHORIZATION)
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.strip_prefix("Bearer "))
+            .ok_or(ApiError::Unauthorized)?;
+        app.store()
+            .authenticate(token, now())?
+            .ok_or(ApiError::Unauthorized)
+    }
+}
+
+/// The caller's address for rate limits. The reverse proxy appends the address
+/// it saw, so only the last entry is trustworthy. The server must not be
+/// reachable except through that proxy.
+struct Source(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for Source {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let forwarded = parts
+            .headers
+            .get_all("x-forwarded-for")
+            .iter()
+            .next_back()
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.rsplit(',').next())
+            .and_then(|value| value.trim().parse::<IpAddr>().ok());
+        let peer = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|info| info.0.ip());
+        Ok(Self(
+            forwarded
+                .or(peer)
+                .map_or_else(|| "unknown".into(), source_key),
+        ))
+    }
+}
+
+fn now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn random<const N: usize>() -> anyhow::Result<[u8; N]> {
+    let mut bytes = [0u8; N];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow::anyhow!("secure random generator failed"))?;
+    Ok(bytes)
+}
+
+fn new_token() -> anyhow::Result<String> {
+    Ok(BASE64_URL_SAFE_NO_PAD.encode(random::<32>()?))
+}
+
+fn new_code() -> anyhow::Result<String> {
+    // 2^64 is so much larger than 10^6 that the modulo bias is negligible.
+    Ok(format!("{:06}", u64::from_le_bytes(random()?) % 1_000_000))
+}
+
+/// Clients salt their keys with this exact form, so it must match theirs.
+fn normalize_email(value: &str) -> Option<String> {
+    let email = value.trim().to_ascii_lowercase();
+    let (user, host) = email.split_once('@')?;
+    let valid = (3..=254).contains(&email.len())
+        && email.bytes().all(|byte| byte.is_ascii_graphic())
+        && !user.is_empty()
+        && !host.is_empty()
+        && !host.contains('@');
+    valid.then_some(email)
+}
+
+fn parse_email(value: &str) -> Result<String, ApiError> {
+    normalize_email(value).ok_or(ApiError::Invalid("email"))
+}
+
+fn parse_auth_key(value: &str) -> Result<Vec<u8>, ApiError> {
+    BASE64_STANDARD
+        .decode(value)
+        .ok()
+        .filter(|key| key.len() == 32)
+        .ok_or(ApiError::Invalid("auth_key"))
+}
+
+#[derive(Deserialize)]
+struct SecretBody {
+    auth_key: String,
+    kdf_version: u32,
+    wrapped: String,
+}
+
+impl SecretBody {
+    fn parse(&self) -> Result<(Vec<u8>, u32, &str), ApiError> {
+        if self.kdf_version != KDF_VERSION {
+            return Err(ApiError::Invalid("kdf_version"));
+        }
+        if self.wrapped.is_empty() || self.wrapped.len() > MAX_WRAPPED_BYTES {
+            return Err(ApiError::Invalid("wrapped"));
+        }
+        Ok((
+            parse_auth_key(&self.auth_key)?,
+            self.kdf_version,
+            &self.wrapped,
+        ))
+    }
+}
+
+#[derive(Deserialize)]
+struct DeviceBody {
+    device_id: String,
+    device_name: String,
+}
+
+impl DeviceBody {
+    fn check(&self) -> Result<(), ApiError> {
+        let id = &self.device_id;
+        if !(1..=64).contains(&id.len())
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        {
+            return Err(ApiError::Invalid("device_id"));
+        }
+        let name = &self.device_name;
+        if !(1..=64).contains(&name.chars().count()) || name.chars().any(char::is_control) {
+            return Err(ApiError::Invalid("device_name"));
+        }
+        Ok(())
+    }
+
+    fn with_token<'a>(&'a self, token: &'a str) -> NewDevice<'a> {
+        NewDevice {
+            id: &self.device_id,
+            name: &self.device_name,
+            token,
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PurposeBody {
+    Register,
+    Reset,
+}
+
+#[derive(Deserialize)]
+struct CodeRequest {
+    email: String,
+    purpose: PurposeBody,
+}
+
+/// Always answers the same, so it never reveals who has an account.
+async fn send_code(
+    State(app): State<Arc<App>>,
+    Source(source): Source,
+    Body(request): Body<CodeRequest>,
+) -> Result<StatusCode, ApiError> {
+    let email = parse_email(&request.email)?;
+    app.limit(format!("code-ip:{source}"), 20, 3600)?;
+    app.limit(format!("code-email:{email}"), 5, 3600)?;
+    let mail = {
+        let mut store = app.store();
+        let (purpose, intro) = match (request.purpose, store.account_exists(&email)?) {
+            (PurposeBody::Register, false) if app.registration.allows(&email) => {
+                (Purpose::Register, "create your Elink AI account")
+            }
+            (PurposeBody::Reset, true) => (Purpose::Reset, "reset your Elink AI password"),
+            (PurposeBody::Register, true) => {
+                let mail = Mail {
+                    to: email,
+                    subject: "You already have an Elink AI account".into(),
+                    body: "Someone tried to create an Elink AI account with this address, \
+                           which already has one. Sign in, or reset the password if you \
+                           forgot it. If this was not you, ignore this message.\n"
+                        .into(),
+                };
+                drop(store);
+                deliver(&app, mail);
+                return Ok(StatusCode::ACCEPTED);
+            }
+            _ => return Ok(StatusCode::ACCEPTED),
+        };
+        let code = new_code()?;
+        store.put_code(&email, purpose, &code, now())?;
+        Mail {
+            to: email,
+            subject: format!("Elink AI code: {code}"),
+            body: format!(
+                "Enter {code} to {intro}. It expires in 15 minutes.\n\n\
+                 If you did not ask for this, ignore this message.\n"
+            ),
+        }
+    };
+    deliver(&app, mail);
+    Ok(StatusCode::ACCEPTED)
+}
+
+/// Sends in the background: waiting for SMTP would reveal that a mail was sent.
+fn deliver(app: &Arc<App>, mail: Mail) {
+    let mailer = app.mailer.clone();
+    tokio::spawn(async move {
+        if let Err(error) = mailer.send(mail).await {
+            eprintln!("mail delivery failed: {error:#}");
+        }
+    });
+}
+
+#[derive(Serialize)]
+struct TokenResponse {
+    token: String,
+}
+
+#[derive(Deserialize)]
+struct RegisterRequest {
+    email: String,
+    code: String,
+    #[serde(flatten)]
+    secret: SecretBody,
+    #[serde(flatten)]
+    device: DeviceBody,
+}
+
+async fn register(
+    State(app): State<Arc<App>>,
+    Source(source): Source,
+    Body(request): Body<RegisterRequest>,
+) -> Result<axum::Json<TokenResponse>, ApiError> {
+    let email = parse_email(&request.email)?;
+    let (auth_key, kdf_version, wrapped) = request.secret.parse()?;
+    request.device.check()?;
+    app.limit(format!("verify-ip:{source}"), 30, 900)?;
+    let token = new_token()?;
+    let mut store = app.store();
+    let created = store.take_code(&email, Purpose::Register, &request.code, now())?
+        && store.register(
+            &email,
+            &Secret {
+                auth_key: &auth_key,
+                kdf_version,
+                wrapped,
+            },
+            &request.device.with_token(&token),
+            now(),
+        )?;
+    if !created {
+        return Err(ApiError::InvalidCode);
+    }
+    Ok(axum::Json(TokenResponse { token }))
+}
+
+#[derive(Deserialize)]
+struct LoginRequest {
+    email: String,
+    auth_key: String,
+    #[serde(flatten)]
+    device: DeviceBody,
+}
+
+#[derive(Serialize)]
+struct LoginResponse {
+    token: String,
+    kdf_version: u32,
+    wrapped: String,
+}
+
+async fn login(
+    State(app): State<Arc<App>>,
+    Source(source): Source,
+    Body(request): Body<LoginRequest>,
+) -> Result<axum::Json<LoginResponse>, ApiError> {
+    let email = parse_email(&request.email)?;
+    let auth_key = parse_auth_key(&request.auth_key)?;
+    request.device.check()?;
+    app.limit(format!("login-ip:{source}"), 50, 900)?;
+    // Keyed by source too, so a stranger cannot lock the owner out.
+    app.limit(format!("login:{source}:{email}"), 10, 900)?;
+    let token = new_token()?;
+    let mut store = app.store();
+    let found = store
+        .login(&email, &auth_key)?
+        .ok_or(ApiError::Unauthorized)?;
+    match store.add_device(found.account_id, &request.device.with_token(&token), now())? {
+        AddDevice::Added => Ok(axum::Json(LoginResponse {
+            token,
+            kdf_version: found.kdf_version,
+            wrapped: found.wrapped,
+        })),
+        AddDevice::TooMany => Err(ApiError::TooManyDevices),
+    }
+}
+
+#[derive(Deserialize)]
+struct PasswordRequest {
+    current_auth_key: String,
+    #[serde(flatten)]
+    secret: SecretBody,
+}
+
+async fn change_password(
+    State(app): State<Arc<App>>,
+    session: Session,
+    Body(request): Body<PasswordRequest>,
+) -> Result<StatusCode, ApiError> {
+    let current = parse_auth_key(&request.current_auth_key)?;
+    let (auth_key, kdf_version, wrapped) = request.secret.parse()?;
+    app.limit(format!("password:{}", session.account_id), 10, 900)?;
+    let secret = Secret {
+        auth_key: &auth_key,
+        kdf_version,
+        wrapped,
+    };
+    if app
+        .store()
+        .change_password(&session, Some(&current), &secret)?
+    {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::Unauthorized)
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum ResetData {
+    /// The caller is signed in and wrapped the existing account key again.
+    Keep,
+    /// Nobody holds the account key any more; start over with a new one.
+    Erase,
+}
+
+#[derive(Deserialize)]
+struct ResetRequest {
+    email: String,
+    code: String,
+    data: ResetData,
+    #[serde(flatten)]
+    secret: SecretBody,
+    #[serde(flatten)]
+    device: DeviceBody,
+}
+
+async fn reset(
+    State(app): State<Arc<App>>,
+    Source(source): Source,
+    session: Option<SignedIn>,
+    Body(request): Body<ResetRequest>,
+) -> Result<axum::Json<ResetResponse>, ApiError> {
+    let email = parse_email(&request.email)?;
+    let (auth_key, kdf_version, wrapped) = request.secret.parse()?;
+    request.device.check()?;
+    app.limit(format!("verify-ip:{source}"), 30, 900)?;
+    let secret = Secret {
+        auth_key: &auth_key,
+        kdf_version,
+        wrapped,
+    };
+    let mut store = app.store();
+    match request.data {
+        ResetData::Keep => {
+            let SignedIn(session) = session.ok_or(ApiError::Unauthorized)?;
+            // Check the owner before spending the code.
+            if store.email(session.account_id)?.as_deref() != Some(&email) {
+                return Err(ApiError::Unauthorized);
+            }
+            if !store.take_code(&email, Purpose::Reset, &request.code, now())?
+                || !store.change_password(&session, None, &secret)?
+            {
+                return Err(ApiError::InvalidCode);
+            }
+            Ok(axum::Json(ResetResponse { token: None }))
+        }
+        ResetData::Erase => {
+            let token = new_token()?;
+            if !store.take_code(&email, Purpose::Reset, &request.code, now())?
+                || !store.erase_and_reset(
+                    &email,
+                    &secret,
+                    &request.device.with_token(&token),
+                    now(),
+                )?
+            {
+                return Err(ApiError::InvalidCode);
+            }
+            Ok(axum::Json(ResetResponse { token: Some(token) }))
+        }
+    }
+}
+
+/// `token` is set only when the old one stopped working.
+#[derive(Serialize)]
+struct ResetResponse {
+    token: Option<String>,
+}
+
+struct SignedIn(Session);
+
+impl axum::extract::OptionalFromRequestParts<Arc<App>> for SignedIn {
+    type Rejection = ApiError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        app: &Arc<App>,
+    ) -> Result<Option<Self>, Self::Rejection> {
+        if !parts.headers.contains_key(header::AUTHORIZATION) {
+            return Ok(None);
+        }
+        <Session as FromRequestParts<Arc<App>>>::from_request_parts(parts, app)
+            .await
+            .map(|session| Some(Self(session)))
+    }
+}
+
+async fn devices(
+    State(app): State<Arc<App>>,
+    session: Session,
+) -> Result<axum::Json<serde_json::Value>, ApiError> {
+    let devices = app.store().devices(session.account_id)?;
+    Ok(axum::Json(
+        json!({"current": session.device_id, "devices": devices}),
+    ))
+}
+
+async fn remove_device(
+    State(app): State<Arc<App>>,
+    session: Session,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    app.store().remove_device(session.account_id, &id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+struct DeleteRequest {
+    auth_key: String,
+}
+
+async fn delete_account(
+    State(app): State<Arc<App>>,
+    session: Session,
+    Body(request): Body<DeleteRequest>,
+) -> Result<StatusCode, ApiError> {
+    let auth_key = parse_auth_key(&request.auth_key)?;
+    app.limit(format!("password:{}", session.account_id), 10, 900)?;
+    if app.store().delete_account(session.account_id, &auth_key)? {
+        Ok(StatusCode::NO_CONTENT)
+    } else {
+        Err(ApiError::Unauthorized)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn email_is_normalized_and_rejects_header_injection() {
+        assert_eq!(
+            normalize_email(" Me@Example.Test ").as_deref(),
+            Some("me@example.test")
+        );
+        for bad in [
+            "",
+            "me",
+            "@x",
+            "me@",
+            "a@b@c",
+            "me@x\r\nBcc:y@z",
+            "a b@c",
+            "é@x",
+        ] {
+            assert_eq!(normalize_email(bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn registration_list_must_hold_only_valid_addresses() {
+        assert!(Registration::parse("open").unwrap().allows("a@x"));
+        let only = Registration::parse("A@x.test, b@x.test").unwrap();
+        assert!(only.allows("a@x.test") && !only.allows("c@x.test"));
+        assert!(Registration::parse("").is_none());
+        assert!(Registration::parse("opne").is_none());
+    }
+}
