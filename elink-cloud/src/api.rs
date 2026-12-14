@@ -5,7 +5,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequest, FromRequestParts, Path, State};
-use axum::http::{header, request::Parts, StatusCode};
+use axum::http::{header, request::Parts, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::Router;
@@ -147,23 +147,15 @@ where
     }
 }
 
-impl FromRequestParts<Arc<App>> for Session {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        app: &Arc<App>,
-    ) -> Result<Self, Self::Rejection> {
-        let token = parts
-            .headers
-            .get(header::AUTHORIZATION)
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.strip_prefix("Bearer "))
-            .ok_or(ApiError::Unauthorized)?;
-        app.store()
-            .authenticate(token, now())?
-            .ok_or(ApiError::Unauthorized)
-    }
+fn authenticate(store: &Store, headers: &HeaderMap) -> Result<Session, ApiError> {
+    let token = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .ok_or(ApiError::Unauthorized)?;
+    store
+        .authenticate(token, now())?
+        .ok_or(ApiError::Unauthorized)
 }
 
 /// The caller's address for rate limits. The reverse proxy appends the address
@@ -457,21 +449,20 @@ struct PasswordRequest {
 
 async fn change_password(
     State(app): State<Arc<App>>,
-    session: Session,
+    headers: HeaderMap,
     Body(request): Body<PasswordRequest>,
 ) -> Result<StatusCode, ApiError> {
     let current = parse_auth_key(&request.current_auth_key)?;
     let (auth_key, kdf_version, wrapped) = request.secret.parse()?;
+    let mut store = app.store();
+    let session = authenticate(&store, &headers)?;
     app.limit(format!("password:{}", session.account_id), 10, 900)?;
     let secret = Secret {
         auth_key: &auth_key,
         kdf_version,
         wrapped,
     };
-    if app
-        .store()
-        .change_password(&session, Some(&current), &secret)?
-    {
+    if store.change_password(&session, Some(&current), &secret)? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::Unauthorized)
@@ -501,7 +492,7 @@ struct ResetRequest {
 async fn reset(
     State(app): State<Arc<App>>,
     Source(source): Source,
-    session: Option<SignedIn>,
+    headers: HeaderMap,
     Body(request): Body<ResetRequest>,
 ) -> Result<axum::Json<ResetResponse>, ApiError> {
     let email = parse_email(&request.email)?;
@@ -514,9 +505,13 @@ async fn reset(
         wrapped,
     };
     let mut store = app.store();
+    let session = headers
+        .contains_key(header::AUTHORIZATION)
+        .then(|| authenticate(&store, &headers))
+        .transpose()?;
     match request.data {
         ResetData::Keep => {
-            let SignedIn(session) = session.ok_or(ApiError::Unauthorized)?;
+            let session = session.ok_or(ApiError::Unauthorized)?;
             // Check the owner before spending the code.
             if store.email(session.account_id)?.as_deref() != Some(&email) {
                 return Err(ApiError::Unauthorized);
@@ -551,29 +546,13 @@ struct ResetResponse {
     token: Option<String>,
 }
 
-struct SignedIn(Session);
-
-impl axum::extract::OptionalFromRequestParts<Arc<App>> for SignedIn {
-    type Rejection = ApiError;
-
-    async fn from_request_parts(
-        parts: &mut Parts,
-        app: &Arc<App>,
-    ) -> Result<Option<Self>, Self::Rejection> {
-        if !parts.headers.contains_key(header::AUTHORIZATION) {
-            return Ok(None);
-        }
-        <Session as FromRequestParts<Arc<App>>>::from_request_parts(parts, app)
-            .await
-            .map(|session| Some(Self(session)))
-    }
-}
-
 async fn devices(
     State(app): State<Arc<App>>,
-    session: Session,
+    headers: HeaderMap,
 ) -> Result<axum::Json<serde_json::Value>, ApiError> {
-    let devices = app.store().devices(session.account_id)?;
+    let store = app.store();
+    let session = authenticate(&store, &headers)?;
+    let devices = store.devices(session.account_id)?;
     Ok(axum::Json(
         json!({"current": session.device_id, "devices": devices}),
     ))
@@ -581,10 +560,12 @@ async fn devices(
 
 async fn remove_device(
     State(app): State<Arc<App>>,
-    session: Session,
+    headers: HeaderMap,
     Path(id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    app.store().remove_device(session.account_id, &id)?;
+    let store = app.store();
+    let session = authenticate(&store, &headers)?;
+    store.remove_device(session.account_id, &id)?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -595,12 +576,14 @@ struct DeleteRequest {
 
 async fn delete_account(
     State(app): State<Arc<App>>,
-    session: Session,
+    headers: HeaderMap,
     Body(request): Body<DeleteRequest>,
 ) -> Result<StatusCode, ApiError> {
     let auth_key = parse_auth_key(&request.auth_key)?;
+    let store = app.store();
+    let session = authenticate(&store, &headers)?;
     app.limit(format!("password:{}", session.account_id), 10, 900)?;
-    if app.store().delete_account(session.account_id, &auth_key)? {
+    if store.delete_account(session.account_id, &auth_key)? {
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(ApiError::Unauthorized)

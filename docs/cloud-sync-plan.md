@@ -34,11 +34,13 @@ salt       = SHA256("elink-ai-account-v1\0" + 小写邮箱)
 master     = PBKDF2-HMAC-SHA256(NFKC(密码), salt, 600000 次)
 authKey    = HKDF(master, "auth")    发给服务器，服务器只存它的 SHA-256
 wrapKey    = HKDF(master, "wrap")    不离开本机
-accountKey = 32 字节随机数           不离开本机，所有数据用它加密
+accountKey = 32 字节随机数           不离开本机
+idKey      = HKDF(accountKey, "record-id")
+dataKey    = HKDF(accountKey, "record")   加密记录
 wrapped    = AES-GCM(wrapKey, {accountKey, timezone})   存在服务器
 ```
 
-新机器用密码算出 `wrapKey`，解开 `wrapped`，得到 `accountKey`。这就是其他机器不用参与的原因。
+HKDF 使用 SHA-256，盐为 `elink-ai-account-v1`，输出 32 字节。新机器用密码算出 `wrapKey`，解开 `wrapped`，得到 `accountKey`。这就是其他机器不用参与的原因。
 
 `accountKey` 取代现在的 `clusterSecret`。凭据仍存在 `usage.db` 的 `cluster_credentials`，不使用 Keychain，与现有约定一致。
 
@@ -51,8 +53,8 @@ devices(account_id, id, name, token_hash, created_at, last_seen_at, PRIMARY KEY(
 records(account_id, record_id, revision, sealed, seq, PRIMARY KEY(account_id, record_id))
 ```
 
-- `record_id = HMAC(accountKey, 机器|日期|服务商)`。服务器不知道某条记录属于哪天或哪家服务商。
-- 实时状态也是一条记录：`record_id = HMAC(accountKey, "live|" + 机器)`，`revision` 是毫秒时间戳。不另设接口。
+- `record_id = HMAC-SHA256(idKey, "usage\0机器\0日期\0服务商")`。服务器不知道某条记录属于哪天或哪家服务商。
+- 实时状态也是一条记录：`record_id = HMAC-SHA256(idKey, "live\0机器")`，`revision` 是毫秒时间戳。不另设接口。
 - 加密时把 `record_id` 和 `revision` 作为附加认证数据，服务器无法调换记录或伪造版本。
 
 ### 接口
@@ -111,7 +113,7 @@ P1 账户服务 + P4 客户端加密 ──> P2 同步接口 ──> P3 部署 �
                                                             └──> P6 Linux ──┘
 ```
 
-P1 和 P4 合在第一个 PR 里。每个 PR 都请 Gemini 评审。P5 和 P6 可以并行。P3 和 P5 需要你确认后才能继续。
+P1 和 P4 合在第一个 PR 里。PR 审查和合并遵循 [AGENTS.md](../AGENTS.md)。P5 和 P6 可以并行。P3 和 P5 需要你确认后才能继续。
 
 ### P1 账户服务
 
