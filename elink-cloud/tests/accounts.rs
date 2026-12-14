@@ -223,6 +223,7 @@ async fn reset_keeps_data_only_from_a_machine_signed_in_to_that_account() {
     let first = server.register(EMAIL, 1, "a").await;
     let stranger = server.register("other@example.test", 2, "x").await;
     let code = server.code(EMAIL, "reset").await;
+    let original = server.sync(&first, 0, &[record(1, 1, 32)]).await;
     let mut keep = secret(EMAIL, &code, 3, "a");
     keep["data"] = json!("keep");
     for token in [None, Some(stranger.as_str())] {
@@ -231,14 +232,15 @@ async fn reset_keeps_data_only_from_a_machine_signed_in_to_that_account() {
     }
     let (status, body) = server.call("POST /v1/reset", Some(&first), keep).await;
     assert_eq!((status, &body["token"]), (StatusCode::OK, &Value::Null));
-    assert!(server.signed_in(&first).await);
+    assert_eq!(server.sync(&first, 0, &[]).await, original);
 
     let code = server.code(EMAIL, "reset").await;
     let mut erase = secret(EMAIL, &code, 4, "c");
     erase["data"] = json!("erase");
     let (status, body) = server.call("POST /v1/reset", None, erase).await;
     assert_eq!(status, StatusCode::OK);
-    assert!(server.signed_in(body["token"].as_str().unwrap()).await);
+    let new_token = body["token"].as_str().unwrap();
+    assert_eq!(server.sync(new_token, 0, &[]).await["cursor"], 0);
     assert!(
         !server.signed_in(&first).await,
         "an erased account keeps no sessions"
@@ -288,4 +290,138 @@ async fn guessing_is_limited_and_bad_input_is_named() {
     assert_eq!(body["field"], "auth_key");
     let (status, _) = server.call("POST /v1/login", None, json!([])).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
+}
+
+fn record(id: usize, revision: i64, size: usize) -> Value {
+    json!({"record_id": format!("{id:064x}"), "revision": revision,
+           "sealed": BASE64_STANDARD.encode(vec![revision as u8; size])})
+}
+
+impl Server {
+    async fn sync(&self, token: &str, cursor: i64, records: &[Value]) -> Value {
+        let request = json!({"cursor": cursor, "records": records});
+        let (status, page) = self.call("POST /v1/sync", Some(token), request).await;
+        assert_eq!(status, StatusCode::OK, "{page}");
+        page
+    }
+}
+
+#[tokio::test]
+async fn sync_only_advances_for_newer_versions_within_one_account() {
+    let server = Server::new("open");
+    let a = server.register(EMAIL, 1, "a").await;
+    let b = server.register("other@example.test", 2, "a").await;
+    let first = record(1, 2, 32);
+    let batch = [first.clone(), record(1, 1, 32), record(1, 2, 64)];
+    let page = server.sync(&a, 0, &batch).await;
+    assert_eq!(page, json!({"cursor":1,"records":[first],"has_more":false}));
+    assert_eq!(server.sync(&a, 0, &batch).await, page);
+    let empty = json!({"cursor":0,"records":[],"has_more":false});
+    assert_eq!(server.sync(&b, 0, &[]).await, empty);
+    assert_eq!(server.sync(&b, 0, &[record(1, 5, 32)]).await["cursor"], 1);
+    assert_eq!(server.sync(&a, 0, &[]).await, page);
+    let update = record(1, 3, 32);
+    assert_eq!(
+        server.sync(&a, 1, std::slice::from_ref(&update)).await,
+        json!({"cursor":2,"records":[update],"has_more":false})
+    );
+}
+
+#[tokio::test]
+async fn sync_pages_follow_the_last_returned_sequence_even_across_gaps() {
+    let server = Server::new("open");
+    let token = server.register(EMAIL, 1, "a").await;
+    let records: Vec<_> = (0..256).map(|id| record(id, 1, 28)).collect();
+    server.sync(&token, 0, &records).await;
+    let last = record(0, 2, 28);
+    let extra = record(256, 1, 28);
+    let page = server.sync(&token, 0, &[extra.clone(), last.clone()]).await;
+    let mut expected = records[1..].to_vec();
+    expected.push(extra);
+    assert_eq!(
+        page,
+        json!({"cursor":257,"records":expected,"has_more":true})
+    );
+    assert_eq!(
+        server.sync(&token, 257, &[]).await,
+        json!({"cursor":258,"records":[last],"has_more":false})
+    );
+    assert_eq!(
+        server.sync(&token, 258, &[]).await,
+        json!({"cursor":258,"records":[],"has_more":false})
+    );
+}
+
+#[tokio::test]
+async fn sync_rejects_invalid_batches_atomically() {
+    let server = Server::new("open");
+    let token = server.register(EMAIL, 1, "a").await;
+    let valid = record(1, 1, 32);
+    for (field, bad) in [
+        ("record_id", json!("A".repeat(64))),
+        ("record_id", json!("a".repeat(63))),
+        ("revision", json!(0)),
+        ("sealed", json!("?")),
+        ("sealed", json!(BASE64_STANDARD.encode([0; 27]))),
+        ("sealed", json!(BASE64_STANDARD.encode(vec![0; 65537]))),
+    ] {
+        let mut invalid = valid.clone();
+        invalid[field] = bad;
+        let request = json!({"cursor":0,"records":[valid,invalid]});
+        let result = server.call("POST /v1/sync", Some(&token), request).await;
+        assert_eq!(
+            result,
+            (
+                StatusCode::BAD_REQUEST,
+                json!({"error":"invalid_request","field":field})
+            )
+        );
+    }
+    for request in [
+        json!({"cursor":-1,"records":[]}),
+        json!({"cursor":1,"records":[valid]}),
+        json!({"cursor":0,"records":vec![valid;257]}),
+        json!({"cursor":0,"records":vec![record(1,1,65536);12]}),
+    ] {
+        assert_eq!(
+            server.call("POST /v1/sync", Some(&token), request).await.0,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    assert_eq!(server.sync(&token, 0, &[]).await["cursor"], 0);
+    server
+        .call("DELETE /v1/devices/a", Some(&token), Value::Null)
+        .await;
+    let request = json!({"cursor":0,"records":[]});
+    assert_eq!(
+        server.call("POST /v1/sync", Some(&token), request).await.0,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn sync_limits_page_bytes_and_rolls_back_an_over_quota_batch() {
+    let server = Server::new("open");
+    let token = server.register(EMAIL, 1, "a").await;
+    for start in (0..320).step_by(10) {
+        let batch: Vec<_> = (start..start + 10).map(|id| record(id, 1, 65536)).collect();
+        assert_eq!(
+            server.sync(&token, start as i64, &batch).await["cursor"],
+            start + 10
+        );
+    }
+    let page = server.sync(&token, 0, &[]).await;
+    assert_eq!(page["cursor"], 12);
+    assert_eq!(page["has_more"], true);
+    let request = json!({"cursor":320,"records":[record(0,2,65536),record(320,1,28)]});
+    assert_eq!(
+        server.call("POST /v1/sync", Some(&token), request).await,
+        (
+            StatusCode::PAYLOAD_TOO_LARGE,
+            json!({"error":"quota_exceeded"})
+        )
+    );
+    assert_eq!(server.sync(&token, 320, &[]).await["records"], json!([]));
+    let batch = [record(320, 1, 28), record(0, 2, 65508)];
+    assert_eq!(server.sync(&token, 320, &batch).await["cursor"], 322);
 }

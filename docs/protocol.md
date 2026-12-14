@@ -181,3 +181,62 @@ would never agree on what to pull. Receivers must also ignore snapshot fields
 they do not recognize, which is what keeps a mixed-version cluster in sync when
 one host upgrades first. `elink-tui` currently sends and consumes neither
 breakdown; it stays interoperable by ignoring both.
+
+## Cloud account sync v1
+
+Send `POST /v1/sync` to the [account server](../elink-cloud/README.md) over
+HTTPS with `Authorization: Bearer <device token>` and `Content-Type: application/json`.
+The token selects the account. A new device starts with cursor zero. An empty
+`records` array requests changes without uploading any data.
+
+```json
+{
+  "cursor": 0,
+  "records": [
+    {
+      "record_id": "8a39bcf91e261ebe83f4df8116bbf40dbf06a4969c6b25b977603d8a1eff83aa",
+      "revision": 7,
+      "sealed": "AgICAgICAgICAgICuFwKLdMyY1PDgl6QqKoDWd4JGBhYsaowOxmFaZM7+WGhDV/Yj7iUVA=="
+    }
+  ]
+}
+```
+
+The example uses the [v1 crypto fixture](../fixtures/account-crypto-v1.json).
+Each record has a 64-character lowercase hex ID, a positive signed 64-bit
+revision and a standard Base64 string. The decoded bytes contain the AES-GCM
+nonce, ciphertext and tag. Clients authenticate the ID and revision when
+decrypting. The server treats the contents as opaque.
+
+The server applies the batch in order. Only a new ID or a higher revision
+gets a new sequence number within the account. Each ID retains its latest
+version. Retrying the same upload leaves the sequence unchanged.
+
+A successful response contains the latest records after the request cursor
+in sequence order, including the client's own writes. Each record has the
+same fields as in the request. A device caught up at sequence 1 receives
+the following response to an empty sync with cursor 1.
+
+```json
+{"cursor": 1, "records": [], "has_more": false}
+```
+
+Apply the page and save its cursor together. The cursor is the last sequence
+returned, or the input cursor for an empty page. Replacements can leave gaps.
+Never compute the cursor from the record count. While `has_more` is true,
+request the next page with the returned cursor and an empty array. After a
+lost reply, retry from the last saved cursor. Start at zero when switching
+accounts or after a reset that erases data.
+
+| Limit | Value |
+| --- | --- |
+| Request | 1 MiB of JSON and at most 256 records |
+| Response page | At most 256 records and 768 KiB of decoded sealed data |
+| One decoded sealed record | 28 bytes to 64 KiB inclusive |
+| Account | 20 MiB of decoded sealed data across current records |
+
+Invalid input, including a cursor outside zero through the current account
+sequence, returns HTTP 400 `invalid_request`. An invalid or revoked token
+returns HTTP 401 `unauthorized`. A batch whose final contents exceed the
+account limit returns HTTP 413 `quota_exceeded`. A rejected batch writes
+no records and consumes no sequence numbers.

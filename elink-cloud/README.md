@@ -2,8 +2,8 @@
 
 Account server for elink-ai. A new machine joins by signing in, without any
 change on the machines that already sync. The design and the remaining steps are
-in [`docs/cloud-sync-plan.md`](../docs/cloud-sync-plan.md). This version has
-accounts and devices only. The apps do not use it yet.
+in [`docs/cloud-sync-plan.md`](../docs/cloud-sync-plan.md). The apps do not
+use the server yet.
 
 The password never reaches the server. Clients derive one key to sign in and a
 second key to unlock the account's data key. The server stores a hash of the
@@ -33,6 +33,7 @@ Bodies are JSON. `token` goes in `Authorization: Bearer <token>`. `auth_key` is
 | `POST /v1/codes` | `email`, `purpose` (`register` or `reset`) | Always 202, whether or not the address has an account |
 | `POST /v1/register` | `email`, `code`, `auth_key`, `kdf_version`, `wrapped`, `device_id`, `device_name` | `token` |
 | `POST /v1/login` | `email`, `auth_key`, `device_id`, `device_name` | `token`, `kdf_version`, `wrapped` |
+| [`POST /v1/sync`](../docs/protocol.md#cloud-account-sync-v1) | `cursor`, `records` | `cursor`, `records`, `has_more` |
 | `GET /v1/devices` | | `current`, `devices` |
 | `DELETE /v1/devices/{id}` | | 204, and that device's token stops working |
 | `POST /v1/password` | `current_auth_key`, `auth_key`, `kdf_version`, `wrapped` | 204, and other devices are signed out |
@@ -46,4 +47,13 @@ only such a device still holds the data key. `erase` starts the account over.
 
 ```bash
 cargo test
+```
+
+To check concurrent uploads, restart recovery and local HTTP latency, run
+the following commands from `elink-cloud`. The script uses Python 3, temporary
+databases and loopback ports. It sends no email.
+
+```bash
+cargo build --release --locked
+python3 tests/check_sync.py
 ```

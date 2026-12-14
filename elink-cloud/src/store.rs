@@ -8,6 +8,9 @@ use serde::Serialize;
 pub const CODE_TTL_SECONDS: i64 = 15 * 60;
 const CODE_ATTEMPTS: i64 = 5;
 const MAX_DEVICES: i64 = 50;
+pub(crate) const MAX_SYNC_RECORDS: usize = 256;
+const MAX_PAGE_BYTES: usize = 768 * 1024;
+const MAX_ACCOUNT_BYTES: i64 = 20 * 1024 * 1024;
 /// Writing `last_seen_at` on every request would turn each read into a write.
 const LAST_SEEN_STEP_SECONDS: i64 = 60;
 
@@ -67,6 +70,22 @@ pub enum AddDevice {
     TooMany,
 }
 
+pub(crate) struct Record {
+    pub record_id: String,
+    pub revision: i64,
+    pub sealed: Vec<u8>,
+}
+
+pub(crate) enum SyncResult {
+    Page {
+        cursor: i64,
+        records: Vec<Record>,
+        has_more: bool,
+    },
+    InvalidCursor,
+    QuotaExceeded,
+}
+
 pub struct Store {
     conn: Connection,
 }
@@ -104,6 +123,15 @@ impl Store {
                created_at INTEGER NOT NULL,
                last_seen_at INTEGER NOT NULL,
                PRIMARY KEY (account_id, id)
+             ) STRICT;
+             CREATE TABLE IF NOT EXISTS records (
+               account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
+               record_id TEXT NOT NULL,
+               revision INTEGER NOT NULL,
+               sealed BLOB NOT NULL,
+               seq INTEGER NOT NULL,
+               PRIMARY KEY (account_id, record_id),
+               UNIQUE (account_id, seq)
              ) STRICT;
              CREATE TABLE IF NOT EXISTS email_codes (
                email TEXT NOT NULL,
@@ -271,6 +299,56 @@ impl Store {
         Ok(Some(session))
     }
 
+    pub(crate) fn sync(
+        &mut self,
+        account_id: i64,
+        cursor: i64,
+        records: &[Record],
+    ) -> Result<SyncResult> {
+        let tx = self.write()?;
+        let latest: i64 = tx.query_row(
+            "SELECT COALESCE(MAX(seq), 0) FROM records WHERE account_id = ?",
+            [account_id],
+            |row| row.get(0),
+        )?;
+        if !(0..=latest).contains(&cursor) {
+            return Ok(SyncResult::InvalidCursor);
+        }
+        let mut seq = latest;
+        if !records.is_empty() {
+            let mut upsert = tx.prepare_cached(
+                "INSERT INTO records (account_id, record_id, revision, sealed, seq)
+                 VALUES (?, ?, ?, ?, ?)
+                 ON CONFLICT (account_id, record_id) DO UPDATE SET
+                   revision = excluded.revision, sealed = excluded.sealed, seq = excluded.seq
+                 WHERE excluded.revision > records.revision",
+            )?;
+            for record in records {
+                let changed = upsert.execute(params![
+                    account_id,
+                    record.record_id,
+                    record.revision,
+                    record.sealed,
+                    seq + 1
+                ])?;
+                seq += changed as i64;
+            }
+        }
+        if seq != latest {
+            let bytes: i64 = tx.query_row(
+                "SELECT SUM(length(sealed)) FROM records WHERE account_id = ?",
+                [account_id],
+                |row| row.get(0),
+            )?;
+            if bytes > MAX_ACCOUNT_BYTES {
+                return Ok(SyncResult::QuotaExceeded);
+            }
+        }
+        let page = sync_page(&tx, account_id, cursor, seq)?;
+        tx.commit()?;
+        Ok(page)
+    }
+
     pub fn devices(&self, account_id: i64) -> Result<Vec<Device>> {
         let mut statement = self.conn.prepare(
             "SELECT id, name, created_at, last_seen_at FROM devices
@@ -374,6 +452,39 @@ impl Store {
             params![account_id, hash(auth_key)],
         )? > 0)
     }
+}
+
+fn sync_page(
+    tx: &Transaction<'_>,
+    account_id: i64,
+    mut cursor: i64,
+    latest: i64,
+) -> Result<SyncResult> {
+    let mut statement = tx.prepare_cached(
+        "SELECT seq, record_id, revision, sealed FROM records
+         WHERE account_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+    )?;
+    let mut rows = statement.query([account_id, cursor, MAX_SYNC_RECORDS as i64])?;
+    let mut records = Vec::new();
+    let mut bytes = 0;
+    while let Some(row) = rows.next()? {
+        let sealed: Vec<u8> = row.get(3)?;
+        bytes += sealed.len();
+        if bytes > MAX_PAGE_BYTES {
+            break;
+        }
+        cursor = row.get(0)?;
+        records.push(Record {
+            record_id: row.get(1)?,
+            revision: row.get(2)?,
+            sealed,
+        });
+    }
+    Ok(SyncResult::Page {
+        cursor,
+        records,
+        has_more: cursor < latest,
+    })
 }
 
 fn insert_device(

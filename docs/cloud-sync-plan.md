@@ -45,12 +45,13 @@ wrapped    = AES-GCM(wrapKey, {accountKey, timezone})   存在服务器
 ### 服务器的表
 
 ```text
-accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at, next_seq)
+accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at)
 email_codes(email, purpose, code_hash, expires_at, attempts, PRIMARY KEY(email, purpose))
 devices(account_id, id, name, token_hash, created_at, last_seen_at, PRIMARY KEY(account_id, id))
 records(account_id, record_id, revision, sealed, seq, PRIMARY KEY(account_id, record_id))
 ```
 
+- 账户内不单独删除记录，因此最新的 `seq` 始终保留在表中。写事务从该账户的最大 `seq` 开始分配序号。
 - `record_id = HMAC(accountKey, 机器|日期|服务商)`。服务器不知道某条记录属于哪天或哪家服务商。
 - 实时状态也是一条记录：`record_id = HMAC(accountKey, "live|" + 机器)`，`revision` 是毫秒时间戳。不另设接口。
 - 加密时把 `record_id` 和 `revision` 作为附加认证数据，服务器无法调换记录或伪造版本。
@@ -127,10 +128,13 @@ P1 和 P4 合在第一个 PR 里。每个 PR 都请 Gemini 评审。P5 和 P6 �
 
 - 依赖：P1
 - 文件：`elink-cloud/`、`docs/protocol.md`
-- [ ] `POST /v1/sync`，包含分页和各项上限
-- [ ] 单元：低 `revision` 不覆盖、重复上传不增加 `seq`、分页不丢不重、两个账户互不可见
-- [ ] 实测：两个客户端脚本并发上传 500 条，最终 `cursor` 和内容一致；中途杀掉服务后重启，重试结果不变
-- [ ] 性能：首次拉取 441 条低于 500 毫秒；空同步 p95 低于 20 毫秒
+- [x] `POST /v1/sync`，包含分页和各项上限
+- [x] 单元：低 `revision` 不覆盖、重复上传不增加 `seq`、分页不丢不重、两个账户互不可见
+- [x] 实测：两个客户端各上传 500 条。在合计 500 条时强制终止服务，重启后重传同一批，内容和游标不变。第二批发出后，客户端还没读取响应就再次终止服务并重试。最终两端的 1,000 条记录逐条相同，`cursor` 均为 1,000
+- [x] 首次拉取 441 条低于 500 毫秒。含建连和两页响应，中位数 56.5 毫秒，范围 48.0 至 108.7 毫秒
+- [ ] 空同步 p95 低于 20 毫秒。复用连接时中位数 0.55 毫秒，范围 0.18 至 0.69 毫秒。每次新建连接时中位数 78.8 毫秒，范围 75.9 至 86.2 毫秒，仍超标
+
+[本机复测步骤](../elink-cloud/README.md#test)使用 release 程序和回环 HTTP。共测五轮，每轮首次拉取一次，每种连接方式各测 100 次空同步。客户端采样主要停在 TCP 建连。对照测试只连接本机 TCP 监听器，五轮各 40 次，建连 p95 中位数 61.6 毫秒，范围 54.5 至 62.6 毫秒。尚未测外网 HTTPS。
 
 ### P3 部署
 
