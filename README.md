@@ -174,8 +174,9 @@ panel opens that the status line feeds Elink. If it does not, the panel
 offers **Set up**. That copies the bundled hook to
 `~/.gemini/antigravity-cli/`, wraps your current status-line command so its
 output stays the same, and saves the previous settings as
-`settings.json.elink-ai.bak`. Nothing changes until you click it. Later app
-updates refresh the copied hook. The hook needs Python 3.
+`settings.json.elink-ai.bak`. Nothing changes until you click it. Newer app versions
+refresh only unchanged hook files installed by Elink. Manual copies and
+symbolic links are left alone. The hook needs Python 3.
 
 To configure it by hand, use
 [`hooks/antigravity-statusline.sh`](hooks/antigravity-statusline.sh)

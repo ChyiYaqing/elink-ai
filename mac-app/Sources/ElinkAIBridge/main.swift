@@ -105,6 +105,7 @@ linkMonitor.start()
 // 没配 lighthouse 就不起探测：没有名册就没有设备清单，空转只会白发包
 if MeshMonitor.lighthouseURL(from: MeshMonitor.lighthouse) != nil { meshMonitor.start() }
 DispatchQueue.global(qos: .utility).async {
+    guard usage.accounts(for: "gemini") == nil else { return }
     let statusline = AntigravityStatusline()
     do { try statusline.refreshInstalledHooks() } catch {
         Log.warning("refresh Antigravity hook failed: \(error.localizedDescription)", category: "startup")

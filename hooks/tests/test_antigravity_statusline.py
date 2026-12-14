@@ -253,3 +253,44 @@ def test_idle_repaint_preserves_cache_mtime_until_quota_changes(tmp_path):
     write_snapshot(tmp_path, updated)
     assert target.stat().st_mtime > older_mtime
     assert read_snapshot(tmp_path)["quota"]["gemini-5h"]["remaining_fraction"] == 0.35
+
+
+def run_wrapper(cache_dir, command, payload):
+    return subprocess.run(
+        [str(HOOK), command], input=payload, capture_output=True, check=True,
+        env={**os.environ, "ELINK_STATUSLINE_DIR": str(cache_dir)}, timeout=5,
+    ).stdout
+
+
+def test_wrapper_preserves_lines_including_trailing_blank_lines(tmp_path):
+    command = r"""while IFS= read -r line; do printf '<%s>\n' "$line"; done"""
+    assert run_wrapper(tmp_path, command, b"one\ntwo\n\n") == b"<one>\n<two>\n<>\n"
+
+
+def test_wrapper_preserves_input_without_final_newline(tmp_path):
+    payload = b'{"model":{"display_name":"hidden"}}'
+    assert run_wrapper(tmp_path, "cat", payload) == payload
+
+
+def test_wrapper_keeps_original_output_when_cache_write_fails(tmp_path):
+    blocked = tmp_path / "file"
+    blocked.touch()
+    payload = b'{"quota":{"gemini-5h":{}}}\n'
+    assert run_wrapper(blocked, "set -e; read -r line; echo \"$line\"", payload) == payload
+
+
+def test_python_search_uses_path_and_skips_broken_shims(tmp_path):
+    shim = tmp_path / "bin with spaces"
+    shim.mkdir()
+    python = shim / "python3"
+    python.write_text('#!/bin/sh\nif [ "$1" = -S ]; then echo 3; else echo shim; fi\n')
+    python.chmod(0o755)
+    env = {**os.environ, "PATH": f"{shim}:{os.environ['PATH']}"}
+
+    def run():
+        return subprocess.run([str(HOOK)], input=b'{"model":{"display_name":"real"}}',
+                              capture_output=True, env=env, check=True, timeout=5).stdout
+
+    assert run() == b"shim\n"
+    python.write_text("#!/bin/sh\necho 3\nexit 1\n")
+    assert run() == b"real\n"

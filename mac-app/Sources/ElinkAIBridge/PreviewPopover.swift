@@ -15,6 +15,8 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
     private var pollTimer: Timer?
     private var clickMonitor: Any?
     private var loadingPreview = false
+    // Install and poll in order so pre-install results reach the main queue first.
+    private let snapshotQueue = DispatchQueue(label: "elink.panel.snapshot", qos: .userInitiated)
     private var loadingSnapshot = false
     private var actionInFlight = false
     private let sessionMonitor = AgentSessionMonitor()
@@ -60,17 +62,26 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
             }
         }
         model.onInstallAntigravityStatusline = { [weak self] in
+            guard let self, !self.model.installingStatusline else { return }
             Log.user("set up Antigravity status line")
-            let statusline = AntigravityStatusline()
-            do {
-                try statusline.install()
-                self?.model.antigravityMessage = tr("已配置。在 Antigravity 中运行 /usage 后会显示账号。",
-                                                    "Done. Run /usage in Antigravity to show the account.")
-            } catch {
-                Log.warning("Antigravity status line setup failed: \(error.localizedDescription)", category: "usage")
-                self?.model.antigravityMessage = error.localizedDescription
+            self.model.installingStatusline = true
+            self.snapshotQueue.async {
+                let statusline = AntigravityStatusline()
+                let message: UsagePresentation.AntigravityNotice
+                do {
+                    try statusline.install()
+                    message = .success
+                } catch {
+                    Log.warning("Antigravity status line setup failed: \(error.localizedDescription)", category: "usage")
+                    message = .warning(error.localizedDescription)
+                }
+                let state = statusline.check()
+                DispatchQueue.main.async {
+                    self.model.antigravityStatusline = state
+                    self.model.antigravityMessage = message
+                    self.model.installingStatusline = false
+                }
             }
-            self?.model.antigravityStatusline = statusline.check()
         }
         model.onSetDeviceConnectionEnabled = { [weak self] enabled in
             guard let self else { return }
@@ -453,7 +464,7 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
     private func reloadSnapshot() {
         guard !loadingSnapshot else { return }
         loadingSnapshot = true
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+        snapshotQueue.async { [weak self] in
             guard let self else { return }
             // 快照先取：它顺带把当天的用量落库，成本汇总紧接着读的就是这一份
             let snapshot = self.status.snapshot()
@@ -467,6 +478,10 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
                     self.model.claude = snapshot.claude
                     self.model.codex = snapshot.codex
                     self.model.gemini = snapshot.gemini
+                    if statusline != self.model.antigravityStatusline
+                        || snapshot.gemini.accounts?.contains(where: { $0.email != nil }) == true {
+                        self.model.antigravityMessage = nil
+                    }
                     self.model.antigravityStatusline = statusline
                     self.model.claudeCost = costs.claude
                     self.model.codexCost = costs.codex

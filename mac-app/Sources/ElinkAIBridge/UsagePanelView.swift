@@ -56,7 +56,8 @@ final class PanelModel: ObservableObject {
     @Published var panelMaxHeight: CGFloat = 700
 
     @Published var antigravityStatusline: AntigravityStatusline.State = .configured
-    @Published var antigravityMessage: String?
+    @Published var antigravityMessage: UsagePresentation.AntigravityNotice?
+    @Published var installingStatusline = false
     var onInstallAntigravityStatusline: (() -> Void)?
 
     var onSetMode: ((String) -> Void)?
@@ -158,9 +159,9 @@ struct UsagePanelView: View {
                             }
                         }
                         .fixedSize(horizontal: false, vertical: true)
-                        if showGeminiCard, let text = UsagePresentation.antigravityNotice(
+                        if showGeminiCard, let notice = UsagePresentation.antigravityNotice(
                             model.antigravityStatusline, gemini: model.gemini, message: model.antigravityMessage) {
-                            antigravityNotice(text, theme)
+                            antigravityNotice(notice, theme)
                         }
                         if model.agentSessionsEnabled && !model.agentSessions.isEmpty {
                             AgentSessionsCard(sessions: model.agentSessions, theme: theme) { session in
@@ -253,11 +254,12 @@ struct UsagePanelView: View {
         return current
     }
 
-    private func antigravityNotice(_ text: String, _ theme: PanelTheme) -> some View {
+    private func antigravityNotice(_ notice: UsagePresentation.AntigravityNotice, _ theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
-            settingsHeader(theme, icon: "person.crop.circle.badge.questionmark", color: theme.statusWarning,
-                           title: tr("Gemini 账号识别", "Gemini account"), subtitle: text)
-            if model.antigravityStatusline == .needsSetup {
+            settingsHeader(theme, icon: notice == .success ? "checkmark.circle.fill" : "person.crop.circle.badge.questionmark",
+                           color: notice == .success ? theme.statusHealthy : theme.statusWarning,
+                           title: tr("Gemini 账号识别", "Gemini account"), subtitle: notice.text)
+            if model.antigravityStatusline == .needsSetup, !model.installingStatusline {
                 PillButton(title: tr("一键配置", "Set up"), icon: "wand.and.stars", theme: theme) {
                     model.onInstallAntigravityStatusline?()
                 }
@@ -1992,22 +1994,30 @@ enum UsagePresentation {
         }
     }
 
-    /// nil when there is nothing to fix: the account is known or the hook is in place.
-    static func antigravityNotice(_ state: AntigravityStatusline.State, gemini: AgentStatus,
-                                  message: String? = nil) -> String? {
-        if let message { return message }
-        if gemini.accounts?.contains(where: { $0.email != nil }) == true { return nil }
-        switch state {
-        case .notInstalled, .configured:
-            return nil
-        case .needsSetup:
-            return tr("Antigravity 状态栏未接入 Elink，无法识别账号。配置会保留现有状态栏并备份设置。",
-                      "Antigravity's status line does not feed Elink. Setup keeps your current line and backs up settings.")
-        case .missingPython:
-            return AntigravityStatusline.SetupError.missingPython.errorDescription
-        case .unreadable:
-            return AntigravityStatusline.SetupError.unreadable.errorDescription
+    enum AntigravityNotice: Equatable {
+        case success
+        case warning(String)
+
+        var text: String {
+            switch self {
+            case .success:
+                return tr("已配置。在 Antigravity 中运行 /usage 后会显示账号。",
+                          "Done. Run /usage in Antigravity to show the account.")
+            case .warning(let message):
+                return message
+            }
         }
+    }
+
+    static func antigravityNotice(_ state: AntigravityStatusline.State, gemini: AgentStatus,
+                                  message: AntigravityNotice? = nil) -> AntigravityNotice? {
+        if gemini.accounts?.contains(where: { $0.email != nil }) == true { return nil }
+        if let error = state.error { return .warning(error.localizedDescription) }
+        if state == .configured { return message }
+        guard state == .needsSetup else { return nil }
+        if case .warning = message { return message }
+        return .warning(tr("Antigravity 状态栏未接入 Elink，无法识别账号。配置会保留现有状态栏并备份设置。",
+                           "Antigravity's status line does not feed Elink. Setup keeps your current line and backs up settings."))
     }
 
     static func quotaResetText(_ minutes: Int?) -> String {
