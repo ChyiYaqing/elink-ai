@@ -86,19 +86,61 @@ checks the snapshot, replaces the current day's backup atomically, then
 expires snapshots older than the last 14 calendar days. Monitor cron failures.
 The local backups share the host's disk and contain private account data.
 
-To restore, stop the service. Move the entire data directory aside to keep
-the previous database and its WAL together. Use a fresh directory and copy
-only the selected snapshot. Replace the sample date before running.
+### Restore a snapshot
+
+Pause the backup cron entry and wait for any running backup to finish.
+Use the maintenance switch in this site's HTTPS location. Other Nginx sites
+keep serving traffic. Verify HTTP 503 from outside before proceeding.
 
 ```sh
-docker compose stop cloud
-mv data "data.previous-$(date +%s)"
-install -d -m 700 data
-install -m 600 backups/usage-YYYY-MM-DD.db data/usage.db
-docker compose up -d --force-recreate cloud
-curl -fsS http://127.0.0.1:8787/v1/health
+sudo touch /etc/nginx/elink-cloud.maintenance
+curl -sS -o /dev/null -w '%{http_code}\n' https://cloud.example.com/v1/health
 ```
 
-Verify login and synced records with a test account from the snapshot before
-reopening traffic. A restore can bring back revoked credentials and roll
-back cursors. Revoke stale sessions and resync affected clients from zero.
+Replace the date below. The commands check a private copy, invalidate all
+device sessions and pending email codes in that copy, then stop the app.
+The previous database and WAL stay together under the ignored backups
+directory. On error, keep maintenance enabled and inspect the failure before
+starting the service. Never start with an empty data directory.
+
+```sh
+(
+  set -eu
+  umask 077
+  snapshot=backups/usage-YYYY-MM-DD.db
+  test -s "$snapshot"
+  stage=$(mktemp -d backups/restore.XXXXXXXX)
+  install -m 600 "$snapshot" "$stage/usage.db"
+  python3 - "$stage/usage.db" <<'PYTHON'
+import sqlite3
+import sys
+
+with sqlite3.connect(sys.argv[1]) as db:
+    if db.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+        raise SystemExit("Invalid SQLite snapshot")
+    db.execute("SELECT 1 FROM accounts LIMIT 1")
+    db.execute("DELETE FROM devices")
+    db.execute("DELETE FROM email_codes")
+PYTHON
+  docker compose stop cloud
+  mv data "$stage/previous"
+  install -d -m 700 data
+  mv "$stage/usage.db" data/usage.db
+  docker compose up -d --force-recreate cloud
+  printf 'Previous data: %s/previous\n' "$stage"
+)
+```
+
+Check `http://127.0.0.1:8787/v1/health` on the host. Verify login and synced
+records through loopback using a test account from the snapshot. Reconcile
+any account deletions or password changes since the snapshot. Clients need
+to sign in again and resync from zero. Keep the previous data private and
+retire it after verification. The daily cleanup only manages dated snapshots.
+
+Only after successful verification, remove the maintenance flag, check the
+public health endpoint and re-enable the backup cron entry.
+
+```sh
+sudo unlink /etc/nginx/elink-cloud.maintenance
+curl -fsS https://cloud.example.com/v1/health
+```
