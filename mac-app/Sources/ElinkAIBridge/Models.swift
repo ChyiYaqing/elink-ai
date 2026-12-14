@@ -68,6 +68,9 @@ struct ProviderUsage: Codable, Equatable {
     // even its transient fingerprint is excluded from sync and persistence.
     var quotaOwnerID: String?
     var quotaSource: String?
+    /// Shown only in this Mac's panel. Not a coding key, so it never reaches
+    /// the LAN JSON, cluster sync or the cache.
+    var accountEmail: String?
 
     enum CodingKeys: String, CodingKey {
         case primary, weekly, scopedLimits, extraUsage, creditBalance, error, fetchedAt, isCached

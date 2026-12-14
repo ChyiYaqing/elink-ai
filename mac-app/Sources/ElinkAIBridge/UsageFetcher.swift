@@ -24,6 +24,7 @@ final class UsageFetcher {
     private let codexCredentialsProvider: () -> Result<(token: String, account: String?), CredentialError>
     private let claudeRefresher: (Bool) -> Bool
     private let geminiCredentialsProvider: () -> Result<GeminiCredentials, CredentialError>?
+    private let claudeConfigProvider: () -> Data?
     private let antigravityStatuslineFilePath: String
     private let antigravityUsageProvider: () -> Data?
     private let requestHandler: (URLRequest) -> HTTPOutcome?
@@ -66,6 +67,7 @@ final class UsageFetcher {
          claudeCredentialProvider: (() -> Result<ClaudeCredential, CredentialError>)? = nil,
          codexCredentialsProvider: (() -> Result<(token: String, account: String?), CredentialError>)? = nil,
          claudeRefresher: ((Bool) -> Bool)? = nil,
+         claudeConfigProvider: (() -> Data?)? = nil,
          geminiCredentialsProvider: (() -> Result<GeminiCredentials, CredentialError>?)? = nil,
          antigravityStatuslinePath: String = UsageFetcher.antigravityStatuslinePath,
          antigravityUsageProvider: (() -> Data?)? = nil,
@@ -93,6 +95,9 @@ final class UsageFetcher {
                 userInitiated: userInitiated,
                 credentialIsUsable: { Self.claudeKeychainCredentialIsValid() }
             )
+        }
+        self.claudeConfigProvider = claudeConfigProvider ?? {
+            FileManager.default.contents(atPath: ("~/.claude.json" as NSString).expandingTildeInPath)
         }
         self.geminiCredentialsProvider = geminiCredentialsProvider ?? Self.defaultGeminiCredentialsFromDisk
         self.antigravityStatuslineFilePath = antigravityStatuslinePath
@@ -332,8 +337,9 @@ final class UsageFetcher {
         case let .failure(error):
             return Self.claudeFallback(error: error.localizedDescription)
         }
-        let usage = automaticUsage(fetchClaude(token: credential.token), source: "claude-oauth",
+        var usage = automaticUsage(fetchClaude(token: credential.token), source: "claude-oauth",
                                    credential: credential.token, localOwner: credential.quotaOwnerID)
+        usage.accountEmail = Self.claudeEmail(ownerID: usage.quotaOwnerID, config: claudeConfigProvider())
         if !usage.hasWindows, let error = usage.error, let cached = Self.cachedClaudeUsage() {
             // The fallback may come from a different shell login. It is a
             // separate observation, not an authenticated substitute.
@@ -342,6 +348,18 @@ final class UsageFetcher {
             return fallback
         }
         return usage
+    }
+
+    /// Claude Code's config can name a different login than the credential, so
+    /// its email counts only when the account and organization both match.
+    static func claudeEmail(ownerID: String?, config: Data?) -> String? {
+        guard let ownerID, let config,
+              let json = try? JSONSerialization.jsonObject(with: config) as? [String: Any],
+              let account = json["oauthAccount"] as? [String: Any],
+              QuotaIdentity.account("claude-oauth", parts: [account["accountUuid"] as? String,
+                                                            account["organizationUuid"] as? String]) == ownerID
+        else { return nil }
+        return account["emailAddress"] as? String
     }
 
     /// Explicit profiles must not fall back to the global statusline.
@@ -614,8 +632,13 @@ final class UsageFetcher {
     private func automaticCodexUsage(_ usage: ProviderUsage,
                                      credentials: (token: String, account: String?)) -> ProviderUsage {
         let owner = Self.codexQuotaOwner(token: credentials.token, account: credentials.account)
-        return automaticUsage(usage, source: "codex-oauth", credential: credentials.token,
-                              localOwner: owner, requestScope: credentials.account)
+        var value = automaticUsage(usage, source: "codex-oauth", credential: credentials.token,
+                                   localOwner: owner, requestScope: credentials.account)
+        if value.quotaOwnerID == owner {
+            let profile = Self.jwtClaims(credentials.token)?["https://api.openai.com/profile"] as? [String: Any]
+            value.accountEmail = profile?["email"] as? String
+        }
+        return value
     }
 
     static func codexQuotaOwner(token: String, account: String?) -> String? {
@@ -1212,13 +1235,13 @@ final class UsageFetcher {
             || !usage.scopedLimits.isEmpty else {
             return nil
         }
-        let ownerIDs = Set([
-            QuotaIdentity.antigravity(email: json["email"] as? String),
-            QuotaIdentity.antigravity(email: data["email"] as? String),
-            QuotaIdentity.antigravity(email: (data["account"] as? [String: Any])?["email"] as? String),
-        ].compactMap { $0 })
-        return QuotaIdentity.bound(usage, source: "antigravity-live",
-                                   ownerID: ownerIDs.count == 1 ? ownerIDs.first : nil)
+        let emails = [json["email"], data["email"], (data["account"] as? [String: Any])?["email"]]
+            .compactMap { $0 as? String }.filter { QuotaIdentity.antigravity(email: $0) != nil }
+        let ownerIDs = Set(emails.compactMap { QuotaIdentity.antigravity(email: $0) })
+        var value = QuotaIdentity.bound(usage, source: "antigravity-live",
+                                        ownerID: ownerIDs.count == 1 ? ownerIDs.first : nil)
+        if value.quotaOwnerID != nil { value.accountEmail = emails.first }
+        return value
     }
 
     /// API 拿到任一窗口就整份用 API 的：两个来源各窗口的采集时间不同，而
@@ -1318,9 +1341,11 @@ final class UsageFetcher {
         let hasReset = usage.primary.resetAt != nil || usage.weekly.resetAt != nil
         let age = now.timeIntervalSince(modified)
         if !hasReset && age > 6 * 3600 { return nil }
-        return (QuotaIdentity.bound(usage, source: "antigravity-statusline",
-                                    ownerID: QuotaIdentity.antigravity(email: json["email"] as? String)),
-                age <= antigravityCacheFreshness)
+        let email = json["email"] as? String
+        var value = QuotaIdentity.bound(usage, source: "antigravity-statusline",
+                                        ownerID: QuotaIdentity.antigravity(email: email))
+        if value.quotaOwnerID != nil { value.accountEmail = email }
+        return (value, age <= antigravityCacheFreshness)
     }
 
     /// 解析 Antigravity CLI `statusLine` 管道输出的 JSON：

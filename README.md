@@ -155,6 +155,10 @@ snapshots. Daily tokens and API-equivalent costs are still provider totals,
 not account-level billing figures. Claude or Gemini sources that omit safe
 identity information still work as machine-specific quota rows.
 
+The menu-bar panel labels this Mac's own accounts with their email address.
+The email stays in that panel: accounts signed in only on another Mac, the LAN
+JSON and cluster sync keep the opaque label.
+
 #### Antigravity (Gemini Pro) account identity
 
 Some Antigravity versions return quota without the signed-in account from

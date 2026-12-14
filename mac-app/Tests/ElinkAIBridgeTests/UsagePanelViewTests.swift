@@ -460,6 +460,16 @@ final class UsagePanelViewTests: XCTestCase {
         XCTAssertNil(regular.identityCaption)
     }
 
+    func testEmailReplacesTheLabelInTheHeadingWithoutRepeatingOnEachWindow() {
+        let account = QuotaAccount(id: "auto-work", label: "Account E4BD4F",
+                                   usage: ProviderUsage(), email: "me@example.test")
+        let owner = UsagePresentation.QuotaOwner(account)
+        XCTAssertEqual(owner.heading, "me@example.test")
+        XCTAssertEqual(owner.fullName, "me@example.test · auto-work")
+        XCTAssertFalse(owner.tagsWindows)
+        XCTAssertTrue(UsagePresentation.QuotaOwner(nil).tagsWindows)
+    }
+
     func testQuotaOwnerDoesNotAppendSourceNodeToRecognizedAccount() {
         let nodeName = "A very long MacBook Air device name"
         let identified = QuotaAccount(id: "auto-work", label: "Account E4BD4F",
