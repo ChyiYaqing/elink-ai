@@ -175,6 +175,22 @@ final class CloudAPITests: XCTestCase {
         try await api.removeDevice(id: "node-2", token: "fixture")
     }
 
+    func testOnlySyncCursorRejectionCanInvalidateProgress() async {
+        let invalid = #"{"error":"invalid_request","field":"cursor"}"#
+        for (status, body, expected) in [
+            (400, invalid, CloudAPIError.invalidCursor),
+            (400, #"{"error":"invalid_request","field":"records"}"#, .invalidResponse),
+            (400, #"{"error":"other","field":"cursor"}"#, .invalidResponse),
+            (400, "cursor", .invalidResponse),
+            (422, invalid, .invalidResponse)
+        ] {
+            let api = api { _ in (status, body) }
+            await expect(expected) { _ = try await api.sync(cursor: 8, records: [], token: "fixture") }
+        }
+        let api = api { _ in (400, invalid) }
+        await expect(.invalidResponse) { _ = try await api.devices(token: "fixture") }
+    }
+
     func testRevokedSessionIsDistinctFromServiceAndLoginFailures() async {
         let api = api { request in
             switch request.url?.path {

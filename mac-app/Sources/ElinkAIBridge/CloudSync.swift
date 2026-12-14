@@ -5,17 +5,45 @@ struct CloudSync {
     let api: CloudAPI
 
     func run(session: CloudSession, epoch: Int, live: ClusterLiveStatus?) async throws -> [ClusterLiveStatus] {
+        do {
+            return try await attempt(session: session, epoch: epoch, live: live)
+        } catch CloudAPIError.invalidCursor {
+            try Task.checkCancellation()
+            try store.resetCloudProgress(ifEpoch: epoch)
+            return try await attempt(session: session, epoch: epoch, live: live)
+        }
+    }
+
+    private func attempt(session: CloudSession, epoch: Int, live: ClusterLiveStatus?) async throws -> [ClusterLiveStatus] {
         let cipher = try AccountCrypto.RecordCipher(session.secret)
         let pending = try store.cloudPending(ifEpoch: epoch)
         var cursor = pending.cursor
         var received: [ClusterLiveStatus] = []
         var batch = Batch()
+        var uploadError: CloudAPIError?
+
+        func prepare(_ payload: Payload) -> CloudRecord? {
+            do {
+                return try payload.seal(cipher)
+            } catch {
+                uploadError = uploadError ?? (error as? CloudAPIError) ?? .invalidResponse
+                return nil
+            }
+        }
 
         func exchange() async throws {
             while true {
                 try Task.checkCancellation()
                 guard store.clusterDataEpoch() == epoch else { throw CancellationError() }
-                let page = try await api.sync(cursor: cursor, records: batch.records, token: session.token)
+                let page: CloudPage
+                do {
+                    page = try await api.sync(cursor: cursor, records: batch.records, token: session.token)
+                } catch CloudAPIError.quotaExceeded where !batch.records.isEmpty {
+                    // 服务端拒绝整批，保留待传状态，仍用原游标拉取其他设备的变更。
+                    uploadError = .quotaExceeded
+                    batch = Batch()
+                    continue
+                }
                 try Task.checkCancellation()
                 let decoded = try decode(page, after: cursor, cipher: cipher)
                 let remote = decoded.live.filter { $0.nodeID != live?.nodeID }
@@ -28,21 +56,21 @@ struct CloudSync {
             }
         }
 
-        if let live {
-            let record = try Payload.live(status: live).seal(cipher)
+        if let live, let record = prepare(.live(status: live)) {
             batch.append(record)
         }
         let keys = pending.descriptors.map(\.key)
         for offset in stride(from: 0, to: keys.count, by: 256) {
             let chunk = Array(keys[offset...].prefix(256))
             for snapshot in try store.cloudSnapshots(keys: chunk, ifEpoch: epoch) {
-                let record = try Payload.usage(snapshot: snapshot).seal(cipher)
+                guard let record = prepare(.usage(snapshot: snapshot)) else { continue }
                 if !batch.fits(record) { try await exchange() }
                 batch.append(record)
                 batch.acknowledged.append(snapshot.descriptor)
             }
         }
         try await exchange()
+        if let uploadError { throw uploadError }
         return received
     }
 

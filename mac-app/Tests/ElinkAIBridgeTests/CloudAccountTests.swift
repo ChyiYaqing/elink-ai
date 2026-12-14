@@ -125,6 +125,71 @@ final class CloudAccountTests: XCTestCase {
         XCTAssertEqual(credentials.cloud?.owner.email, account.email)
     }
 
+    @MainActor
+    func testTwoProcessesCannotMoveCachedHistoryToAnotherAccount() throws {
+        let path = NSTemporaryDirectory() + UUID().uuidString + ".db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let a = UsageStore(path: path)
+        let local = ClusterCredentials(nodeID: "local", nodeName: "Local")
+        XCTAssertTrue(a.saveClusterCredentialsData(try ClusterCrypto.encoder.encode(local)))
+        let b = UsageStore(path: path)
+        let first = ClusterManager(store: a)
+        let stale = ClusterManager(store: b)
+        let epoch = b.clusterDataEpoch()
+        let account = session()
+        try first.setCloudIdentity(.active(account))
+        try seed(a)
+        XCTAssertThrowsError(try stale.setCloudIdentity(.active(session("other@gmail.com"))))
+        XCTAssertFalse(b.hasCurrentSyncIdentity())
+        XCTAssertNil(b.mergeClusterSnapshots([], ifEpoch: epoch))
+        XCTAssertThrowsError(try b.cloudPending(ifEpoch: epoch))
+        XCTAssertThrowsError(try b.cloudSnapshots(keys: a.clusterManifest().map(\.key), ifEpoch: epoch))
+        XCTAssertThrowsError(try b.applyCloudPage(cursor: 11, snapshots: [], live: [], acknowledged: [], ifEpoch: epoch))
+        let restored = ClusterManager(store: UsageStore(path: path))
+        XCTAssertEqual(restored.cloud.email, account.email)
+        XCTAssertEqual(try a.cloudPending(ifEpoch: a.clusterDataEpoch()).cursor, 0)
+    }
+
+    @MainActor
+    func testDamagedCredentialsCannotTurnRemoteDataIntoMigration() throws {
+        let store = try makeStore()
+        XCTAssertTrue(store.saveClusterCredentialsData(Data("corrupt".utf8)))
+        let manager = ClusterManager(store: store)
+        XCTAssertEqual(store.clusterCredentialsData(), Data("corrupt".utf8))
+        XCTAssertThrowsError(try manager.setCloudIdentity(.active(session())))
+    }
+
+    @MainActor
+    func testOriginalBeatsLegacyCopyEvenWhenOriginalLogsInLast() throws {
+        let a = try makeStore()
+        let b = try makeStore()
+        func legacy(_ node: String) -> ClusterCredentials {
+            .init(nodeID: node, nodeName: node, clusterID: "legacy",
+                  clusterSecret: Data(repeating: 2, count: 32).base64EncodedString())
+        }
+        let first = ClusterManager(store: a, credentials: legacy("a"))
+        let second = ClusterManager(store: b, credentials: legacy("b"))
+        b.record(day: day, provider: "claude", models: ["opus": 8], expectedBucketTimeZone: nil)
+        b.recordHourly(day: day, provider: "claude", hours: [9: ["opus": 8]], expectedBucketTimeZone: nil)
+        let original = try XCTUnwrap(b.clusterManifest().first)
+        let copy = ClusterUsageSnapshot(key: original.key, revision: original.revision, observedAt: Date(),
+                                        models: ["opus": 8])
+        _ = a.mergeClusterSnapshots([copy], ifEpoch: a.clusterDataEpoch())
+        let login = session()
+        try first.setCloudIdentity(.active(login))
+        try second.setCloudIdentity(.active(login))
+        let old = try XCTUnwrap(a.clusterManifest().first)
+        let latest = try XCTUnwrap(b.clusterManifest().first)
+        XCTAssertEqual(old.revision, original.revision)
+        XCTAssertGreaterThan(latest.revision, old.revision)
+        let full = try XCTUnwrap(b.clusterSnapshots(keys: [latest.key]).first)
+        let c = try makeStore()
+        c.configureClusterStorage(nodeID: "c", nodeName: "C", aggregationEnabled: true)
+        let winner = latest.revision > old.revision ? full : copy
+        try c.applyCloudPage(cursor: 2, snapshots: [winner], live: [], acknowledged: [], ifEpoch: c.clusterDataEpoch())
+        XCTAssertEqual(c.clusterSnapshots(keys: [latest.key]).first?.hours?["9"], ["opus": 8])
+    }
+
     func testDetailChangesAfterUploadAreNotLost() throws {
         let store = try makeStore()
         store.configureClusterStorage(nodeID: "local", nodeName: "Local", aggregationEnabled: true)

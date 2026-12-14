@@ -4,6 +4,10 @@ import XCTest
 final class CloudSyncTests: XCTestCase {
     private let session = CloudSession(email: "fixture@gmail.com", token: "token", secret: .generate(timezone: "UTC"))
 
+    private enum Rejection: Int, Error {
+        case invalidCursor = 400, revoked = 401, quota = 413
+    }
+
     override func tearDown() {
         CloudAPIStub.handler = nil
         super.tearDown()
@@ -31,7 +35,13 @@ final class CloudSyncTests: XCTestCase {
             XCTAssertLessThanOrEqual(body.count, 1_048_576)
             let upload = try JSONDecoder().decode(Upload.self, from: body)
             XCTAssertLessThanOrEqual(upload.records.count, 256)
-            let page = try reply(upload.cursor, upload.records)
+            let page: CloudPage
+            do {
+                page = try reply(upload.cursor, upload.records)
+            } catch let rejection as Rejection {
+                let body = rejection == .invalidCursor ? #"{"error":"invalid_request","field":"cursor"}"# : ""
+                return (rejection.rawValue, body)
+            }
             let response = Response(cursor: page.cursor, records: page.records, has_more: page.hasMore)
             return (200, String(decoding: try JSONEncoder().encode(response), as: UTF8.self))
         }
@@ -189,7 +199,10 @@ final class CloudSyncTests: XCTestCase {
         let epoch = a.clusterDataEpoch()
         a.record(day: "2026-12-14", provider: "codex", models: ["gpt": 7], expectedBucketTimeZone: nil)
         let client = sync(a) { _, records in
-            try a.saveCloudCredentials(Data("new".utf8), resetRemote: true, resetProgress: true)
+            let old = ClusterCredentials(nodeID: "a", nodeName: "Mac")
+            var next = old
+            next.cloud = .active(self.session)
+            try a.saveCloudCredentials(next, replacing: old)
             return CloudPage(cursor: 8, records: records, hasMore: false)
         }
         do {
@@ -210,10 +223,18 @@ final class CloudSyncTests: XCTestCase {
             let store = UsageStore(path: path)
             store.configureClusterStorage(nodeID: "a", nodeName: "Mac", aggregationEnabled: true)
             store.record(day: "2026-12-14", provider: "codex", models: ["gpt": 7], expectedBucketTimeZone: nil)
+            let live = ClusterLiveStatus(nodeID: "b", nodeName: "Mini", observedAt: Date(),
+                                         claude: AgentStatus(), codex: AgentStatus())
+            let cipher = try AccountCrypto.RecordCipher(session.secret)
+            let id = cipher.recordID(.live(node: "b"))
+            let revision = Int64((live.observedAt.timeIntervalSince1970 * 1000).rounded())
+            let bytes = try ClusterCrypto.encoder.encode(["live": ["status": live]])
+            let remote = CloudRecord(recordID: id, revision: revision,
+                                     sealed: try cipher.seal(bytes, recordID: id, revision: revision))
             let client = sync(store) { cursor, records in
                 if cursor == 0 {
                     XCTAssertEqual(records.count, 1)
-                    return CloudPage(cursor: 9, records: records, hasMore: true)
+                    return CloudPage(cursor: 9, records: records + [remote], hasMore: true)
                 }
                 XCTAssertEqual(cursor, 9)
                 XCTAssertTrue(records.isEmpty)
@@ -228,6 +249,7 @@ final class CloudSyncTests: XCTestCase {
         }
         let reopened = UsageStore(path: path)
         reopened.configureClusterStorage(nodeID: "a", nodeName: "Mac", aggregationEnabled: true)
+        XCTAssertEqual(reopened.cloudLiveStatuses()["b"]?.nodeName, "Mini")
         let client = sync(reopened) { cursor, records in
             XCTAssertEqual(cursor, 9)
             XCTAssertTrue(records.isEmpty)
@@ -237,21 +259,98 @@ final class CloudSyncTests: XCTestCase {
         XCTAssertEqual(reopened.clusterManifest().count, 1)
     }
 
-    func testOversizeRecordIsNotAcknowledgedOrSent() async throws {
+    func testInvalidCursorAfterServerRollbackResendsAllHistoryOnlyOnce() async throws {
+        for rejectRetry in [false, true] {
+            let a = store("a")
+            let epoch = a.clusterDataEpoch()
+            a.record(day: "2026-12-14", provider: "codex", models: ["gpt": 7], expectedBucketTimeZone: nil)
+            try a.applyCloudPage(cursor: 12, snapshots: [], live: [], acknowledged: a.clusterManifest(), ifEpoch: epoch)
+            var cursors: [Int64] = []
+            let client = sync(a) { cursor, records in
+                cursors.append(cursor)
+                if cursors.count == 1 {
+                    XCTAssertTrue(records.isEmpty)
+                    throw Rejection.invalidCursor
+                }
+                guard cursors.count == 2 else { throw URLError(.badServerResponse) }
+                XCTAssertEqual(records.count, 1)
+                if rejectRetry { throw Rejection.invalidCursor }
+                return CloudPage(cursor: 1, records: records, hasMore: false)
+            }
+            do {
+                _ = try await client.run(session: session, epoch: epoch, live: nil)
+                XCTAssertFalse(rejectRetry)
+            } catch {
+                XCTAssertTrue(rejectRetry)
+                XCTAssertEqual(error as? CloudAPIError, .invalidCursor)
+            }
+            XCTAssertEqual(cursors, [12, 0])
+            let pending = try a.cloudPending(ifEpoch: epoch)
+            XCTAssertEqual(pending.cursor, rejectRetry ? 0 : 1)
+            XCTAssertEqual(pending.descriptors.count, rejectRetry ? 1 : 0)
+        }
+    }
+
+    func testOversizeRecordDoesNotBlockValidUploadsOrSubsequentRevocation() async throws {
         let a = store("a")
         let epoch = a.clusterDataEpoch()
         a.record(day: "2026-12-14", provider: "codex", models: [String(repeating: "x", count: 65_536): 1],
                  expectedBucketTimeZone: nil)
-        let client = sync(a) { _, _ in
-            XCTFail("Oversize record escaped to the network")
-            throw URLError(.badURL)
+        a.record(day: "2026-12-15", provider: "codex", models: ["gpt": 7], expectedBucketTimeZone: nil)
+        let client = sync(a) { cursor, records in
+            if cursor == 0 {
+                XCTAssertEqual(records.count, 1)
+                return CloudPage(cursor: 5, records: records, hasMore: false)
+            }
+            XCTAssertEqual(cursor, 5)
+            XCTAssertTrue(records.isEmpty)
+            throw Rejection.revoked
         }
-        do {
-            _ = try await client.run(session: session, epoch: epoch, live: nil)
-            XCTFail("Oversize record accepted")
-        } catch {
-            XCTAssertEqual(error as? CloudAPIError, .quotaExceeded)
+        for expected in [CloudAPIError.quotaExceeded, .unauthorized] {
+            do {
+                _ = try await client.run(session: session, epoch: epoch, live: nil)
+                XCTFail("Expected \(expected)")
+            } catch {
+                XCTAssertEqual(error as? CloudAPIError, expected)
+            }
+            let pending = try a.cloudPending(ifEpoch: epoch)
+            XCTAssertEqual(pending.cursor, 5)
+            XCTAssertEqual(pending.descriptors.map(\.key.day), ["2026-12-14"])
         }
-        XCTAssertEqual(try a.cloudPending(ifEpoch: epoch).descriptors.count, 1)
+    }
+
+    func testInvalidLocalPayloadAndRejectedBatchStillPullRemoteChanges() async throws {
+        let peer = store("b")
+        peer.record(day: "2026-12-14", provider: "claude", models: ["opus": 11], expectedBucketTimeZone: nil)
+        var incoming: [CloudRecord] = []
+        let sender = sync(peer) { _, records in
+            incoming = records
+            return CloudPage(cursor: 1, records: records, hasMore: false)
+        }
+        _ = try await sender.run(session: session, epoch: peer.clusterDataEpoch(), live: nil)
+        for invalid in [true, false] {
+            let a = store("a")
+            let epoch = a.clusterDataEpoch()
+            a.record(day: "2026-12-14", provider: "codex", models: ["gpt": invalid ? Int.max : 7],
+                     expectedBucketTimeZone: nil)
+            var counts: [Int] = []
+            let client = sync(a) { cursor, records in
+                counts.append(records.count)
+                XCTAssertEqual(cursor, 0)
+                if !records.isEmpty { throw Rejection.quota }
+                return CloudPage(cursor: 1, records: incoming, hasMore: false)
+            }
+            do {
+                _ = try await client.run(session: session, epoch: epoch, live: nil)
+                XCTFail("Expected a deferred upload error")
+            } catch {
+                XCTAssertEqual(error as? CloudAPIError, invalid ? .invalidResponse : .quotaExceeded)
+            }
+            XCTAssertEqual(counts, invalid ? [0] : [1, 0])
+            let pending = try a.cloudPending(ifEpoch: epoch)
+            XCTAssertEqual(pending.cursor, 1)
+            XCTAssertEqual(pending.descriptors.map(\.key.originNodeID), ["a"])
+            XCTAssertEqual(a.clusterUsage(provider: "claude", since: "2026-12-14").first?.tokens, 11)
+        }
     }
 }

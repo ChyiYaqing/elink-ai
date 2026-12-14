@@ -201,7 +201,10 @@ final class CloudAccount: ObservableObject {
             errorMessage = nil
             return true
         } catch {
-            if identity?.session == session, !(error is CancellationError) { handle(error) }
+            if identity?.session == session, !(error is CancellationError) {
+                manager.restoreCloudUpdates()
+                handle(error)
+            }
             return false
         }
     }

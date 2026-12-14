@@ -61,6 +61,7 @@ final class ClusterManager: ObservableObject {
             configuration.timeoutIntervalForResource = 10
             self.session = URLSession(configuration: configuration)
         }
+        if self.credentials.cloud?.session != nil { liveStatuses = store.cloudLiveStatuses() }
         cloud.manager = self
         enabled = self.credentials.isClustered
         clusterID = self.credentials.clusterID
@@ -345,20 +346,19 @@ final class ClusterManager: ObservableObject {
 
     @MainActor
     func setCloudIdentity(_ next: CloudIdentity) throws {
-        var value = lock.holding { credentials }
-        let oldZone = Self.resolvedTimeZone(value.timezone)
-        let different = value.cloud.map { $0.owner != next.owner } ?? false
-        let first = value.cloud == nil
+        let old = lock.holding { credentials }
+        let oldZone = Self.resolvedTimeZone(old.timezone)
+        var value = old
         value.clusterID = nil
         value.clusterSecret = nil
         value.cloud = next
         value.timezone = next.session?.secret.timezone
-        try store.saveCloudCredentials(ClusterCrypto.encoder.encode(value), resetRemote: different,
-                                       resetProgress: first || different)
+        try store.saveCloudCredentials(value, replacing: old)
+        let cached = next.session == nil ? [:] : store.cloudLiveStatuses()
         lock.holding {
             credentialsGeneration += 1
             credentials = value
-            liveStatuses.removeAll()
+            liveStatuses = cached
             replayNonces.removeAll()
             knownPeers.removeAll()
             pairing = nil
@@ -371,8 +371,16 @@ final class ClusterManager: ObservableObject {
         clusterID = nil
         store.setClusterAggregationEnabled(value.isClustered)
         enabled = value.isClustered
+        NotificationCenter.default.post(name: UsageStore.dataDidChangeNotification, object: nil)
         StatusService.setAggregationTimeZone(value.timezone)
         if oldZone != Self.resolvedTimeZone(value.timezone) { onAggregationTimeZoneChange?() }
+        refreshPublishedState()
+    }
+
+    @MainActor
+    func restoreCloudUpdates() {
+        let statuses = store.cloudLiveStatuses()
+        lock.holding { liveStatuses = statuses }
         refreshPublishedState()
     }
 
@@ -646,7 +654,9 @@ final class ClusterManager: ObservableObject {
                 includeGemini || $0.key.provider != "gemini"
             }
         )
-        guard currentClusterID == manifest.clusterID else { return .error("unauthorized", status: 401) }
+        guard currentClusterID == manifest.clusterID, store.hasCurrentSyncIdentity() else {
+            return .error("unauthorized", status: 401)
+        }
         return secureResponse(manifest, key: auth.key)
     }
 
@@ -656,7 +666,7 @@ final class ClusterManager: ObservableObject {
                 ClusterPullRequest.self, data: request.body, key: auth.key
               ), sender == auth.nodeID else { return .error("unauthorized", status: 401) }
         let snapshots = store.clusterSnapshots(keys: Array(pull.keys.prefix(200)))
-        guard currentClusterID != nil else { return .error("unauthorized", status: 401) }
+        guard currentClusterID != nil, store.hasCurrentSyncIdentity() else { return .error("unauthorized", status: 401) }
         return secureResponse(ClusterPullResponse(snapshots: snapshots), key: auth.key)
     }
 

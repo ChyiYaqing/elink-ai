@@ -41,7 +41,7 @@ struct CloudPage: Decodable, Equatable {
 
 enum CloudAPIError: LocalizedError, Equatable {
     case unauthorized, invalidLogin, invalidEmail, gmailRequired, invalidPassword, invalidCode
-    case invalidDevice, deviceLimit, quotaExceeded, rateLimited, invalidResponse, unavailable
+    case invalidDevice, deviceLimit, quotaExceeded, rateLimited, invalidCursor, invalidResponse, unavailable
 
     var errorDescription: String? {
         switch self {
@@ -55,6 +55,7 @@ enum CloudAPIError: LocalizedError, Equatable {
         case .deviceLimit: return tr("设备已达上限，请先移除其他设备", "Device limit reached. Remove another device first.")
         case .quotaExceeded: return tr("同步数据超出限制", "Sync data exceeds the limit.")
         case .rateLimited: return tr("请求过于频繁，请稍后重试", "Too many requests. Try again later.")
+        case .invalidCursor: return tr("云端同步进度已失效，请重试", "Cloud sync progress is out of date. Try again.")
         case .invalidResponse: return tr("无法验证云端数据", "Unable to verify cloud data.")
         case .unavailable: return tr("暂时无法连接云服务", "Cloud service unavailable. Try again later.")
         }
@@ -224,6 +225,12 @@ struct CloudAPI {
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw CloudAPIError.invalidResponse }
         switch status {
         case expected: return data
+        case 400 where path == "sync":
+            guard let body = try? JSONDecoder().decode([String: String].self, from: data),
+                  body["error"] == "invalid_request", body["field"] == "cursor" else {
+                throw CloudAPIError.invalidResponse
+            }
+            throw CloudAPIError.invalidCursor
         case 401: throw token == nil ? CloudAPIError.invalidLogin : CloudAPIError.unauthorized
         case 403: throw CloudAPIError.invalidCode
         case 409: throw CloudAPIError.deviceLimit
