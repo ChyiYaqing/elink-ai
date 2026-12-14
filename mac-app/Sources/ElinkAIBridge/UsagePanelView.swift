@@ -1942,6 +1942,9 @@ enum UsagePresentation {
         let heading: String
         let identityCaption: String?
         let fullName: String
+        /// The heading already shows the whole email. Repeating it on every row
+        /// truncates the window titles until 5h and 7d look the same.
+        let tagsWindows: Bool
 
         init(_ account: QuotaAccount?, among accounts: [QuotaAccount] = []) {
             guard let account else {
@@ -1949,6 +1952,7 @@ enum UsagePresentation {
                 heading = visibleName
                 identityCaption = nil
                 fullName = visibleName
+                tagsWindows = true
                 return
             }
             // Identical labels can occur across paired Macs. The configured ID
@@ -1956,12 +1960,13 @@ enum UsagePresentation {
             visibleName = accounts.contains { $0.id != account.id && $0.label == account.label }
                 ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
                 : account.label
-            heading = account.label
+            heading = account.displayName
+            tagsWindows = account.email == nil
             identityCaption = account.unidentified == true
                 ? tr("账号未识别", "Account unknown") : nil
             fullName = account.unidentified == true
                 ? tr("账号未识别 · \(account.label)", "Account unknown · \(account.label)")
-                : "\(account.label) · \(account.id)"
+                : "\(account.displayName) · \(account.id)"
         }
     }
 
@@ -2080,7 +2085,7 @@ struct ProviderCard: View {
                             }
                         }
                         Spacer(minLength: 2)
-                        if accounts.filter({ $0.label == account.label }).count > 1 {
+                        if accounts.filter({ $0.displayName == account.displayName }).count > 1 {
                             Text(account.id.suffix(6).uppercased())
                                 .font(.system(size: 9, design: .monospaced))
                                 .lineLimit(1)
@@ -2228,15 +2233,17 @@ struct ProviderCard: View {
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
-            Text(owner.visibleName)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(accent)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .padding(.horizontal, 4)
-                .padding(.vertical, 1)
-                .background(accent.opacity(0.10), in: Capsule())
-                .layoutPriority(1)
+            if owner.tagsWindows {
+                Text(owner.visibleName)
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(accent)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 1)
+                    .background(accent.opacity(0.10), in: Capsule())
+                    .layoutPriority(1)
+            }
         }
         .help("\(title) · \(owner.fullName)")
         .accessibilityElement(children: .ignore)

@@ -8,6 +8,14 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
     var usage: ProviderUsage
     var unidentified: Bool? = nil
     var sourceNode: String? = nil
+    /// Local display only; deliberately absent from CodingKeys.
+    var email: String? = nil
+
+    enum CodingKeys: String, CodingKey {
+        case id, label, usage, unidentified, sourceNode
+    }
+
+    var displayName: String { email ?? label }
 
     var status: AgentStatus {
         var value = AgentStatus()
@@ -80,7 +88,7 @@ enum QuotaIdentity {
         guard let identity = usage.quotaOwnerID else { return nil }
         let id = protect(identity)
         let label = tr("账号 \(id.suffix(6).uppercased())", "Account \(id.suffix(6).uppercased())")
-        return QuotaAccount(id: id, label: label, usage: usage)
+        return QuotaAccount(id: id, label: label, usage: usage, email: usage.accountEmail)
     }
 
     static func nodeLabel(_ nodeID: String, name: String) -> String {

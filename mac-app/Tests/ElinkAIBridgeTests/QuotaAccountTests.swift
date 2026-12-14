@@ -217,7 +217,9 @@ final class QuotaAccountTests: XCTestCase {
     }
 
     func testAutomaticCollectsThreeAccountsWithoutConfigurationAndDoesNotExportSecrets() throws {
-        let token = try jwt(["sub": "test-codex-user", "email": "private@example.test"])
+        let token = try jwt(["sub": "test-codex-user",
+                             "https://api.openai.com/profile": ["email": "private-codex@example.test"]])
+        let claudeConfig = Data(#"{"oauthAccount":{"accountUuid":"private-account","organizationUuid":"private-org","emailAddress":"private-claude@example.test"}}"#.utf8)
         let agy = Data(#"{"email":"private@example.test","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.30}]}]}}}"#.utf8)
         let emptyCache = root.appendingPathComponent("missing-antigravity").path
         let fetcher = UsageFetcher(claudeCredentialProvider: {
@@ -225,7 +227,8 @@ final class QuotaAccountTests: XCTestCase {
                 quotaOwnerID: QuotaIdentity.account("claude-oauth", parts: ["private-account", "private-org"])))
         }, codexCredentialsProvider: {
             .success((token, "private-workspace"))
-        }, antigravityStatuslinePath: emptyCache, antigravityUsageProvider: { agy },
+        }, claudeConfigProvider: { claudeConfig },
+        antigravityStatuslinePath: emptyCache, antigravityUsageProvider: { agy },
         requestHandler: { [self] request in
             switch request.url?.host {
             case "api.anthropic.com": return outcome(#"{"five_hour":{"utilization":20}}"#)
@@ -238,6 +241,8 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(snapshot.codex.accounts?.first?.usage.primary.percent, 35)
         XCTAssertNil(snapshot.codex.accounts?.first?.usage.weekly.percent, "Do not attach the legacy log's weekly window")
         XCTAssertEqual(snapshot.gemini.accounts?.first?.usage.weekly.percent, 70)
+        XCTAssertEqual([snapshot.claude, snapshot.codex, snapshot.gemini].map { $0.accounts?.first?.displayName },
+                       ["private-claude@example.test", "private-codex@example.test", "private@example.test"])
         let publicJSON = String(decoding: snapshot.jsonData(), as: UTF8.self)
         let wire = String(decoding: try ClusterCrypto.encoder.encode(snapshot), as: UTF8.self)
         for forbidden in ["private", "quotaSource", "quotaOwnerID", "test-codex-user", token] {
@@ -251,6 +256,34 @@ final class QuotaAccountTests: XCTestCase {
             clusterID: "other", clusterSecret: Data(repeating: 17, count: 32).base64EncodedString(), timezone: nil))
         XCTAssertNotEqual(snapshot.gemini.accounts?.first?.id,
                           ClusterCrypto.protectedQuotaID(rawGemini, clusterKey: otherCluster))
+    }
+
+    func testClaudeEmailRequiresTheSameAccountAndOrganization() {
+        let config = Data(#"{"oauthAccount":{"accountUuid":"user","organizationUuid":"org","emailAddress":"me@example.test"}}"#.utf8)
+        func email(_ user: String, _ org: String) -> String? {
+            UsageFetcher.claudeEmail(ownerID: QuotaIdentity.account("claude-oauth", parts: [user, org]), config: config)
+        }
+        XCTAssertEqual(email("user", "org"), "me@example.test")
+        XCTAssertNil(email("other", "org"))
+        XCTAssertNil(email("user", "other"))
+        XCTAssertNil(UsageFetcher.claudeEmail(ownerID: nil, config: config))
+    }
+
+    func testMergedAccountKeepsLocalEmailWhenAPeerObservationIsNewer() throws {
+        let now = Date()
+        func status(_ percent: Double, age: Double, email: String?) -> AgentStatus {
+            let usage = ProviderUsage(primary: UsageWindow(percent: percent), fetchedAt: now.addingTimeInterval(-age))
+            var value = AgentStatus()
+            value.accounts = [QuotaAccount(id: "same", label: "Account", usage: usage, email: email)]
+            value.quota = usage
+            return value
+        }
+        let merged = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, status(42, age: 5, email: nil)),
+            (now, status(30, age: 60, email: "me@example.test")),
+        ], now: now)?.first)
+        XCTAssertEqual(merged.usage.primary.percent, 42)
+        XCTAssertEqual(merged.displayName, "me@example.test")
     }
 
     func testAutomaticRestartRestoresOnlyTheSameCredentialAndScopeOnRateLimit() throws {

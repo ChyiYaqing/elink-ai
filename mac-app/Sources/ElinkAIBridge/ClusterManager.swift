@@ -452,9 +452,12 @@ final class ClusterManager: ObservableObject {
                   let status = preferredUsageStatus(rows.map { ($0.date, $0.account.status) },
                                                     now: now, errorFreeTolerance: 0) else { return nil }
             // Carry the name of the node that supplied the chosen observation.
-            return rows.filter { $0.account.status.quota == status.quota }
+            var chosen = rows.filter { $0.account.status.quota == status.quota }
                 .sorted { ($0.account.sourceNode ?? "") < ($1.account.sourceNode ?? "") }
                 .first?.account
+            // Peers never send the email; keep this Mac's own when theirs is newer.
+            chosen?.email = rows.compactMap(\.account.email).first
+            return chosen
         }
     }
 
