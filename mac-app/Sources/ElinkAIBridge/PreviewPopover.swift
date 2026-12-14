@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import SwiftUI
 
 final class PreviewPopoverController: NSObject, NSPopoverDelegate {
@@ -16,6 +17,8 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
     private var clickMonitor: Any?
     private var loadingPreview = false
     private var loadingSnapshot = false
+    private var accountChanges: AnyCancellable?
+    private var accountGeneration = 0
     private var actionInFlight = false
     private let sessionMonitor = AgentSessionMonitor()
     private var loadingSessions = false
@@ -238,6 +241,18 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
         popover.contentViewController = hosting
         popover.behavior = .transient
         popover.delegate = self
+        accountChanges = cluster.cloud.$identity.dropFirst().sink { [weak self] _ in
+            guard let self else { return }
+            self.accountGeneration += 1
+            self.model.claude = AgentStatus()
+            self.model.codex = AgentStatus()
+            self.model.gemini = AgentStatus()
+            self.model.claudeCost = nil
+            self.model.codexCost = nil
+            self.model.geminiCost = nil
+            self.model.updatedText = tr("用量更新中…", "Updating usage…")
+            if self.popover.isShown { self.reloadSnapshot() }
+        }
     }
 
     func toggle(relativeTo button: NSStatusBarButton) {
@@ -439,6 +454,7 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
     private func reloadSnapshot() {
         guard !loadingSnapshot else { return }
         loadingSnapshot = true
+        let generation = accountGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             // 快照先取：它顺带把当天的用量落库，成本汇总紧接着读的就是这一份
@@ -446,6 +462,10 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
             let costs = Self.costSummaries()
             DispatchQueue.main.async {
                 self.loadingSnapshot = false
+                guard self.accountGeneration == generation else {
+                    if self.popover.isShown { self.reloadSnapshot() }
+                    return
+                }
                 withAnimation(.easeOut(duration: 0.3)) {
                     self.model.claude = snapshot.claude
                     self.model.codex = snapshot.codex

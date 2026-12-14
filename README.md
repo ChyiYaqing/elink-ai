@@ -254,26 +254,27 @@ estimate, not the provider's bill or a subscription quota.
 
 ### Sync usage across hosts
 
-Open Settings → Multi-Host Sync on the first host and create a sync cluster.
-Choose “Add Host” to show a six-digit code, then enter that code and the first
-host's address on another host. Bonjour discovers peers on a normal LAN; a manual
-`host:8765` address also works when a VPN does not forward multicast discovery.
-If both hosts accidentally created separate one-node clusters, use “Join Another
-Cluster” on either host; entering all six digits submits pairing automatically
-and keeps that host's local usage history.
+On your first Mac, open **Settings → Multi-Host Sync → Register**. Enter a
+Gmail address, request a six-digit email code, and choose a unique Elink
+password of at least 12 characters. If you already have an Elink account,
+choose **Sign In**. Sign in with the same account on each additional Mac.
 
-Each host keeps the latest per-node daily/model snapshots, each carrying that
-day's hour-by-hour distribution so the day range can also be split by host.
-Hosts running an older version keep syncing; they simply contribute no hourly
-detail, which is reported as unknown rather than as zero. The dashboard and
-`/v1/status` return the cluster-wide sum, while quota windows use the freshest
-observation independently for each identified account, or separately per Mac
-when the account is unrecognized. Quota percentages are never added together.
-Pairing and sync never transfer OAuth credentials or raw logs.
-The node identity and cluster secret are stored in the local
-`~/Library/Application Support/ElinkAI/usage.db` SQLite database. The directory
-uses owner-only (`0700`) permissions and the database uses `0600`; elink-ai does
-not put cluster credentials in macOS Keychain.
+On first sign-in, Elink encrypts and uploads the usage snapshots this Mac
+knows about, including history from the previous sync cluster. Direct sync
+stops on that Mac. Upgrade and sign in on each Mac to keep sharing updates.
+The Mac checks for changes every 30 seconds and schedules a sync two seconds
+after local usage changes. Offline changes stay on disk until a sync succeeds.
+
+The device list shows recent activity. Removing a device revokes its session.
+It keeps data it already downloaded. Switching accounts clears cached remote
+history and keeps this Mac’s usage. The dashboard and `/v1/status` show the
+combined usage. Elink never adds quota percentages together.
+
+Elink encrypts usage and live status on the Mac. The server can see email
+addresses, device names, timestamps and ciphertext sizes. Elink stores the
+session token and account key in
+`~/Library/Application Support/ElinkAI/usage.db` with owner-only permissions.
+The password stays on the Mac and is never saved by Elink.
 
 Build an ad-hoc-signed menu-bar app bundle with:
 

@@ -16,64 +16,6 @@ final class UsagePanelViewTests: XCTestCase {
         super.tearDown()
     }
 
-    func testClusterFeedbackFollowsCurrentBackgroundSyncState() {
-        let failure = "同步失败：节点认证失败"
-
-        XCTAssertEqual(
-            UsagePanelView.clusterFeedbackMessage(
-                transient: failure,
-                currentError: "节点认证失败"
-            ),
-            failure
-        )
-        XCTAssertNil(UsagePanelView.clusterFeedbackMessage(
-            transient: failure,
-            currentError: nil
-        ))
-        XCTAssertEqual(
-            UsagePanelView.clusterFeedbackMessage(
-                transient: "同步完成",
-                currentError: nil
-            ),
-            "同步完成"
-        )
-        XCTAssertEqual(
-            UsagePanelView.clusterFeedbackMessage(
-                transient: "同步完成",
-                currentError: "节点已离线"
-            ),
-            "同步失败：节点已离线"
-        )
-        XCTAssertNil(UsagePanelView.clusterFeedbackMessage(
-            transient: "连接失败：请求超时",
-            currentError: nil
-        ))
-        XCTAssertEqual(
-            UsagePanelView.clusterFeedbackMessage(
-                transient: "配对失败：配对码已过期",
-                currentError: nil
-            ),
-            "配对失败：配对码已过期"
-        )
-    }
-
-    func testCompatiblePairingPeerIsPreferredOverEarlierLegacyPeer() {
-        let legacy = DiscoveredClusterPeer(
-            nodeID: "legacy", name: "A Legacy", endpoint: "http://legacy:8765",
-            clusterID: nil, pairable: true, pairingProtocol: 2
-        )
-        let compatible = DiscoveredClusterPeer(
-            nodeID: "current", name: "B Current", endpoint: "http://current:8765",
-            clusterID: nil, pairable: true,
-            pairingProtocol: DiscoveredClusterPeer.currentPairingProtocol
-        )
-
-        XCTAssertEqual(
-            UsagePanelView.preferredPairingPeer(in: [legacy, compatible])?.nodeID,
-            "current"
-        )
-    }
-
     @MainActor
     func testAgentSessionsCardDefaultsCollapsedAndExpandedRowsIncreaseHeight() {
         let session = AgentSession(
@@ -328,7 +270,7 @@ final class UsagePanelViewTests: XCTestCase {
     }
 
     @MainActor
-    func testSingleNodeClusterShowsPairingCodeInput() {
+    func testLegacyClusterOffersCloudSignInInsteadOfPairing() {
         let path = NSTemporaryDirectory() + "elink-panel-\(UUID().uuidString).db"
         defer { try? FileManager.default.removeItem(atPath: path) }
         let store = UsageStore(path: path)
@@ -355,16 +297,87 @@ final class UsagePanelViewTests: XCTestCase {
 
         let placeholders = host.descendants
             .compactMap { ($0 as? NSTextField)?.placeholderString }
-        XCTAssertTrue(
-            placeholders.contains { $0.contains("配对码，例如 ABCD-EFGH-JKMN-PQRS") },
-            "单节点集群应直接显示新版配对码输入框，实际输入框：\(placeholders)"
-        )
-        // 界面上不允许再出现旧版 6 位配对码的文案
-        let texts = host.descendants.compactMap { ($0 as? NSTextField)?.stringValue }
-        XCTAssertFalse(
-            (texts + placeholders).contains { $0.contains("6 位") },
-            "仍有旧版 6 位配对码文案残留"
-        )
+        XCTAssertTrue(placeholders.contains("邮箱地址"))
+        XCTAssertFalse(placeholders.contains { $0.contains("配对码") || $0.contains("集群主机地址") })
+        XCTAssertTrue(host.descendants.contains { ($0 as? NSSecureTextField)?.placeholderString == "Elink 密码" })
+    }
+
+    @MainActor
+    func testCloudSettingsPreview() async throws {
+        let path = NSTemporaryDirectory() + "elink-cloud-preview-\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let store = UsageStore(path: path)
+        let session = CloudSession(email: "elink.test@gmail.com", token: "preview",
+                                   secret: .generate(timezone: "Asia/Singapore"))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        CloudAPIStub.handler = { request in
+            if request.url?.path == "/v1/sync" {
+                XCTAssertEqual(request.httpMethod, "POST")
+                return (200, #"{"cursor":0,"records":[],"has_more":false}"#)
+            }
+            XCTAssertEqual(request.url?.path, "/v1/devices")
+            XCTAssertEqual(request.httpMethod, "GET")
+            return (200, """
+            {"current":"mac","devices":[
+                {"id":"mac","name":"MacBook Air","last_seen_at":1797249600},
+                {"id":"mini","name":"Mac mini","last_seen_at":1797249400}
+            ]}
+            """)
+        }
+        defer { CloudAPIStub.handler = nil }
+        let modes: [(String, CloudIdentity?)] = [
+            ("login", nil), ("register", nil), ("expired", .expired(CloudIdentity.active(session).owner)),
+            ("devices", .active(session))
+        ]
+        for (mode, identity) in modes {
+            if mode == "devices" {
+                store.upsertClusterNode(ClusterNodeRecord(nodeID: "mini", name: "Mac mini",
+                                                          lastSeenAt: Date(), lastSyncAt: Date()))
+            }
+            let credentials = ClusterCredentials(nodeID: "mac", nodeName: "MacBook Air", cloud: identity)
+            let cluster = ClusterManager(store: store, credentials: credentials,
+                                         cloudAPI: CloudAPI(session: URLSession(configuration: config)))
+            if mode == "devices" {
+                let synced = await cluster.cloud.syncNow()
+                XCTAssertTrue(synced)
+                let refreshed = await cluster.cloud.refreshDevices()
+                XCTAssertTrue(refreshed)
+                XCTAssertEqual(cluster.cloud.devices.map(\.id), ["mac", "mini"])
+            }
+            let model = PanelModel()
+            model.showSettings = true
+            model.theme = .washi
+            let view = UsagePanelView(
+                model: model, updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
+                mesh: MeshMonitor(store: store, lighthouseURL: nil), kiwi: KiwiVMMonitor(credentials: []),
+                initialClusterExpanded: true, initialCloudRegistration: mode == "register"
+            )
+            let host = NSHostingView(rootView: view)
+            host.frame = NSRect(x: 0, y: 0, width: 440, height: 700)
+            host.layoutSubtreeIfNeeded()
+
+            let fields = host.descendants.compactMap { $0 as? NSTextField }
+            let secure = fields.compactMap { ($0 as? NSSecureTextField)?.placeholderString }
+            XCTAssertEqual(secure.contains("Elink 密码"), mode == "login" || mode == "expired")
+            XCTAssertEqual(secure.contains("新密码，至少 12 个字符"), mode == "register")
+            XCTAssertEqual(secure.contains("确认新密码"), mode == "register")
+            XCTAssertEqual(secure.contains("6 位邮件验证码"), mode == "register")
+            for field in fields {
+                let frame = host.convert(field.bounds, from: field)
+                XCTAssertGreaterThanOrEqual(frame.minX, host.bounds.minX)
+                XCTAssertLessThanOrEqual(frame.maxX, host.bounds.maxX)
+            }
+
+            if let directory = ProcessInfo.processInfo.environment["ELINK_CLOUD_PREVIEW_DIR"] {
+                let url = URL(fileURLWithPath: directory, isDirectory: true)
+                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+                let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+                host.cacheDisplay(in: host.bounds, to: image)
+                let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
+                try png.write(to: url.appendingPathComponent("cloud-\(mode).png"))
+            }
+        }
     }
 
     func testClusterNodeDetailsResolveAddressForRemoteAndLocalNodes() {
