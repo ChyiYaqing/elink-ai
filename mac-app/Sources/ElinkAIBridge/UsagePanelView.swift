@@ -55,6 +55,10 @@ final class PanelModel: ObservableObject {
     @Published var theme: AppTheme = AppTheme.current
     @Published var panelMaxHeight: CGFloat = 700
 
+    @Published var antigravityStatusline: AntigravityStatusline.State = .configured
+    @Published var antigravityMessage: String?
+    var onInstallAntigravityStatusline: (() -> Void)?
+
     var onSetMode: ((String) -> Void)?
     var onDeviceRefresh: ((String) -> Void)?
     var onRefreshAll: (() -> Void)?
@@ -154,6 +158,10 @@ struct UsagePanelView: View {
                             }
                         }
                         .fixedSize(horizontal: false, vertical: true)
+                        if showGeminiCard, let text = UsagePresentation.antigravityNotice(
+                            model.antigravityStatusline, gemini: model.gemini, message: model.antigravityMessage) {
+                            antigravityNotice(text, theme)
+                        }
                         if model.agentSessionsEnabled && !model.agentSessions.isEmpty {
                             AgentSessionsCard(sessions: model.agentSessions, theme: theme) { session in
                                 withAnimation(.easeOut(duration: 0.2)) {
@@ -243,6 +251,20 @@ struct UsagePanelView: View {
             if let child = root.children.first(where: { $0.id == current.id }) { return child }
         }
         return current
+    }
+
+    private func antigravityNotice(_ text: String, _ theme: PanelTheme) -> some View {
+        HStack(spacing: 8) {
+            settingsHeader(theme, icon: "person.crop.circle.badge.questionmark", color: theme.statusWarning,
+                           title: tr("Gemini 账号识别", "Gemini account"), subtitle: text)
+            if model.antigravityStatusline == .needsSetup {
+                PillButton(title: tr("一键配置", "Set up"), icon: "wand.and.stars", theme: theme) {
+                    model.onInstallAntigravityStatusline?()
+                }
+            }
+        }
+        .padding(12)
+        .glassCard(theme)
     }
 
     private var showGeminiCard: Bool {
@@ -1967,6 +1989,24 @@ enum UsagePresentation {
             fullName = account.unidentified == true
                 ? tr("账号未识别 · \(account.label)", "Account unknown · \(account.label)")
                 : "\(account.displayName) · \(account.id)"
+        }
+    }
+
+    /// nil when there is nothing to fix: the account is known or the hook is in place.
+    static func antigravityNotice(_ state: AntigravityStatusline.State, gemini: AgentStatus,
+                                  message: String? = nil) -> String? {
+        if let message { return message }
+        if gemini.accounts?.contains(where: { $0.email != nil }) == true { return nil }
+        switch state {
+        case .notInstalled, .configured:
+            return nil
+        case .needsSetup:
+            return tr("Antigravity 状态栏未接入 Elink，无法识别账号。配置会保留现有状态栏并备份设置。",
+                      "Antigravity's status line does not feed Elink. Setup keeps your current line and backs up settings.")
+        case .missingPython:
+            return AntigravityStatusline.SetupError.missingPython.errorDescription
+        case .unreadable:
+            return AntigravityStatusline.SetupError.unreadable.errorDescription
         }
     }
 

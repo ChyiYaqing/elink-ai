@@ -59,6 +59,19 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
                 self.reload()
             }
         }
+        model.onInstallAntigravityStatusline = { [weak self] in
+            Log.user("set up Antigravity status line")
+            let statusline = AntigravityStatusline()
+            do {
+                try statusline.install()
+                self?.model.antigravityMessage = tr("已配置。在 Antigravity 中运行 /usage 后会显示账号。",
+                                                    "Done. Run /usage in Antigravity to show the account.")
+            } catch {
+                Log.warning("Antigravity status line setup failed: \(error.localizedDescription)", category: "usage")
+                self?.model.antigravityMessage = error.localizedDescription
+            }
+            self?.model.antigravityStatusline = statusline.check()
+        }
         model.onSetDeviceConnectionEnabled = { [weak self] enabled in
             guard let self else { return }
             DeviceClient.isEnabled = enabled
@@ -258,6 +271,7 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
         }
         model.bridgeAddress = "http://\(DeviceClient.localIPv4() ?? "127.0.0.1"):\(port)/v1/status"
         model.settingsMessage = nil
+        model.antigravityMessage = nil
         model.launchAtLogin = LaunchAtLogin.isEnabled()
         model.agentSessionsEnabled = AgentSessionMonitor.isEnabled
         do {
@@ -444,12 +458,16 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
             // 快照先取：它顺带把当天的用量落库，成本汇总紧接着读的就是这一份
             let snapshot = self.status.snapshot()
             let costs = Self.costSummaries()
+            // Named profiles in accounts.json choose their own status line files.
+            let statusline = self.usage.accounts(for: "gemini") == nil
+                ? AntigravityStatusline().check() : .configured
             DispatchQueue.main.async {
                 self.loadingSnapshot = false
                 withAnimation(.easeOut(duration: 0.3)) {
                     self.model.claude = snapshot.claude
                     self.model.codex = snapshot.codex
                     self.model.gemini = snapshot.gemini
+                    self.model.antigravityStatusline = statusline
                     self.model.claudeCost = costs.claude
                     self.model.codexCost = costs.codex
                     self.model.geminiCost = costs.gemini

@@ -169,11 +169,18 @@ not copy the login onto the standalone command's separate quota. When
 no recent account-bearing snapshot is available, the live numbers still
 appear under the reporting device.
 
-On each Mac using Antigravity, the repository's
+On each Mac using Antigravity, the app checks at launch and whenever the
+panel opens that the status line feeds Elink. If it does not, the panel
+offers **Set up**. That copies the bundled hook to
+`~/.gemini/antigravity-cli/`, wraps your current status-line command so its
+output stays the same, and saves the previous settings as
+`settings.json.elink-ai.bak`. Nothing changes until you click it. Later app
+updates refresh the copied hook. The hook needs Python 3.
+
+To configure it by hand, use
 [`hooks/antigravity-statusline.sh`](hooks/antigravity-statusline.sh)
-can be used as the status-line command (use its absolute path). If you
-already have a custom status-line command, keep it and forward the same
-JSON input to the Elink hook as well. Open `/usage` in the signed-in
+as the status-line command, passing any existing command as its one quoted
+argument. Open `/usage` in the signed-in
 Antigravity session to refresh the quota observation. No Elink cloud
 profile is required. The capture works while Antigravity is producing
 its status-line snapshots; it does not identify an idle machine from
