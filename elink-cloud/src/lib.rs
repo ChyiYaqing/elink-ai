@@ -1,7 +1,7 @@
-//! Account server for elink-ai.
+//! Account and encrypted sync server for elink-ai.
 //!
-//! Clients derive every key from the password themselves. The server sees only
-//! `auth_key`, which proves the password, and `wrapped`, which it cannot open.
+//! Clients derive the login and wrapping keys from the password. The random
+//! account key stays encrypted on the server, as do the records it protects.
 
 pub mod api;
 pub mod limit;
