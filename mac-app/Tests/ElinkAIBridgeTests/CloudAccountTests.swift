@@ -151,6 +151,44 @@ final class CloudAccountTests: XCTestCase {
     }
 
     @MainActor
+    func testOldProcessReadsOnlyItsOwnUsageAfterAnotherProcessSwitchesAccount() async throws {
+        let path = NSTemporaryDirectory() + UUID().uuidString + ".db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let a = UsageStore(path: path)
+        let manager = ClusterManager(store: a, credentials: .init(nodeID: "local", nodeName: "Local"))
+        try manager.setCloudIdentity(.active(session()))
+        let b = UsageStore(path: path)
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        CloudAPIStub.handler = { _ in
+            XCTFail("Stale process made a request")
+            return (401, "{}")
+        }
+        defer { CloudAPIStub.handler = nil }
+        let stale = ClusterManager(store: b, cloudAPI: CloudAPI(session: URLSession(configuration: config)))
+        XCTAssertTrue(stale.cloud.signedIn)
+        try manager.setCloudIdentity(.active(session("new@gmail.com")))
+        try seed(a)
+        a.recordHourly(day: day, provider: "claude", hours: [7: ["opus": 10]], expectedBucketTimeZone: nil)
+        a.recordModelCategories(day: day, provider: "claude", usage: ["opus": ["output": 10]],
+                                expectedBucketTimeZone: nil)
+        XCTAssertEqual(a.usage(provider: "claude", since: day).map(\.tokens).sorted(), [10, 40])
+        XCTAssertEqual(b.usage(provider: "claude", since: day).map(\.tokens), [10])
+        XCTAssertEqual(b.hourlyUsage(provider: "claude", day: day).map(\.tokens), [10])
+        XCTAssertEqual(b.modelCategoryUsage(provider: "claude", since: day).map(\.tokens), [10])
+        XCTAssertTrue(b.clusterUsage(provider: "claude", since: day, nodeID: "remote").isEmpty)
+        XCTAssertTrue(b.clusterHourlyUsage(provider: "claude", day: day).isEmpty)
+        XCTAssertTrue(b.clusterModelCategoryUsage(provider: "claude", since: day, nodeID: "remote").isEmpty)
+        XCTAssertTrue(b.clusterManifest().isEmpty)
+        XCTAssertTrue(b.clusterSnapshots(keys: a.clusterManifest().map(\.key)).isEmpty)
+        let local = BridgeSnapshot()
+        XCTAssertEqual(stale.aggregate(local: local).cluster, local.cluster)
+        let synced = await stale.cloud.syncNow()
+        XCTAssertFalse(synced)
+        XCTAssertNotNil(stale.cloud.errorMessage)
+    }
+
+    @MainActor
     func testDamagedCredentialsCannotTurnRemoteDataIntoMigration() throws {
         let store = try makeStore()
         XCTAssertTrue(store.saveClusterCredentialsData(Data("corrupt".utf8)))

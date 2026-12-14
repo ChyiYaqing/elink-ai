@@ -415,7 +415,8 @@ final class ClusterManager: ObservableObject {
     }
 
     func aggregate(local: BridgeSnapshot, now: Date = Date()) -> BridgeSnapshot {
-        guard isClusteredNow else { return local }
+        let generation = lock.holding { credentialsGeneration }
+        guard isClusteredNow, store.hasCurrentSyncIdentity() else { return local }
         store.upsertClusterNode(ClusterNodeRecord(
             nodeID: nodeID,
             name: nodeName,
@@ -455,6 +456,9 @@ final class ClusterManager: ObservableObject {
             onlineCount: max(1, online),
             lastSyncedAt: records.compactMap(\.lastSyncAt).max()
         )
+        guard store.hasCurrentSyncIdentity(), lock.holding({ credentialsGeneration == generation }) else {
+            return local
+        }
         return result
     }
 

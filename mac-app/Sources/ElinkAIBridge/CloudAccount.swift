@@ -112,8 +112,18 @@ final class CloudAccount: ObservableObject {
     }
 
     @MainActor
+    private func checkIdentity() -> Bool {
+        guard store.hasCurrentSyncIdentity() else {
+            errorMessage = tr("另一进程已更改同步账户，请重新启动 Elink。", "Another process changed the sync account. Restart Elink.")
+            devices = []
+            return false
+        }
+        return true
+    }
+
+    @MainActor
     private func perform(_ operation: () async throws -> Void) async -> Bool {
-        guard !busy else { return false }
+        guard !busy, checkIdentity() else { return false }
         busy = true
         defer { busy = false }
         errorMessage = nil
@@ -178,7 +188,7 @@ final class CloudAccount: ObservableObject {
 
     @MainActor @discardableResult
     func syncNow() async -> Bool {
-        guard let session = identity?.session, let manager else { return false }
+        guard let session = identity?.session, let manager, checkIdentity() else { return false }
         guard !syncing else {
             syncRequested = true
             return false
@@ -195,7 +205,7 @@ final class CloudAccount: ObservableObject {
         do {
             let live = await manager.cloudLiveStatus()
             let updates = try await CloudSync(store: store, api: api).run(session: session, epoch: epoch, live: live)
-            guard identity?.session == session else { return false }
+            guard identity?.session == session, checkIdentity() else { return false }
             manager.acceptCloudUpdates(updates)
             lastSync = Date()
             errorMessage = nil

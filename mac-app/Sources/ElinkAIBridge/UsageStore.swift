@@ -436,7 +436,7 @@ final class UsageStore {
     /// 「集群表里没有本机行」这一种情况，不会和已有的本机行重复计算。
     func hourlyUsage(provider: String, day: String) -> [HourlyModelUsage] {
         let node: String? = queue.sync {
-            clusterAggregationEnabled ? clusterNodeID : nil
+            clusterAggregationEnabled && currentGenerationLocked() ? clusterNodeID : nil
         }
         guard let node else {
             return queue.sync {
@@ -478,7 +478,7 @@ final class UsageStore {
                     nodeID: String(cString: node)
                 ))
             }
-            return result
+            return currentGenerationLocked() ? result : []
         }
     }
 
@@ -739,7 +739,7 @@ final class UsageStore {
     /// 全节点，否则金额是本机的、上方的 token 数是全集群的，两个数并排放着却在
     /// 讲不同的机器。
     func modelCategoryUsage(provider: String, since day: String) -> [ModelCategoryUsage] {
-        if queue.sync(execute: { clusterNodeID != nil && clusterAggregationEnabled }) {
+        if queue.sync(execute: { clusterNodeID != nil && clusterAggregationEnabled && currentGenerationLocked() }) {
             return clusterModelCategoryUsage(provider: provider, since: day)
         }
         return localModelCategoryUsage(provider: provider, since: day)
@@ -780,7 +780,7 @@ final class UsageStore {
                     tokens: Int(sqlite3_column_int64(statement, 3))
                 ))
             }
-            return result
+            return currentGenerationLocked() ? result : []
         }
     }
 
@@ -1284,7 +1284,7 @@ final class UsageStore {
     }
 
     func usage(provider: String, since day: String) -> [DailyModelUsage] {
-        if queue.sync(execute: { clusterNodeID != nil && clusterAggregationEnabled }) {
+        if queue.sync(execute: { clusterNodeID != nil && clusterAggregationEnabled && currentGenerationLocked() }) {
             return clusterUsage(provider: provider, since: day)
         }
         return queue.sync {
@@ -1707,12 +1707,15 @@ final class UsageStore {
                     nodeID: String(cString: nodeText)
                 ))
             }
-            return result
+            return currentGenerationLocked() ? result : []
         }
     }
 
     func clusterManifest() -> [ClusterSnapshotDescriptor] {
-        queue.sync { (try? manifestLocked(pendingOnly: false)) ?? [] }
+        queue.sync {
+            guard let result = try? manifestLocked(pendingOnly: false), currentGenerationLocked() else { return [] }
+            return result
+        }
     }
 
     private func manifestLocked(pendingOnly: Bool) throws -> [ClusterSnapshotDescriptor] {
@@ -1756,6 +1759,7 @@ final class UsageStore {
     }
 
     private func currentGenerationLocked() -> Bool {
+        guard db != nil else { return false }
         let generation = metadataValueLocked("cloud_generation")
         return generation.succeeded && generation.value == cloudGeneration
     }
@@ -1951,7 +1955,10 @@ final class UsageStore {
     }
 
     func clusterSnapshots(keys: [ClusterSnapshotKey]) -> [ClusterUsageSnapshot] {
-        queue.sync { keys.compactMap(snapshotLocked) }
+        queue.sync {
+            let result = keys.compactMap(snapshotLocked)
+            return currentGenerationLocked() ? result : []
+        }
     }
 
     /// 返回 nil 表示 epoch 已过期或任一快照持久化失败；空数组表示请求有效但没有新数据
@@ -2030,7 +2037,7 @@ final class UsageStore {
                     lastSyncAt: lastSync
                 ))
             }
-            return result
+            return currentGenerationLocked() ? result : []
         }
     }
 
