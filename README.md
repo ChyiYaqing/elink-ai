@@ -160,19 +160,23 @@ The email stays in that panel: accounts signed in only on another Mac, the LAN
 JSON and cluster sync keep the opaque label.
 
 When a quota has no confirmed owner, the panel can show this Mac's Claude
-Code profile (even if its credentials have expired) or the Antigravity login
-reported by `agy login --status` separately above the device rows. These
-addresses stay on this Mac and never identify or merge quota windows.
+Code profile (even if its credentials have expired) or the most recent
+Antigravity login separately above the device rows. A single login check
+cannot identify the owner of a quota.
 
 #### Antigravity (Gemini Pro) account identity
 
-Some Antigravity versions return quota without the signed-in account from
-`agy usage --json`. Elink can instead display a recent Antigravity
+When `agy usage --json` omits the account, Elink uses the same CLI to check
+`agy login --status` before and after the quota request. If both checks
+return the same email, Macs using that account show one set of quota
+windows from the latest usable report. Update each Mac and let it sync
+once. Older bridges may still report a separate device row.
+
+If the login changes or a check fails, Elink can display a recent
 [status-line snapshot](https://antigravity.google/docs/cli/statusline/)
-that contains both the login and its own quota, marked as cached. It does
-not copy the login onto the standalone command's separate quota. When
-no recent account-bearing snapshot is available, the live numbers still
-appear under the reporting device.
+that includes its own account and quota, marked as cached. Otherwise the
+unidentified quota stays under the reporting device. Matching percentages
+or reset times never establish account identity.
 
 On each Mac using Antigravity, the repository's
 [`hooks/antigravity-statusline.sh`](hooks/antigravity-statusline.sh)

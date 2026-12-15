@@ -260,6 +260,103 @@ final class QuotaAccountTests: XCTestCase {
                           ClusterCrypto.protectedQuotaID(rawGemini, clusterKey: otherCluster))
     }
 
+    func testStableAntigravityLoginMergesOnlyTheSameAccountAcrossMacs() throws {
+        var email = "Work@example.test"
+        var remaining = 0.75
+        var calls: [String] = []
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil }, claudeStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityStatuslinePath: root.appendingPathComponent("none").path,
+            antigravityUsageProvider: {
+                calls.append("usage")
+                return Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":\#(remaining)}]}]}}}"#.utf8)
+            }, antigravityLoginProvider: {
+                calls.append("login")
+                return Data("Signed in as \(email) (Google OAuth).".utf8)
+            })
+        let snapshot = refresh(fetcher)
+        XCTAssertFalse(String(decoding: snapshot.jsonData(), as: UTF8.self).contains("@example.test"))
+        var local = snapshot.gemini
+        XCTAssertEqual(calls, ["login", "usage", "login"])
+        XCTAssertNil(fetcher.localAccounts.antigravity)
+        let id = try XCTUnwrap(QuotaIdentity.antigravity(email: "work@example.test"))
+        XCTAssertEqual(local.accounts?.first?.id, ClusterCrypto.protectedQuotaID(id))
+        XCTAssertEqual(local.accounts?.first?.email, "work@example.test")
+
+        let now = Date()
+        local.accounts?[0].usage.fetchedAt = now.addingTimeInterval(-60)
+        func mergedWithPeer() throws -> [QuotaAccount] {
+            var peer = refresh(fetcher).gemini
+            peer.accounts?[0].usage.fetchedAt = now
+            let wire = try ClusterCrypto.encoder.encode(peer)
+            XCTAssertFalse(String(decoding: wire, as: UTF8.self).contains("@example.test"))
+            let remote = try ClusterCrypto.decoder.decode(AgentStatus.self, from: wire)
+            let nodes = [("mini", remote), ("air", local)].map { node, status in
+                ClusterLiveStatus(nodeID: node, nodeName: node, observedAt: now,
+                                  claude: AgentStatus(), codex: AgentStatus(), gemini: status)
+            }
+            return try XCTUnwrap(ClusterManager.mergeAccounts(
+                ClusterManager.quotaObservations("gemini", from: nodes), now: now))
+        }
+        email = "work@example.test"
+        remaining = 0.50
+        let merged = try mergedWithPeer()
+        XCTAssertEqual(merged.count, 1)
+        XCTAssertEqual(merged.first?.usage.weekly.percent, 50)
+        XCTAssertEqual(merged.first?.displayName, "work@example.test")
+        XCTAssertEqual(merged.first?.sourceNode, "mini")
+
+        email = "other@example.test"
+        remaining = 0.75
+        XCTAssertEqual(try mergedWithPeer().count, 2, "Equal quota does not imply the same account")
+    }
+
+    func testAntigravityNeverAttributesAnUnstableLoginOrOverridesConflictingFields() throws {
+        var login: String? = "a@example.test"
+        var next: String? = login
+        var fields = ""
+        var nested = ""
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil }, claudeStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityStatuslinePath: root.appendingPathComponent("none").path,
+            antigravityUsageProvider: {
+                login = next
+                return Data("""
+                {\(fields)"command":{"data":{\(nested)"groups":[{"buckets":[
+                    {"id":"gemini-weekly","remaining_fraction":0.30}
+                ]}]}}}
+                """.utf8)
+            }, antigravityLoginProvider: {
+                login.map { Data("Signed in as \($0) (Google OAuth).".utf8) }
+            })
+        let initial = try XCTUnwrap(refresh(fetcher).gemini.accounts?.first)
+        next = "b@example.test"
+        let switching = refresh(fetcher).gemini
+        XCTAssertNil(switching.accounts)
+        XCTAssertEqual(switching.weekly.percent, 70)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, next)
+        let changed = try XCTUnwrap(refresh(fetcher).gemini.accounts?.first)
+        XCTAssertNotEqual(changed.id, initial.id)
+        XCTAssertEqual(changed.email, next)
+        next = nil
+        XCTAssertNil(refresh(fetcher).gemini.accounts)
+        XCTAssertNil(fetcher.localAccounts.antigravity)
+
+        login = "a@example.test"
+        next = login
+        fields = #""email":"bad@","#
+        XCTAssertNil(refresh(fetcher).gemini.accounts)
+        fields = #""email":"a@example.test","#
+        nested = #""account":{"email":"b@example.test"},"#
+        XCTAssertNil(refresh(fetcher).gemini.accounts)
+        nested = ""
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.id, initial.id)
+    }
+
     func testLocalAccountsStaySeparateFromAnonymousQuotaAndClearOnLogout() throws {
         let cache = try write("last.json", ["rate_limits": ["seven_day": [
             "used_percentage": 100, "resets_at": Int(Date().timeIntervalSince1970) + 86400
@@ -268,6 +365,7 @@ final class QuotaAccountTests: XCTestCase {
                                               ofItemAtPath: cache.path)
         var config: Data? = Data(#"{"oauthAccount":{"emailAddress":"local-claude@example.test"}}"#.utf8)
         var login: Data? = Data("Signed in as local-agy@example.test (Google OAuth).\n".utf8)
+        var before = true
         var cli = #"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.30}]}]}}}"#
         let fetcher = UsageFetcher(
             claudeCredentialProvider: { .failure(.expiredClaudeCredentials) },
@@ -275,7 +373,11 @@ final class QuotaAccountTests: XCTestCase {
             claudeRefresher: { _ in false }, claudeConfigProvider: { config },
             claudeStatuslinePath: cache.path,
             antigravityStatuslinePath: root.appendingPathComponent("missing").path,
-            antigravityUsageProvider: { Data(cli.utf8) }, antigravityLoginProvider: { login },
+            antigravityUsageProvider: { Data(cli.utf8) }, antigravityLoginProvider: {
+                // A single successful check can supply a local hint only.
+                defer { before.toggle() }
+                return before ? nil : login
+            },
             requestHandler: { _ in XCTFail("no API calls expected"); return nil })
         let snapshot = refresh(fetcher)
         XCTAssertEqual(fetcher.localAccounts.claude, "local-claude@example.test")

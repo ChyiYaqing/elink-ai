@@ -36,8 +36,8 @@ final class UsageFetcher {
     private let claudeConfigProvider: () -> Data?
     private let claudeStatuslinePath: String
     private let antigravityStatuslineFilePath: String
-    private let antigravityUsageProvider: () -> Data?
-    private let antigravityLoginProvider: () -> Data?
+    private let antigravityUsageProvider: (() -> Data?)?
+    private let antigravityLoginProvider: (() -> Data?)?
     private let requestHandler: (URLRequest) -> HTTPOutcome?
     private let accountPollers: [String: [AccountPoller]]
     let accountsInvalid: Bool
@@ -116,11 +116,8 @@ final class UsageFetcher {
         self.claudeStatuslinePath = claudeStatuslinePath
         self.geminiCredentialsProvider = geminiCredentialsProvider ?? Self.defaultGeminiCredentialsFromDisk
         self.antigravityStatuslineFilePath = antigravityStatuslinePath
-        self.antigravityUsageProvider = antigravityUsageProvider ?? Self.defaultAntigravityCLIUsageData
-        self.antigravityLoginProvider = antigravityLoginProvider ?? {
-            guard antigravityUsageProvider == nil, let binary = Self.antigravityBinary() else { return nil }
-            return Self.runAntigravityCLI(binary: binary, arguments: ["login", "--status"], timeout: 5)
-        }
+        self.antigravityUsageProvider = antigravityUsageProvider
+        self.antigravityLoginProvider = antigravityLoginProvider
         self.requestHandler = requestHandler ?? Self.request
         // Never load legacy provider-only rows into an unknown login. Codex
         // has a local file; Claude (Keychain) and Gemini (project lookup)
@@ -215,14 +212,12 @@ final class UsageFetcher {
             guard let self else { return }
             let claude = self.accountPollers["claude"] == nil ? self.fetchClaude(userInitiated: force) : ProviderUsage()
             let codex = self.accountPollers["codex"] == nil ? self.fetchCodex() : ProviderUsage()
-            let gemini = self.accountPollers["gemini"] == nil ? self.fetchGemini() : ProviderUsage()
             var local = LocalAccounts()
+            let gemini = self.accountPollers["gemini"] == nil
+                ? self.fetchGemini(localLogin: &local.antigravity) : ProviderUsage()
             if self.accountPollers["claude"] == nil, claude.quotaOwnerID == nil,
                let email = Self.claudeConfigAccount(self.claudeConfigProvider())?["emailAddress"] as? String {
                 local.claude = AccountCrypto.normalizedEmail(email)
-            }
-            if gemini.quotaSource == "antigravity-live", gemini.quotaOwnerID == nil {
-                local.antigravity = self.antigravityLoginProvider().flatMap(Self.antigravityLoginEmail)
             }
             let result = self.lock.holding { () -> (completions: [() -> Void], refreshAgain: Bool) in
                 self.storedLocalAccounts = local
@@ -1141,19 +1136,20 @@ final class UsageFetcher {
         return nil
     }
 
-    private func fetchGemini() -> ProviderUsage {
+    private func fetchGemini(localLogin: inout String?) -> ProviderUsage {
         // 1. 优先调用官方子命令 `agy usage --json`：直接拿实时权威的 4 组配额
         //    （gemini-5h / gemini-weekly / 3p-5h / 3p-weekly），不依赖 statusLine
         //    配置，也不受旧 Gemini CLI 个人账号 403 限制。
-        let cliUsage = fetchGeminiFromAntigravityCLI()
-        if let cliUsage, cliUsage.quotaOwnerID != nil { return cliUsage }
+        let cli = fetchGeminiFromAntigravityCLI()
+        if let cli, cli.usage.quotaOwnerID != nil { return cli.usage }
         let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath)
-        if let cliUsage {
+        if let cli {
             // Standalone agy often omits identity. Prefer a recent complete
             // observation that carried its own identity instead of assigning
             // the status line's account to the CLI's separate quota windows.
             guard let cached, cached.fresh, cached.usage.quotaOwnerID != nil else {
-                return cliUsage
+                localLogin = cli.login
+                return cli.usage
             }
             var observed = cached.usage
             observed.isCached = true
@@ -1168,12 +1164,32 @@ final class UsageFetcher {
         return Self.mergeGeminiFallback(live: live, stale: cached?.usage)
     }
 
-    private func fetchGeminiFromAntigravityCLI() -> ProviderUsage? {
-        guard let data = antigravityUsageProvider(),
-              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return nil
+    private func fetchGeminiFromAntigravityCLI() -> (usage: ProviderUsage, login: String?)? {
+        // Resolve agy once so both login checks use the same CLI as the quota request.
+        let readUsage: () -> Data?
+        let readLogin: () -> Data?
+        if let antigravityUsageProvider {
+            readUsage = antigravityUsageProvider
+            readLogin = antigravityLoginProvider ?? { nil }
+        } else {
+            guard let binary = Self.antigravityBinary() else { return nil }
+            readUsage = { Self.runAntigravityCLI(binary: binary, arguments: ["usage", "--json"], timeout: 20) }
+            readLogin = { Self.runAntigravityCLI(binary: binary, arguments: ["login", "--status"], timeout: 5) }
         }
-        return Self.antigravityCLIUsage(json, fetchedAt: Date())
+        let before = readLogin().flatMap(Self.antigravityLoginEmail)
+        guard let data = readUsage(),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var usage = Self.antigravityCLIUsage(json, fetchedAt: Date()) else { return nil }
+        guard usage.quotaOwnerID == nil else { return (usage, nil) }
+
+        let after = readLogin().flatMap(Self.antigravityLoginEmail)
+        // Only fill an omitted identity. Conflicting or malformed fields must
+        // never be overridden by the login of a separate command.
+        guard let after, before == after, Self.antigravityEmailFields(json).isEmpty,
+              let owner = QuotaIdentity.antigravity(email: after) else { return (usage, after) }
+        usage.quotaOwnerID = owner
+        usage.accountEmail = after
+        return (usage, nil)
     }
 
     static let antigravityBinaryCandidates = [
@@ -1201,9 +1217,11 @@ final class UsageFetcher {
 
     private static let agyReaper = DispatchQueue(label: "elink.agy.reaper")
 
-    private static func defaultAntigravityCLIUsageData() -> Data? {
-        guard let binary = antigravityBinary() else { return nil }
-        return runAntigravityCLI(binary: binary, arguments: ["usage", "--json"], timeout: 20)
+    private static func antigravityEmailFields(_ json: [String: Any]) -> [Any] {
+        let command = json["command"] as? [String: Any]
+        let data = command?["data"] as? [String: Any]
+        return [json["email"], data?["email"], (data?["account"] as? [String: Any])?["email"]]
+            .compactMap { $0 }
     }
 
     static func antigravityLoginEmail(_ data: Data) -> String? {
@@ -1277,12 +1295,13 @@ final class UsageFetcher {
             || !usage.scopedLimits.isEmpty else {
             return nil
         }
-        let emails = [json["email"], data["email"], (data["account"] as? [String: Any])?["email"]]
-            .compactMap { $0 as? String }.filter { QuotaIdentity.antigravity(email: $0) != nil }
-        let ownerIDs = Set(emails.compactMap { QuotaIdentity.antigravity(email: $0) })
-        var value = QuotaIdentity.bound(usage, source: "antigravity-live",
-                                        ownerID: ownerIDs.count == 1 ? ownerIDs.first : nil)
-        if value.quotaOwnerID != nil { value.accountEmail = emails.first }
+        let fields = antigravityEmailFields(json)
+        let emails = fields.compactMap { ($0 as? String).flatMap(AccountCrypto.normalizedEmail) }
+        var value = QuotaIdentity.bound(usage, source: "antigravity-live")
+        if emails.count == fields.count, Set(emails).count == 1 {
+            value.quotaOwnerID = QuotaIdentity.antigravity(email: emails.first)
+            value.accountEmail = emails.first
+        }
         return value
     }
 

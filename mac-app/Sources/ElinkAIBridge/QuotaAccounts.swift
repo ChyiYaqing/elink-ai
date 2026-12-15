@@ -62,11 +62,9 @@ enum QuotaIdentity {
     }
 
     static func antigravity(email: String?) -> String? {
-        guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-              (3...254).contains(email.utf8.count), email.filter({ $0 == "@" }).count == 1,
-              !email.contains(where: { $0.isWhitespace || $0.isNewline }) else { return nil }
-        // The e-mail is present in the same quota snapshot. Its temporary digest
-        // is protected with the cluster key before any publication.
+        guard let email = email.flatMap(AccountCrypto.normalizedEmail) else { return nil }
+        // Both self-identifying snapshots and stable CLI logins use this
+        // digest, protected with the cluster key before any publication.
         return fingerprint(["antigravity", email])
     }
 
