@@ -1661,8 +1661,8 @@ enum UsagePresentation {
         let heading: String
         let identityCaption: String?
         let fullName: String
-        /// The heading already shows the whole email. Repeating it on every row
-        /// truncates the window titles until 5h and 7d look the same.
+        /// Emails and device names already appear in the heading. Repeating
+        /// them on every row leaves too little room for the window title.
         let tagsWindows: Bool
 
         init(_ account: QuotaAccount?, among accounts: [QuotaAccount] = []) {
@@ -1680,7 +1680,7 @@ enum UsagePresentation {
                 ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
                 : account.label
             heading = account.displayName
-            tagsWindows = account.email == nil
+            tagsWindows = account.email == nil && account.unidentified != true
             identityCaption = account.unidentified == true
                 ? tr("账号未识别", "Account unknown") : nil
             fullName = account.unidentified == true

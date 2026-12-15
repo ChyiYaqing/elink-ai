@@ -241,10 +241,10 @@ the bridge compares freshness for that ID without summing percentages. Token
 counts and estimated API costs remain provider-wide. Never commit local account
 configuration or credentials.
 
-On macOS, each quota line shows its account alias, opaque account label, or
-source Mac beside its window, including model-specific limits, extra usage,
-and credits when available. Unrecognized accounts are not attributed to any
-known account.
+On macOS, each quota group shows its account or source Mac in the heading.
+Device names and emails appear once so that model-specific limits, extra
+usage, and credits have room for their titles. Unrecognized accounts are
+kept separate.
 
 The account comparison is also available on the Pi dashboard, through the
 existing MCP quota tool, and in the Linux TUI's remote mode. The Linux local
