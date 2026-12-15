@@ -49,6 +49,7 @@ final class CloudAccount: ObservableObject {
     private var periodic: Task<Void, Never>?
     private var pending: Task<Void, Never>?
     private var syncRequested = false
+    private var accountOperationID = 0
 
     init(store: UsageStore, credentials: ClusterCredentials, api: CloudAPI) {
         self.store = store
@@ -125,6 +126,8 @@ final class CloudAccount: ObservableObject {
     @MainActor
     private func perform(_ operation: () async throws -> Void) async -> Bool {
         guard !busy, checkIdentity() else { return false }
+        // 手动刷新、移除设备或退出后，不再采用更早的后台设备列表。
+        accountOperationID += 1
         busy = true
         defer { busy = false }
         errorMessage = nil
@@ -177,11 +180,17 @@ final class CloudAccount: ObservableObject {
     @MainActor @discardableResult
     func refreshDevices() async -> Bool {
         guard let session = identity?.session else { return false }
-        return await perform {
-            let result = try await api.devices(token: session.token)
-            guard identity?.session == session else { throw CloudAPIError.unauthorized }
-            devices = result
-        }
+        return await perform { try await loadDevices(for: session) }
+    }
+
+    @MainActor
+    private func loadDevices(for session: CloudSession) async throws {
+        let operation = accountOperationID
+        let result: Result<[CloudDevice], Error>
+        do { result = .success(try await api.devices(token: session.token)) }
+        catch { result = .failure(error) }
+        guard operation == accountOperationID, identity?.session == session, checkIdentity() else { return }
+        devices = try result.get()
     }
 
     @MainActor @discardableResult
@@ -226,7 +235,6 @@ final class CloudAccount: ObservableObject {
             manager.acceptCloudUpdates(updates)
             lastSync = Date()
             errorMessage = nil
-            return true
         } catch {
             if identity?.session == session, !(error is CancellationError) {
                 manager.restoreCloudUpdates()
@@ -234,5 +242,16 @@ final class CloudAccount: ObservableObject {
             }
             return false
         }
+
+        // 设备列表暂时不可用时保留上次结果，不回滚已经完成的用量同步。
+        guard !busy else { return true }
+        do { try await loadDevices(for: session) }
+        catch {
+            if error as? CloudAPIError == .unauthorized {
+                handle(error)
+                return false
+            }
+        }
+        return identity?.session == session && checkIdentity()
     }
 }
