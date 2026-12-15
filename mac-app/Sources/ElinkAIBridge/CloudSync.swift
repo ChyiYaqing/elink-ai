@@ -21,6 +21,7 @@ struct CloudSync {
         var received: [ClusterLiveStatus] = []
         var batch = Batch()
         var uploadError: CloudAPIError?
+        var finishedPull = false
 
         func prepare(_ payload: Payload) -> CloudRecord? {
             do {
@@ -39,9 +40,10 @@ struct CloudSync {
                 do {
                     page = try await api.sync(cursor: cursor, records: batch.records, token: session.token)
                 } catch CloudAPIError.quotaExceeded where !batch.records.isEmpty {
-                    // 服务端拒绝整批，保留待传状态，仍用原游标拉取其他设备的变更。
                     uploadError = .quotaExceeded
                     batch = Batch()
+                    // 本轮已拉完所有页时无需再空拉。后续批次仍可能符合配额。
+                    if finishedPull { return }
                     continue
                 }
                 try Task.checkCancellation()
@@ -52,7 +54,10 @@ struct CloudSync {
                 received.append(contentsOf: remote)
                 cursor = page.cursor
                 batch = Batch()
-                if !page.hasMore { return }
+                if !page.hasMore {
+                    finishedPull = true
+                    return
+                }
             }
         }
 
