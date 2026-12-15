@@ -106,7 +106,8 @@ struct CloudAuthView: View {
                         .onSubmit { focus = registering ? .code : .password }
                 }
                 if registering {
-                    field(tr("邮箱验证码", "Email code"), .code) {
+                    field(codeSent ? tr("邮箱验证码 · 15 分钟内有效", "Email code · Valid for 15 minutes")
+                          : tr("邮箱验证码", "Email code"), .code) {
                         SecureField(tr("6 位邮件验证码", "6-digit email code"), text: $code)
                             .focused($focus, equals: .code)
                             .onSubmit { focus = .password }
@@ -172,7 +173,7 @@ struct CloudAuthView: View {
             Text(tr("登录后停止直连，当前集群的用量历史会同步到该账号。",
                     "Signing in ends direct sync and adds this cluster’s usage history to your account."))
         } else if registering {
-            Text(codeSent ? tr("请查收 Gmail，验证码 15 分钟内有效。", "Check Gmail. The code expires in 15 minutes.")
+            Text(codeSent ? tr("请查收 Gmail 中的验证码。", "Check your Gmail inbox for the code.")
                  : tr("仅限 @gmail.com 注册，请使用独立密码。", "Use a Gmail address and a unique password."))
                 .foregroundStyle(.primary.opacity(0.68))
         } else {
