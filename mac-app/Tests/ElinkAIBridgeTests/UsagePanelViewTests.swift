@@ -297,9 +297,13 @@ final class UsagePanelViewTests: XCTestCase {
 
         let placeholders = host.descendants
             .compactMap { ($0 as? NSTextField)?.placeholderString }
-        XCTAssertTrue(placeholders.contains("邮箱地址"))
+        XCTAssertFalse(placeholders.contains("Elink 密码"))
         XCTAssertFalse(placeholders.contains { $0.contains("配对码") || $0.contains("集群主机地址") })
-        XCTAssertTrue(host.descendants.contains { ($0 as? NSSecureTextField)?.placeholderString == "Elink 密码" })
+        let auth = NSHostingView(rootView: CloudAuthView(cloud: cluster.cloud, close: {}))
+        auth.frame = NSRect(origin: .zero, size: CloudAuthView.size)
+        auth.layoutSubtreeIfNeeded()
+        XCTAssertTrue(auth.descendants.contains { ($0 as? NSSecureTextField)?.placeholderString == "Elink 密码" })
+        XCTAssertTrue(auth.descendants.contains { ($0 as? NSTextField)?.placeholderString == "name@example.com" })
     }
 
     @MainActor
@@ -327,7 +331,7 @@ final class UsagePanelViewTests: XCTestCase {
         }
         defer { CloudAPIStub.handler = nil }
         let modes: [(String, CloudIdentity?)] = [
-            ("login", nil), ("register", nil), ("expired", .expired(CloudIdentity.active(session).owner)),
+            ("entry", nil), ("login", nil), ("register", nil), ("expired", .expired(CloudIdentity.active(session).owner)),
             ("devices", .active(session))
         ]
         for (mode, identity) in modes {
@@ -351,14 +355,24 @@ final class UsagePanelViewTests: XCTestCase {
             let view = UsagePanelView(
                 model: model, updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
                 mesh: MeshMonitor(store: store, lighthouseURL: nil), kiwi: KiwiVMMonitor(credentials: []),
-                initialClusterExpanded: true, initialCloudRegistration: mode == "register"
+                initialClusterExpanded: true
             )
-            let host = NSHostingView(rootView: view)
-            host.frame = NSRect(x: 0, y: 0, width: 440, height: 700)
+            let host: NSView
+            let inPanel = mode == "devices" || mode == "entry"
+            if inPanel {
+                host = NSHostingView(rootView: view)
+                host.frame = NSRect(x: 0, y: 0, width: 440, height: 700)
+            } else {
+                XCTAssertNotNil(CloudAuthView.artwork)
+                let auth = CloudAuthView(cloud: cluster.cloud, registering: mode == "register", close: {})
+                host = NSHostingView(rootView: auth.environment(\.colorScheme, mode == "expired" ? .dark : .light))
+                host.frame = NSRect(origin: .zero, size: CloudAuthView.size)
+            }
             host.layoutSubtreeIfNeeded()
 
             let fields = host.descendants.compactMap { $0 as? NSTextField }
             let secure = fields.compactMap { ($0 as? NSSecureTextField)?.placeholderString }
+            if !inPanel { XCTAssertEqual(secure.count, mode == "register" ? 3 : 1) }
             XCTAssertEqual(secure.contains("Elink 密码"), mode == "login" || mode == "expired")
             XCTAssertEqual(secure.contains("新密码，至少 12 个字符"), mode == "register")
             XCTAssertEqual(secure.contains("确认新密码"), mode == "register")
@@ -367,6 +381,11 @@ final class UsagePanelViewTests: XCTestCase {
                 let frame = host.convert(field.bounds, from: field)
                 XCTAssertGreaterThanOrEqual(frame.minX, host.bounds.minX)
                 XCTAssertLessThanOrEqual(frame.maxX, host.bounds.maxX)
+                if !inPanel {
+                    XCTAssertGreaterThanOrEqual(frame.minY, host.bounds.minY)
+                    XCTAssertLessThanOrEqual(frame.maxY, host.bounds.maxY)
+                    XCTAssertLessThanOrEqual(frame.maxX, host.bounds.midX)
+                }
             }
 
             if let directory = ProcessInfo.processInfo.environment["ELINK_CLOUD_PREVIEW_DIR"] {
