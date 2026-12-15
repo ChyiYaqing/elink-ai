@@ -6,6 +6,32 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.32-rc1
+
+### Added
+
+- Macs can now sync usage through an Elink account with end-to-end
+  encryption. Open **Settings → Multi-Host Sync → Sign In or Register**
+  to create an account with a Gmail address or sign in on another Mac.
+- Manage signed-in devices from the menu bar. Removing a device revokes
+  its session and leaves its downloaded history on that device.
+
+### Changed
+
+- **Before signing in**, note that the first sign-in on a Mac stops direct
+  sync and uploads its encrypted usage history, including snapshots from
+  the previous cluster. Sign in to the same account on each Mac that
+  should continue sharing usage.
+- Cloud sign-in is available on macOS only in this release candidate. The
+  Linux TUI still uses direct sync and cannot join an Elink cloud account.
+  Cross-network testing with two isolated Macs is still pending.
+
+### Fixed
+
+- When the cloud storage limit is reached, a Mac keeps rejected snapshots
+  for retry and can still upload smaller batches. Once it has fetched all
+  available changes, it skips redundant downloads in the same sync cycle.
+
 ## 0.1.31
 
 ### Changed
