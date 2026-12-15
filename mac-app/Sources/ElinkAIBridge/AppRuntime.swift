@@ -49,6 +49,7 @@ final class AppRuntime {
         var pollSessions: (AgentSessionMonitor, @escaping ([AgentSession]) -> Void) -> Void = {
             $0.poll(completion: $1)
         }
+        var resetSessions: (AgentSessionMonitor) -> Void = { $0.reset() }
         var meshRefreshIfStale: (MeshMonitor) -> Void = { $0.refreshIfStale() }
         var kiwiStart: (KiwiVMMonitor) -> Void = { $0.start() }
         var kiwiRefreshIfStale: (KiwiVMMonitor) -> Void = { $0.refreshIfStale() }
@@ -526,21 +527,36 @@ final class AppRuntime {
         if usage.accountsInvalid {
             return .failed(message: tr("accounts.json 配置无效", "Invalid accounts.json"))
         }
-        let results = (usage.accounts(for: "claude")?.map(\.usage) ?? [usage.claude])
-            + (usage.accounts(for: "codex")?.map(\.usage) ?? [usage.codex])
-            + (usage.accounts(for: "gemini")?.map(\.usage) ?? [usage.gemini])
+        func results(for provider: String, automatic: @autoclosure () -> ProviderUsage)
+            -> [(usage: ProviderUsage, explicit: Bool)] {
+            if let accounts = usage.accounts(for: provider) {
+                return accounts.map { ($0.usage, true) }
+            }
+            return [(automatic(), false)]
+        }
+        let entries = results(for: "claude", automatic: usage.claude)
+            + results(for: "codex", automatic: usage.codex)
+            + results(for: "gemini", automatic: usage.gemini)
         // 未配置的服务会返回空值，失败后保留的旧额度也不能算本次成功。
-        let refreshed = results.contains { $0.error == nil && !$0.isCached && $0.fetchedAt != nil }
+        let refreshed = entries.contains {
+            $0.usage.error == nil && !$0.usage.isCached && $0.usage.fetchedAt != nil
+        }
         if !refreshed {
             // 自动发现失败会标记为 *-unavailable，显式账号缺少文件时只有通用错误。
-            let failures = results.filter { $0.error != nil }
+            let failed = entries.filter { $0.usage.error != nil }
+            let failures = failed.map(\.usage)
+            let explicit = failed.filter(\.explicit).map(\.usage)
             let request = failures.first {
                 $0.quotaSource?.hasSuffix("-unavailable") != true
                     && $0.quotaSource != "claude-statusline"
                     && $0.error != tr("账号数据不可用", "Account data unavailable")
             }
-            let observed = failures.first { $0.fetchedAt != nil || $0.isCached || $0.hasWindows }
-            if let error = (request ?? observed ?? failures.first)?.error {
+            func observed(_ value: ProviderUsage) -> Bool {
+                value.fetchedAt != nil || value.isCached || value.hasWindows
+            }
+            let preferred = request ?? explicit.first(where: observed) ?? explicit.first
+                ?? failures.first(where: observed) ?? failures.first
+            if let error = preferred?.error {
                 return .failed(message: error)
             }
         }
@@ -552,6 +568,7 @@ final class AppRuntime {
         if !enabled && (model.agentSessionsEnabled || loadingSessions) {
             sessionPollGeneration += 1
             loadingSessions = false
+            hooks.resetSessions(sessionMonitor)
         }
         if model.agentSessionsEnabled != enabled { model.agentSessionsEnabled = enabled }
         if !enabled {

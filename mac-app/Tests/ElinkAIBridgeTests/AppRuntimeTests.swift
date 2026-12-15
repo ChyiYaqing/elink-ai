@@ -215,6 +215,34 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testSessionMonitorResetsOnlyWhenMonitoringIsDisabled() throws {
+        enableSessionsForTest()
+        var resets: [AgentSessionMonitor] = []
+        let runtime = try makeRuntime { hooks in
+            let reset = hooks.resetSessions
+            hooks.resetSessions = { monitor in
+                resets.append(monitor)
+                reset(monitor)
+            }
+        }
+        runtime.startBackgroundSessionPolling()
+        runtime.registerSurface(.popover)
+        runtime.unregisterSurface(.popover)
+        XCTAssertTrue(resets.isEmpty)
+
+        runtime.model.onSetAgentSessionsEnabled?(false)
+        XCTAssertEqual(resets.count, 1)
+        XCTAssertTrue(resets.first === runtime.sessionMonitor)
+        runtime.backgroundSessionTimer?.fire()
+        XCTAssertEqual(resets.count, 1)
+
+        runtime.model.onSetAgentSessionsEnabled?(true)
+        AgentSessionMonitor.isEnabled = false
+        runtime.backgroundSessionTimer?.fire()
+        XCTAssertEqual(resets.count, 2)
+    }
+
+    @MainActor
     func testExternalSessionPreferenceClearsBridgeAndRejectsLateScan() throws {
         enableSessionsForTest()
         var scans = 0
@@ -377,6 +405,30 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertFalse(runtime.model.refreshingUsage)
         XCTAssertEqual(runtime.operations.phase(for: .usageRefresh),
                        .failed(message: tr("accounts.json 配置无效", "Invalid accounts.json")))
+    }
+
+    @MainActor
+    func testExplicitMissingCodexFileOutranksAutomaticClaudeCredentialFailure() throws {
+        let missing = NSTemporaryDirectory() + UUID().uuidString
+        let accounts = QuotaConfiguration(profiles: ["codex": [
+            .init(id: "work", label: "Work", source: "oauth", path: missing)
+        ]])
+        let usage = UsageFetcher(
+            accounts: accounts, claudeTokenProvider: { .failure(.claudeKeychain(44)) },
+            claudeConfigProvider: { nil }, claudeStatuslinePath: missing,
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil }, requestHandler: { _ in nil }
+        )
+        let done = expectation(description: "Explicit account unavailable")
+        let runtime = try makeRuntime(usageFetcher: usage) {
+            $0.reloadSnapshot = { _ in done.fulfill() }
+        }
+        runtime.model.onRefreshAll?()
+        wait(for: [done], timeout: 2)
+        XCTAssertNotNil(usage.claude.error)
+        let error = try XCTUnwrap(usage.accounts(for: "codex")?.first?.usage.error)
+        XCTAssertEqual(error, tr("账号数据不可用", "Account data unavailable"))
+        XCTAssertEqual(runtime.operations.phase(for: .usageRefresh), .failed(message: error))
     }
 
     @MainActor
