@@ -34,6 +34,7 @@ final class UsageFetcher {
     private let claudeRefresher: (Bool) -> Bool
     private let geminiCredentialsProvider: () -> Result<GeminiCredentials, CredentialError>?
     private let claudeConfigProvider: () -> Data?
+    private let claudeStatuslinePath: String
     private let antigravityStatuslineFilePath: String
     private let antigravityUsageProvider: () -> Data?
     private let antigravityLoginProvider: () -> Data?
@@ -79,6 +80,7 @@ final class UsageFetcher {
          codexCredentialsProvider: (() -> Result<(token: String, account: String?), CredentialError>)? = nil,
          claudeRefresher: ((Bool) -> Bool)? = nil,
          claudeConfigProvider: (() -> Data?)? = nil,
+         claudeStatuslinePath: String = ("~/.cache/statusline/last.json" as NSString).expandingTildeInPath,
          geminiCredentialsProvider: (() -> Result<GeminiCredentials, CredentialError>?)? = nil,
          antigravityStatuslinePath: String = UsageFetcher.antigravityStatuslinePath,
          antigravityUsageProvider: (() -> Data?)? = nil,
@@ -111,6 +113,7 @@ final class UsageFetcher {
         self.claudeConfigProvider = claudeConfigProvider ?? {
             FileManager.default.contents(atPath: ("~/.claude.json" as NSString).expandingTildeInPath)
         }
+        self.claudeStatuslinePath = claudeStatuslinePath
         self.geminiCredentialsProvider = geminiCredentialsProvider ?? Self.defaultGeminiCredentialsFromDisk
         self.antigravityStatuslineFilePath = antigravityStatuslinePath
         self.antigravityUsageProvider = antigravityUsageProvider ?? Self.defaultAntigravityCLIUsageData
@@ -360,14 +363,14 @@ final class UsageFetcher {
         case let .success(value):
             credential = value
         case let .failure(error):
-            return Self.claudeFallback(error: error.localizedDescription)
+            return claudeFallback(error: error.localizedDescription)
         }
         var usage = automaticUsage(fetchClaude(token: credential.token), source: "claude-oauth",
                                    credential: credential.token, localOwner: credential.quotaOwnerID)
         if usage.quotaOwnerID != nil {
             usage.accountEmail = Self.claudeEmail(ownerID: usage.quotaOwnerID, config: claudeConfigProvider())
         }
-        if !usage.hasWindows, let error = usage.error, let cached = Self.cachedClaudeUsage() {
+        if !usage.hasWindows, let error = usage.error, let cached = cachedClaudeUsage() {
             // The fallback may come from a different shell login. It is a
             // separate observation, not an authenticated substitute.
             var fallback = cached
@@ -597,7 +600,7 @@ final class UsageFetcher {
         }
     }
 
-    private static func claudeFallback(error: String) -> ProviderUsage {
+    private func claudeFallback(error: String) -> ProviderUsage {
         guard var cached = cachedClaudeUsage() else {
             return QuotaIdentity.bound(ProviderUsage(error: error), source: "claude-unavailable")
         }
@@ -605,16 +608,15 @@ final class UsageFetcher {
         return cached
     }
 
-    private static func cachedClaudeUsage(now: Date = Date()) -> ProviderUsage? {
-        let file = URL(fileURLWithPath: ("~/.cache/statusline/last.json" as NSString).expandingTildeInPath)
-        guard let attributes = try? FileManager.default.attributesOfItem(atPath: file.path),
+    private func cachedClaudeUsage(now: Date = Date()) -> ProviderUsage? {
+        guard let attributes = try? FileManager.default.attributesOfItem(atPath: claudeStatuslinePath),
               let modified = attributes[.modificationDate] as? Date,
               now.timeIntervalSince(modified) >= 0,
-              let data = FileManager.default.contents(atPath: file.path),
+              let data = FileManager.default.contents(atPath: claudeStatuslinePath),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             return nil
         }
-        guard var usage = claudeStatuslineUsage(json, fetchedAt: modified, now: now) else { return nil }
+        guard var usage = Self.claudeStatuslineUsage(json, fetchedAt: modified, now: now) else { return nil }
         let hasResetTime = usage.primary.resetAt != nil || usage.weekly.resetAt != nil
         guard hasResetTime || now.timeIntervalSince(modified) <= 6 * 60 * 60 else { return nil }
         usage.isCached = true

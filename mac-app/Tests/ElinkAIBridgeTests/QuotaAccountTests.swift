@@ -261,6 +261,11 @@ final class QuotaAccountTests: XCTestCase {
     }
 
     func testLocalAccountsStaySeparateFromAnonymousQuotaAndClearOnLogout() throws {
+        let cache = try write("last.json", ["rate_limits": ["seven_day": [
+            "used_percentage": 100, "resets_at": Int(Date().timeIntervalSince1970) + 86400
+        ]]])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-22 * 3600)],
+                                              ofItemAtPath: cache.path)
         var config: Data? = Data(#"{"oauthAccount":{"emailAddress":"local-claude@example.test"}}"#.utf8)
         var login: Data? = Data("Signed in as local-agy@example.test (Google OAuth).\n".utf8)
         var cli = #"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.30}]}]}}}"#
@@ -268,6 +273,7 @@ final class QuotaAccountTests: XCTestCase {
             claudeCredentialProvider: { .failure(.expiredClaudeCredentials) },
             codexCredentialsProvider: { .failure(.missingCodexFile) },
             claudeRefresher: { _ in false }, claudeConfigProvider: { config },
+            claudeStatuslinePath: cache.path,
             antigravityStatuslinePath: root.appendingPathComponent("missing").path,
             antigravityUsageProvider: { Data(cli.utf8) }, antigravityLoginProvider: { login },
             requestHandler: { _ in XCTFail("no API calls expected"); return nil })
@@ -275,6 +281,8 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(fetcher.localAccounts.claude, "local-claude@example.test")
         XCTAssertEqual(fetcher.localAccounts.antigravity, "local-agy@example.test")
         XCTAssertNotNil(snapshot.claude.error)
+        XCTAssertTrue(snapshot.claude.usageCached)
+        XCTAssertEqual(snapshot.claude.weekly.percent, 100)
         XCTAssertEqual(snapshot.gemini.weekly.percent, 70)
         for status in [snapshot.claude, snapshot.gemini] { XCTAssertNil(status.accounts) }
         for data in [snapshot.jsonData(), try ClusterCrypto.encoder.encode(snapshot)] {
@@ -295,7 +303,8 @@ final class QuotaAccountTests: XCTestCase {
 
         config = nil
         login = nil
-        _ = refresh(fetcher)
+        try FileManager.default.removeItem(at: cache)
+        XCTAssertNil(refresh(fetcher).claude.weekly.percent)
         XCTAssertNil(fetcher.localAccounts.claude)
         XCTAssertNil(fetcher.localAccounts.antigravity)
 
