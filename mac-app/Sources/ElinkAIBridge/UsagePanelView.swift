@@ -57,6 +57,7 @@ final class PanelModel: ObservableObject {
 
     var onSetMode: ((String) -> Void)?
     var onDeviceRefresh: ((String) -> Void)?
+    var onOpenCloudAccount: (() -> Void)?
     var onRefreshAll: (() -> Void)?
     var onSaveHost: ((String) -> Void)?
     var onSetDeviceConnectionEnabled: ((Bool) -> Void)?
@@ -85,7 +86,6 @@ struct UsagePanelView: View {
     @State private var updatesExpanded = false
     @State private var deviceSettingsExpanded = false
     @State private var clusterExpanded = false
-    private let initialCloudRegistration: Bool
     @State private var claudeTokenInput = ""
     @State private var showRemoveClaudeTokenConfirmation = false
     @State private var expandedNodeID: String?
@@ -102,7 +102,6 @@ struct UsagePanelView: View {
          mesh: MeshMonitor, kiwi: KiwiVMMonitor,
          initialDeviceSettingsExpanded: Bool = false,
          initialClusterExpanded: Bool = false,
-         initialCloudRegistration: Bool = false,
          initialExpandedNodeID: String? = nil,
          initialVPSExpanded: Bool = false) {
         self.model = model
@@ -113,7 +112,6 @@ struct UsagePanelView: View {
         self.kiwi = kiwi
         _deviceSettingsExpanded = State(initialValue: initialDeviceSettingsExpanded)
         _clusterExpanded = State(initialValue: initialClusterExpanded)
-        self.initialCloudRegistration = initialCloudRegistration
         _expandedNodeID = State(initialValue: initialExpandedNodeID)
         _vpsExpanded = State(initialValue: initialVPSExpanded)
     }
@@ -1007,8 +1005,19 @@ struct UsagePanelView: View {
 
             if clusterExpanded {
                 VStack(alignment: .leading, spacing: 9) {
-                    CloudAccountView(cloud: cloud, nodes: cluster.nodes, theme: theme,
-                                     registering: initialCloudRegistration)
+                    if cloud.signedIn {
+                        CloudAccountView(cloud: cloud, nodes: cluster.nodes, theme: theme)
+                    } else {
+                        Button {
+                            model.onOpenCloudAccount?()
+                        } label: {
+                            Text(cloud.needsLogin ? tr("重新登录", "Sign In Again") : tr("登录或注册", "Sign In or Register"))
+                                .frame(maxWidth: .infinity)
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.large)
+                        .tint(theme.controlAccent)
+                    }
                     if cluster.enabled && cloud.email == nil {
                         Divider()
                         Text(tr("登录后停止直连，当前集群的用量历史会同步到该账号。",

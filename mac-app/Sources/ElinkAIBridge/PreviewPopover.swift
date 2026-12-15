@@ -2,7 +2,8 @@ import AppKit
 import Combine
 import SwiftUI
 
-final class PreviewPopoverController: NSObject, NSPopoverDelegate {
+final class PreviewPopoverController: NSObject, NSPopoverDelegate, NSWindowDelegate {
+    private var accountWindow: NSWindow?
     private let popover = NSPopover()
     private let model = PanelModel()
     private let status: StatusService
@@ -233,6 +234,9 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
         model.onRenameVPS = { [weak self] veid, label in
             self?.renameVPSCredential(veid: veid, label: label)
         }
+        model.onOpenCloudAccount = { [weak self] in
+            self?.showAccountWindow()
+        }
         let hosting = NSHostingController(
             rootView: UsagePanelView(model: model, updater: updater, cluster: cluster,
                                      mesh: mesh, kiwi: kiwi)
@@ -253,6 +257,35 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
             self.model.updatedText = tr("用量更新中…", "Updating usage…")
             if self.popover.isShown { self.reloadSnapshot() }
         }
+    }
+
+    private func showAccountWindow() {
+        popover.performClose(nil)
+        if let accountWindow {
+            accountWindow.makeKeyAndOrderFront(nil)
+            return
+        }
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: CloudAuthView.size),
+                              styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView],
+                              backing: .buffered, defer: false)
+        window.title = tr("Elink AI 账户", "Elink AI Account")
+        window.titleVisibility = .hidden
+        window.titlebarAppearsTransparent = true
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        let host = NSHostingView(rootView: CloudAuthView(cloud: cluster.cloud) { [weak window] in
+            window?.close()
+        })
+        host.sizingOptions = []
+        window.contentView = host
+        window.setContentSize(CloudAuthView.size)
+        window.center()
+        accountWindow = window
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        accountWindow = nil
     }
 
     func toggle(relativeTo button: NSStatusBarButton) {

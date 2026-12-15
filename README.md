@@ -254,10 +254,10 @@ estimate, not the provider's bill or a subscription quota.
 
 ### Sync usage across hosts
 
-On your first Mac, open **Settings → Multi-Host Sync → Register**. Enter a
-Gmail address, request a six-digit email code, and choose a unique Elink
-password of at least 12 characters. If you already have an Elink account,
-choose **Sign In**. Sign in with the same account on each additional Mac.
+Open **Settings → Multi-Host Sync → Sign In or Register**. In the new window,
+sign in or select **Create an account**. To register, enter a Gmail
+address, request a six-digit email code, and choose a unique Elink password
+of at least 12 characters. Sign in with the same account on each additional Mac.
 
 On first sign-in, Elink encrypts and uploads the usage snapshots this Mac
 knows about, including history from the previous sync cluster. Direct sync
