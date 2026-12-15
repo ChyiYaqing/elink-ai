@@ -106,6 +106,49 @@ final class CloudAccountTests: XCTestCase {
     }
 
     @MainActor
+    func testSyncRefreshesSignedInDevicesAndKeepsLastListOnFailure() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        let manager = ClusterManager(store: try makeStore(),
+                                     credentials: .init(nodeID: "local", nodeName: "Local", cloud: .active(session())),
+                                     cloudAPI: CloudAPI(session: URLSession(configuration: config)))
+        let local = #"{"id":"local","name":"Mac","last_seen_at":42}"#
+        let mini = #"{"id":"mini","name":"Mini","last_seen_at":43}"#
+        var reply = (200, #"{"devices":[\#(local)]}"#)
+        CloudAPIStub.handler = { request in
+            if request.url?.path == "/v1/sync" {
+                return (200, #"{"records":[],"cursor":0,"has_more":false}"#)
+            }
+            XCTAssertEqual(request.url?.path, "/v1/devices")
+            return reply
+        }
+        defer { CloudAPIStub.handler = nil }
+        let cloud = manager.cloud
+        await cloud.refreshDevices()
+        XCTAssertEqual(cloud.devices.map(\.id), ["local"])
+
+        reply = (200, #"{"devices":[\#(local),\#(mini)]}"#)
+        await cloud.syncNow()
+        XCTAssertEqual(cloud.devices.map(\.id), ["local", "mini"])
+
+        reply = (503, "{}")
+        let synced = await cloud.syncNow()
+        XCTAssertTrue(synced)
+        XCTAssertNotNil(cloud.lastSync)
+        XCTAssertEqual(cloud.devices.map(\.id), ["local", "mini"])
+
+        reply = (200, #"{"devices":[\#(local)]}"#)
+        await cloud.syncNow()
+        XCTAssertEqual(cloud.devices.map(\.id), ["local"])
+
+        reply = (401, "{}")
+        let revoked = await cloud.syncNow()
+        XCTAssertFalse(revoked)
+        XCTAssertTrue(cloud.needsLogin)
+        XCTAssertTrue(cloud.devices.isEmpty)
+    }
+
+    @MainActor
     func testOfflineThenRevocationKeepsLocalHistoryAndPersistsExpiredState() async throws {
         let store = try makeStore()
         let account = session()
