@@ -159,6 +159,11 @@ The menu-bar panel labels this Mac's own accounts with their email address.
 The email stays in that panel: accounts signed in only on another Mac, the LAN
 JSON and cluster sync keep the opaque label.
 
+When a quota has no confirmed owner, the panel can show this Mac's Claude
+Code profile (even if its credentials have expired) or the Antigravity login
+reported by `agy login --status` separately above the device rows. These
+addresses stay on this Mac and never identify or merge quota windows.
+
 #### Antigravity (Gemini Pro) account identity
 
 Some Antigravity versions return quota without the signed-in account from

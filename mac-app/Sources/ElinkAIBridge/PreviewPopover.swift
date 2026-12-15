@@ -251,6 +251,7 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate, NSWindowDeleg
             self.model.claude = AgentStatus()
             self.model.codex = AgentStatus()
             self.model.gemini = AgentStatus()
+            self.model.localAccounts = .init()
             self.model.claudeCost = nil
             self.model.codexCost = nil
             self.model.geminiCost = nil
@@ -492,6 +493,7 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate, NSWindowDeleg
             guard let self else { return }
             // 快照先取：它顺带把当天的用量落库，成本汇总紧接着读的就是这一份
             let snapshot = self.status.snapshot()
+            let localAccounts = self.usage.localAccounts
             let costs = Self.costSummaries()
             DispatchQueue.main.async {
                 self.loadingSnapshot = false
@@ -503,6 +505,7 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate, NSWindowDeleg
                     self.model.claude = snapshot.claude
                     self.model.codex = snapshot.codex
                     self.model.gemini = snapshot.gemini
+                    self.model.localAccounts = localAccounts
                     self.model.claudeCost = costs.claude
                     self.model.codexCost = costs.codex
                     self.model.geminiCost = costs.gemini

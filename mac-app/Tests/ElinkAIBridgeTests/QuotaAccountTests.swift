@@ -243,6 +243,8 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(snapshot.gemini.accounts?.first?.usage.weekly.percent, 70)
         XCTAssertEqual([snapshot.claude, snapshot.codex, snapshot.gemini].map { $0.accounts?.first?.displayName },
                        ["private-claude@example.test", "private-codex@example.test", "private@example.test"])
+        XCTAssertNil(fetcher.localAccounts.claude)
+        XCTAssertNil(fetcher.localAccounts.antigravity)
         let publicJSON = String(decoding: snapshot.jsonData(), as: UTF8.self)
         let wire = String(decoding: try ClusterCrypto.encoder.encode(snapshot), as: UTF8.self)
         for forbidden in ["private", "quotaSource", "quotaOwnerID", "test-codex-user", token] {
@@ -256,6 +258,69 @@ final class QuotaAccountTests: XCTestCase {
             clusterID: "other", clusterSecret: Data(repeating: 17, count: 32).base64EncodedString(), timezone: nil))
         XCTAssertNotEqual(snapshot.gemini.accounts?.first?.id,
                           ClusterCrypto.protectedQuotaID(rawGemini, clusterKey: otherCluster))
+    }
+
+    func testLocalAccountsStaySeparateFromAnonymousQuotaAndClearOnLogout() throws {
+        let cache = try write("last.json", ["rate_limits": ["seven_day": [
+            "used_percentage": 100, "resets_at": Int(Date().timeIntervalSince1970) + 86400
+        ]]])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-22 * 3600)],
+                                              ofItemAtPath: cache.path)
+        var config: Data? = Data(#"{"oauthAccount":{"emailAddress":"local-claude@example.test"}}"#.utf8)
+        var login: Data? = Data("Signed in as local-agy@example.test (Google OAuth).\n".utf8)
+        var cli = #"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.30}]}]}}}"#
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.expiredClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeRefresher: { _ in false }, claudeConfigProvider: { config },
+            claudeStatuslinePath: cache.path,
+            antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { Data(cli.utf8) }, antigravityLoginProvider: { login },
+            requestHandler: { _ in XCTFail("no API calls expected"); return nil })
+        let snapshot = refresh(fetcher)
+        XCTAssertEqual(fetcher.localAccounts.claude, "local-claude@example.test")
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "local-agy@example.test")
+        XCTAssertNotNil(snapshot.claude.error)
+        XCTAssertTrue(snapshot.claude.usageCached)
+        XCTAssertEqual(snapshot.claude.weekly.percent, 100)
+        XCTAssertEqual(snapshot.gemini.weekly.percent, 70)
+        for status in [snapshot.claude, snapshot.gemini] { XCTAssertNil(status.accounts) }
+        for data in [snapshot.jsonData(), try ClusterCrypto.encoder.encode(snapshot)] {
+            XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("@example.test"))
+        }
+
+        config = Data(#"{"oauthAccount":{"emailAddress":"switched@example.test"}}"#.utf8)
+        login = Data("Signed in as switched@example.test (Google OAuth).".utf8)
+        _ = refresh(fetcher)
+        XCTAssertEqual(fetcher.localAccounts.claude, "switched@example.test")
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "switched@example.test")
+
+        config = Data(#"{"oauthAccount":{"emailAddress":"bad@"}}"#.utf8)
+        login = Data("Error: signed out of local-agy@example.test".utf8)
+        _ = refresh(fetcher)
+        XCTAssertNil(fetcher.localAccounts.claude)
+        XCTAssertNil(fetcher.localAccounts.antigravity)
+
+        config = nil
+        login = nil
+        try FileManager.default.removeItem(at: cache)
+        XCTAssertNil(refresh(fetcher).claude.weekly.percent)
+        XCTAssertNil(fetcher.localAccounts.claude)
+        XCTAssertNil(fetcher.localAccounts.antigravity)
+
+        login = Data("Signed in as other@example.test (Google OAuth).".utf8)
+        cli = cli.replacingOccurrences(of: #""command":"#, with: #""email":"owner@example.test","command":"#)
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.email, "owner@example.test")
+        XCTAssertNil(fetcher.localAccounts.antigravity)
+    }
+
+    func testAntigravityLoginRejectsAmbiguousOrMalformedOutput() {
+        for line in ["Signed in as bad@ (Google OAuth).",
+                     "Signed in as a@test b@test (Google OAuth).",
+                     "Signed in as a@test (Google OAuth).\nSigned in as b@test (Google OAuth).",
+                     "Not signed in. Last login: a@test"] {
+            XCTAssertNil(UsageFetcher.antigravityLoginEmail(Data(line.utf8)))
+        }
     }
 
     func testClaudeEmailRequiresTheSameAccountAndOrganization() {
