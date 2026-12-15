@@ -19,6 +19,7 @@ struct CloudAuthView: View {
     @State private var confirmation = ""
     @State private var code = ""
     @State private var codeSent = false
+    @State private var resendSeconds = 0
     @State private var showError = false
     @State private var submitted = false
     @FocusState private var focus: Field?
@@ -111,9 +112,7 @@ struct CloudAuthView: View {
                         SecureField(tr("6 位邮件验证码", "6-digit email code"), text: $code)
                             .focused($focus, equals: .code)
                             .onSubmit { focus = .password }
-                        Button(codeSent ? tr("重新发送", "Resend") : tr("发送验证码", "Send code"), action: sendCode)
-                            .buttonStyle(.link).foregroundStyle(link)
-                            .disabled(email.isEmpty)
+                        resendButton
                     }
                 }
                 field(tr("密码", "Password"), .password) {
@@ -194,6 +193,26 @@ struct CloudAuthView: View {
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+    }
+
+    private var resendButton: some View {
+        let deadline = cloud.resendDeadline(for: email)
+        let title = resendSeconds > 0
+            ? tr("重新发送 (\(resendSeconds)秒)", "Resend (\(resendSeconds)s)")
+            : (codeSent ? tr("重新发送", "Resend") : tr("发送验证码", "Send code"))
+        return Button(title, action: sendCode)
+            .buttonStyle(.link)
+            .monospacedDigit()
+            .fixedSize()
+            .foregroundStyle(resendSeconds > 0 ? Color.secondary : link)
+            .disabled(email.isEmpty || resendSeconds > 0)
+            .task(id: deadline) {
+                while !Task.isCancelled {
+                    resendSeconds = cloud.resendSeconds(for: email)
+                    guard resendSeconds > 0, let deadline else { return }
+                    try? await Task.sleep(until: deadline - .seconds(resendSeconds - 1), clock: .continuous)
+                }
+            }
     }
 
     private func sendCode() {
