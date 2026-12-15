@@ -6,6 +6,26 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.1.32-rc2
+
+### Changed
+
+- When a quota snapshot omits the account, the macOS panel now shows
+  the local Claude Code profile or Antigravity login separately when
+  available. The email stays on this Mac. Quotas with an unconfirmed
+  owner remain grouped by device.
+- After Elink sends a registration code, the sign-up window shows a
+  60-second countdown before you can request another code.
+- **Upgrading from 0.1.31 or earlier?** Signing in to Elink on a Mac
+  stops direct sync and uploads encrypted usage history, including
+  snapshots from the previous cluster. Sign in to the same account on
+  each Mac to keep syncing. The Linux TUI still uses direct sync.
+
+### Fixed
+
+- The signed-in device list now refreshes after a successful sync, so
+  you can see newly connected Macs without reopening settings.
+
 ## 0.1.32-rc1
 
 ### Added
