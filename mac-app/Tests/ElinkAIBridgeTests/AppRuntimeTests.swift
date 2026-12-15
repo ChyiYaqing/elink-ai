@@ -4,6 +4,7 @@ import XCTest
 
 final class AppRuntimeTests: XCTestCase {
     private func makeRuntime(kiwiResponse: KiwiVMMonitor.HTTPResult? = nil,
+                             usageFetcher: UsageFetcher? = nil,
                              configure: (inout AppRuntime.Hooks) -> Void = { _ in }) throws -> AppRuntime {
         let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -17,12 +18,16 @@ final class AppRuntimeTests: XCTestCase {
         let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
             nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
         ))
-        let usage = UsageFetcher(accounts: QuotaConfiguration(invalid: true),
-                                 antigravityStatuslinePath: directory.appendingPathComponent("missing").path)
+        let usage = usageFetcher ?? UsageFetcher(
+            accounts: QuotaConfiguration(invalid: true),
+            antigravityStatuslinePath: directory.appendingPathComponent("missing").path
+        )
         let updater = UpdateChecker(defaults: defaults)
         updater.setAutomaticallyChecks(false)
         var hooks = AppRuntime.Hooks()
-        hooks.refreshPresentation = { _ in }
+        hooks.readClaudeToken = { nil }
+        hooks.deviceConnectionEnabled = { false }
+        hooks.localIPv4 = { "192.0.2.1" }
         hooks.reloadSnapshot = { _ in }
         hooks.pollSessions = { _, completion in completion([]) }
         configure(&hooks)
@@ -33,8 +38,6 @@ final class AppRuntimeTests: XCTestCase {
             kiwi: KiwiVMMonitor(credentials: [], requestHandler: { _ in kiwiResponse }),
             port: 8765, updater: updater, vpsStore: KiwiVMCredentialStore(store: store), hooks: hooks
         )
-        runtime.model.deviceConnectionEnabled = false
-        runtime.model.agentSessionsEnabled = true
         return runtime
     }
 
@@ -77,13 +80,75 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertFalse(view.overlayVisible)
     }
 
+    func testSettingsRestoresOnlyTheDetailItWasOpenedFrom() {
+        let model = PanelModel()
+        let pages: [PanelOverlay] = [.stats(provider: "codex"), .receipt, .mesh, .vps, .session(session("one"))]
+        for page in pages {
+            model.overlay = page
+            model.showSettings.toggle()
+            model.showSettings = true
+            XCTAssertEqual(model.overlay, .settings)
+            XCTAssertNil(model.inspectedSession)
+            model.showSettings.toggle()
+            XCTAssertEqual(model.overlay, page)
+        }
+        model.showSettings = true
+        model.showMesh = true
+        model.showSettings = false
+        XCTAssertEqual(model.overlay, .mesh)
+        model.overlay = .settings
+        model.overlay = .none
+        model.showSettings = true
+        model.showSettings = false
+        XCTAssertEqual(model.overlay, .none)
+    }
+
+    @MainActor
+    func testOnlyFirstSurfaceRequestsMeteredRefreshWhileKiwiHasNoResult() throws {
+        var refreshes = 0
+        let runtime = try makeRuntime {
+            $0.kiwiRefreshIfStale = { _ in refreshes += 1 }
+        }
+        runtime.registerSurface(.popover)
+        XCTAssertEqual(refreshes, 1)
+        runtime.registerSurface(.settings)
+        XCTAssertNil(runtime.kiwi.updatedAt)
+        XCTAssertEqual(refreshes, 1)
+        runtime.unregisterSurface(.popover)
+        runtime.unregisterSurface(.settings)
+        runtime.registerSurface(.popover)
+        XCTAssertEqual(refreshes, 2)
+        runtime.unregisterSurface(.popover)
+    }
+
+    @MainActor
+    func testSecondSurfacePreservesDraftsAndSettingsMessage() throws {
+        let runtime = try makeRuntime()
+        let model = runtime.model
+        runtime.registerSurface(.popover)
+        model.deviceHost = "draft.local:9999"
+        model.lighthouseURL = "https://draft.invalid"
+        model.settingsMessage = "editing"
+        runtime.registerSurface(.settings)
+        XCTAssertEqual(model.deviceHost, "draft.local:9999")
+        XCTAssertEqual(model.lighthouseURL, "https://draft.invalid")
+        XCTAssertEqual(model.settingsMessage, "editing")
+        runtime.unregisterSurface(.popover)
+        runtime.unregisterSurface(.settings)
+        runtime.registerSurface(.popover)
+        XCTAssertEqual(model.deviceHost, DeviceClient.host)
+        XCTAssertEqual(model.lighthouseURL, MeshMonitor.lighthouse)
+        XCTAssertNil(model.settingsMessage)
+        runtime.unregisterSurface(.popover)
+    }
+
     @MainActor
     func testOnlyFirstAndLastSurfaceChangePolling() throws {
         var starts = 0, stops = 0, presentations = 0, reloads = 0
         let runtime = try makeRuntime {
             $0.kiwiStart = { _ in starts += 1 }
             $0.kiwiStop = { _ in stops += 1 }
-            $0.refreshPresentation = { _ in presentations += 1 }
+            $0.readClaudeToken = { presentations += 1; return nil }
             $0.reloadSnapshot = { _ in reloads += 1 }
         }
         let window = UISurfaceID.mainWindow(UUID())
@@ -121,8 +186,62 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(stops, 1)
     }
 
+    private func enableSessionsForTest() {
+        let key = "elink_agent_sessions_enabled"
+        let previous = UserDefaults.standard.object(forKey: key)
+        addTeardownBlock { UserDefaults.standard.set(previous, forKey: key) }
+        AgentSessionMonitor.isEnabled = true
+    }
+
+    @MainActor
+    func testExternalSessionPreferenceClearsBridgeAndRejectsLateScan() throws {
+        enableSessionsForTest()
+        var scans = 0
+        var finish: (([AgentSession]) -> Void)?
+        let runtime = try makeRuntime {
+            $0.pollSessions = { _, completion in
+                scans += 1
+                finish = completion
+            }
+        }
+        let model = runtime.model
+        let live = session("live")
+        runtime.startBackgroundSessionPolling()
+        let timer = try XCTUnwrap(runtime.backgroundSessionTimer)
+        finish?([live])
+        XCTAssertFalse(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions.isEmpty)
+        model.inspectedSession = live
+        timer.fire()
+        AgentSessionMonitor.isEnabled = false
+        timer.fire()
+        XCTAssertFalse(model.agentSessionsEnabled)
+        XCTAssertNil(model.inspectedSession)
+        XCTAssertTrue(model.agentSessions.isEmpty)
+        XCTAssertTrue(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions.isEmpty)
+        finish?([live])
+        XCTAssertTrue(model.agentSessions.isEmpty)
+        XCTAssertTrue(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions.isEmpty)
+        timer.fire()
+        XCTAssertEqual(scans, 2)
+        AgentSessionMonitor.isEnabled = true
+        timer.fire()
+        XCTAssertTrue(model.agentSessionsEnabled)
+        XCTAssertEqual(scans, 3)
+        finish?([live])
+        XCTAssertEqual(model.agentSessions.first?.id, live.id)
+        model.inspectedSession = live
+        model.showSettings = true
+        timer.fire()
+        AgentSessionMonitor.isEnabled = false
+        finish?([live])
+        XCTAssertTrue(model.agentSessions.isEmpty)
+        model.showSettings = false
+        XCTAssertEqual(model.overlay, .none)
+    }
+
     @MainActor
     func testBothTimersShareOneScanAndPublishTheSameSessions() throws {
+        enableSessionsForTest()
         var monitors: [AgentSessionMonitor] = []
         var finish: (([AgentSession]) -> Void)?
         let runtime = try makeRuntime {
@@ -190,6 +309,76 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertFalse(runtime.model.refreshingUsage)
         XCTAssertEqual(runtime.operations.phase(for: .usageRefresh),
                        .failed(message: tr("accounts.json 配置无效", "Invalid accounts.json")))
+    }
+
+    @MainActor
+    func testUsageRefreshIgnoresUnconfiguredGeminiAndCountsNamedAccounts() throws {
+        let path = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: path) }
+        let accounts = QuotaConfiguration(profiles: ["claude": [
+            .init(id: "missing", label: "Missing", source: "oauth", path: path.path + ".missing"),
+            .init(id: "work", label: "Work", source: "oauth", path: path.path)
+        ]])
+        var requestCount = 0
+        let usage = UsageFetcher(
+            accounts: accounts, codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: path.path + ".agy",
+            antigravityUsageProvider: { nil }, requestHandler: { request in
+                requestCount += 1
+                guard requestCount == 1, request.value(forHTTPHeaderField: "Authorization") == "Bearer valid" else {
+                    return nil
+                }
+                return .init(data: Data(#"{"five_hour":{"utilization":20}}"#.utf8), status: 200, retryAfter: nil)
+            }
+        )
+        var finished: XCTestExpectation?
+        let runtime = try makeRuntime(usageFetcher: usage) {
+            $0.reloadSnapshot = { _ in finished?.fulfill() }
+        }
+        func refresh() -> AsyncOperationPhase {
+            let done = expectation(description: "Usage refresh finished")
+            finished = done
+            runtime.model.onRefreshAll?()
+            wait(for: [done], timeout: 2)
+            return runtime.operations.phase(for: .usageRefresh)
+        }
+        guard case .failed = refresh() else { return XCTFail("All configured accounts failed") }
+        XCTAssertNil(usage.gemini.error)
+        XCTAssertNil(usage.gemini.fetchedAt)
+        try Data(#"{"claudeAiOauth":{"accessToken":"valid"}}"#.utf8).write(to: path)
+        XCTAssertEqual(refresh(), .succeeded(message: tr("用量刷新完成", "Usage refresh complete")))
+        XCTAssertEqual(usage.accounts(for: "claude")?.last?.usage.primary.percent, 20)
+        guard case .failed = refresh() else { return XCTFail("Cached quota masked a failed refresh") }
+        let cached = try XCTUnwrap(usage.accounts(for: "claude")?.last?.usage)
+        XCTAssertTrue(cached.isCached)
+        XCTAssertNotNil(cached.error)
+    }
+
+    @MainActor
+    func testSupersededBridgeResponseCannotOverwriteDeviceAction() throws {
+        var bridges: [(Error?) -> Void] = []
+        var finishMode: ((Error?) -> Void)?
+        let runtime = try makeRuntime {
+            $0.setBridge = { _, completion in bridges.append(completion) }
+            $0.setMode = { _, completion in finishMode = completion }
+        }
+        let model = runtime.model
+        model.deviceConnectionEnabled = true
+        model.onPointHere?()
+        model.onPointHere?()
+        model.onSetMode?("codex")
+        let running = runtime.operations.phase(for: .deviceAction)
+        XCTAssertTrue(running.isRunning)
+        try XCTUnwrap(bridges.first)(nil)
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAction), running)
+        XCTAssertNil(model.settingsMessage)
+        try XCTUnwrap(finishMode)(BridgeError.message("offline"))
+        let failed = runtime.operations.phase(for: .deviceAction)
+        XCTAssertEqual(failed, .failed(message: model.deviceSummary))
+        try XCTUnwrap(bridges.last)(nil)
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAction), failed)
+        XCTAssertNil(model.settingsMessage)
+        XCTAssertFalse(model.busy)
     }
 
     @MainActor

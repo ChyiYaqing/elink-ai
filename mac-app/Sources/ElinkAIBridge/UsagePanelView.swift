@@ -26,7 +26,13 @@ final class PanelModel: ObservableObject {
     @Published var showsMonitor = false
     @Published var busy = false
     @Published var refreshingUsage = false
-    @Published var overlay: PanelOverlay = .none
+    private var returnOverlayBeforeSettings: PanelOverlay = .none
+    @Published var overlay: PanelOverlay = .none {
+        didSet {
+            guard overlay != oldValue else { return }
+            returnOverlayBeforeSettings = overlay == .settings ? oldValue : .none
+        }
+    }
     /// 本机出口的 NAT 观测，由 LinkMonitor 经 AppRuntime 同步过来
     @Published var natObservation: StunObservation?
     @Published var natUnavailable = false
@@ -69,7 +75,10 @@ final class PanelModel: ObservableObject {
     // 兼容现有绑定。旧页面的关闭回调不能关掉后来打开的页面。
     var showSettings: Bool {
         get { overlay == .settings }
-        set { setOverlay(.settings, visible: newValue) }
+        set {
+            if newValue { overlay = .settings }
+            else if showSettings { overlay = returnOverlayBeforeSettings }
+        }
     }
 
     var showReceipt: Bool {
@@ -111,6 +120,7 @@ final class PanelModel: ObservableObject {
         set {
             if let newValue { overlay = .session(newValue) }
             else if case .session = overlay { overlay = .none }
+            else if case .session = returnOverlayBeforeSettings { returnOverlayBeforeSettings = .none }
         }
     }
 

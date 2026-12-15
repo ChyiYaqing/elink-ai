@@ -25,16 +25,22 @@ final class AppRuntime {
     private var accountChanges: AnyCancellable?
     private var kiwiConfigurationChanges: AnyCancellable?
     private var accountGeneration = 0
+    private var deviceActionGeneration = 0
     private var actionInFlight = false
     private var loadingSessions = false
 
     struct Hooks {
-        var refreshPresentation: (AppRuntime) -> Void = { $0.refreshPresentation() }
+        var readClaudeToken: () throws -> String? = { try ElinkClaudeTokenStore.shared.token() }
+        var deviceConnectionEnabled = { DeviceClient.isEnabled }
+        var localIPv4 = DeviceClient.localIPv4
+        var setBridge = DeviceClient.setBridge
+        var setMode = DeviceClient.setMode
         var reloadSnapshot: (AppRuntime) -> Void = { $0.reloadSnapshot() }
         var pollSessions: (AgentSessionMonitor, @escaping ([AgentSession]) -> Void) -> Void = {
             $0.poll(completion: $1)
         }
         var kiwiStart: (KiwiVMMonitor) -> Void = { $0.start() }
+        var kiwiRefreshIfStale: (KiwiVMMonitor) -> Void = { $0.refreshIfStale() }
         var kiwiStop: (KiwiVMMonitor) -> Void = { $0.stop() }
     }
 
@@ -55,7 +61,7 @@ final class AppRuntime {
         self.hooks = hooks
         model.vpsServers = vpsStore.servers()
         model.agentSessionsEnabled = AgentSessionMonitor.isEnabled
-        model.deviceConnectionEnabled = DeviceClient.isEnabled
+        model.deviceConnectionEnabled = hooks.deviceConnectionEnabled()
         if !model.deviceConnectionEnabled {
             model.deviceSummary = tr("屏幕连接已关闭", "Screen Connection off")
             model.deviceBadge = tr("已关闭", "Off")
@@ -102,7 +108,7 @@ final class AppRuntime {
 
     func registerSurface(_ id: UISurfaceID) {
         guard activeSurfaces.insert(id).inserted else { return }
-        hooks.refreshPresentation(self)
+        refreshPresentation()
         let first = activeSurfaces.count == 1
         if first {
             updater.checkAutomaticallyIfNeeded()
@@ -110,12 +116,13 @@ final class AppRuntime {
         }
         reload()
         mesh.refreshIfStale()
-        // KiwiVM 调用会消耗配额，只在有界面可见时轮询。
+        // 首次请求返回前 updatedAt 仍为空，其他界面不能再排一次计量请求。
+        guard first else { return }
         if kiwiConfigurationPending {
             reconfigureKiwi()
         } else {
-            if first { hooks.kiwiStart(kiwi) }
-            kiwi.refreshIfStale()
+            hooks.kiwiStart(kiwi)
+            hooks.kiwiRefreshIfStale(kiwi)
         }
     }
 
@@ -131,21 +138,24 @@ final class AppRuntime {
 
     private func refreshPresentation() {
         model.vpsServers = vpsStore.servers()
-        model.deviceConnectionEnabled = DeviceClient.isEnabled
-        model.deviceHost = DeviceClient.host
-        model.lighthouseURL = MeshMonitor.lighthouse
-        model.bridgeAddress = "http://\(DeviceClient.localIPv4() ?? "127.0.0.1"):\(port)/v1/status"
-        if activeSurfaces.count == 1 { model.settingsMessage = nil }
+        model.deviceConnectionEnabled = hooks.deviceConnectionEnabled()
+        if activeSurfaces.count == 1 {
+            model.deviceHost = DeviceClient.host
+            model.lighthouseURL = MeshMonitor.lighthouse
+            model.settingsMessage = nil
+        }
+        model.bridgeAddress = "http://\(hooks.localIPv4() ?? "127.0.0.1"):\(port)/v1/status"
         model.launchAtLogin = LaunchAtLogin.isEnabled()
-        model.agentSessionsEnabled = AgentSessionMonitor.isEnabled
         do {
-            model.claudeCredentialState = try ElinkClaudeTokenStore.shared.token() == nil
+            model.claudeCredentialState = try hooks.readClaudeToken() == nil
                 ? .automatic : .configured
         } catch {
             model.claudeCredentialState = error as? ElinkClaudeTokenStoreError == .invalidToken
                 ? .invalid : .unavailable
-            model.settingsMessage = tr("读取 Elink Claude token 失败：\(error.localizedDescription)",
-                                       "Could not read Elink's Claude token: \(error.localizedDescription)")
+            if activeSurfaces.count == 1 {
+                model.settingsMessage = tr("读取 Elink Claude token 失败：\(error.localizedDescription)",
+                                           "Could not read Elink's Claude token: \(error.localizedDescription)")
+            }
         }
     }
 
@@ -167,8 +177,9 @@ final class AppRuntime {
             self?.mesh.reconfigure(lighthouseURL: MeshMonitor.lighthouseURL(from: text))
         }
         model.onSetMode = { [weak self] mode in
+            guard let self else { return }
             Log.user("change device display mode to \(mode)")
-            self?.performAction(tr("正在切换页面…", "Switching page…")) { DeviceClient.setMode(mode, completion: $0) }
+            self.performAction(tr("正在切换页面…", "Switching page…")) { self.hooks.setMode(mode, $0) }
         }
         model.onDeviceRefresh = { [weak self] kind in
             Log.user("refresh device display kind=\(kind)")
@@ -202,6 +213,8 @@ final class AppRuntime {
                 self.model.deviceBadge = tr("已关闭", "Off")
                 self.model.deviceHealthy = false
                 self.model.busy = false
+                self.deviceActionGeneration += 1
+                self.actionInFlight = false
                 self.operations.reset(.deviceAction)
                 self.operations.reset(.deviceAutoPair)
             }
@@ -240,9 +253,11 @@ final class AppRuntime {
             }
         }
         model.onPointHere = { [weak self] in
-            guard let self else { return }
+            guard let self, self.model.deviceConnectionEnabled, !self.actionInFlight else { return }
+            self.deviceActionGeneration += 1
+            let generation = self.deviceActionGeneration
             Log.user("set this host as device bridge")
-            guard let ip = DeviceClient.localIPv4() else {
+            guard let ip = self.hooks.localIPv4() else {
                 Log.warning("set bridge failed: local IPv4 unavailable", category: "user")
                 let message = tr("无法取得本机局域网地址", "Cannot get this host's LAN address")
                 self.setSettingsPhase(.failed(message: message), for: .deviceAction)
@@ -250,7 +265,8 @@ final class AppRuntime {
             }
             let url = "http://\(ip):\(self.port)"
             self.operations.set(.running(message: tr("正在设置桥接…", "Setting bridge…")), for: .deviceAction)
-            DeviceClient.setBridge(url) { [weak self] error in
+            self.hooks.setBridge(url) { [weak self] error in
+                guard let self, self.deviceActionGeneration == generation else { return }
                 Log.user(
                     error.map { "set bridge failed: \($0.localizedDescription)" }
                         ?? "bridge set to \(url)",
@@ -260,25 +276,18 @@ final class AppRuntime {
                     tr("设置失败：\($0.localizedDescription)", "Setup failed: \($0.localizedDescription)")
                 } ?? tr("桥接已设置，设备将从 \(url)/v1/status 拉取数据",
                         "Bridge set. The device will pull data from \(url)/v1/status")
-                self?.setSettingsPhase(error == nil ? .succeeded(message: message) : .failed(message: message),
-                                       for: .deviceAction)
+                self.setSettingsPhase(error == nil ? .succeeded(message: message) : .failed(message: message),
+                                      for: .deviceAction)
             }
         }
         model.onSetAgentSessionsEnabled = { [weak self] enabled in
             guard let self else { return }
             AgentSessionMonitor.isEnabled = enabled
-            self.model.agentSessionsEnabled = enabled
             self.model.settingsMessage = enabled
                 ? tr("Agent 会话显示已开启", "Agent sessions display on")
                 : tr("Agent 会话显示已关闭", "Agent sessions display off")
             Log.user("agent sessions \(enabled ? "enabled" : "disabled")")
-            if enabled {
-                self.reloadAgentSessions()
-            } else {
-                self.status.updateSessions([])
-                self.model.agentSessions = []
-                self.model.inspectedSession = nil
-            }
+            self.reloadAgentSessions()
         }
         model.onInspectSession = { [weak self] session, completion in
             self?.sessionMonitor.inspect(session: session, completion: completion)
@@ -491,24 +500,44 @@ final class AppRuntime {
         usage.refresh(force: true) { [weak self] in
             guard let self else { return }
             self.model.refreshingUsage = false
-            if self.usage.accountsInvalid {
-                self.operations.set(.failed(message: tr("accounts.json 配置无效", "Invalid accounts.json")),
-                                    for: .usageRefresh)
-            } else {
-                self.operations.set(.succeeded(message: tr("用量刷新完成", "Usage refresh complete")),
-                                    for: .usageRefresh)
-            }
+            self.operations.set(self.usageRefreshResult(), for: .usageRefresh)
             self.reload()
         }
     }
 
+    private func usageRefreshResult() -> AsyncOperationPhase {
+        if usage.accountsInvalid {
+            return .failed(message: tr("accounts.json 配置无效", "Invalid accounts.json"))
+        }
+        let results = (usage.accounts(for: "claude")?.map(\.usage) ?? [usage.claude])
+            + (usage.accounts(for: "codex")?.map(\.usage) ?? [usage.codex])
+            + (usage.accounts(for: "gemini")?.map(\.usage) ?? [usage.gemini])
+        // 未配置的服务会返回空值，失败后保留的旧额度也不能算本次成功。
+        let refreshed = results.contains { $0.error == nil && !$0.isCached && $0.fetchedAt != nil }
+        if !refreshed, let error = results.compactMap(\.error).first {
+            return .failed(message: error)
+        }
+        return .succeeded(message: tr("用量刷新完成", "Usage refresh complete"))
+    }
+
+    private func syncSessionPreference() -> Bool {
+        let enabled = AgentSessionMonitor.isEnabled
+        if model.agentSessionsEnabled != enabled { model.agentSessionsEnabled = enabled }
+        if !enabled {
+            status.updateSessions([])
+            if !model.agentSessions.isEmpty { model.agentSessions = [] }
+            model.inspectedSession = nil
+        }
+        return enabled
+    }
+
     private func reloadAgentSessions() {
-        guard model.agentSessionsEnabled, !loadingSessions else { return }
+        guard syncSessionPreference(), !loadingSessions else { return }
         loadingSessions = true
         hooks.pollSessions(sessionMonitor) { [weak self] sessions in
             guard let self else { return }
             self.loadingSessions = false
-            guard self.model.agentSessionsEnabled else { return }
+            guard self.syncSessionPreference() else { return }
             self.status.updateSessions(sessions)
             withAnimation(.easeOut(duration: 0.2)) {
                 self.model.agentSessions = sessions
@@ -600,12 +629,14 @@ final class AppRuntime {
     private func performAction(_ progress: String,
                                action: (@escaping (Error?) -> Void) -> Void) {
         guard model.deviceConnectionEnabled, !actionInFlight else { return }
+        deviceActionGeneration += 1
+        let generation = deviceActionGeneration
         actionInFlight = true
         model.busy = true
         model.deviceSummary = progress
         operations.set(.running(message: progress), for: .deviceAction)
         action { [weak self] error in
-            guard let self else { return }
+            guard let self, self.deviceActionGeneration == generation else { return }
             self.actionInFlight = false
             self.model.busy = false
             guard self.model.deviceConnectionEnabled else { return }
