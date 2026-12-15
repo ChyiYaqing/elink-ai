@@ -26,12 +26,22 @@ final class AppRuntime {
     private var kiwiConfigurationChanges: AnyCancellable?
     private var accountGeneration = 0
     private var deviceActionGeneration = 0
+    private var autoPairGeneration = 0
+    private var usageRefreshGeneration = 0
+    private var sessionPollGeneration = 0
     private var actionInFlight = false
     private var loadingSessions = false
 
     struct Hooks {
         var readClaudeToken: () throws -> String? = { try ElinkClaudeTokenStore.shared.token() }
+        var removeClaudeToken: () throws -> Void = { try ElinkClaudeTokenStore.shared.remove() }
         var deviceConnectionEnabled = { DeviceClient.isEnabled }
+        var setDeviceConnectionEnabled: (Bool) -> Void = { DeviceClient.isEnabled = $0 }
+        var autoPair = DeviceClient.autoPair
+        var reloadDevice: (AppRuntime) -> Void = { runtime in
+            runtime.reloadInfo()
+            runtime.reloadPreview()
+        }
         var localIPv4 = DeviceClient.localIPv4
         var setBridge = DeviceClient.setBridge
         var setMode = DeviceClient.setMode
@@ -39,6 +49,7 @@ final class AppRuntime {
         var pollSessions: (AgentSessionMonitor, @escaping ([AgentSession]) -> Void) -> Void = {
             $0.poll(completion: $1)
         }
+        var meshRefreshIfStale: (MeshMonitor) -> Void = { $0.refreshIfStale() }
         var kiwiStart: (KiwiVMMonitor) -> Void = { $0.start() }
         var kiwiRefreshIfStale: (KiwiVMMonitor) -> Void = { $0.refreshIfStale() }
         var kiwiStop: (KiwiVMMonitor) -> Void = { $0.stop() }
@@ -115,9 +126,9 @@ final class AppRuntime {
             startUIPolling()
         }
         reload()
-        mesh.refreshIfStale()
-        // 首次请求返回前 updatedAt 仍为空，其他界面不能再排一次计量请求。
+        // 首次请求返回前 updatedAt 仍为空，其他界面不重复排队探测或计量请求。
         guard first else { return }
+        hooks.meshRefreshIfStale(mesh)
         if kiwiConfigurationPending {
             reconfigureKiwi()
         } else {
@@ -197,7 +208,7 @@ final class AppRuntime {
         }
         model.onSetDeviceConnectionEnabled = { [weak self] enabled in
             guard let self else { return }
-            DeviceClient.isEnabled = enabled
+            self.hooks.setDeviceConnectionEnabled(enabled)
             self.model.deviceConnectionEnabled = enabled
             self.model.settingsMessage = enabled
                 ? tr("屏幕连接已开启", "Screen Connection on")
@@ -208,6 +219,7 @@ final class AppRuntime {
                 self.model.deviceBadge = tr("连接中", "Connecting")
                 self.reload()
             } else {
+                self.autoPairGeneration += 1
                 self.model.previewImage = nil
                 self.model.deviceSummary = tr("屏幕连接已关闭", "Screen Connection off")
                 self.model.deviceBadge = tr("已关闭", "Off")
@@ -227,15 +239,19 @@ final class AppRuntime {
             self?.reload()
         }
         model.onAutoPair = { [weak self] in
-            guard let self, self.model.deviceConnectionEnabled else { return }
+            guard let self, self.model.deviceConnectionEnabled, !self.model.busy else { return }
+            self.autoPairGeneration += 1
+            let generation = self.autoPairGeneration
             Log.user("start device auto-pair")
             self.model.busy = true
             self.setSettingsPhase(.running(message: tr("正在查找屏幕…", "Searching for screen…")),
                                   for: .deviceAutoPair)
-            DeviceClient.autoPair(progress: { [weak self] text in
-                self?.setSettingsPhase(.running(message: text), for: .deviceAutoPair)
+            self.hooks.autoPair({ [weak self] text in
+                guard let self, self.autoPairGeneration == generation else { return }
+                self.setSettingsPhase(.running(message: text), for: .deviceAutoPair)
             }) { [weak self] found in
-                guard let self else { return }
+                guard let self, self.autoPairGeneration == generation else { return }
+                self.autoPairGeneration += 1
                 self.model.busy = false
                 guard self.model.deviceConnectionEnabled else { return }
                 self.model.deviceHost = DeviceClient.host
@@ -344,7 +360,7 @@ final class AppRuntime {
         model.onRemoveClaudeToken = { [weak self] in
             guard let self else { return false }
             do {
-                try ElinkClaudeTokenStore.shared.remove()
+                try self.hooks.removeClaudeToken()
                 self.model.claudeCredentialState = .automatic
                 self.operations.reset(.claudeTokenValidation)
                 self.model.settingsMessage = tr("已移除 Elink token，恢复自动发现 Claude 凭据",
@@ -490,15 +506,16 @@ final class AppRuntime {
         model.natObservation = link.observation
         model.natUnavailable = link.unavailable
         guard model.deviceConnectionEnabled else { return }
-        reloadInfo()
-        reloadPreview()
+        hooks.reloadDevice(self)
     }
 
     private func refreshUsage() {
+        usageRefreshGeneration += 1
+        let generation = usageRefreshGeneration
         model.refreshingUsage = true
         operations.set(.running(message: tr("正在刷新用量…", "Refreshing usage…")), for: .usageRefresh)
         usage.refresh(force: true) { [weak self] in
-            guard let self else { return }
+            guard let self, self.usageRefreshGeneration == generation else { return }
             self.model.refreshingUsage = false
             self.operations.set(self.usageRefreshResult(), for: .usageRefresh)
             self.reload()
@@ -514,14 +531,28 @@ final class AppRuntime {
             + (usage.accounts(for: "gemini")?.map(\.usage) ?? [usage.gemini])
         // 未配置的服务会返回空值，失败后保留的旧额度也不能算本次成功。
         let refreshed = results.contains { $0.error == nil && !$0.isCached && $0.fetchedAt != nil }
-        if !refreshed, let error = results.compactMap(\.error).first {
-            return .failed(message: error)
+        if !refreshed {
+            // 自动发现失败会标记为 *-unavailable，显式账号缺少文件时只有通用错误。
+            let failures = results.filter { $0.error != nil }
+            let request = failures.first {
+                $0.quotaSource?.hasSuffix("-unavailable") != true
+                    && $0.quotaSource != "claude-statusline"
+                    && $0.error != tr("账号数据不可用", "Account data unavailable")
+            }
+            let observed = failures.first { $0.fetchedAt != nil || $0.isCached || $0.hasWindows }
+            if let error = (request ?? observed ?? failures.first)?.error {
+                return .failed(message: error)
+            }
         }
         return .succeeded(message: tr("用量刷新完成", "Usage refresh complete"))
     }
 
     private func syncSessionPreference() -> Bool {
         let enabled = AgentSessionMonitor.isEnabled
+        if !enabled && (model.agentSessionsEnabled || loadingSessions) {
+            sessionPollGeneration += 1
+            loadingSessions = false
+        }
         if model.agentSessionsEnabled != enabled { model.agentSessionsEnabled = enabled }
         if !enabled {
             status.updateSessions([])
@@ -534,8 +565,9 @@ final class AppRuntime {
     private func reloadAgentSessions() {
         guard syncSessionPreference(), !loadingSessions else { return }
         loadingSessions = true
+        let generation = sessionPollGeneration
         hooks.pollSessions(sessionMonitor) { [weak self] sessions in
-            guard let self else { return }
+            guard let self, self.sessionPollGeneration == generation else { return }
             self.loadingSessions = false
             guard self.syncSessionPreference() else { return }
             self.status.updateSessions(sessions)

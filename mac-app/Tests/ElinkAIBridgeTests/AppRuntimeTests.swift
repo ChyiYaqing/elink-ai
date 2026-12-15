@@ -26,7 +26,10 @@ final class AppRuntimeTests: XCTestCase {
         updater.setAutomaticallyChecks(false)
         var hooks = AppRuntime.Hooks()
         hooks.readClaudeToken = { nil }
+        hooks.removeClaudeToken = {}
         hooks.deviceConnectionEnabled = { false }
+        hooks.setDeviceConnectionEnabled = { _ in }
+        hooks.reloadDevice = { _ in }
         hooks.localIPv4 = { "192.0.2.1" }
         hooks.reloadSnapshot = { _ in }
         hooks.pollSessions = { _, completion in completion([]) }
@@ -101,6 +104,24 @@ final class AppRuntimeTests: XCTestCase {
         model.showSettings = true
         model.showSettings = false
         XCTAssertEqual(model.overlay, .none)
+    }
+
+    @MainActor
+    func testOnlyFirstSurfaceRefreshesMeshBeforeFirstProbeCompletes() throws {
+        var probes = 0
+        let runtime = try makeRuntime {
+            $0.meshRefreshIfStale = { _ in probes += 1 }
+        }
+        let window = UISurfaceID.mainWindow(UUID())
+        runtime.registerSurface(.popover)
+        runtime.registerSurface(window)
+        XCTAssertNil(runtime.mesh.updatedAt)
+        XCTAssertEqual(probes, 1)
+        runtime.unregisterSurface(.popover)
+        runtime.unregisterSurface(window)
+        runtime.registerSurface(.popover)
+        XCTAssertEqual(probes, 2)
+        runtime.unregisterSurface(.popover)
     }
 
     @MainActor
@@ -240,6 +261,30 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testReenablingSessionsStartsFreshScanAndRejectsPreviousCompletion() throws {
+        enableSessionsForTest()
+        var scans: [([AgentSession]) -> Void] = []
+        let runtime = try makeRuntime {
+            $0.pollSessions = { _, completion in scans.append(completion) }
+        }
+        runtime.startBackgroundSessionPolling()
+        let old = try XCTUnwrap(scans.first)
+        runtime.model.onSetAgentSessionsEnabled?(false)
+        runtime.model.onSetAgentSessionsEnabled?(true)
+        XCTAssertEqual(scans.count, 2)
+        old([session("old")])
+        XCTAssertTrue(runtime.model.agentSessions.isEmpty)
+        XCTAssertTrue(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions.isEmpty)
+        runtime.backgroundSessionTimer?.fire()
+        XCTAssertEqual(scans.count, 2, "Old completion must not unlock the new scan")
+        let fresh = session("fresh")
+        try XCTUnwrap(scans.last)([fresh])
+        XCTAssertEqual(runtime.model.agentSessions.first?.id, fresh.id)
+        XCTAssertEqual(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions,
+                       StatusService.sessionSummaries([fresh]))
+    }
+
+    @MainActor
     func testBothTimersShareOneScanAndPublishTheSameSessions() throws {
         enableSessionsForTest()
         var monitors: [AgentSessionMonitor] = []
@@ -312,6 +357,52 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testTokenRemovalSupersedesPendingUsageRefresh() throws {
+        var reloads = 0
+        let runtime = try makeRuntime {
+            $0.reloadSnapshot = { _ in reloads += 1 }
+        }
+        let done = expectation(description: "Both usage callbacks delivered")
+        // 无效配置的 refresh 在主队列异步完成，在两次回调之间检查第一轮是否误写。
+        runtime.model.onRefreshAll?()
+        DispatchQueue.main.async {
+            XCTAssertTrue(runtime.model.refreshingUsage)
+            XCTAssertTrue(runtime.operations.phase(for: .usageRefresh).isRunning)
+            XCTAssertEqual(reloads, 0)
+        }
+        XCTAssertEqual(runtime.model.onRemoveClaudeToken?(), true)
+        DispatchQueue.main.async { done.fulfill() }
+        wait(for: [done], timeout: 2)
+        XCTAssertEqual(reloads, 1)
+        XCTAssertFalse(runtime.model.refreshingUsage)
+        XCTAssertEqual(runtime.operations.phase(for: .usageRefresh),
+                       .failed(message: tr("accounts.json 配置无效", "Invalid accounts.json")))
+    }
+
+    @MainActor
+    func testUsageRefreshPrefersCodexRateLimitToMissingClaudeCredentials() throws {
+        let missing = NSTemporaryDirectory() + UUID().uuidString
+        let usage = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychain(44)) },
+            codexCredentialsProvider: { .success(("test-token", nil)) },
+            claudeConfigProvider: { nil }, claudeStatuslinePath: missing,
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            requestHandler: { _ in .init(data: Data(), status: 429, retryAfter: nil) }
+        )
+        let done = expectation(description: "Rate limited")
+        let runtime = try makeRuntime(usageFetcher: usage) {
+            $0.reloadSnapshot = { _ in done.fulfill() }
+        }
+        runtime.model.onRefreshAll?()
+        wait(for: [done], timeout: 2)
+        let error = try XCTUnwrap(usage.codex.error)
+        XCTAssertTrue(error.contains("429"))
+        XCTAssertNotNil(usage.claude.error)
+        XCTAssertEqual(runtime.operations.phase(for: .usageRefresh), .failed(message: error))
+    }
+
+    @MainActor
     func testUsageRefreshIgnoresUnconfiguredGeminiAndCountsNamedAccounts() throws {
         let path = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: path) }
@@ -348,10 +439,47 @@ final class AppRuntimeTests: XCTestCase {
         try Data(#"{"claudeAiOauth":{"accessToken":"valid"}}"#.utf8).write(to: path)
         XCTAssertEqual(refresh(), .succeeded(message: tr("用量刷新完成", "Usage refresh complete")))
         XCTAssertEqual(usage.accounts(for: "claude")?.last?.usage.primary.percent, 20)
-        guard case .failed = refresh() else { return XCTFail("Cached quota masked a failed refresh") }
+        let failure = refresh()
         let cached = try XCTUnwrap(usage.accounts(for: "claude")?.last?.usage)
         XCTAssertTrue(cached.isCached)
-        XCTAssertNotNil(cached.error)
+        XCTAssertEqual(failure, .failed(message: try XCTUnwrap(cached.error)))
+    }
+
+    @MainActor
+    func testDisabledAutoPairCannotUpdateNewPairingOrRestoreProgress() throws {
+        var attempts: [(progress: (String) -> Void, finish: (String?) -> Void)] = []
+        let runtime = try makeRuntime {
+            $0.autoPair = { progress, finish in attempts.append((progress, finish)) }
+        }
+        let model = runtime.model
+        model.onSetDeviceConnectionEnabled?(true)
+        model.onAutoPair?()
+        let old = try XCTUnwrap(attempts.first)
+        model.onSetDeviceConnectionEnabled?(false)
+        let disabled = model.settingsMessage
+        old.progress("stale")
+        XCTAssertEqual(model.settingsMessage, disabled)
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAutoPair), .idle)
+        XCTAssertFalse(model.busy)
+
+        model.onSetDeviceConnectionEnabled?(true)
+        model.onAutoPair?()
+        let current = try XCTUnwrap(attempts.last)
+        model.onAutoPair?()
+        XCTAssertEqual(attempts.count, 2)
+        model.deviceHost = "draft.local"
+        current.progress("current")
+        old.progress("stale")
+        old.finish("old.local")
+        XCTAssertTrue(model.busy)
+        XCTAssertEqual(model.deviceHost, "draft.local")
+        XCTAssertEqual(model.settingsMessage, "current")
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAutoPair), .running(message: "current"))
+        current.finish(nil)
+        XCTAssertFalse(model.busy)
+        let failure = try XCTUnwrap(model.settingsMessage)
+        current.progress("late")
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAutoPair), .failed(message: failure))
     }
 
     @MainActor
