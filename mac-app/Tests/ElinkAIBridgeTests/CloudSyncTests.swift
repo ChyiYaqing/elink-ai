@@ -319,13 +319,52 @@ final class CloudSyncTests: XCTestCase {
         }
     }
 
+    func testQuotaRejectionsPullOnceAndKeepOnlyRejectedBatchesPending() async throws {
+        let snapshots = (0..<257).map { index in
+            let key = ClusterSnapshotKey(originNodeID: String(format: "peer-%03d", index),
+                                         day: "2026-12-14", provider: "codex")
+            return ClusterUsageSnapshot(key: key, revision: 1, observedAt: Date(), models: ["gpt": 1])
+        }
+        for rejectedSizes in [[256, 1], [256], [1]] {
+            let a = store("a")
+            let epoch = a.clusterDataEpoch()
+            XCTAssertEqual(a.mergeClusterSnapshots(snapshots, ifEpoch: epoch)?.count, snapshots.count)
+            var counts: [Int] = []
+            let client = sync(a) { cursor, records in
+                counts.append(records.count)
+                if rejectedSizes.contains(records.count) { throw Rejection.quota }
+                return CloudPage(cursor: cursor + Int64(records.count), records: records, hasMore: false)
+            }
+            do {
+                _ = try await client.run(session: session, epoch: epoch, live: nil)
+                XCTFail("Expected quota error even after a later successful upload")
+            } catch {
+                XCTAssertEqual(error as? CloudAPIError, .quotaExceeded)
+            }
+            XCTAssertEqual(counts, rejectedSizes.contains(256) ? [256, 0, 1] : [256, 1])
+            let pending = try a.cloudPending(ifEpoch: epoch)
+            XCTAssertEqual(pending.descriptors.count, rejectedSizes.reduce(0, +))
+            XCTAssertEqual(pending.cursor, Int64(snapshots.count - pending.descriptors.count))
+
+            var retries: [Int] = []
+            let retry = sync(a) { cursor, records in
+                retries.append(records.count)
+                return CloudPage(cursor: cursor + Int64(records.count), records: records, hasMore: false)
+            }
+            _ = try await retry.run(session: session, epoch: epoch, live: nil)
+            XCTAssertEqual(retries, rejectedSizes)
+            XCTAssertTrue(try a.cloudPending(ifEpoch: epoch).descriptors.isEmpty)
+        }
+    }
+
     func testInvalidLocalPayloadAndRejectedBatchStillPullRemoteChanges() async throws {
         let peer = store("b")
         peer.record(day: "2026-12-14", provider: "claude", models: ["opus": 11], expectedBucketTimeZone: nil)
+        peer.record(day: "2026-12-15", provider: "claude", models: ["opus": 12], expectedBucketTimeZone: nil)
         var incoming: [CloudRecord] = []
         let sender = sync(peer) { _, records in
             incoming = records
-            return CloudPage(cursor: 1, records: records, hasMore: false)
+            return CloudPage(cursor: 2, records: records, hasMore: false)
         }
         _ = try await sender.run(session: session, epoch: peer.clusterDataEpoch(), live: nil)
         for invalid in [true, false] {
@@ -336,9 +375,10 @@ final class CloudSyncTests: XCTestCase {
             var counts: [Int] = []
             let client = sync(a) { cursor, records in
                 counts.append(records.count)
-                XCTAssertEqual(cursor, 0)
                 if !records.isEmpty { throw Rejection.quota }
-                return CloudPage(cursor: 1, records: incoming, hasMore: false)
+                if cursor == 0 { return CloudPage(cursor: 1, records: Array(incoming.prefix(1)), hasMore: true) }
+                XCTAssertEqual(cursor, 1)
+                return CloudPage(cursor: 2, records: Array(incoming.dropFirst()), hasMore: false)
             }
             do {
                 _ = try await client.run(session: session, epoch: epoch, live: nil)
@@ -346,11 +386,11 @@ final class CloudSyncTests: XCTestCase {
             } catch {
                 XCTAssertEqual(error as? CloudAPIError, invalid ? .invalidResponse : .quotaExceeded)
             }
-            XCTAssertEqual(counts, invalid ? [0] : [1, 0])
+            XCTAssertEqual(counts, invalid ? [0, 0] : [1, 0, 0])
             let pending = try a.cloudPending(ifEpoch: epoch)
-            XCTAssertEqual(pending.cursor, 1)
+            XCTAssertEqual(pending.cursor, 2)
             XCTAssertEqual(pending.descriptors.map(\.key.originNodeID), ["a"])
-            XCTAssertEqual(a.clusterUsage(provider: "claude", since: "2026-12-14").first?.tokens, 11)
+            XCTAssertEqual(a.clusterUsage(provider: "claude", since: "2026-12-14").map(\.tokens).sorted(), [11, 12])
         }
     }
 }
