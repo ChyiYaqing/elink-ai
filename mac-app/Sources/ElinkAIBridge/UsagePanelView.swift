@@ -26,16 +26,18 @@ final class PanelModel: ObservableObject {
     @Published var showsMonitor = false
     @Published var busy = false
     @Published var refreshingUsage = false
-    @Published var showSettings = false
-    @Published var statsProvider: String?
-    @Published var showReceipt = false
-    /// 本机出口的 NAT 观测，由 LinkMonitor 经 PreviewPopoverController 同步过来
+    private var returnOverlayBeforeSettings: PanelOverlay = .none
+    @Published var overlay: PanelOverlay = .none {
+        didSet {
+            guard overlay != oldValue else { return }
+            returnOverlayBeforeSettings = overlay == .settings ? oldValue : .none
+        }
+    }
+    /// 本机出口的 NAT 观测，由 LinkMonitor 经 AppRuntime 同步过来
     @Published var natObservation: StunObservation?
     @Published var natUnavailable = false
     @Published var lighthouseURL = ""
     var onSaveLighthouse: ((String) -> Void)?
-    @Published var showMesh = false
-    @Published var showVPS = false
     /// 只带 veid 与显示名。api_key 永远不进面板模型——UI 从不需要回显它。
     @Published var vpsServers: [(veid: String, label: String)] = []
     @Published var vpsSaving = false
@@ -49,7 +51,6 @@ final class PanelModel: ObservableObject {
     @Published var settingsMessage: String?
     @Published var agentSessions: [AgentSession] = []
     @Published var agentSessionsEnabled = true
-    @Published var inspectedSession: AgentSession?
     @Published var claudeCredentialState: ClaudeCredentialState = .automatic
     @Published var claudeCredentialValidating = false
     @Published var language: AppLanguage = AppLanguage.current
@@ -70,6 +71,58 @@ final class PanelModel: ObservableObject {
     var onCloseSessionInspection: (() -> Void)?
     var onSaveClaudeToken: ((String, @escaping (Bool) -> Void) -> Void)?
     var onRemoveClaudeToken: (() -> Bool)?
+
+    // 兼容现有绑定。旧页面的关闭回调不能关掉后来打开的页面。
+    var showSettings: Bool {
+        get { overlay == .settings }
+        set {
+            if newValue { overlay = .settings }
+            else if showSettings { overlay = returnOverlayBeforeSettings }
+        }
+    }
+
+    var showReceipt: Bool {
+        get { overlay == .receipt }
+        set { setOverlay(.receipt, visible: newValue) }
+    }
+
+    var showMesh: Bool {
+        get { overlay == .mesh }
+        set { setOverlay(.mesh, visible: newValue) }
+    }
+
+    var showVPS: Bool {
+        get { overlay == .vps }
+        set { setOverlay(.vps, visible: newValue) }
+    }
+
+    private func setOverlay(_ page: PanelOverlay, visible: Bool) {
+        if visible { overlay = page }
+        else if overlay == page { overlay = .none }
+    }
+
+    var statsProvider: String? {
+        get {
+            if case let .stats(provider) = overlay { return provider }
+            return nil
+        }
+        set {
+            if let newValue { overlay = .stats(provider: newValue) }
+            else if case .stats = overlay { overlay = .none }
+        }
+    }
+
+    var inspectedSession: AgentSession? {
+        get {
+            if case let .session(session) = overlay { return session }
+            return nil
+        }
+        set {
+            if let newValue { overlay = .session(newValue) }
+            else if case .session = overlay { overlay = .none }
+            else if case .session = returnOverlayBeforeSettings { returnOverlayBeforeSettings = .none }
+        }
+    }
 
     var canRemoveClaudeCredential: Bool {
         claudeCredentialState == .configured || claudeCredentialState == .invalid
@@ -180,32 +233,35 @@ struct UsagePanelView: View {
                 }
                 .opacity(overlayVisible ? 0 : 1)
                 .allowsHitTesting(!overlayVisible)
-                if model.showSettings {
+                switch model.overlay {
+                case .none:
+                    EmptyView()
+                case .settings:
                     settingsCard(theme)
                         .transition(.opacity)
-                } else if let provider = model.statsProvider {
+                case let .stats(provider):
                     statsCard(provider, theme)
                         .transition(.opacity)
-                } else if model.showReceipt {
+                case .receipt:
                     ReceiptView(theme: theme, clusterEnabled: cluster.enabled) {
                         Log.user("close usage receipt")
                         withAnimation(.easeOut(duration: 0.2)) { model.showReceipt = false }
                     }
                     .glassCard(theme)
                     .transition(.opacity)
-                } else if model.showMesh {
+                case .mesh:
                     meshDetail(theme)
                         .transition(.opacity)
-                } else if model.showVPS {
+                case .vps:
                     VpsDetailView(monitor: kiwi, theme: theme,
                                   onRename: { veid, label in model.onRenameVPS?(veid, label) }) {
                         Log.user("close vps detail")
                         withAnimation(.easeOut(duration: 0.2)) { model.showVPS = false }
                     }
                     .transition(.opacity)
-                } else if let session = activeInspectedSession {
+                case let .session(session):
                     SessionDetailView(
-                        session: session,
+                        session: activeInspectedSession(session),
                         theme: theme,
                         loadInspection: { target, completion in
                             if let loader = model.onInspectSession {
@@ -240,8 +296,7 @@ struct UsagePanelView: View {
         .background(theme.backgroundGradient)
     }
 
-    private var activeInspectedSession: AgentSession? {
-        guard let current = model.inspectedSession else { return nil }
+    private func activeInspectedSession(_ current: AgentSession) -> AgentSession {
         for root in model.agentSessions {
             if root.id == current.id { return root }
             if let child = root.children.first(where: { $0.id == current.id }) { return child }
@@ -259,10 +314,7 @@ struct UsagePanelView: View {
     }
 
     /// 设置、用量统计、对账单、Nebula、VPS、会话详情几页互斥，都盖在主列表上。
-    private var overlayVisible: Bool {
-        model.showSettings || model.statsProvider != nil || model.showReceipt
-            || model.showMesh || model.showVPS || model.inspectedSession != nil
-    }
+    var overlayVisible: Bool { model.overlay != .none }
 
     private func header(_ theme: PanelTheme) -> some View {
         HStack(spacing: 10) {

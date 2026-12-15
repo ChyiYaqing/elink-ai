@@ -6,12 +6,10 @@ final class MenuBarController: NSObject {
     private let usage: UsageFetcher
     private let status: StatusService
 
-    init(usage: UsageFetcher, status: StatusService, cluster: ClusterManager,
-         link: LinkMonitor, mesh: MeshMonitor, kiwi: KiwiVMMonitor, port: UInt16) {
-        self.usage = usage
-        self.status = status
-        self.preview = PreviewPopoverController(status: status, usage: usage, cluster: cluster,
-                                                link: link, mesh: mesh, kiwi: kiwi, port: port)
+    init(runtime: AppRuntime) {
+        self.usage = runtime.usage
+        self.status = runtime.status
+        self.preview = PreviewPopoverController(runtime: runtime)
         super.init()
         if let button = item.button {
             button.image = Self.menuBarImage(percent: nil)
