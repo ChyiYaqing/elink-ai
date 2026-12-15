@@ -222,9 +222,12 @@ final class ClusterCredentialStore {
     }
 
     func loadOrCreate() -> ClusterCredentials {
-        if let data = store.clusterCredentialsData(),
-           let value = try? ClusterCrypto.decoder.decode(ClusterCredentials.self, from: data) {
-            return value
+        if let data = store.clusterCredentialsData() {
+            if let value = try? ClusterCrypto.decoder.decode(ClusterCredentials.self, from: data) {
+                return value
+            }
+            Log.warning("Unreadable sync credentials. Keeping the original database entry.", category: "cluster")
+            return ClusterCredentials(nodeID: UUID().uuidString.lowercased(), nodeName: "Mac")
         }
 
         // Migrate only the file fallback used by pre-SQLite builds. Deliberately

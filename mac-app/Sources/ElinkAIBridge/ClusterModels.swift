@@ -145,7 +145,9 @@ struct ClusterCredentials: Codable, Equatable {
     var clusterSecret: String?
     var timezone: String?
 
-    var isClustered: Bool { clusterID != nil && clusterSecret != nil }
+    var cloud: CloudIdentity? = nil
+
+    var isClustered: Bool { cloud?.session != nil || (clusterID != nil && clusterSecret != nil) }
 }
 
 struct DiscoveredClusterPeer: Identifiable, Equatable {

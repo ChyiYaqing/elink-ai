@@ -10,6 +10,7 @@ final class ClusterManager: ObservableObject {
     @Published private(set) var lastError: String?
     @Published private(set) var syncing = false
 
+    let cloud: CloudAccount
     var localStatusProvider: (() -> BridgeSnapshot)?
     /// 聚合时区实际变化（入群/退群）后触发；宿主据此调度用量维护任务，
     /// 迁移起点由持久化的“已应用分桶时区”决定，与凭据的瞬时旧值无关
@@ -46,11 +47,12 @@ final class ClusterManager: ObservableObject {
 
     init(store: UsageStore, credentials: ClusterCredentials? = nil,
          credentialStore: ClusterCredentialStore? = nil,
-         session: URLSession? = nil) {
+         session: URLSession? = nil, cloudAPI: CloudAPI = CloudAPI()) {
         self.store = store
         let resolvedCredentialStore = credentialStore ?? ClusterCredentialStore(store: store)
         self.credentialStore = resolvedCredentialStore
         self.credentials = credentials ?? resolvedCredentialStore.loadOrCreate()
+        cloud = CloudAccount(store: store, credentials: self.credentials, api: cloudAPI)
         if let session {
             self.session = session
         } else {
@@ -59,6 +61,8 @@ final class ClusterManager: ObservableObject {
             configuration.timeoutIntervalForResource = 10
             self.session = URLSession(configuration: configuration)
         }
+        if self.credentials.cloud?.session != nil { liveStatuses = store.cloudLiveStatuses() }
+        cloud.manager = self
         enabled = self.credentials.isClustered
         clusterID = self.credentials.clusterID
         StatusService.setAggregationTimeZone(self.credentials.timezone)
@@ -67,14 +71,22 @@ final class ClusterManager: ObservableObject {
             nodeName: self.credentials.nodeName,
             aggregationEnabled: self.credentials.isClustered
         )
+        store.onLocalDetailsChange = { [weak cloud] in
+            Task { @MainActor in cloud?.usageChanged() }
+        }
         store.onClusterUsageChange = { [weak self] descriptors in
-            self?.scheduleAnnounce(descriptors)
+            guard let self else { return }
+            if self.lock.holding({ self.credentials.cloud != nil }) {
+                Task { @MainActor [weak self] in self?.cloud.usageChanged() }
+            } else {
+                self.scheduleAnnounce(descriptors)
+            }
         }
         discovery.onPeersChanged = { [weak self] peers in
             guard let self else { return }
             self.lock.holding { self.knownPeers = peers }
             self.discoveredPeers = peers
-            if self.enabled { self.syncAll() }
+            if self.currentClusterID != nil { self.syncAll() }
         }
         refreshPublishedState()
     }
@@ -97,6 +109,10 @@ final class ClusterManager: ObservableObject {
     func start(port: UInt16) {
         self.port = port
         let value = lock.holding { credentials }
+        if value.cloud != nil {
+            Task { @MainActor [weak self] in self?.cloud.start() }
+            return
+        }
         discovery.start(
             nodeID: value.nodeID,
             nodeName: value.nodeName,
@@ -160,7 +176,7 @@ final class ClusterManager: ObservableObject {
 
     @discardableResult
     func startPairing() -> String? {
-        guard enabled else {
+        guard currentClusterID != nil else {
             lastError = tr("请先创建同步集群", "Create a sync cluster first")
             return nil
         }
@@ -328,13 +344,79 @@ final class ClusterManager: ObservableObject {
         }
     }
 
+    @MainActor
+    func setCloudIdentity(_ next: CloudIdentity) throws {
+        let old = lock.holding { credentials }
+        let oldZone = Self.resolvedTimeZone(old.timezone)
+        var value = old
+        value.clusterID = nil
+        value.clusterSecret = nil
+        value.cloud = next
+        value.timezone = next.session?.secret.timezone
+        try store.saveCloudCredentials(value, replacing: old)
+        let cached = next.session == nil ? [:] : store.cloudLiveStatuses()
+        lock.holding {
+            credentialsGeneration += 1
+            credentials = value
+            liveStatuses = cached
+            replayNonces.removeAll()
+            knownPeers.removeAll()
+            pairing = nil
+        }
+        discovery.stop()
+        syncTimer?.invalidate()
+        pairingTimer?.invalidate()
+        pairingCode = nil
+        discoveredPeers = []
+        clusterID = nil
+        store.setClusterAggregationEnabled(value.isClustered)
+        enabled = value.isClustered
+        NotificationCenter.default.post(name: UsageStore.dataDidChangeNotification, object: nil)
+        StatusService.setAggregationTimeZone(value.timezone)
+        if oldZone != Self.resolvedTimeZone(value.timezone) { onAggregationTimeZoneChange?() }
+        refreshPublishedState()
+    }
+
+    @MainActor
+    func restoreCloudUpdates() {
+        let statuses = store.cloudLiveStatuses()
+        lock.holding { liveStatuses = statuses }
+        refreshPublishedState()
+    }
+
+    func cloudLiveStatus() async -> ClusterLiveStatus {
+        let local = localStatusProvider?() ?? BridgeSnapshot()
+        return ClusterLiveStatus(nodeID: nodeID, nodeName: nodeName, observedAt: Date(),
+                                 claude: local.claude, codex: local.codex, gemini: local.gemini)
+    }
+
+    @MainActor
+    func acceptCloudUpdates(_ updates: [ClusterLiveStatus]) {
+        lock.holding {
+            for update in updates where update.nodeID != credentials.nodeID {
+                if let old = liveStatuses[update.nodeID], old.observedAt >= update.observedAt { continue }
+                liveStatuses[update.nodeID] = update
+            }
+        }
+        let now = Date()
+        store.upsertClusterNode(ClusterNodeRecord(nodeID: nodeID, name: nodeName, endpoint: nil,
+                                                 lastSeenAt: now, lastSyncAt: now))
+        refreshPublishedState()
+    }
+
     func protectedQuotaID(_ identity: String) -> String {
-        let key = lock.holding { try? ClusterCrypto.clusterKey(credentials) }
+        let key = lock.holding { () -> SymmetricKey? in
+            if let encoded = credentials.cloud?.session?.secret.accountKey, let data = Data(base64Encoded: encoded) {
+                return SymmetricKey(data: data)
+            }
+            return try? ClusterCrypto.clusterKey(credentials)
+        }
         return ClusterCrypto.protectedQuotaID(identity, clusterKey: key)
     }
 
     func aggregate(local: BridgeSnapshot, now: Date = Date()) -> BridgeSnapshot {
-        guard isClusteredNow else { return local }
+        let generation = lock.holding { credentialsGeneration }
+        guard isClusteredNow, store.hasCurrentSyncIdentity() else { return local }
         store.upsertClusterNode(ClusterNodeRecord(
             nodeID: nodeID,
             name: nodeName,
@@ -374,6 +456,9 @@ final class ClusterManager: ObservableObject {
             onlineCount: max(1, online),
             lastSyncedAt: records.compactMap(\.lastSyncAt).max()
         )
+        guard store.hasCurrentSyncIdentity(), lock.holding({ credentialsGeneration == generation }) else {
+            return local
+        }
         return result
     }
 
@@ -573,6 +658,9 @@ final class ClusterManager: ObservableObject {
                 includeGemini || $0.key.provider != "gemini"
             }
         )
+        guard currentClusterID == manifest.clusterID, store.hasCurrentSyncIdentity() else {
+            return .error("unauthorized", status: 401)
+        }
         return secureResponse(manifest, key: auth.key)
     }
 
@@ -582,6 +670,7 @@ final class ClusterManager: ObservableObject {
                 ClusterPullRequest.self, data: request.body, key: auth.key
               ), sender == auth.nodeID else { return .error("unauthorized", status: 401) }
         let snapshots = store.clusterSnapshots(keys: Array(pull.keys.prefix(200)))
+        guard currentClusterID != nil, store.hasCurrentSyncIdentity() else { return .error("unauthorized", status: 401) }
         return secureResponse(ClusterPullResponse(snapshots: snapshots), key: auth.key)
     }
 
@@ -864,6 +953,7 @@ final class ClusterManager: ObservableObject {
 
     @discardableResult
     private func saveCredentials(_ value: ClusterCredentials, resetRemoteData: Bool = false) -> Bool {
+        guard lock.holding({ credentials.cloud == nil }) else { return false }
         let previousTimeZone = Self.resolvedTimeZone(lock.holding { credentials.timezone })
         do {
             if resetRemoteData {

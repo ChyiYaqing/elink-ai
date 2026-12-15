@@ -78,18 +78,14 @@ struct UsagePanelView: View {
     @ObservedObject var model: PanelModel
     @ObservedObject var updater: UpdateChecker
     @ObservedObject var cluster: ClusterManager
+    @ObservedObject private var cloud: CloudAccount
     @ObservedObject var mesh: MeshMonitor
     @ObservedObject var kiwi: KiwiVMMonitor
     @Environment(\.colorScheme) private var scheme
     @State private var updatesExpanded = false
     @State private var deviceSettingsExpanded = false
     @State private var clusterExpanded = false
-    @State private var clusterAddress = ""
-    @State private var clusterCode = ""
-    @State private var clusterMessage: String?
-    @State private var pairingCodeCopied = false
-    @State private var showClusterAdvanced = false
-    @State private var showLeaveClusterConfirmation = false
+    private let initialCloudRegistration: Bool
     @State private var claudeTokenInput = ""
     @State private var showRemoveClaudeTokenConfirmation = false
     @State private var expandedNodeID: String?
@@ -106,15 +102,18 @@ struct UsagePanelView: View {
          mesh: MeshMonitor, kiwi: KiwiVMMonitor,
          initialDeviceSettingsExpanded: Bool = false,
          initialClusterExpanded: Bool = false,
+         initialCloudRegistration: Bool = false,
          initialExpandedNodeID: String? = nil,
          initialVPSExpanded: Bool = false) {
         self.model = model
         self.updater = updater
         self.cluster = cluster
+        self.cloud = cluster.cloud
         self.mesh = mesh
         self.kiwi = kiwi
         _deviceSettingsExpanded = State(initialValue: initialDeviceSettingsExpanded)
         _clusterExpanded = State(initialValue: initialClusterExpanded)
+        self.initialCloudRegistration = initialCloudRegistration
         _expandedNodeID = State(initialValue: initialExpandedNodeID)
         _vpsExpanded = State(initialValue: initialVPSExpanded)
     }
@@ -282,7 +281,13 @@ struct UsagePanelView: View {
                     .foregroundStyle(theme.textTertiary)
             }
             Spacer()
-            if cluster.enabled {
+            if cloud.needsLogin {
+                PillButton(title: tr("重新登录", "Sign In"), icon: "person.crop.circle.badge.exclamationmark", theme: theme) {
+                    clusterExpanded = true
+                    model.showSettings = true
+                }
+                .disabled(overlayVisible)
+            } else if cluster.enabled {
                 StateBadge(
                     text: tr("\(max(1, cluster.nodes.filter { $0.isOnline() }.count))/\(max(1, cluster.nodes.count)) 台",
                              "\(max(1, cluster.nodes.filter { $0.isOnline() }.count))/\(max(1, cluster.nodes.count)) Hosts"),
@@ -436,6 +441,7 @@ struct UsagePanelView: View {
             }
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 10) {
+                    clusterSettings(theme)
                     deviceSettings(theme)
                     launchSettings(theme)
                     languageSettings(theme)
@@ -443,7 +449,6 @@ struct UsagePanelView: View {
                     agentSessionsSettings(theme)
                     accountSettings(theme)
                     claudeCredentialSettings(theme)
-                    clusterSettings(theme)
                     vpsSettings(theme)
                     logSettings(theme)
                     updateSettings(theme)
@@ -650,9 +655,9 @@ struct UsagePanelView: View {
         HStack(spacing: 8) {
             settingsHeader(
                 theme, icon: "person.2.fill", color: theme.statusInfo,
-                title: tr("云端账号", "Cloud accounts"),
-                subtitle: tr("多机同步自动识别账号；仅单机多个登录时需要额外配置。",
-                             "Paired Macs identify their own accounts. Configure only for multiple logins on this Mac.")
+                title: tr("用量账号", "Usage accounts"),
+                subtitle: tr("同一台 Mac 使用多个服务账号时，可在此配置。",
+                             "Configure multiple provider accounts on this Mac.")
             )
             PillButton(title: tr("打开目录", "Open folder"), icon: "folder", theme: theme) {
                 NSWorkspace.shared.open(QuotaConfiguration.url.deletingLastPathComponent())
@@ -964,22 +969,33 @@ struct UsagePanelView: View {
         }
     }
 
+    private var cloudSubtitle: String {
+        if cloud.needsLogin { return tr("登录已失效，请重新登录", "Session expired. Sign in again.") }
+        if cloud.signedIn {
+            if cloud.syncing { return tr("正在同步…", "Syncing…") }
+            if cloud.errorMessage != nil { return tr("同步遇到问题，展开查看", "Sync needs attention") }
+            if let last = cloud.lastSync {
+                let time = CloudAccountView.timestamp(last)
+                return tr("上次同步 \(time)", "Last sync \(time)")
+            }
+            return tr("等待首次同步", "Waiting for first sync")
+        }
+        return tr("登录 Elink，在设备间同步用量", "Sign in to sync usage across devices")
+    }
+
     private func clusterSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 0) {
             Button {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    clusterExpanded.toggle()
+                withAnimation(.easeOut(duration: 0.2)) { clusterExpanded.toggle() }
+                if clusterExpanded && cloud.signedIn {
+                    Task { await cloud.refreshDevices() }
                 }
             } label: {
                 settingsHeader(
-                    theme,
-                    icon: "macbook.and.iphone",
-                    color: theme.statusInfo,
+                    theme, icon: "icloud.fill",
+                    color: cloud.needsLogin ? theme.statusWarning : theme.statusInfo,
                     title: tr("多机同步", "Multi-Host Sync"),
-                    subtitle: cluster.enabled
-                        ? tr("\(max(1, cluster.nodes.filter { $0.isOnline() }.count))/\(max(1, cluster.nodes.count)) 台在线",
-                             "\(max(1, cluster.nodes.filter { $0.isOnline() }.count))/\(max(1, cluster.nodes.count)) online")
-                        : tr("独立模式 · 本机数据不会广播", "Standalone · this host's data isn't broadcast"),
+                    subtitle: cloudSubtitle,
                     expanded: clusterExpanded
                 )
                 .padding(12)
@@ -991,202 +1007,17 @@ struct UsagePanelView: View {
 
             if clusterExpanded {
                 VStack(alignment: .leading, spacing: 9) {
-
-                    if cluster.enabled {
+                    CloudAccountView(cloud: cloud, nodes: cluster.nodes, theme: theme,
+                                     registering: initialCloudRegistration)
+                    if cluster.enabled && cloud.email == nil {
+                        Divider()
+                        Text(tr("登录后停止直连，当前集群的用量历史会同步到该账号。",
+                                "Signing in ends direct sync and adds this cluster’s usage history to your account."))
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
                         ForEach(cluster.nodes.prefix(6)) { node in
                             clusterNodeRow(node, theme: theme)
                         }
-
-                        if let code = cluster.pairingCode {
-                            HStack(spacing: 8) {
-                                Image(systemName: "link.badge.plus")
-                                    .font(.system(size: 11, weight: .semibold))
-                                    .foregroundStyle(theme.statusInfo)
-                                    .frame(width: 24, height: 24)
-                                    .background(Circle().fill(theme.statusInfo.opacity(theme.dark ? 0.18 : 0.09)))
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(tr("在另一台主机输入配对码", "Enter the pairing code on another host"))
-                                        .font(.system(size: 9, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(theme.textPrimary)
-                                    Text(tr("两分钟内有效", "Valid for two minutes"))
-                                        .font(.system(size: 8, weight: .medium))
-                                        .foregroundStyle(theme.textTertiary)
-                                }
-                                Spacer()
-                                Text(code)
-                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
-                                    .foregroundStyle(theme.textPrimary)
-                                    .textSelection(.enabled)
-                                Button {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(code, forType: .string)
-                                    pairingCodeCopied = true
-                                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                                        pairingCodeCopied = false
-                                    }
-                                } label: {
-                                    Image(systemName: pairingCodeCopied ? "checkmark" : "doc.on.doc")
-                                        .font(.system(size: 11, weight: .semibold))
-                                        .foregroundStyle(pairingCodeCopied
-                                            ? theme.statusHealthy
-                                            : theme.statusInfo)
-                                        .frame(width: 20, height: 20)
-                                        .contentShape(Rectangle())
-                                }
-                                .buttonStyle(.plain)
-                                .help(tr("复制配对码", "Copy pairing code"))
-                                .accessibilityLabel(pairingCodeCopied
-                                    ? tr("配对码已复制", "Pairing code copied")
-                                    : tr("复制配对码", "Copy pairing code"))
-                            }
-                            .padding(8)
-                            .background(
-                                RoundedRectangle(cornerRadius: 9)
-                                    .fill(theme.statusInfo.opacity(theme.dark ? 0.10 : 0.05))
-                            )
-                        }
-
-                        HStack(spacing: 8) {
-                            PillButton(
-                                title: cluster.syncing ? tr("同步中", "Syncing") : tr("立即同步", "Sync Now"),
-                                icon: "arrow.triangle.2.circlepath",
-                                theme: theme
-                            ) {
-                                clusterMessage = tr("正在同步…", "Syncing…")
-                                cluster.syncAll { error in
-                                    clusterMessage = error.map { tr("同步失败：\($0.localizedDescription)",
-                                                                    "Sync failed: \($0.localizedDescription)") }
-                                        ?? tr("同步完成", "Sync complete")
-                                }
-                            }
-                            .disabled(cluster.syncing)
-                            PillButton(
-                                title: cluster.pairingCode == nil ? tr("添加主机", "Add Host") : tr("停止配对", "Stop Pairing"),
-                                icon: cluster.pairingCode == nil ? "plus" : "xmark",
-                                theme: theme
-                            ) {
-                                if cluster.pairingCode == nil { cluster.startPairing() }
-                                else { cluster.stopPairing() }
-                            }
-                        }
-
-                        if cluster.nodes.count <= 1 {
-                            Divider().opacity(0.35)
-
-                            HStack(spacing: 8) {
-                                Image(systemName: "link.badge.plus")
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(theme.statusInfo)
-                                VStack(alignment: .leading, spacing: 1) {
-                                    Text(tr("加入已有同步集群", "Join an existing sync cluster"))
-                                        .font(.system(size: 9, weight: .semibold, design: .rounded))
-                                        .foregroundStyle(theme.textPrimary)
-                                    Text(tr("输入另一台主机显示的地址和配对码",
-                                            "Enter the address and pairing code shown on another host"))
-                                        .font(.system(size: 8, weight: .medium))
-                                        .foregroundStyle(theme.textTertiary)
-                                }
-                            }
-
-                            Text(tr("加入后将替换本机的单节点集群配置，本机历史用量会保留。",
-                                    "Joining replaces this host's single-node cluster; its usage history is kept."))
-                                .font(.system(size: 8, weight: .medium))
-                                .foregroundStyle(theme.statusWarning)
-                            clusterJoinFields(theme, buttonTitle: tr("加入已有集群", "Join Existing Cluster"))
-                        }
-
-                        if let message = Self.clusterFeedbackMessage(
-                            transient: clusterMessage,
-                            currentError: cluster.lastError
-                        ) {
-                            clusterFeedback(
-                                message,
-                                forceError: clusterMessage == nil && cluster.lastError != nil,
-                                theme: theme
-                            )
-                        }
-
-                        Divider().opacity(0.35)
-
-                        Button {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                showClusterAdvanced.toggle()
-                            }
-                        } label: {
-                            HStack(spacing: 6) {
-                                Image(systemName: "network")
-                                    .font(.system(size: 9, weight: .semibold))
-                                Text(tr("高级连接", "Advanced Connection"))
-                                    .font(.system(size: 9, weight: .semibold, design: .rounded))
-                                Spacer()
-                                Text(tr("VPN 手动地址", "Manual VPN address"))
-                                    .font(.system(size: 8, weight: .medium))
-                                    .foregroundStyle(theme.textTertiary)
-                                Image(systemName: "chevron.right")
-                                    .font(.system(size: 8, weight: .semibold))
-                                    .rotationEffect(.degrees(showClusterAdvanced ? 90 : 0))
-                            }
-                            .foregroundStyle(theme.textSecondary)
-                            .contentShape(Rectangle())
-                        }
-                        .buttonStyle(.plain)
-
-                        if showClusterAdvanced {
-                            VStack(alignment: .leading, spacing: 6) {
-                                HStack(spacing: 6) {
-                                    TextField(tr("已配对节点地址，例如 10.1.7.106:8765",
-                                                 "Paired node address, e.g. 10.1.7.106:8765"), text: $clusterAddress)
-                                        .textFieldStyle(.roundedBorder)
-                                        .font(.system(size: 9, design: .monospaced))
-                                    PillButton(title: tr("连接", "Connect"), icon: "link", theme: theme) {
-                                        let address = clusterAddress
-                                        clusterMessage = tr("正在连接 \(address)…", "Connecting to \(address)…")
-                                        cluster.addManualEndpoint(address)
-                                        cluster.syncAll { error in
-                                            if let error {
-                                                clusterMessage = tr("连接失败：\(error.localizedDescription)",
-                                                                    "Connection failed: \(error.localizedDescription)")
-                                            } else {
-                                                clusterMessage = tr("已连接并完成同步", "Connected and synced")
-                                                clusterAddress = ""
-                                            }
-                                        }
-                                    }
-                                    .disabled(clusterAddress.isEmpty)
-                                }
-                                Text(tr("仅用于已经完成配对、但 Bonjour 无法发现的 VPN 节点。",
-                                        "Only for already-paired VPN nodes that Bonjour can't discover."))
-                                    .font(.system(size: 8, weight: .medium))
-                                    .foregroundStyle(theme.textTertiary)
-                            }
-                            .transition(.opacity)
-                        }
-
-                        DestructiveButton(
-                            title: tr("离开同步集群", "Leave Sync Cluster"),
-                            icon: "rectangle.portrait.and.arrow.right",
-                            theme: theme,
-                            hint: tr("停止与其他主机同步，本机历史数据会保留",
-                                     "Stops syncing with other hosts; this host's history is kept")
-                        ) { showLeaveClusterConfirmation = true }
-                    } else {
-                        WideButton(title: tr("创建同步集群", "Create Sync Cluster"), icon: "plus.circle", theme: theme) {
-                            clusterMessage = cluster.createCluster()
-                                ? tr("同步集群已创建，可在此生成配对码", "Sync cluster created; you can generate a pairing code here")
-                                : tr("创建失败：集群凭据写入失败，请重试", "Creation failed: could not write cluster credentials, please try again")
-                        }
-
-                        Divider().opacity(0.4)
-
-                        clusterJoinFields(theme, buttonTitle: tr("加入同步集群", "Join Sync Cluster"))
-                    }
-
-                    if !cluster.enabled, let message = clusterMessage ?? cluster.lastError {
-                        clusterFeedback(
-                            message,
-                            forceError: clusterMessage == nil && cluster.lastError != nil,
-                            theme: theme
-                        )
                     }
                 }
                 .padding(.horizontal, 12)
@@ -1196,13 +1027,6 @@ struct UsagePanelView: View {
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .glassCard(theme)
-        .alert(tr("离开同步集群？", "Leave sync cluster?"), isPresented: $showLeaveClusterConfirmation) {
-            Button(tr("取消", "Cancel"), role: .cancel) {}
-            Button(tr("离开", "Leave"), role: .destructive) { cluster.leaveCluster() }
-        } message: {
-            Text(tr("本机将停止同步；本地采集数据不会删除。重新加入需要新的配对码。",
-                    "This host will stop syncing; locally collected data isn't deleted. Rejoining needs a new pairing code."))
-        }
     }
 
     private func clusterNodeRow(_ node: ClusterNodeRecord, theme: PanelTheme) -> some View {
@@ -1522,127 +1346,6 @@ struct UsagePanelView: View {
 
     private static func clusterTimestamp(_ date: Date) -> String {
         date.formatted(date: .abbreviated, time: .shortened)
-    }
-
-    private func clusterFeedback(_ message: String, forceError: Bool,
-                                 theme: PanelTheme) -> some View {
-        let lower = message.lowercased()
-        let failed = forceError
-            || ["失败", "错误", "无法", "不属于", "尚无"].contains { message.contains($0) }
-            || ["fail", "error", "cannot", "could not", "not part of", "no pairing"]
-                .contains { lower.contains($0) }
-        let working = message.contains("正在") || message.hasSuffix("…")
-        let color = failed
-            ? theme.statusCritical
-            : working ? theme.statusInfo : theme.statusHealthy
-        let icon = failed ? "exclamationmark.circle.fill"
-            : working ? "arrow.triangle.2.circlepath" : "checkmark.circle.fill"
-        return HStack(spacing: 6) {
-            Image(systemName: icon)
-                .font(.system(size: 9, weight: .semibold))
-            Text(message)
-                .font(.system(size: 8, weight: .semibold, design: .rounded))
-                .lineLimit(3)
-            Spacer(minLength: 0)
-        }
-        .foregroundStyle(color)
-        .padding(.horizontal, 8)
-        .padding(.vertical, 6)
-        .background(RoundedRectangle(cornerRadius: 8).fill(color.opacity(theme.dark ? 0.14 : 0.08)))
-        .accessibilityLabel(message)
-    }
-
-    static func clusterFeedbackMessage(transient: String?, currentError: String?) -> String? {
-        guard let transient else { return currentError }
-        if transient.hasPrefix("正在") || transient.hasSuffix("…") { return transient }
-
-        if transient.hasPrefix("同步失败：") || transient.hasPrefix("Sync failed:")
-            || transient == "同步完成" || transient == "Sync complete" {
-            return currentError.map { tr("同步失败：\($0)", "Sync failed: \($0)") }
-                ?? ((transient == "同步完成" || transient == "Sync complete") ? transient : nil)
-        }
-        if transient.hasPrefix("连接失败：") || transient.hasPrefix("Connection failed:")
-            || transient == "已连接并完成同步" || transient == "Connected and synced" {
-            return currentError.map { tr("连接失败：\($0)", "Connection failed: \($0)") }
-                ?? ((transient == "已连接并完成同步" || transient == "Connected and synced") ? transient : nil)
-        }
-        return transient
-    }
-
-    static func preferredPairingPeer(in peers: [DiscoveredClusterPeer]) -> DiscoveredClusterPeer? {
-        peers.first { $0.pairable && $0.pairingCompatible }
-            ?? peers.first { $0.pairable }
-    }
-
-    @ViewBuilder
-    private func clusterJoinFields(_ theme: PanelTheme, buttonTitle: String) -> some View {
-        TextField(tr("集群主机地址，例如 macbook.local:8765",
-                     "Cluster host address, e.g. macbook.local:8765"), text: $clusterAddress)
-            .textFieldStyle(.roundedBorder)
-            .font(.system(size: 10, design: .monospaced))
-            .onSubmit { joinClusterFromFields() }
-        TextField(tr("配对码，例如 ABCD-EFGH-JKMN-PQRS（填满后自动加入）",
-                     "Pairing code, e.g. ABCD-EFGH-JKMN-PQRS (auto-joins once complete)"), text: $clusterCode)
-            .textFieldStyle(.roundedBorder)
-            .font(.system(size: 10, design: .monospaced))
-            .onSubmit { joinClusterFromFields() }
-            .onChange(of: clusterCode) { value in
-                let cleaned = String(
-                    value.uppercased()
-                        .filter { $0.isLetter || $0.isNumber || $0 == "-" }
-                        .prefix(19)
-                )
-                if cleaned != value {
-                    clusterCode = cleaned
-                    return
-                }
-                if ClusterCrypto.normalizedPairingCode(cleaned) != nil,
-                   !clusterAddress.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    joinClusterFromFields()
-                }
-            }
-        Text(tr("在集群主机点击“添加主机”生成配对码；验证码有效期为两分钟。",
-                "Click “Add Host” on the cluster host to generate a pairing code; it's valid for two minutes."))
-            .font(.system(size: 8, weight: .medium))
-            .foregroundStyle(theme.textTertiary)
-        if let peer = Self.preferredPairingPeer(in: cluster.discoveredPeers) {
-            if peer.pairingCompatible {
-                Button(tr("使用已发现的 \(peer.name)", "Use discovered \(peer.name)")) {
-                    clusterAddress = peer.endpoint
-                    if ClusterCrypto.normalizedPairingCode(clusterCode) != nil { joinClusterFromFields() }
-                }
-                .buttonStyle(.plain)
-                .font(.system(size: 9, weight: .semibold))
-                .foregroundStyle(theme.textSecondary)
-            } else {
-                Text(tr("发现 \(peer.name)，但其版本过旧，无法配对；请先把它升级到最新版",
-                        "Found \(peer.name), but its version is too old to pair; please update it to the latest version first"))
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(theme.statusWarning)
-            }
-        }
-        WideButton(title: buttonTitle, icon: "link.badge.plus", theme: theme) {
-            joinClusterFromFields()
-        }
-        .disabled(model.busy)
-    }
-
-    private func joinClusterFromFields() {
-        guard !model.busy else { return }
-        model.busy = true
-        clusterMessage = tr("正在安全配对…", "Securely pairing…")
-        cluster.joinCluster(endpoint: clusterAddress, code: clusterCode) { error in
-            model.busy = false
-            if let error {
-                clusterMessage = tr("配对失败：\(error.localizedDescription)",
-                                    "Pairing failed: \(error.localizedDescription)")
-            } else {
-                clusterMessage = tr("配对成功，正在同步其他主机的历史用量",
-                                    "Paired · syncing other hosts' usage history")
-                clusterAddress = ""
-                clusterCode = ""
-            }
-        }
     }
 
     private func logSettings(_ theme: PanelTheme) -> some View {

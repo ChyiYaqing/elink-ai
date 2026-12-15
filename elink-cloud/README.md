@@ -2,8 +2,7 @@
 
 Account server for elink-ai. A new machine joins by signing in, without any
 change on the machines that already sync. The design and the remaining steps are
-in [`docs/cloud-sync-plan.md`](../docs/cloud-sync-plan.md). The apps do not
-use the server yet.
+in [`docs/cloud-sync-plan.md`](../docs/cloud-sync-plan.md). The macOS client uses the server for account sync.
 
 The password never reaches the server. Clients derive one key to sign in and a
 second key to unlock the account's data key. The server stores a hash of the

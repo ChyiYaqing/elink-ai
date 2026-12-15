@@ -148,11 +148,11 @@ P1 和 P4 合在第一个 PR 里。PR 审查和合并遵循 [AGENTS.md](../AGENT
 - 依赖：P2，以及你提供的 VPS、域名和 SMTP 账号
 - 文件：`elink-cloud/Dockerfile`、`elink-cloud/compose.yml`、`elink-cloud/nginx.conf`、`elink-cloud/backup.py`、[部署文档](../elink-cloud/DEPLOY.md)
 - [x] 仅允许 `@gmail.com` 注册，发码和提交时都检查
-- [ ] Nginx 独立站点与 Certbot 自动 HTTPS，程序仅绑定宿主机回环端口
+- [x] Nginx 独立站点与 Certbot 自动 HTTPS，程序仅绑定宿主机回环端口
 - [x] 本地验证 SQLite 在线备份、同日重试和保留 14 天。使用模拟验证码注册后，在新容器中恢复备份并重新登录，同步记录一致
-- [ ] 在 VPS 启用并核对每日备份任务
-- [ ] 实测：从外网用 HTTPS 完成注册并收到邮件
-- [ ] **执行部署前等你确认**
+- [x] 在 VPS 启用并核对每日备份任务
+- [x] 实测：从外网用 HTTPS 完成注册并收到邮件
+- [x] 已确认部署并开放 Gmail 注册
 
 ### P4 客户端加密
 
@@ -166,13 +166,14 @@ P1 和 P4 合在第一个 PR 里。PR 审查和合并遵循 [AGENTS.md](../AGENT
 ### P5 macOS 登录与同步
 
 - 依赖：P3、P4
-- 文件：新增 `CloudAccount.swift`，修改 `ClusterManager.swift`、`UsageStore.swift`、`UsagePanelView.swift`、`PreviewPopover.swift`
-- [ ] 设置页的“多机同步”改为登录、注册、设备列表、退出
-- [ ] 断网时照常显示本地数据，恢复后自动补齐
-- [ ] 登录失效时提示重新登录，不清除本地历史
-- [ ] 单元：断网重试、换账户时清除旧数据、旧集群迁移时保留数据、`cursor` 保存
-- [ ] 实测：本机与 M4 用测试账户完成“完成标准”；移除一台后，它在一个同步周期内提示已退出
-- [ ] 性能：空闲时同步带来的 CPU 不高于现有的 15 秒直连同步，改动前先测基线
+- 文件：新增 `CloudAPI.swift`、`CloudAccount.swift`、`CloudSync.swift` 和 `CloudAccountView.swift`，修改集群管理、用量存储和设置页
+- [x] 设置页的“多机同步”改为登录、注册、设备列表、退出
+- [x] 断网时照常显示本地数据，恢复后自动补齐
+- [x] 登录失效时提示重新登录，不清除本地历史
+- [x] 单元：断网重试、换账户时清除旧数据、旧集群迁移时保留数据、`cursor` 保存
+- [x] 双机测试：M2 与 M4 通过 SSH 隧道连接本地测试服务。模拟用量分别为 17 和 25，约 30 秒后两端均显示 42。移除 M4 后，它在下一轮同步提示重新登录，保留本机用量 25
+- [ ] 跨网络实测：两台机器互相无法访问时，按“完成标准”验证 60 秒内自动汇总
+- [x] 空闲同步 CPU：Release 构建，441 条快照、模拟网络响应，7 轮各 50 个等效 30 秒周期。每周期 CPU 时间中位数从旧版两次直连的 5.60 毫秒降至一次云同步的 1.41 毫秒，不含真实 TLS 和整机空闲开销
 - [ ] **合并前由你试用界面**
 
 ### P6 Linux TUI 登录与同步
