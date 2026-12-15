@@ -2,21 +2,20 @@ import AppKit
 
 final class MenuBarController: NSObject {
     private let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-    private let preview: PreviewPopoverController
-    private let usage: UsageFetcher
+    private let router: WindowRouter
     private let status: StatusService
 
-    init(runtime: AppRuntime) {
-        self.usage = runtime.usage
-        self.status = runtime.status
-        self.preview = PreviewPopoverController(runtime: runtime)
+    init(router: WindowRouter) {
+        self.router = router
+        self.status = router.runtime.status
         super.init()
+        router.statusBarButtonProvider = { [weak self] in self?.item.button }
         if let button = item.button {
             button.image = Self.menuBarImage(percent: nil)
             button.target = self; button.action = #selector(clicked)
-            button.sendAction(on: [.leftMouseUp])
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
         }
-        usage.onUpdate = { [weak self] in self?.refreshUsage() }
+        router.runtime.usage.onUpdate = { [weak self] in self?.refreshUsage() }
         refreshStatusButton()
     }
 
@@ -59,7 +58,13 @@ final class MenuBarController: NSObject {
 
     @objc private func clicked() {
         guard let button = item.button else { return }
-        preview.toggle(relativeTo: button)
+        if let event = NSApp.currentEvent, event.type == .rightMouseUp || event.modifierFlags.contains(.control) {
+            router.popover.close()
+            let menu = AppMenu.makeStatusItemContextMenu(target: router)
+            menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 4), in: button)
+        } else {
+            router.togglePopover(relativeTo: button)
+        }
     }
 
     private func refreshUsage() {
