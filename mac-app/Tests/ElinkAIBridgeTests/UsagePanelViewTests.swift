@@ -489,6 +489,8 @@ final class UsagePanelViewTests: XCTestCase {
         let unidentified = UsagePresentation.QuotaOwner(fallback)
         XCTAssertEqual(unidentified.heading, "Mac mini")
         XCTAssertEqual(unidentified.identityCaption, "账号未识别")
+        XCTAssertFalse(unidentified.tagsWindows, "设备名已在分组标题中，不能挤掉额度窗口标题")
+        XCTAssertTrue(regular.tagsWindows, "保留显式账号别名")
         XCTAssertNil(regular.identityCaption)
     }
 
