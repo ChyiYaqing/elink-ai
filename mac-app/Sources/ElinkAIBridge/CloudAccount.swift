@@ -32,6 +32,7 @@ final class CloudAccount: ObservableObject {
     @Published private(set) var lastSync: Date?
     @Published private(set) var errorMessage: String?
     @Published private(set) var devices: [CloudDevice] = []
+    @Published private var resendDeadlines: [String: ContinuousClock.Instant] = [:]
 
     var email: String? { identity?.owner.email }
     var signedIn: Bool { identity?.session != nil }
@@ -136,10 +137,26 @@ final class CloudAccount: ObservableObject {
         }
     }
 
+    func resendDeadline(for email: String) -> ContinuousClock.Instant? {
+        AccountCrypto.normalizedEmail(email).flatMap { resendDeadlines[$0] }
+    }
+
+    func resendSeconds(for email: String, at now: ContinuousClock.Instant = .now) -> Int {
+        guard let deadline = resendDeadline(for: email), now < deadline else { return 0 }
+        let remaining = now.duration(to: deadline).components
+        return Int(remaining.seconds) + (remaining.attoseconds > 0 ? 1 : 0)
+    }
+
     @MainActor @discardableResult
     func sendCode(email: String) async -> Bool {
-        guard !signedIn else { return false }
-        return await perform { try await api.sendCode(email: email) }
+        guard !signedIn, resendSeconds(for: email) == 0 else { return false }
+        return await perform {
+            try await api.sendCode(email: email)
+            guard let address = AccountCrypto.normalizedEmail(email) else { return }
+            let now = ContinuousClock.now
+            resendDeadlines = resendDeadlines.filter { $0.value > now }
+            resendDeadlines[address] = now + .seconds(60)
+        }
     }
 
     @MainActor @discardableResult

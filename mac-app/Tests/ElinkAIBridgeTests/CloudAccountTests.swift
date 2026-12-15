@@ -71,6 +71,41 @@ final class CloudAccountTests: XCTestCase {
     }
 
     @MainActor
+    func testCodeCooldownOnlyBlocksSameEmailAfterSuccess() async throws {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        let manager = ClusterManager(store: try makeStore(), cloudAPI: CloudAPI(session: URLSession(configuration: config)))
+        defer { CloudAPIStub.handler = nil }
+        CloudAPIStub.handler = { _ in throw URLError(.notConnectedToInternet) }
+        let failed = await manager.cloud.sendCode(email: "first@gmail.com")
+        XCTAssertFalse(failed)
+
+        var requests = 0
+        CloudAPIStub.handler = { _ in
+            requests += 1
+            return (202, "")
+        }
+        let email = "first@gmail.com"
+        let before = ContinuousClock.now
+        let sent = await manager.cloud.sendCode(email: email)
+        let after = ContinuousClock.now
+        let other = await manager.cloud.sendCode(email: "other@gmail.com")
+        let duplicate = await manager.cloud.sendCode(email: " FIRST@gmail.com ")
+        XCTAssertTrue(sent)
+        XCTAssertTrue(other)
+        XCTAssertFalse(duplicate)
+        XCTAssertEqual(requests, 2)
+
+        let deadline = try XCTUnwrap(manager.cloud.resendDeadline(for: email))
+        XCTAssertGreaterThanOrEqual(deadline, before + .seconds(60))
+        XCTAssertLessThanOrEqual(deadline, after + .seconds(60))
+        XCTAssertEqual(manager.cloud.resendSeconds(for: email, at: deadline - .seconds(60)), 60)
+        XCTAssertEqual(manager.cloud.resendSeconds(for: email, at: deadline - .seconds(59)), 59)
+        XCTAssertEqual(manager.cloud.resendSeconds(for: email, at: deadline - .milliseconds(1)), 1)
+        XCTAssertEqual(manager.cloud.resendSeconds(for: email, at: deadline), 0)
+    }
+
+    @MainActor
     func testOfflineThenRevocationKeepsLocalHistoryAndPersistsExpiredState() async throws {
         let store = try makeStore()
         let account = session()
