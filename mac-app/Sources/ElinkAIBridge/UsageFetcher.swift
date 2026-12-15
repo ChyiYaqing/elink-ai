@@ -3,6 +3,15 @@ import CryptoKit
 import Foundation
 
 final class UsageFetcher {
+    /// 本机 CLI 的账号信息独立于额度快照，不能用于跨设备合并。
+    struct LocalAccounts {
+        var claude: String?
+        var antigravity: String?
+    }
+
+    private var storedLocalAccounts = LocalAccounts()
+    var localAccounts: LocalAccounts { lock.holding { storedLocalAccounts } }
+
     private let lock = NSLock()
     private let cacheStore: UsageStore?
     private var storedClaude = ProviderUsage()
@@ -27,6 +36,7 @@ final class UsageFetcher {
     private let claudeConfigProvider: () -> Data?
     private let antigravityStatuslineFilePath: String
     private let antigravityUsageProvider: () -> Data?
+    private let antigravityLoginProvider: () -> Data?
     private let requestHandler: (URLRequest) -> HTTPOutcome?
     private let accountPollers: [String: [AccountPoller]]
     let accountsInvalid: Bool
@@ -49,6 +59,7 @@ final class UsageFetcher {
             let updated = lock.holding { () -> ProviderUsage in
                 if storedGemini.fetchedAt.map({ modified > $0 }) ?? true {
                     storedGemini = cached.usage
+                    storedLocalAccounts.antigravity = nil
                 }
                 return storedGemini
             }
@@ -71,6 +82,7 @@ final class UsageFetcher {
          geminiCredentialsProvider: (() -> Result<GeminiCredentials, CredentialError>?)? = nil,
          antigravityStatuslinePath: String = UsageFetcher.antigravityStatuslinePath,
          antigravityUsageProvider: (() -> Data?)? = nil,
+         antigravityLoginProvider: (() -> Data?)? = nil,
          requestHandler: ((URLRequest) -> HTTPOutcome?)? = nil) {
         self.cacheStore = cacheStore
         accountsInvalid = accounts.invalid
@@ -102,6 +114,10 @@ final class UsageFetcher {
         self.geminiCredentialsProvider = geminiCredentialsProvider ?? Self.defaultGeminiCredentialsFromDisk
         self.antigravityStatuslineFilePath = antigravityStatuslinePath
         self.antigravityUsageProvider = antigravityUsageProvider ?? Self.defaultAntigravityCLIUsageData
+        self.antigravityLoginProvider = antigravityLoginProvider ?? {
+            guard antigravityUsageProvider == nil, let binary = Self.antigravityBinary() else { return nil }
+            return Self.runAntigravityCLI(binary: binary, arguments: ["login", "--status"], timeout: 5)
+        }
         self.requestHandler = requestHandler ?? Self.request
         // Never load legacy provider-only rows into an unknown login. Codex
         // has a local file; Claude (Keychain) and Gemini (project lookup)
@@ -197,7 +213,16 @@ final class UsageFetcher {
             let claude = self.accountPollers["claude"] == nil ? self.fetchClaude(userInitiated: force) : ProviderUsage()
             let codex = self.accountPollers["codex"] == nil ? self.fetchCodex() : ProviderUsage()
             let gemini = self.accountPollers["gemini"] == nil ? self.fetchGemini() : ProviderUsage()
+            var local = LocalAccounts()
+            if self.accountPollers["claude"] == nil, claude.quotaOwnerID == nil,
+               let email = Self.claudeConfigAccount(self.claudeConfigProvider())?["emailAddress"] as? String {
+                local.claude = AccountCrypto.normalizedEmail(email)
+            }
+            if gemini.quotaSource == "antigravity-live", gemini.quotaOwnerID == nil {
+                local.antigravity = self.antigravityLoginProvider().flatMap(Self.antigravityLoginEmail)
+            }
             let result = self.lock.holding { () -> (completions: [() -> Void], refreshAgain: Bool) in
+                self.storedLocalAccounts = local
                 self.storedClaude = Self.keepLastGood(old: self.storedClaude, new: claude)
                 self.storedCodex = Self.keepLastGood(old: self.storedCodex, new: codex)
                 self.storedGemini = Self.keepLastGood(old: self.storedGemini, new: gemini)
@@ -339,7 +364,9 @@ final class UsageFetcher {
         }
         var usage = automaticUsage(fetchClaude(token: credential.token), source: "claude-oauth",
                                    credential: credential.token, localOwner: credential.quotaOwnerID)
-        usage.accountEmail = Self.claudeEmail(ownerID: usage.quotaOwnerID, config: claudeConfigProvider())
+        if usage.quotaOwnerID != nil {
+            usage.accountEmail = Self.claudeEmail(ownerID: usage.quotaOwnerID, config: claudeConfigProvider())
+        }
         if !usage.hasWindows, let error = usage.error, let cached = Self.cachedClaudeUsage() {
             // The fallback may come from a different shell login. It is a
             // separate observation, not an authenticated substitute.
@@ -350,12 +377,16 @@ final class UsageFetcher {
         return usage
     }
 
+    private static func claudeConfigAccount(_ config: Data?) -> [String: Any]? {
+        guard let config, let json = try? JSONSerialization.jsonObject(with: config) as? [String: Any]
+        else { return nil }
+        return json["oauthAccount"] as? [String: Any]
+    }
+
     /// Claude Code's config can name a different login than the credential, so
     /// its email counts only when the account and organization both match.
     static func claudeEmail(ownerID: String?, config: Data?) -> String? {
-        guard let ownerID, let config,
-              let json = try? JSONSerialization.jsonObject(with: config) as? [String: Any],
-              let account = json["oauthAccount"] as? [String: Any],
+        guard let ownerID, let account = claudeConfigAccount(config),
               QuotaIdentity.account("claude-oauth", parts: [account["accountUuid"] as? String,
                                                             account["organizationUuid"] as? String]) == ownerID
         else { return nil }
@@ -554,6 +585,7 @@ final class UsageFetcher {
         cacheStore?.cacheUsage(provider: "claude", usage: usage)
         lock.holding {
             storedClaude = usage
+            storedLocalAccounts.claude = nil
             // 验证请求与周期刷新可能并发。旧凭据请求若仍在飞行，必须在它落地后
             // 再补一轮新凭据请求，否则旧 401/429 会覆盖刚验证成功的状态。
             if fetching { pendingForcedRefresh = true }
@@ -1169,14 +1201,22 @@ final class UsageFetcher {
 
     private static func defaultAntigravityCLIUsageData() -> Data? {
         guard let binary = antigravityBinary() else { return nil }
-        return runAntigravityUsageCLI(binary: binary)
+        return runAntigravityCLI(binary: binary, arguments: ["usage", "--json"], timeout: 20)
     }
 
-    static func runAntigravityUsageCLI(binary: String, timeout: TimeInterval = 20) -> Data? {
+    static func antigravityLoginEmail(_ data: Data) -> String? {
+        let prefix = "Signed in as ", suffix = " (Google OAuth)."
+        guard let line = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              line.hasPrefix(prefix), line.hasSuffix(suffix) else { return nil }
+        let email = line.dropFirst(prefix.count).dropLast(suffix.count)
+        return AccountCrypto.normalizedEmail(String(email))
+    }
+
+    private static func runAntigravityCLI(binary: String, arguments: [String], timeout: TimeInterval) -> Data? {
         let process = Process()
         let output = Pipe()
         process.executableURL = URL(fileURLWithPath: binary)
-        process.arguments = ["usage", "--json"]
+        process.arguments = arguments
         process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
@@ -1198,7 +1238,7 @@ final class UsageFetcher {
         killer.cancel()
 
         if process.terminationReason != .exit {
-            Log.warning("agy usage --json timed out after \(Int(timeout))s", category: "usage")
+            Log.warning("agy \(arguments.joined(separator: " ")) timed out after \(Int(timeout))s", category: "usage")
             return nil
         }
         guard process.terminationStatus == 0, !data.isEmpty else { return nil }

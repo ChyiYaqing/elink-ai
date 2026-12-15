@@ -12,6 +12,7 @@ final class PanelModel: ObservableObject {
     @Published var claude = AgentStatus()
     @Published var codex = AgentStatus()
     @Published var gemini = AgentStatus()
+    @Published var localAccounts = UsageFetcher.LocalAccounts()
     @Published var claudeCost: CostSummary?
     @Published var codexCost: CostSummary?
     @Published var geminiCost: CostSummary?
@@ -129,6 +130,9 @@ struct UsagePanelView: View {
                             ProviderCard(name: "Claude", pet: PixelPet.claude,
                                          accent: PanelTheme.claudeColor(dark: theme.dark),
                                          status: model.claude, theme: theme,
+                                         localAccount: model.localAccounts.claude.map {
+                                             (tr("本机 Claude Code 配置", "Local Claude Code profile"), $0)
+                                         },
                                          cost: model.claudeCost) {
                                 Log.user("open Claude usage statistics")
                                 withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "claude" }
@@ -144,6 +148,9 @@ struct UsagePanelView: View {
                                 ProviderCard(name: "Gemini", pet: PixelPet.gemini,
                                              accent: PanelTheme.geminiColor(dark: theme.dark),
                                              status: model.gemini, theme: theme,
+                                             localAccount: model.localAccounts.antigravity.map {
+                                                 (tr("本机 Antigravity 登录", "Local Antigravity login"), $0)
+                                             },
                                              cost: model.geminiCost, primaryIsFiveHour: false) {
                                     Log.user("open Gemini usage statistics")
                                     withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "gemini" }
@@ -1757,6 +1764,7 @@ struct ProviderCard: View {
     let accent: Color
     let status: AgentStatus
     let theme: PanelTheme
+    var localAccount: (caption: String, email: String)?
     var cost: CostSummary?
     // Code Assist may report a daily quota while Antigravity reports a 5h pool.
     var primaryIsFiveHour = true
@@ -1779,6 +1787,23 @@ struct ProviderCard: View {
                 StateBadge(text: stateText, color: stateColor)
                     .fixedSize(horizontal: true, vertical: false)
             }
+            if let localAccount {
+                Divider().opacity(0.45)
+                HStack(spacing: 4) {
+                    Image(systemName: "person.crop.circle")
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: localAccount.email)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Text(localAccount.caption)
+                            .font(.system(size: 8, weight: .medium))
+                            .foregroundStyle(theme.textSecondary)
+                    }
+                }
+                .font(.system(size: 11, weight: .semibold, design: .rounded))
+                .foregroundStyle(accent)
+                .help(localAccount.email)
+            }
             if let accounts = status.accounts, !accounts.isEmpty {
                 ForEach(accounts) { account in
                     let owner = UsagePresentation.QuotaOwner(account, among: accounts)
@@ -1790,7 +1815,7 @@ struct ProviderCard: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             if let caption = owner.identityCaption {
-                                Text(caption)
+                                Text(localAccount == nil ? caption : tr("额度归属未确认", "Quota owner unknown"))
                                     .font(.system(size: 8, weight: .medium))
                                     .foregroundStyle(theme.textSecondary)
                                     .fixedSize(horizontal: false, vertical: true)
