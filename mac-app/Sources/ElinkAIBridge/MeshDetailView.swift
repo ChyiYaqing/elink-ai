@@ -98,6 +98,8 @@ struct MeshDetailView: View {
     /// 那份拷贝跟着一起更新。
     @ObservedObject var panel: PanelModel
     let theme: PanelTheme
+    var layout: WorkspaceLayoutStyle = .compact
+    var autoReload = true
     let onBack: () -> Void
     @StateObject private var model = MeshDetailModel()
     @State private var hovered: [String: MeshBucketPoint] = [:]
@@ -146,26 +148,45 @@ struct MeshDetailView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(12)
+        .padding(layout == .regular ? 18 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear {
-            // 名册决定这里有哪几台，先补一轮，否则刚开机点进来是空的
-            mesh.refreshIfStale()
-            model.load(mesh: mesh)
-            model.startAutoReload(mesh: mesh)
-        }
+        .onAppear { updateAutoReload() }
         .onDisappear { model.stopAutoReload() }
-        .onChange(of: panel.lighthouseURL) { _ in model.load(mesh: mesh) }
+        .onChange(of: autoReload) { _ in updateAutoReload() }
+        .onChange(of: panel.lighthouseURL) { _ in if autoReload { model.load(mesh: mesh) } }
         .onChange(of: model.span) { _ in model.load(mesh: mesh) }
+    }
+
+    private func updateAutoReload() {
+        guard autoReload else {
+            model.stopAutoReload()
+            return
+        }
+        mesh.refreshIfStale()
+        model.load(mesh: mesh)
+        model.startAutoReload(mesh: mesh)
     }
 
     // MARK: - 顶部
 
+    private var spanPicker: some View {
+        Picker("", selection: $model.span) {
+            ForEach(MeshHistorySpan.allCases) { span in
+                Text(span.label).tag(span)
+            }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: .infinity)
+    }
+
     private func header(_ rows: [Row]) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme,
-                           action: onBack)
+                if layout == .compact {
+                    PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme,
+                               action: onBack)
+                }
                 Image(systemName: "network")
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
@@ -173,6 +194,7 @@ struct MeshDetailView: View {
                     .font(.system(size: 13, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.textPrimary)
                 Spacer()
+                if layout == .regular { spanPicker.frame(width: 210) }
                 PillButton(title: model.loading ? tr("加载中…", "Loading…") : tr("刷新", "Refresh"),
                            icon: "arrow.clockwise", theme: theme) {
                     Log.user("refresh nebula overlay history")
@@ -181,18 +203,11 @@ struct MeshDetailView: View {
                 }
                 .disabled(model.loading)
             }
-            Picker("", selection: $model.span) {
-                ForEach(MeshHistorySpan.allCases) { span in
-                    Text(span.label).tag(span)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: .infinity)
+            if layout == .compact { spanPicker }
             // 这一句要在不滚动、不悬停的情况下把「什么时候有问题」答完
             if !rows.isEmpty {
                 Text(MeshAnalysis.headline(rows.map(\.report), window: model.window))
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: layout == .regular ? 14 : 10, weight: .semibold))
                     .foregroundStyle(rows.contains { $0.report.fault >= .recovered }
                         ? theme.statusWarning : theme.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -254,7 +269,7 @@ struct MeshDetailView: View {
                 .font(.system(size: 8, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
         }
-        .padding(8)
+        .padding(layout == .regular ? 14 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .sectionCard(theme)
     }
@@ -321,11 +336,11 @@ struct MeshDetailView: View {
                 series(key: "local:\(host.name)",
                        title: tr("本机 → \(host.name)", "this host → \(host.name)"),
                        points: local, missing: nil)
-                // lighthouse 的延迟默认不画。本机视角回答「我这里通不通、快不快」，
+                // 紧凑模式下 lighthouse 的延迟默认不画。本机视角回答「我这里通不通、快不快」，
                 // 是排查时先问的那一个；对端的延迟是追问，而它占的高度和本机那张一样，
                 // 展开一台就要滚过两张图。对端断没断仍由表头那句「几点到几点不通」
                 // 兜住——MeshAnalysis.report 有 lighthouse 中断时优先用它。
-                if lighthouseOpen.contains(host.name) {
+                if layout == .regular || lighthouseOpen.contains(host.name) {
                     series(key: "lighthouse:\(host.name)",
                            title: tr("lighthouse → \(host.name)", "lighthouse → \(host.name)"),
                            points: lighthouse, missing: missing)
@@ -333,7 +348,7 @@ struct MeshDetailView: View {
                     compactSeries(title: tr("lighthouse →", "from lighthouse"),
                                   points: lighthouse, missing: missing)
                 }
-                if missing == nil {
+                if layout == .compact && missing == nil {
                     lighthouseToggle(host.name)
                 }
                 axis
@@ -343,7 +358,7 @@ struct MeshDetailView: View {
                               points: lighthouse, missing: missing)
             }
         }
-        .padding(8)
+        .padding(layout == .regular ? 14 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .sectionCard(theme)
     }
@@ -462,7 +477,7 @@ struct MeshDetailView: View {
                                              theme: theme) { point in
                     hovered[key] = point
                 }
-                chart.frame(height: chart.hasPlottableData ? 56 : 12)
+                chart.frame(height: chart.hasPlottableData ? (layout == .regular ? 92 : 56) : 12)
             }
         }
     }

@@ -1,0 +1,114 @@
+import AppKit
+import Combine
+import SwiftUI
+
+final class MainWindowModel: ObservableObject {
+    @Published var destination: WorkspaceDestination
+    @Published var isVisible = true
+    @Published var columnVisibility: NavigationSplitViewVisibility = .all
+
+    init(destination: WorkspaceDestination = WorkspaceDestination()) {
+        self.destination = destination
+    }
+
+    func navigate(to destination: WorkspaceDestination) {
+        self.destination = destination
+    }
+
+    func selectSection(_ section: WorkspaceSection) {
+        let provider = destination.section == .usage ? destination.provider : nil
+        navigate(to: WorkspaceDestination(section: section, provider: section == .usage ? provider ?? "claude" : nil))
+    }
+}
+
+final class MainWindowController: NSObject, NSWindowDelegate {
+    static let defaultSize = NSSize(width: 1080, height: 720)
+    static let minimumSize = NSSize(width: 880, height: 600)
+
+    let id: UUID
+    var surfaceID: UISurfaceID { .mainWindow(id) }
+    let model: MainWindowModel
+    private(set) var window: NSWindow?
+    var onBecomeKey: ((UUID) -> Void)?
+    var onVisibilityChange: ((UUID, Bool) -> Void)?
+    var onClose: ((UUID) -> Void)?
+
+    private let runtime: AppRuntime
+    private let frameAutosaveName: String?
+    private let presentWindow: ((NSWindow) -> Void)?
+    private let onNewWindow: (() -> Void)?
+    private var titleChanges: AnyCancellable?
+
+    init(id: UUID = UUID(), runtime: AppRuntime, destination: WorkspaceDestination = WorkspaceDestination(),
+         isPrimary: Bool = true, frameAutosaveName: String? = "ElinkAIMainWindow",
+         presentWindow: ((NSWindow) -> Void)? = nil, onNewWindow: (() -> Void)? = nil) {
+        self.id = id
+        self.runtime = runtime
+        self.model = MainWindowModel(destination: destination)
+        self.frameAutosaveName = isPrimary && presentWindow == nil ? frameAutosaveName : nil
+        self.presentWindow = presentWindow
+        self.onNewWindow = onNewWindow
+        super.init()
+        titleChanges = model.$destination.map(\.section).removeDuplicates().sink { [weak self] section in
+            self?.updateTitle(section)
+        }
+    }
+
+    func updateTitle(_ section: WorkspaceSection? = nil) {
+        window?.title = "Elink AI — " + AppMenu.title(for: section ?? model.destination.section)
+    }
+
+    func show(activate: () -> Void) {
+        let window = self.window ?? makeWindow()
+        self.window = window
+        updateTitle()
+        if let presentWindow {
+            presentWindow(window)
+            return
+        }
+        activate()
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeWindow() -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: Self.defaultSize),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.collectionBehavior.insert(.fullScreenPrimary)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        let host = NSHostingView(rootView: MainWorkspaceView(
+            model: runtime.model, windowModel: model, cluster: runtime.cluster,
+            mesh: runtime.mesh, kiwi: runtime.kiwi, onNewWindow: onNewWindow
+        ))
+        host.sizingOptions = []
+        window.contentView = host
+        window.setContentSize(Self.defaultSize)
+        window.minSize = Self.minimumSize
+        window.center()
+        if let frameAutosaveName { window.setFrameAutosaveName(frameAutosaveName) }
+        return window
+    }
+
+    func windowDidBecomeKey(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
+        onBecomeKey?(id)
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
+        onVisibilityChange?(id, false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
+        onVisibilityChange?(id, true)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let target = notification.object as? NSWindow, target === window else { return }
+        window = nil
+        onClose?(id)
+    }
+}

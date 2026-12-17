@@ -2103,12 +2103,11 @@ final class AgentSessionMonitor {
 
     func inspect(session: AgentSession, completion: @escaping (SessionInspection) -> Void) {
         inspectLock.lock()
-        inspectGeneration &+= 1
+        // 多个窗口可能同时请求不同会话，只有整体清理时才取消已排队的读取。
         let gen = inspectGeneration
         inspectLock.unlock()
         inspectionQueue.async { [weak self] in
             guard let self else { return }
-            // 若期间已有更新的刷新请求排队，跳过过时的全量解析
             self.inspectLock.lock()
             let current = self.inspectGeneration
             self.inspectLock.unlock()

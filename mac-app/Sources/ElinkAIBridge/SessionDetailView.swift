@@ -6,6 +6,7 @@ struct SessionDetailView: View {
     let session: AgentSession
     let theme: PanelTheme
     let loadInspection: (AgentSession, @escaping (SessionInspection) -> Void) -> Void
+    var layout: WorkspaceLayoutStyle = .compact
     let onBack: () -> Void
 
     @State private var inspection: SessionInspection?
@@ -65,7 +66,9 @@ struct SessionDetailView: View {
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme, action: onBack)
+                if layout == .compact {
+                    PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme, action: onBack)
+                }
                 PixelPetView(art: pet, color: accent)
                     .frame(width: 22, height: 15)
                 Text(session.nickname ?? (session.title.isEmpty ? session.kind.rawValue : session.title))

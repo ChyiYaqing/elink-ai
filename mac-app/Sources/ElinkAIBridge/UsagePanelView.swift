@@ -118,6 +118,15 @@ final class PanelModel: ObservableObject {
         }
     }
 
+    var showGeminiCard: Bool {
+        gemini.accounts?.isEmpty == false
+            || gemini.state != "offline"
+            || gemini.primary.percent != nil
+            || gemini.weekly.percent != nil
+            || gemini.tokensToday > 0
+            || gemini.error != nil
+    }
+
     var canRemoveClaudeCredential: Bool {
         claudeCredentialState == .configured || claudeCredentialState == .invalid
     }
@@ -168,7 +177,7 @@ struct UsagePanelView: View {
                                     Log.user("open Codex usage statistics")
                                     withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "codex" }
                                 }
-                                if showGeminiCard {
+                                if model.showGeminiCard {
                                     ProviderCard(name: "Gemini", pet: PixelPet.gemini,
                                                  accent: PanelTheme.geminiColor(dark: theme.dark),
                                                  status: model.gemini, theme: theme,
@@ -270,7 +279,7 @@ struct UsagePanelView: View {
             footer(theme)
         }
         .padding(16)
-        .frame(width: showGeminiCard ? 648 : 440)
+        .frame(width: model.showGeminiCard ? 648 : 440)
         .frame(maxHeight: model.panelMaxHeight)
         .background(theme.backgroundGradient)
         .environment(\.colorScheme, appearance.scheme ?? scheme)
@@ -288,15 +297,6 @@ struct UsagePanelView: View {
             if let child = root.children.first(where: { $0.id == current.id }) { return child }
         }
         return current
-    }
-
-    private var showGeminiCard: Bool {
-        model.gemini.accounts?.isEmpty == false
-            || model.gemini.state != "offline"
-            || model.gemini.primary.percent != nil
-            || model.gemini.weekly.percent != nil
-            || model.gemini.tokensToday > 0
-            || model.gemini.error != nil
     }
 
     /// 设置、用量统计、对账单、Nebula、VPS、会话详情几页互斥，都盖在主列表上。

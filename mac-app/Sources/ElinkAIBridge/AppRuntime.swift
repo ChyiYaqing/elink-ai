@@ -340,7 +340,11 @@ final class AppRuntime {
             self?.sessionMonitor.inspect(session: session, completion: completion)
         }
         model.onCloseSessionInspection = { [weak self] in
-            self?.sessionMonitor.clearInspectionCache()
+            guard let self, !self.activeSurfaces.contains(where: {
+                if case .mainWindow = $0 { return true }
+                return false
+            }) else { return }
+            self.sessionMonitor.clearInspectionCache()
         }
         model.onSaveClaudeToken = { [weak self] value, completion in
             guard let self else { completion(false); return }

@@ -338,6 +338,7 @@ struct ReceiptView: View {
     let theme: PanelTheme
     let clusterEnabled: Bool
     var store: UsageStore = .shared
+    var layout: WorkspaceLayoutStyle = .compact
     let onBack: () -> Void
 
     private enum Phase { case printing, ready, detached, settled }
@@ -376,13 +377,25 @@ struct ReceiptView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            header
-            GeometryReader { geo in
-                stage(size: geo.size)
-                    .overlay(alignment: .bottom) { if phase == .settled { deliveryNote } }
+        Group {
+            if layout == .regular {
+                HStack(alignment: .top, spacing: 12) {
+                    ScrollView {
+                        summary.padding(8)
+                    }
+                    .frame(width: 240)
+                    GeometryReader { geo in stage(size: geo.size) }
+                }
+            } else {
+                VStack(spacing: 10) {
+                    header
+                    GeometryReader { geo in
+                        stage(size: geo.size)
+                            .overlay(alignment: .bottom) { if phase == .settled { deliveryNote } }
+                    }
+                    footer
+                }
             }
-            footer
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
@@ -392,6 +405,53 @@ struct ReceiptView: View {
             Log.user("change receipt range to \(value.rawValue)")
             load()
         }
+    }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(ReceiptPaper.title(range), systemImage: "printer").font(.headline)
+            Picker(tr("时间范围", "Time range"), selection: $range) {
+                ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            if let receipt, receipt.range == range {
+                Text(ReceiptPaper.periodText(receipt)).font(.callout)
+                Text("US" + UsageFormat.money(receipt.totalCost))
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                Text(tr("API 等价估算 · 非实际账单", "API-equivalent estimate · not a bill"))
+                    .font(.caption).foregroundStyle(theme.textSecondary)
+                if !receipt.unpriced.isEmpty || receipt.coverage < 0.995 && receipt.totalTokens > 0 {
+                    Text(tr("部分用量未计价", "Some usage is unpriced"))
+                        .font(.caption).foregroundStyle(theme.statusWarning)
+                }
+                Text("\(UsageFormat.tokens(receipt.totalTokens)) tokens").monospacedDigit()
+                Divider()
+                if phase == .settled {
+                    deliveryNote
+                    footer
+                } else {
+                    footer
+                    if phase == .ready {
+                        HStack {
+                            copyButton
+                            PillButton(title: tr("保存图片", "Save Image"), icon: "arrow.down.to.line", theme: theme) {
+                                saveImage()
+                            }
+                        }
+                        shareButton
+                        if let savedURL {
+                            Text(savedURL.lastPathComponent).font(.caption).textSelection(.enabled)
+                        } else if exportFailed {
+                            deliveryNote
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var header: some View {
@@ -413,16 +473,22 @@ struct ReceiptView: View {
         }
     }
 
+    private var copyButton: some View {
+        PillButton(title: copied ? tr("已复制", "Copied") : tr("复制图片", "Copy Image"),
+                   icon: copied ? "checkmark" : "doc.on.doc", theme: theme) {
+            Log.user("copy usage receipt image")
+            copied = copyToPasteboard()
+        }
+    }
+
     @ViewBuilder
     private var footer: some View {
-        HStack(spacing: 8) {
+        let actions = layout == .regular ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                                         : AnyLayout(HStackLayout(spacing: 8))
+        actions {
             if phase == .settled {
                 shareButton
-                PillButton(title: copied ? tr("已复制", "Copied") : tr("复制图片", "Copy Image"),
-                           icon: copied ? "checkmark" : "doc.on.doc", theme: theme) {
-                    Log.user("copy usage receipt image")
-                    copied = copyToPasteboard()
-                }
+                copyButton
                 if let savedURL {
                     PillButton(title: tr("访达", "Finder"), icon: "folder", theme: theme) {
                         NSWorkspace.shared.activateFileViewerSelecting([savedURL])
@@ -445,7 +511,7 @@ struct ReceiptView: View {
             }
         }
         .font(.system(size: 9, weight: .medium))
-        .frame(height: 24)
+        .frame(height: layout == .compact ? 24 : nil)
     }
 
     /// 撕下后在纸下方说一声图片去了哪里
@@ -586,15 +652,24 @@ struct ReceiptView: View {
 
     /// 撕下即交付：复制到剪贴板，并存一份到「下载」
     private func deliver() {
-        guard let receipt else { return }
         if sharePNG == nil { prepareImage() }
-        guard let png = sharePNG, copyToPasteboard() else {
+        guard copyToPasteboard() else {
+            exportFailed = true
+            return
+        }
+        if savedURL == nil { saveImage() }
+    }
+
+    private func saveImage() {
+        guard let receipt, let png = sharePNG else {
             exportFailed = true
             return
         }
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        // 同一秒内多个主窗口也能分别导出，避免覆盖另一个窗口的分享文件。
+        let suffix = layout == .regular ? "-\(receipt.range.rawValue)-\(String(tear.seed, radix: 16))" : ""
         let url = downloads.appendingPathComponent(
-            "elink-ai-receipt-\(ReceiptPaper.serial(receipt.issuedAt)).png")
+            "elink-ai-receipt-\(ReceiptPaper.serial(receipt.issuedAt))\(suffix).png")
         do {
             try png.write(to: url, options: .atomic)
             savedURL = url
@@ -720,8 +795,8 @@ struct ReceiptTearStage<G: Gesture>: View {
     static var stubLength: CGFloat { 10 }
 
     var body: some View {
-        let scale = min(1, max(0.5, (size.height - Self.cutterY - Self.stubLength - 8)
-                                    / max(1, paperHeight)))
+        let availableHeight = size.height - Self.cutterY - Self.stubLength - 8
+        let scale = max(0.5, min(1, size.width / (ReceiptPaper.width + 32), availableHeight / max(1, paperHeight)))
         let width = size.width / scale
         let height = size.height / scale
         return ZStack(alignment: .top) {

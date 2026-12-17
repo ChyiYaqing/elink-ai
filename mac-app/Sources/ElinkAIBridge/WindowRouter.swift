@@ -11,6 +11,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
             Log.flush()
             NSApp.terminate(nil)
         }
+        var presentMainWindow: ((NSWindow) -> Void)?
         var presentSettingsWindow: ((NSWindow) -> Void)?
         var isWindowMiniaturized: (NSWindow) -> Bool = { $0.isMiniaturized }
         var openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
@@ -19,7 +20,8 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     let runtime: AppRuntime
     let popover: PreviewPopoverController
     let settingsWindow: SettingsWindowController
-    var statusBarButtonProvider: (() -> NSStatusBarButton?)?
+    private(set) var mainWindows: [UUID: MainWindowController] = [:]
+    private(set) var lastFocusedMainWindowID: UUID?
     private var accountWindow: NSWindow?
     private(set) var openRegularWindows: Set<UISurfaceID> = []
     private let defaults: UserDefaults
@@ -64,6 +66,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
             if AppLanguage.current != language { AppLanguage.current = language }
             self.hooks.installMainMenu(app, self)
             self.settingsWindow.updateTitle()
+            for controller in self.mainWindows.values { controller.updateTitle() }
             self.accountWindow?.title = tr("Elink AI 账户", "Elink AI Account")
         }
         syncActivationPolicy()
@@ -176,8 +179,18 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    private func setMainWindowVisible(_ controller: MainWindowController, _ visible: Bool) {
+        controller.model.isVisible = visible
+        if visible {
+            runtime.registerSurface(controller.surfaceID)
+        } else {
+            runtime.unregisterSurface(controller.surfaceID)
+        }
+    }
+
     func applicationDidHide(_ notification: Notification) {
         appHidden = true
+        for controller in mainWindows.values { setMainWindowVisible(controller, false) }
         if settingsWindow.window != nil {
             runtime.unregisterSurface(.settings)
         }
@@ -185,6 +198,11 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func applicationDidUnhide(_ notification: Notification) {
         appHidden = false
+        for controller in mainWindows.values {
+            if let window = controller.window, !hooks.isWindowMiniaturized(window) {
+                setMainWindowVisible(controller, true)
+            }
+        }
         if let window = settingsWindow.window, !hooks.isWindowMiniaturized(window) {
             runtime.registerSurface(.settings)
         }
@@ -197,7 +215,9 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
         guard !hasVisibleWindows else { return true }
-        if let accountWindow {
+        if focusedOrAnyMainWindow() != nil {
+            showMainWindow(nil)
+        } else if let accountWindow {
             bringAccountWindowToFront(accountWindow)
         } else if settingsWindow.window != nil {
             showSettingsWindow(section: nil)
@@ -211,14 +231,52 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         popover.toggle(relativeTo: button)
     }
 
-    // 主窗口接入前，菜单命令共用现有面板。
+    private func focusedOrAnyMainWindow() -> MainWindowController? {
+        lastFocusedMainWindowID.flatMap { mainWindows[$0] } ?? mainWindows.values.first
+    }
+
+    func openMainWindow(destination: WorkspaceDestination? = nil, createNew: Bool = false) -> MainWindowController {
+        popover.close()
+        appHidden = false
+        let controller: MainWindowController
+        if !createNew, let existing = focusedOrAnyMainWindow() {
+            controller = existing
+            if let destination { controller.model.navigate(to: destination) }
+        } else {
+            controller = MainWindowController(
+                runtime: runtime, destination: destination ?? WorkspaceDestination(),
+                isPrimary: mainWindows.isEmpty, presentWindow: hooks.presentMainWindow,
+                onNewWindow: { [weak self] in _ = self?.openMainWindow(createNew: true) }
+            )
+            mainWindows[controller.id] = controller
+            controller.onBecomeKey = { [weak self] id in self?.lastFocusedMainWindowID = id }
+            controller.onVisibilityChange = { [weak self] id, visible in
+                guard let self, let controller = self.mainWindows[id] else { return }
+                self.setMainWindowVisible(controller, visible && !self.appHidden)
+            }
+            controller.onClose = { [weak self] id in
+                guard let self else { return }
+                self.mainWindows.removeValue(forKey: id)
+                if self.lastFocusedMainWindowID == id {
+                    self.lastFocusedMainWindowID = self.mainWindows.keys.first
+                }
+                self.runtime.unregisterSurface(.mainWindow(id))
+                self.unregisterRegularWindow(.mainWindow(id))
+            }
+        }
+        lastFocusedMainWindowID = controller.id
+        setMainWindowVisible(controller, true)
+        registerRegularWindow(controller.surfaceID)
+        controller.show(activate: hooks.activateApp)
+        return controller
+    }
+
     func showMainWindow(_ sender: Any?) {
-        guard let button = statusBarButtonProvider?() else { return }
-        popover.show(relativeTo: button)
+        _ = openMainWindow()
     }
 
     func newMainWindow(_ sender: Any?) {
-        showMainWindow(sender)
+        _ = openMainWindow(createNew: true)
     }
 
     func openSettings(_ sender: Any?) {
@@ -226,8 +284,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     func openReceipt(_ sender: Any?) {
-        runtime.model.showReceipt = true
-        showMainWindow(sender)
+        _ = openMainWindow(destination: WorkspaceDestination(section: .receipt))
     }
 
     func refreshUsage(_ sender: Any?) {
@@ -240,11 +297,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     func isWorkspaceSectionAvailable(_ section: WorkspaceSection) -> Bool {
-        switch section {
-        case .sessions: return runtime.model.agentSessionsEnabled && !runtime.model.agentSessions.isEmpty
-        case .screen: return runtime.model.deviceConnectionEnabled
-        case .overview, .usage, .receipt, .mesh, .vps: return true
-        }
+        true
     }
 
     private func availableWorkspaceSection(for item: NSMenuItem?) -> WorkspaceSection? {
@@ -261,17 +314,14 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func selectWorkspaceSection(_ sender: NSMenuItem?) {
         guard let section = availableWorkspaceSection(for: sender) else { return }
-        let overlay: PanelOverlay
-        switch section {
-        case .overview, .sessions, .screen: overlay = .none
-        case .usage: overlay = .stats(provider: runtime.model.statsProvider ?? "claude")
-        case .receipt: overlay = .receipt
-        case .mesh: overlay = .mesh
-        case .vps: overlay = .vps
+        if let controller = focusedOrAnyMainWindow() {
+            controller.model.selectSection(section)
+            showMainWindow(sender)
+        } else {
+            _ = openMainWindow(destination: WorkspaceDestination(
+                section: section, provider: section == .usage ? "claude" : nil
+            ))
         }
-        runtime.model.overlay = overlay
-        runtime.model.pendingOverviewSection = overlay == .none ? section : nil
-        showMainWindow(sender)
     }
 
     func openLogFile(_ sender: Any?) {

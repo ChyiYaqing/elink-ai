@@ -1,5 +1,7 @@
 import Foundation
 
+enum WorkspaceLayoutStyle: Equatable { case compact, regular }
+
 enum WorkspaceSection: String, CaseIterable, Identifiable, Hashable {
     case overview, usage, sessions, receipt, mesh, vps, screen
     var id: String { rawValue }
