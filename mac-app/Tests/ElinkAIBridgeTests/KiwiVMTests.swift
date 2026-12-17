@@ -593,6 +593,34 @@ final class KiwiVMTests: XCTestCase {
         XCTAssertNotNil(detail.headerSubtitle)
     }
 
+    @MainActor
+    func testVpsDetailShowsInitialReadingFailure() {
+        let monitor = KiwiVMMonitor(credentials: [credential]) { _ in self.result(["error": 1]) }
+        let detail = VpsDetailView(monitor: monitor, theme: PanelTheme(.light), onRename: { _, _ in }, onBack: {})
+
+        monitor.runOnce()
+        XCTAssertTrue(monitor.configured)
+        XCTAssertTrue(monitor.servers.isEmpty)
+        XCTAssertEqual(detail.emptyStateTitle, "首次读取失败")
+        XCTAssertEqual(detail.initialFailureNotice, VpsCard.notice(for: nil, failure: .rejected))
+        XCTAssertNil(detail.headerSubtitle)
+    }
+
+    @MainActor
+    func testVpsDetailHidesUnsavedProbeWhenUnconfigured() {
+        let monitor = KiwiVMMonitor(credentials: []) { _ in self.liveKVM() }
+        let detail = VpsDetailView(monitor: monitor, theme: PanelTheme(.light), onRename: { _, _ in }, onBack: {})
+        let probed = expectation(description: "probe completed")
+        monitor.probe(credential: credential) { _ in probed.fulfill() }
+        wait(for: [probed], timeout: 2)
+
+        XCTAssertFalse(monitor.configured)
+        XCTAssertEqual(monitor.servers.map(\.veid), [credential.veid])
+        XCTAssertTrue(detail.visibleServers.isEmpty)
+        XCTAssertEqual(detail.emptyStateTitle, "尚未配置服务器")
+        XCTAssertNil(detail.headerSubtitle)
+    }
+
     /// 陈旧必须可见：五分钟前的「运行中」和刚读到的长得一模一样。
     func testSubtitleAlwaysStatesTheAgeOfTheReading() {
         let now = Date()

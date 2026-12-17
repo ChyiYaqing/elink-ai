@@ -15,17 +15,25 @@ struct VpsDetailView: View {
     @State private var labelDraft = ""
     @FocusState private var labelFocused: Bool
 
+    var visibleServers: [VpsSnapshot] { monitor.configured ? monitor.servers : [] }
+
     var emptyStateTitle: String? {
-        guard monitor.servers.isEmpty else { return nil }
-        return monitor.configured
-            ? tr("等待第一次读取…", "Waiting for the first reading…")
-            : tr("尚未配置服务器", "No servers configured")
+        if !monitor.configured { return tr("尚未配置服务器", "No servers configured") }
+        guard visibleServers.isEmpty else { return nil }
+        if !monitor.failures.isEmpty { return tr("首次读取失败", "Initial reading failed") }
+        return tr("等待第一次读取…", "Waiting for the first reading…")
+    }
+
+    var initialFailureNotice: String? {
+        guard monitor.configured, visibleServers.isEmpty,
+              let failure = monitor.failures.sorted(by: { $0.key < $1.key }).first?.value else { return nil }
+        return VpsCard.notice(for: nil, failure: failure)
     }
 
     var headerSubtitle: String? {
-        guard !monitor.servers.isEmpty else { return nil }
-        return VpsCard.subtitle(total: monitor.servers.count,
-                                running: monitor.servers.filter(\.isRunning).count,
+        guard !visibleServers.isEmpty else { return nil }
+        return VpsCard.subtitle(total: visibleServers.count,
+                                running: visibleServers.filter(\.isRunning).count,
                                 updatedAt: monitor.updatedAt)
     }
 
@@ -49,11 +57,20 @@ struct VpsDetailView: View {
                                     PillButton(title: tr("前往设置", "Open Settings"), icon: "gearshape.fill",
                                                theme: theme, action: onOpenSettings)
                                 }
+                            } else if let initialFailureNotice {
+                                Text(initialFailureNotice)
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(theme.statusWarning)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let onOpenSettings {
+                                    PillButton(title: tr("前往设置", "Open Settings"), icon: "gearshape.fill",
+                                               theme: theme, action: onOpenSettings)
+                                }
                             }
                         }
                         .padding(.vertical, 24)
                     }
-                    ForEach(monitor.servers, id: \.veid) { server in
+                    ForEach(visibleServers, id: \.veid) { server in
                         serverBlock(server)
                     }
                 }
