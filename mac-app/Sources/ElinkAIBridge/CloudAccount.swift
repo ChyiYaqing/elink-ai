@@ -30,6 +30,7 @@ final class CloudAccount: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var syncing = false
     @Published private(set) var lastSync: Date?
+    private(set) var lastErrorWasSync = false
     @Published private(set) var errorMessage: String?
     @Published private(set) var devices: [CloudDevice] = []
     @Published private var resendDeadlines: [String: ContinuousClock.Instant] = [:]
@@ -94,7 +95,7 @@ final class CloudAccount: ObservableObject {
         identity = next
         devices = []
         lastSync = nil
-        errorMessage = nil
+        setError(nil)
         if !signedIn {
             pending?.cancel()
             pending = nil
@@ -105,18 +106,25 @@ final class CloudAccount: ObservableObject {
     }
 
     @MainActor
-    private func handle(_ error: Error) {
-        if error as? CloudAPIError == .unauthorized, let owner = identity?.owner {
-            do { try transition(to: .expired(owner)) }
-            catch { errorMessage = error.localizedDescription; return }
-        }
-        errorMessage = error.localizedDescription
+    private func setError(_ message: String?, sync: Bool = false) {
+        lastErrorWasSync = sync && message != nil
+        errorMessage = message
     }
 
     @MainActor
-    private func checkIdentity() -> Bool {
+    private func handle(_ error: Error, sync: Bool = false) {
+        if error as? CloudAPIError == .unauthorized, let owner = identity?.owner {
+            do { try transition(to: .expired(owner)) }
+            catch { setError(error.localizedDescription, sync: sync); return }
+        }
+        setError(error.localizedDescription, sync: sync)
+    }
+
+    @MainActor
+    private func checkIdentity(sync: Bool = false) -> Bool {
         guard store.hasCurrentSyncIdentity() else {
-            errorMessage = tr("另一进程已更改同步账户，请重新启动 Elink。", "Another process changed the sync account. Restart Elink.")
+            setError(tr("另一进程已更改同步账户，请重新启动 Elink。",
+                        "Another process changed the sync account. Restart Elink."), sync: sync)
             devices = []
             return false
         }
@@ -130,7 +138,7 @@ final class CloudAccount: ObservableObject {
         accountOperationID += 1
         busy = true
         defer { busy = false }
-        errorMessage = nil
+        setError(nil)
         do {
             try await operation()
             return true
@@ -214,7 +222,7 @@ final class CloudAccount: ObservableObject {
 
     @MainActor @discardableResult
     func syncNow() async -> Bool {
-        guard let session = identity?.session, let manager, checkIdentity() else { return false }
+        guard let session = identity?.session, let manager, checkIdentity(sync: true) else { return false }
         guard !syncing else {
             syncRequested = true
             return false
@@ -231,14 +239,14 @@ final class CloudAccount: ObservableObject {
         do {
             let live = await manager.cloudLiveStatus()
             let updates = try await CloudSync(store: store, api: api).run(session: session, epoch: epoch, live: live)
-            guard identity?.session == session, checkIdentity() else { return false }
+            guard identity?.session == session, checkIdentity(sync: true) else { return false }
             manager.acceptCloudUpdates(updates)
             lastSync = Date()
-            errorMessage = nil
+            setError(nil)
         } catch {
             if identity?.session == session, !(error is CancellationError) {
                 manager.restoreCloudUpdates()
-                handle(error)
+                handle(error, sync: true)
             }
             return false
         }
@@ -248,10 +256,10 @@ final class CloudAccount: ObservableObject {
         do { try await loadDevices(for: session) }
         catch {
             if error as? CloudAPIError == .unauthorized {
-                handle(error)
+                handle(error, sync: true)
                 return false
             }
         }
-        return identity?.session == session && checkIdentity()
+        return identity?.session == session && checkIdentity(sync: true)
     }
 }

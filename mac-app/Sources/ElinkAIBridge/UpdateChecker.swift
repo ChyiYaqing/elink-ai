@@ -93,6 +93,7 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var installState: UpdateInstallState = .idle
     @Published private(set) var downloadProgress: Double?
     private var installOperation: CancellableOperation?
+    private var canCancelDownload = false
     private(set) var downloadDirectory: URL?
 
     let currentVersion: String
@@ -203,9 +204,11 @@ final class UpdateChecker: ObservableObject {
         guard let release = availableRelease, !isChecking, !isInstalling else { return .noop }
         let op = CancellableOperation()
         installOperation = op
+        canCancelDownload = true
         op.addCleanup { [weak self, weak op] in
             let reset = {
-                guard let self, let op, self.installOperation === op, self.downloadProgress != nil else { return }
+                guard let self, let op, self.installOperation === op, self.canCancelDownload else { return }
+                self.canCancelDownload = false
                 self.installOperation = nil
                 if let directory = self.downloadDirectory {
                     try? FileManager.default.removeItem(at: directory)
@@ -237,6 +240,7 @@ final class UpdateChecker: ObservableObject {
                 DispatchQueue.main.async {
                     guard self.installOperation === op else { return }
                     Log.warning("update install failed: \(error.localizedDescription)", category: "update")
+                    self.canCancelDownload = false
                     self.installOperation = nil
                     self.downloadDirectory = nil
                     self.downloadProgress = nil
@@ -248,7 +252,7 @@ final class UpdateChecker: ObservableObject {
     }
 
     func cancelInstall() {
-        guard downloadProgress != nil else { return }
+        guard canCancelDownload else { return }
         installOperation?.cancel()
     }
 
@@ -279,6 +283,8 @@ final class UpdateChecker: ObservableObject {
             guard !op.isCancelled else { throw CancellationError() }
             self.downloadProgress = 1
             guard !op.isCancelled else { throw CancellationError() }
+            // @Published 在赋值前通知订阅者，切到验签时释放下载句柄不能再取消安装。
+            self.canCancelDownload = false
             self.downloadDirectory = nil
             self.downloadProgress = nil
             self.installState = .verifying
@@ -300,12 +306,16 @@ final class UpdateChecker: ObservableObject {
             try fetch(assets.archive, to: archive, op: op) { [weak self] value in
                 DispatchQueue.main.async {
                     guard let self, self.installOperation === op, !op.isCancelled,
-                          value > (self.downloadProgress ?? 0), value < 1 else { return }
+                          let current = self.downloadProgress, value > current, value < 1 else { return }
                     self.downloadProgress = value
                 }
             }
         } catch {
             guard !op.isCancelled, let executable = githubCLI() else { throw error }
+            DispatchQueue.main.async {
+                guard self.installOperation === op, !op.isCancelled else { return }
+                self.downloadProgress = nil
+            }
             let outcome = try Self.runCLI(executable, arguments: [
                 "release", "download", release.tagName,
                 "--repo", "ChyiYaqing/elink-ai",

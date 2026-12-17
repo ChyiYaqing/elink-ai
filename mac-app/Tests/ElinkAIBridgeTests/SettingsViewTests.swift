@@ -124,6 +124,27 @@ final class SettingsViewTests: XCTestCase {
     }
 
     @MainActor
+    func testVPSKeyRetryPreservesEditedLabel() throws {
+        let model = PanelModel()
+        var editing: String? = "123"
+        var label = "Original"
+        var key = "0123456789abcdef"
+        var completion: ((Bool) -> Void)?
+        model.onSaveVPS = { _, _, _, finish in completion = finish }
+        SettingsView.saveVPSKey(model: model, veid: "123",
+                                editing: Binding(get: { editing }, set: { editing = $0 }),
+                                label: Binding(get: { label }, set: { label = $0 }),
+                                input: Binding(get: { key }, set: { key = $0 }))
+        let finish = try XCTUnwrap(completion)
+        finish(false)
+        label = "New draft"
+        finish(true)
+        XCTAssertEqual(editing, "123")
+        XCTAssertEqual(label, "New draft")
+        XCTAssertEqual(key, "0123456789abcdef")
+    }
+
+    @MainActor
     func testNetworkShowsLighthouseAndKiwiVMEditors() throws {
         let model = PanelModel()
         model.lighthouseURL = " 192.168.100.200:8767 "

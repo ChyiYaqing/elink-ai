@@ -922,12 +922,17 @@ struct SettingsView: View {
             vpsEditingVeid = nil
             return
         }
-        let key = vpsEditKey
-        model.onSaveVPS?(veid, vpsEditLabel, key) { [input = $vpsEditKey, editing = $vpsEditingVeid] saved in
-            if saved, editing.wrappedValue == veid, input.wrappedValue == key {
-                input.wrappedValue = ""
-                editing.wrappedValue = nil
-            }
+        Self.saveVPSKey(model: model, veid: veid, editing: $vpsEditingVeid, label: $vpsEditLabel, input: $vpsEditKey)
+    }
+
+    static func saveVPSKey(model: PanelModel, veid: String, editing: Binding<String?>,
+                           label: Binding<String>, input: Binding<String>) {
+        let name = label.wrappedValue
+        let key = input.wrappedValue
+        model.onSaveVPS?(veid, name, key) { saved in
+            guard saved, editing.wrappedValue == veid, label.wrappedValue == name, input.wrappedValue == key else { return }
+            input.wrappedValue = ""
+            editing.wrappedValue = nil
         }
     }
 

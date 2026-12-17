@@ -423,7 +423,10 @@ final class AppRuntimeTests: XCTestCase {
         wait(for: [finished], timeout: 2)
         XCTAssertFalse(runtime.model.refreshingUsage)
         XCTAssertEqual(runtime.operations.phase(for: .usageRefresh),
-                       .failed(message: tr("accounts.json 配置无效", "Invalid accounts.json"), retryable: true))
+                       .failed(message: tr("请修正 accounts.json 配置并重启 Elink AI",
+                                           "Fix accounts.json and restart Elink AI"), retryable: false))
+        runtime.operations.retry(.usageRefresh)
+        XCTAssertFalse(runtime.model.refreshingUsage)
     }
 
     @MainActor
@@ -446,7 +449,8 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(reloads, 1)
         XCTAssertFalse(runtime.model.refreshingUsage)
         XCTAssertEqual(runtime.operations.phase(for: .usageRefresh),
-                       .failed(message: tr("accounts.json 配置无效", "Invalid accounts.json"), retryable: true))
+                       .failed(message: tr("请修正 accounts.json 配置并重启 Elink AI",
+                                           "Fix accounts.json and restart Elink AI"), retryable: false))
     }
 
     @MainActor
@@ -657,6 +661,45 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testBackgroundHostChangeInvalidatesDeviceRetryAndPreservesDraft() throws {
+        let previous = UserDefaults.standard.object(forKey: "elink_device_host")
+        defer { UserDefaults.standard.set(previous, forKey: "elink_device_host") }
+        DeviceClient.host = "first.local"
+        var targets: [String] = []
+        let runtime = try makeRuntime {
+            $0.deviceConnectionEnabled = { true }
+            $0.refreshDevice = { _, finish in
+                targets.append(DeviceClient.host)
+                finish(BridgeError.message("offline"))
+                return .noop
+            }
+        }
+        runtime.registerSurface(.settings)
+        defer { runtime.unregisterSurface(.settings) }
+        runtime.isSettingsWindowOpen = { true }
+        let model = runtime.model
+        model.onDeviceRefresh?("smart")
+        guard case .failed(_, true) = runtime.operations.phase(for: .deviceAction) else { return XCTFail() }
+        DeviceClient.host = "second.local"
+        runtime.operations.retry(.deviceAction)
+        XCTAssertEqual(targets, ["first.local"])
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAction), .idle)
+        runtime.uiPollTimer?.fire()
+        XCTAssertEqual(model.deviceHost, "second.local")
+
+        model.deviceHost = "draft.local"
+        model.onDeviceRefresh?("smart")
+        model.deviceReportedError = "offline"
+        DeviceClient.host = "third.local"
+        runtime.uiPollTimer?.fire()
+        XCTAssertEqual(model.deviceHost, "draft.local")
+        XCTAssertNil(model.deviceReportedError)
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAction), .idle)
+        runtime.operations.retry(.deviceAction)
+        XCTAssertEqual(targets, ["first.local", "second.local"])
+    }
+
+    @MainActor
     func testFailedModeChangeRestoresConfirmedModeAndRetryClearsError() throws {
         var finish: ((Error?) -> Void)?
         let runtime = try makeRuntime {
@@ -712,6 +755,37 @@ final class AppRuntimeTests: XCTestCase {
         try XCTUnwrap(bridges.last)(nil)
         XCTAssertEqual(runtime.operations.phase(for: .deviceAction), failed)
         XCTAssertFalse(runtime.operations.isDeviceBusy)
+    }
+
+    @MainActor
+    func testCrossWindowRenameAndRemovalPreserveVPSValidation() throws {
+        let response = KiwiVMMonitor.HTTPResult(data: Data(#"{"plan":"test"}"#.utf8), status: 200)
+        let runtime = try makeRuntime(kiwiResponse: response)
+        let model = runtime.model
+        let seeded = expectation(description: "Existing server saved")
+        model.onSaveVPS?("123", "First", "0123456789abcdef") { success in
+            XCTAssertTrue(success)
+            seeded.fulfill()
+        }
+        wait(for: [seeded], timeout: 2)
+        let saved = expectation(description: "Active validation completed")
+        model.onSaveVPS?("456", "Second", "0123456789abcdef") { success in
+            XCTAssertTrue(success)
+            XCTAssertFalse(model.vpsSaving)
+            saved.fulfill()
+        }
+        let running = runtime.operations.phase(for: .vpsValidation)
+        guard case .running(_, _, true) = running else { return XCTFail() }
+        model.onRenameVPS?("123", "Renamed")
+        XCTAssertEqual(model.vpsServers.first?.label, "Renamed")
+        XCTAssertEqual(runtime.operations.phase(for: .vpsValidation), running)
+        model.onRemoveVPS?("123")
+        XCTAssertTrue(model.vpsServers.isEmpty)
+        XCTAssertEqual(runtime.operations.phase(for: .vpsValidation), running)
+        XCTAssertTrue(model.vpsSaving)
+        wait(for: [saved], timeout: 2)
+        XCTAssertFalse(model.vpsSaving)
+        XCTAssertEqual(model.vpsServers.first?.veid, "456")
     }
 
     @MainActor
@@ -913,6 +987,7 @@ final class AppRuntimeTests: XCTestCase {
         defer { CloudAPIStub.handler = nil }
         CloudAPIStub.handler = { _ in throw URLError(.notConnectedToInternet) }
         await runtime.cluster.cloud.syncNow()
+        XCTAssertTrue(runtime.cluster.cloud.lastErrorWasSync)
         guard case .failed(_, true) = ops.phase(for: .cloudSync) else { return XCTFail() }
         CloudAPIStub.handler = { request in
             if request.url?.path == "/v1/sync" {
@@ -927,6 +1002,19 @@ final class AppRuntimeTests: XCTestCase {
         ops.retry(.cloudSync)
         await fulfillment(of: [completed], timeout: 3)
         subscription.cancel()
+        XCTAssertFalse(runtime.cluster.cloud.lastErrorWasSync)
         XCTAssertTrue(ops.isRunning(.claudeTokenValidation))
+
+        CloudAPIStub.handler = { _ in throw URLError(.notConnectedToInternet) }
+        await runtime.cluster.cloud.logout()
+        XCTAssertTrue(runtime.cluster.cloud.signedIn)
+        XCTAssertFalse(runtime.cluster.cloud.lastErrorWasSync)
+        guard case .failed(_, false) = ops.phase(for: .cloudSync) else { return XCTFail() }
+        let unexpectedSync = expectation(description: "Logout failure must not start sync")
+        unexpectedSync.isInverted = true
+        let syncing = runtime.cluster.cloud.$syncing.filter { $0 }.sink { _ in unexpectedSync.fulfill() }
+        ops.retry(.cloudSync)
+        await fulfillment(of: [unexpectedSync], timeout: 0.1)
+        syncing.cancel()
     }
 }

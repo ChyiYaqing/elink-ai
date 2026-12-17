@@ -39,8 +39,11 @@ final class UpdateCheckerTests: XCTestCase {
             default: stub.respond(Data(release.utf8))
             }
         }
+        let cli = contents.appendingPathComponent("gh")
+        try Data("#!/bin/sh\nexec /bin/sleep 5\n".utf8).write(to: cli)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         let updater = UpdateChecker(currentVersion: "1.0", session: session, defaults: defaults,
-                                    bundle: bundle, githubCLI: { nil })
+                                    bundle: bundle, githubCLI: { cli })
         let runtime = makeWindowRuntime(defaults: defaults, updater: updater)
         let ops = runtime.operations
         ops.successAutoDismissDelay = nil
@@ -97,6 +100,25 @@ final class UpdateCheckerTests: XCTestCase {
         let early = updater.installAvailableUpdate()
         updater.cancelInstall()
         XCTAssertTrue(early.isCancelled)
+        XCTAssertNil(updater.downloadDirectory)
+        XCTAssertEqual(updater.installState, .idle)
+        XCTAssertEqual(ops.phase(for: .appUpdate), .idle)
+
+        OperationURLProtocol.start = { stub in
+            stub.client?.urlProtocol(stub, didFailWithError: URLError(.notConnectedToInternet))
+        }
+        let fallback = expectation(description: "CLI download has no percentage")
+        ops.$phases.sink { phases in
+            if case .running(_, nil, true) = phases[.appUpdate] { fallback.fulfill() }
+        }.store(in: &subscriptions)
+        let download = updater.installAvailableUpdate()
+        wait(for: [fallback], timeout: 3)
+        XCTAssertEqual(updater.installState, .downloading)
+        XCTAssertNil(updater.downloadProgress)
+        XCTAssertEqual(ops.phase(for: .appUpdate),
+                       .running(message: tr("正在下载更新…", "Downloading update…"), progress: nil, cancellable: true))
+        ops.cancel(.appUpdate)
+        XCTAssertTrue(download.isCancelled)
         XCTAssertNil(updater.downloadDirectory)
         XCTAssertEqual(updater.installState, .idle)
         XCTAssertEqual(ops.phase(for: .appUpdate), .idle)

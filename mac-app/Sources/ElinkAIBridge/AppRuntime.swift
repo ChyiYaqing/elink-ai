@@ -167,9 +167,9 @@ final class AppRuntime {
         operations.reset(.deviceAction)
     }
 
-    private func syncDeviceHost(previousHost: String? = nil) {
+    private func syncDeviceHost(previousHost: String? = nil, preserveDraft: Bool = false) {
         let host = DeviceClient.host
-        if let previous = previousHost ?? syncedDeviceHost, previous != host {
+        if (syncedDeviceHost ?? host) != host || (previousHost ?? host) != host {
             resetDeviceAction()
             if model.deviceConnectionEnabled {
                 model.deviceSummary = tr("正在连接设备…", "Connecting device…")
@@ -177,8 +177,10 @@ final class AppRuntime {
                 model.deviceHealthy = false
             }
         }
+        if !preserveDraft || syncedDeviceHost == nil || model.deviceHost == syncedDeviceHost {
+            model.deviceHost = host
+        }
         syncedDeviceHost = host
-        model.deviceHost = host
     }
 
     private func refreshPresentation() {
@@ -187,9 +189,7 @@ final class AppRuntime {
         if !model.deviceConnectionEnabled { model.deviceReportedError = nil }
         if activeSurfaces.count == 1 {
             let settingsOpen = isSettingsWindowOpen()
-            if !settingsOpen || syncedDeviceHost == nil || model.deviceHost == syncedDeviceHost {
-                syncDeviceHost()
-            }
+            syncDeviceHost(preserveDraft: settingsOpen)
             if !settingsOpen {
                 model.lighthouseURL = MeshMonitor.lighthouse
             }
@@ -218,7 +218,7 @@ final class AppRuntime {
                     self.operations.start(.cloudSync, message: tr("云同步中…", "Syncing…"))
                 } else if let error {
                     let cloud = self.cluster.cloud
-                    if cloud.signedIn {
+                    if cloud.signedIn && cloud.lastErrorWasSync {
                         self.operations.fail(.cloudSync, message: error) { [weak cloud] in
                             Task { await cloud?.syncNow() }
                         }
@@ -266,7 +266,7 @@ final class AppRuntime {
                 self.operations.fail(.appUpdate, message: error) { [weak self] in self?.updater.installAvailableUpdate() }
             }
         }.store(in: &feedbackChanges)
-        updater.$downloadProgress.compactMap { $0 }.sink { [weak self] value in
+        updater.$downloadProgress.removeDuplicates().sink { [weak self] value in
             guard let self, self.updater.installState == .downloading else { return }
             self.operations.updateProgress(.appUpdate, message: downloading(), progress: value)
         }.store(in: &feedbackChanges)
@@ -385,7 +385,7 @@ final class AppRuntime {
             guard let ip = self.hooks.localIPv4() else {
                 Log.warning("set bridge failed: local IPv4 unavailable", category: "user")
                 self.operations.fail(.deviceAction, message: tr("无法取得本机局域网地址", "Cannot get this host's LAN address"),
-                                     retry: retry)
+                                     retry: self.deviceRetry(retry))
                 return
             }
             let url = "http://\(ip):\(self.port)"
@@ -496,6 +496,7 @@ final class AppRuntime {
     private func saveVPSCredential(veid: String, label: String, apiKey: String,
                                    completion: @escaping (Bool) -> Void) {
         operations.reset(.vpsValidation)
+        model.vpsSaving = false
         guard let veid = KiwiVMCredentialStore.normalizedVeid(veid) else {
             operations.fail(.vpsValidation, message: KiwiVMCredentialError.invalidVeid.localizedDescription)
             completion(false)
@@ -571,10 +572,14 @@ final class AppRuntime {
             let label = try vpsStore.rename(veid: veid, to: label)
             model.vpsServers = vpsStore.servers()
             kiwi.relabel(veid: veid, to: label)
-            operations.succeed(.vpsValidation, message: tr("已改名为 \(label)", "Renamed to \(label)"))
+            if !operations.isRunning(.vpsValidation) {
+                operations.succeed(.vpsValidation, message: tr("已改名为 \(label)", "Renamed to \(label)"))
+            }
             Log.user("rename kiwivm credential veid=\(veid)")
         } catch {
-            operations.set(.failed(message: error.localizedDescription), for: .vpsValidation)
+            if !operations.isRunning(.vpsValidation) {
+                operations.set(.failed(message: error.localizedDescription), for: .vpsValidation)
+            }
             Log.warning("rename kiwivm credential veid=\(veid) failed: \(error.localizedDescription)",
                         category: "kiwivm")
         }
@@ -585,11 +590,15 @@ final class AppRuntime {
             try vpsStore.remove(veid: veid)
             model.vpsServers = vpsStore.servers()
             reconfigureKiwi()
-            operations.succeed(.vpsValidation, message: tr(
-                "已移除该服务器的 API key", "The server's API key has been removed"))
+            if !operations.isRunning(.vpsValidation) {
+                operations.succeed(.vpsValidation, message: tr(
+                    "已移除该服务器的 API key", "The server's API key has been removed"))
+            }
             Log.user("remove kiwivm credential veid=\(veid)")
         } catch {
-            operations.set(.failed(message: error.localizedDescription), for: .vpsValidation)
+            if !operations.isRunning(.vpsValidation) {
+                operations.set(.failed(message: error.localizedDescription), for: .vpsValidation)
+            }
             Log.warning("remove kiwivm credential veid=\(veid) failed: \(error.localizedDescription)",
                         category: "kiwivm")
         }
@@ -602,6 +611,7 @@ final class AppRuntime {
     }
 
     private func reload() {
+        if DeviceClient.host != syncedDeviceHost { syncDeviceHost(preserveDraft: true) }
         hooks.reloadSnapshot(self)
         reloadAgentSessions()
         model.natObservation = link.observation
@@ -621,7 +631,11 @@ final class AppRuntime {
             guard let self, self.usageRefreshGeneration == generation else { return }
             self.model.refreshingUsage = false
             guard self.operations.isRunning(.usageRefresh) else { return }
-            if let error = self.usageRefreshError() {
+            if self.usage.accountsInvalid {
+                let message = tr("请修正 accounts.json 配置并重启 Elink AI",
+                                 "Fix accounts.json and restart Elink AI")
+                self.operations.set(.failed(message: message), for: .usageRefresh)
+            } else if let error = self.usageRefreshError() {
                 self.operations.fail(.usageRefresh, message: error)
             } else {
                 self.operations.succeed(.usageRefresh, message: tr("用量刷新完成", "Usage refresh complete"))
@@ -631,9 +645,6 @@ final class AppRuntime {
     }
 
     private func usageRefreshError() -> String? {
-        if usage.accountsInvalid {
-            return tr("accounts.json 配置无效", "Invalid accounts.json")
-        }
         func results(for provider: String, automatic: @autoclosure () -> ProviderUsage)
             -> [(usage: ProviderUsage, explicit: Bool)] {
             if let accounts = usage.accounts(for: provider) {
@@ -794,6 +805,18 @@ final class AppRuntime {
         }
     }
 
+    private func deviceRetry(_ retry: @escaping () -> Void) -> () -> Void {
+        let targetHost = DeviceClient.host
+        return { [weak self] in
+            guard let self else { return }
+            guard DeviceClient.host == targetHost else {
+                self.resetDeviceAction()
+                return
+            }
+            retry()
+        }
+    }
+
     private func performAction(_ progress: String, revertMode: String? = nil, success: String? = nil,
                                retry: @escaping () -> Void,
                                action: (@escaping (Error?) -> Void) -> CancellableOperation) {
@@ -804,7 +827,7 @@ final class AppRuntime {
             self?.actionInFlight = false
             if let revertMode { self?.model.mode = revertMode }
         }
-        operations.start(.deviceAction, message: progress, handle: op, retry: retry)
+        operations.start(.deviceAction, message: progress, handle: op, retry: deviceRetry(retry))
         let request = action { [weak self] error in
             guard let self, self.operations.isCurrent(op, for: .deviceAction) else { return }
             self.actionInFlight = false
