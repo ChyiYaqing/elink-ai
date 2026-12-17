@@ -153,8 +153,25 @@ final class AppRuntime {
         hooks.kiwiStop(kiwi)
     }
 
-    private func syncDeviceHost() {
+    private func resetDeviceAction() {
+        deviceActionGeneration += 1
+        if actionInFlight { model.busy = false }
+        actionInFlight = false
+        model.deviceActionError = nil
+        model.deviceReportedError = nil
+        operations.reset(.deviceAction)
+    }
+
+    private func syncDeviceHost(previousHost: String? = nil) {
         let host = DeviceClient.host
+        if let previous = previousHost ?? syncedDeviceHost, previous != host {
+            resetDeviceAction()
+            if model.deviceConnectionEnabled {
+                model.deviceSummary = tr("正在连接设备…", "Connecting device…")
+                model.deviceBadge = tr("连接中", "Connecting")
+                model.deviceHealthy = false
+            }
+        }
         syncedDeviceHost = host
         model.deviceHost = host
     }
@@ -243,22 +260,19 @@ final class AppRuntime {
             } else {
                 self.autoPairGeneration += 1
                 self.model.previewImage = nil
-                self.model.deviceActionError = nil
-                self.model.deviceReportedError = nil
+                self.resetDeviceAction()
                 self.model.deviceSummary = tr("屏幕连接已关闭", "Screen Connection off")
                 self.model.deviceBadge = tr("已关闭", "Off")
                 self.model.deviceHealthy = false
                 self.model.busy = false
-                self.deviceActionGeneration += 1
-                self.actionInFlight = false
-                self.operations.reset(.deviceAction)
                 self.operations.reset(.deviceAutoPair)
             }
         }
         model.onSaveHost = { [weak self] host in
+            let previousHost = DeviceClient.host
             DeviceClient.host = DeviceClient.normalizedHost(host)
             Log.user("save device address \(DeviceClient.host)")
-            self?.syncDeviceHost()
+            self?.syncDeviceHost(previousHost: previousHost)
             self?.model.settingsMessage = tr("地址已保存", "Address saved")
             self?.reload()
         }
@@ -266,6 +280,7 @@ final class AppRuntime {
             guard let self, self.model.deviceConnectionEnabled, !self.model.busy else { return }
             self.autoPairGeneration += 1
             let generation = self.autoPairGeneration
+            let previousHost = DeviceClient.host
             Log.user("start device auto-pair")
             self.model.busy = true
             self.setSettingsPhase(.running(message: tr("正在查找屏幕…", "Searching for screen…")),
@@ -278,7 +293,7 @@ final class AppRuntime {
                 self.autoPairGeneration += 1
                 self.model.busy = false
                 guard self.model.deviceConnectionEnabled else { return }
-                self.syncDeviceHost()
+                self.syncDeviceHost(previousHost: previousHost)
                 Log.user(
                     found.map { "device auto-pair succeeded: \($0)" }
                         ?? "device auto-pair failed: no device found",
@@ -685,8 +700,9 @@ final class AppRuntime {
     }
 
     private func reloadInfo() {
+        let host = DeviceClient.host
         DeviceClient.fetchInfo { [weak self] result in
-            guard let self, self.model.deviceConnectionEnabled,
+            guard let self, self.model.deviceConnectionEnabled, DeviceClient.host == host,
                   !self.actionInFlight else { return }
             self.applyDeviceInfo(result)
         }

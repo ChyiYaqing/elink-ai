@@ -127,6 +127,10 @@ struct CompactPopoverView: View {
         .fixedSize(horizontal: false, vertical: true)
     }
 
+    static func sessionTitle(_ session: AgentSession) -> String {
+        session.nickname ?? (session.title.isEmpty ? session.kind.rawValue : session.title)
+    }
+
     private func sessionStrip(_ sessions: [AgentSession], _ theme: PanelTheme) -> some View {
         let live = model.agentSessions.reduce(0) { $0 + ($1.isLive ? 1 : 0) + $1.children.filter(\.isLive).count }
         return VStack(spacing: 4) {
@@ -146,7 +150,7 @@ struct CompactPopoverView: View {
                     HStack(spacing: 6) {
                         Circle().fill(session.isLive ? theme.statusHealthy : theme.textTertiary)
                             .frame(width: 6, height: 6)
-                        Text(session.title.isEmpty ? session.kind.rawValue : session.title)
+                        Text(Self.sessionTitle(session))
                         Spacer()
                         Text(session.model).foregroundStyle(theme.textSecondary).truncationMode(.middle)
                         Text(AgentSessionsCard.relativeTime(session.effectiveActivity))
@@ -195,26 +199,37 @@ struct CompactPopoverView: View {
         return (value, reachable == hosts.count, subtitle)
     }
 
-    static func vpsHealth(servers: [VpsSnapshot], failures: [String: VpsFetchError], updatedAt: Date?,
+    static func vpsHealth(configuredVeids: Set<String> = [], servers: [VpsSnapshot],
+                          failures: [String: VpsFetchError], updatedAt: Date?,
                           now: Date = Date()) -> (value: String, healthy: Bool, tooltip: String) {
-        guard updatedAt != nil, !servers.isEmpty || !failures.isEmpty else {
+        let expected = configuredVeids.isEmpty ? Set(servers.map(\.veid)).union(failures.keys) : configuredVeids
+        let total = expected.count
+        let matchedServers = servers.filter { expected.contains($0.veid) }
+        let running = matchedServers.filter(\.isRunning).count
+        let relevantFailures = failures.filter { expected.contains($0.key) }
+        let missingCount = expected.subtracting(matchedServers.map(\.veid)).count
+        if total == 0 || (updatedAt == nil && matchedServers.isEmpty && relevantFailures.isEmpty) {
             return (tr("更新中", "Updating"), false, tr("正在读取服务器状态", "Loading server status"))
         }
-        guard !servers.isEmpty else {
+        if matchedServers.isEmpty && !relevantFailures.isEmpty {
             return (tr("读取失败", "Failed"), false, tr("服务器状态读取失败", "Failed to read server status"))
         }
-        let running = servers.filter(\.isRunning).count
-        let value = "\(running)/\(servers.count)"
+        let value = "\(running)/\(total)"
         // 失败时也会发布 updatedAt，缓存快照的年龄要按实际读取时间计算。
-        let oldestFetchedAt = servers.map(\.fetchedAt).min()
-        let subtitle = VpsCard.subtitle(total: servers.count, running: running, updatedAt: oldestFetchedAt, now: now)
-        if !failures.isEmpty {
-            return ("\(value) · \(tr("失败", "err"))", false, tr("最近读取失败 · ", "Latest read failed · ") + subtitle)
+        let oldestFetchedAt = matchedServers.map(\.fetchedAt).min()
+        let subtitle = VpsCard.subtitle(total: total, running: running, updatedAt: oldestFetchedAt, now: now)
+        if !relevantFailures.isEmpty {
+            return ("\(value) · \(tr("失败", "err"))", false,
+                    tr("部分或全部服务器读取失败 · ", "One or more server reads failed · ") + subtitle)
+        }
+        if missingCount > 0 {
+            return ("\(value) · \(tr("更新中", "updating"))", false,
+                    tr("正在读取其余服务器 · ", "Loading remaining servers · ") + subtitle)
         }
         if KiwiVMMonitor.isStale(oldestFetchedAt, maxAge: 600, now: now) {
             return ("\(value) · \(tr("旧", "stale"))", false, subtitle)
         }
-        return (value, running > 0 && running == servers.count, subtitle)
+        return (value, running == total && total > 0, subtitle)
     }
 
     private func healthStrip(_ theme: PanelTheme) -> some View {
@@ -224,7 +239,8 @@ struct CompactPopoverView: View {
         return HStack(spacing: 6) {
             healthPill("Nebula", nebula.value, nebula.healthy, .mesh, theme, tooltip: nebula.tooltip)
             if kiwi.configured {
-                let vps = Self.vpsHealth(servers: kiwi.servers, failures: kiwi.failures, updatedAt: kiwi.updatedAt)
+                let vps = Self.vpsHealth(configuredVeids: Set(model.vpsServers.map(\.veid)),
+                                         servers: kiwi.servers, failures: kiwi.failures, updatedAt: kiwi.updatedAt)
                 healthPill("KiwiVM", vps.value, vps.healthy, .vps, theme, tooltip: vps.tooltip)
             }
             if model.deviceConnectionEnabled {

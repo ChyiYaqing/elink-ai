@@ -200,8 +200,12 @@ final class AppRuntimeTests: XCTestCase {
         restoreAfterDiscovery("after-save.local")
         XCTAssertEqual(model.deviceHost, "after-save.local")
 
+        model.deviceActionError = "offline"
+        model.deviceReportedError = "Display busy"
         model.onAutoPair?()
         XCTAssertEqual(model.deviceHost, "paired.local")
+        XCTAssertNil(model.deviceActionError)
+        XCTAssertNil(model.deviceReportedError)
         restoreAfterDiscovery("after-pair.local")
         XCTAssertEqual(model.deviceHost, "after-pair.local")
     }
@@ -594,6 +598,39 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(model.bridgeAddress, "http://127.0.0.1:8765/v1/status")
         XCTAssertEqual(model.settingsMessage, tr("未找到局域网地址，请连接局域网后重试",
                                                  "No LAN IPv4 address found; connect to your LAN and try again"))
+    }
+
+    @MainActor
+    func testSavingNewHostClearsDeviceErrorsAndIgnoresLateModeFailure() throws {
+        let previous = UserDefaults.standard.object(forKey: "elink_device_host")
+        defer { UserDefaults.standard.set(previous, forKey: "elink_device_host") }
+        DeviceClient.host = "first.local"
+        var finish: ((Error?) -> Void)?
+        let runtime = try makeRuntime {
+            $0.deviceConnectionEnabled = { true }
+            $0.setMode = { _, completion in finish = completion }
+        }
+        let model = runtime.model
+        model.onSetMode?("codex")
+        try XCTUnwrap(finish)(BridgeError.message("offline"))
+        let info = try DeviceInfo(json: ["device_type": "elink-agent", "error": "Display busy"])
+        runtime.applyDeviceInfo(.success(info))
+        XCTAssertNotNil(model.deviceActionError)
+        XCTAssertNotNil(model.deviceReportedError)
+
+        model.onSaveHost?("second.local")
+        XCTAssertNil(model.deviceActionError)
+        XCTAssertNil(model.deviceReportedError)
+        model.onSetMode?("claude")
+        let late = try XCTUnwrap(finish)
+        XCTAssertTrue(model.busy)
+        model.onSaveHost?("third.local")
+        XCTAssertFalse(model.busy)
+        late(BridgeError.message("late"))
+        XCTAssertNil(model.deviceActionError)
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAction), .idle)
+        model.onSetMode?("gemini")
+        XCTAssertEqual(model.mode, "gemini")
     }
 
     @MainActor

@@ -79,6 +79,33 @@ final class GlobalHotKeyTests: XCTestCase {
         }
     }
 
+    func testManagerKeepsEligibleBindingAndRefreshesTriggerUntilConflict() {
+        var registrations = 0, removals = 0
+        var trigger: (() -> Void)?
+        let manager = GlobalHotKeyManager(hooks: .init(register: { _, callback in
+            registrations += 1
+            trigger = callback
+            return .success(NSObject())
+        }, unregister: { _ in removals += 1 }))
+        manager.apply(enabled: true, binding: .defaultMainWindow) { XCTFail("旧回调") }
+        var fired = false
+        manager.apply(enabled: true, binding: .defaultMainWindow) { fired = true }
+        trigger?()
+        XCTAssertTrue(fired)
+        XCTAssertEqual(registrations, 1)
+        XCTAssertEqual(removals, 0)
+
+        let other = HotKeyBinding.presets[1]
+        manager.apply(enabled: true, binding: other) {}
+        XCTAssertEqual(registrations, 2)
+        XCTAssertEqual(removals, 1)
+        manager.apply(enabled: false, binding: other) {}
+        XCTAssertFalse(manager.isRegistered)
+        XCTAssertEqual(removals, 2)
+        manager.apply(enabled: true, binding: other) {}
+        XCTAssertEqual(registrations, 3)
+    }
+
     func testManagerReplacesTokenAndReleasesItOnDisableAndDeinit() {
         var events: [String] = []
         var trigger: (() -> Void)?

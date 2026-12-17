@@ -126,6 +126,14 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertEqual(CompactPopoverView.compactSessions(from: inactive).map(\.id), ["latest", "parent", "other"])
     }
 
+    func testCompactSessionTitlePrefersSubagentNickname() {
+        var child = session("subagent", 1, live: true)
+        child.nickname = "Atlas"
+        XCTAssertEqual(CompactPopoverView.sessionTitle(child), "Atlas")
+        XCTAssertEqual(CompactPopoverView.sessionTitle(session("project", 1)), "project")
+        XCTAssertEqual(CompactPopoverView.sessionTitle(session("", 1)), AgentKind.claude.rawValue)
+    }
+
     func testCompactSessionsSortByActivityThenModificationTime() {
         var idle = session("idle", 300, live: true)
         idle.lastActivity = Date(timeIntervalSince1970: 100)
@@ -171,6 +179,14 @@ final class PopOutRoutingTests: XCTestCase {
         let fresh = CompactPopoverView.vpsHealth(servers: [server], failures: [:], updatedAt: now, now: now)
         XCTAssertTrue(fresh.healthy)
         XCTAssertEqual(fresh.value, "1/1")
+        let partial = CompactPopoverView.vpsHealth(configuredVeids: ["1", "2"], servers: [server],
+                                                   failures: [:], updatedAt: now, now: now)
+        XCTAssertFalse(partial.healthy)
+        XCTAssertEqual(partial.value, "1/2 · " + tr("更新中", "updating"))
+        let mixed = CompactPopoverView.vpsHealth(configuredVeids: ["1", "2"], servers: [server],
+                                                 failures: ["2": .unreachable], updatedAt: now, now: now)
+        XCTAssertFalse(mixed.healthy)
+        XCTAssertEqual(mixed.value, "1/2 · " + tr("失败", "err"))
         let old = now.addingTimeInterval(-3600)
         var cached = server
         cached.veid = "2"
@@ -184,10 +200,11 @@ final class PopOutRoutingTests: XCTestCase {
                                                      updatedAt: now, now: now)
             XCTAssertFalse(error.healthy)
             XCTAssertEqual(error.value, "1/1 · " + tr("失败", "err"))
-            XCTAssertEqual(error.tooltip, tr("最近读取失败 · ", "Latest read failed · ")
+            XCTAssertEqual(error.tooltip, tr("部分或全部服务器读取失败 · ", "One or more server reads failed · ")
                 + VpsCard.subtitle(total: 1, running: 1, updatedAt: snapshot.fetchedAt, now: now))
         }
-        let pending = CompactPopoverView.vpsHealth(servers: [server], failures: [:], updatedAt: nil, now: now)
+        let pending = CompactPopoverView.vpsHealth(configuredVeids: ["2"], servers: [server],
+                                                   failures: ["1": .unreachable], updatedAt: nil, now: now)
         XCTAssertFalse(pending.healthy)
         XCTAssertEqual(pending.value, tr("更新中", "Updating"))
         let failed = CompactPopoverView.vpsHealth(servers: [], failures: ["1": .unreachable], updatedAt: now, now: now)

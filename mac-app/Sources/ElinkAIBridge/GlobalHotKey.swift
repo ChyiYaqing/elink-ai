@@ -154,6 +154,8 @@ final class GlobalHotKeyManager {
 
     private let hooks: Hooks
     private var token: AnyObject?
+    private var triggerHandler: (() -> Void)?
+    private(set) var activeBinding: HotKeyBinding?
     var isRegistered: Bool { token != nil }
     private(set) var lastError: HotKeyError?
 
@@ -162,20 +164,29 @@ final class GlobalHotKeyManager {
     }
 
     func apply(enabled: Bool, binding: HotKeyBinding, onTrigger: @escaping () -> Void) {
-        unregister()
         lastError = nil
+        if enabled && binding.isValid && isRegistered && activeBinding == binding {
+            triggerHandler = onTrigger
+            return
+        }
+        unregister()
         guard enabled else { return }
         guard binding.isValid else {
             lastError = .invalidBinding
             return
         }
-        switch hooks.register(binding, onTrigger) {
-        case let .success(token): self.token = token
+        switch hooks.register(binding, { [weak self] in self?.triggerHandler?() }) {
+        case let .success(token):
+            self.token = token
+            activeBinding = binding
+            triggerHandler = onTrigger
         case let .failure(error): lastError = error
         }
     }
 
     func unregister() {
+        activeBinding = nil
+        triggerHandler = nil
         guard let token else { return }
         self.token = nil
         hooks.unregister(token)
