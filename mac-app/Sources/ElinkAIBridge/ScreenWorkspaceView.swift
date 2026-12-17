@@ -2,6 +2,7 @@ import SwiftUI
 
 struct ScreenWorkspaceView: View {
     @ObservedObject var model: PanelModel
+    @ObservedObject var operations: AsyncOperationStore
     let theme: PanelTheme
 
     func setMode(_ mode: String) {
@@ -17,6 +18,8 @@ struct ScreenWorkspaceView: View {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
                         controls
+                        AsyncStatusBanner(operations: operations, scope: .deviceAction, theme: theme)
+                        AsyncStatusBanner(operations: operations, scope: .deviceAutoPair, theme: theme)
                         Divider()
                         StateBadge(text: model.deviceBadge,
                                    color: model.deviceHealthy ? theme.statusHealthy : theme.statusWarning)
@@ -80,7 +83,7 @@ struct ScreenWorkspaceView: View {
                 }
             }
         }
-        .disabled(model.busy)
+        .disabled(operations.isDeviceBusy)
     }
 }
 

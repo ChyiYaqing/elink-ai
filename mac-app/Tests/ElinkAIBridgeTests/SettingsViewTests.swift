@@ -18,7 +18,7 @@ final class SettingsViewTests: XCTestCase {
         let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
             nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
         ))
-        return SettingsView(model: model, windowModel: SettingsWindowModel(section: section),
+        return SettingsView(model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: section),
                             updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
                             mesh: MeshMonitor(store: store, lighthouseURL: nil))
     }
@@ -39,7 +39,9 @@ final class SettingsViewTests: XCTestCase {
             for section in SettingsSection.allCases {
                 let view = settings(section)
                 view.model.bridgeAddress = "http://192.168.100.150:8765/v1/status"
-                view.model.settingsMessage = tr("已保存", "Saved")
+                for scope in AsyncOperationScope.allCases {
+                    view.operations.set(.succeeded(message: tr("已保存", "Saved")), for: scope)
+                }
                 for size in [SettingsWindowController.defaultSize, SettingsWindowController.minimumSize] {
                     let host = render(view, size: size)
                     let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
@@ -213,7 +215,7 @@ final class SettingsViewTests: XCTestCase {
         ))
         let model = PanelModel()
         let host = render(SettingsView(
-            model: model, windowModel: SettingsWindowModel(section: .accounts),
+            model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .accounts),
             updater: UpdateChecker(), cluster: cluster, mesh: MeshMonitor(store: store, lighthouseURL: nil)
         ))
 
@@ -298,7 +300,7 @@ final class SettingsViewTests: XCTestCase {
             let model = PanelModel()
             model.theme = .washi
             let view = SettingsView(
-                model: model, windowModel: SettingsWindowModel(section: .accounts),
+                model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .accounts),
                 updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
                 mesh: MeshMonitor(store: store, lighthouseURL: nil)
             )
@@ -396,7 +398,7 @@ final class SettingsViewTests: XCTestCase {
         func clusterCardHeight(expandedNodeID: String?) -> CGFloat {
             let model = PanelModel()
             let view = SettingsView(
-                model: model, windowModel: SettingsWindowModel(section: .accounts),
+                model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .accounts),
                 updater: UpdateChecker(), cluster: cluster,
                 mesh: MeshMonitor(store: store, lighthouseURL: nil),
                 initialExpandedNodeID: expandedNodeID

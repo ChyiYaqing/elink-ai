@@ -557,8 +557,23 @@ final class UsageFetcher {
 
     /// 保存前先用候选 token 请求一次用量。只有服务端明确返回成功才允许覆盖
     /// Keychain 里的旧值；网络错误、限流和 401/403 都保留旧凭据。
-    static func validateClaudeToken(_ token: String) -> Result<ProviderUsage, ClaudeTokenValidationError> {
-        claudeTokenValidation(outcome: Self.request(claudeUsageRequest(token: token)))
+    @discardableResult
+    static func validateClaudeToken(
+        _ token: String, session: URLSession = .shared,
+        completion: @escaping (Result<ProviderUsage, ClaudeTokenValidationError>) -> Void
+    ) -> CancellableOperation {
+        let op = CancellableOperation()
+        let task = session.dataTask(with: claudeUsageRequest(token: token)) { data, response, _ in
+            guard !op.isCancelled else { return }
+            let outcome = (response as? HTTPURLResponse).flatMap { response in
+                data.map { HTTPOutcome(data: $0, status: response.statusCode, retryAfter: nil) }
+            }
+            let result = claudeTokenValidation(outcome: outcome)
+            DispatchQueue.main.async { if !op.isCancelled { completion(result) } }
+        }
+        op.addCleanup { [weak task] in task?.cancel() }
+        task.resume()
+        return op
     }
 
     static func claudeTokenValidation(

@@ -51,7 +51,7 @@ final class MainWorkspaceTests: XCTestCase {
             for section in WorkspaceSection.allCases {
                 let window = MainWindowModel()
                 window.selectSection(section)
-                let workspace = MainWorkspaceView(model: runtime.model, windowModel: window,
+                let workspace = MainWorkspaceView(model: runtime.model, operations: runtime.operations, windowModel: window,
                                                   cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi,
                                                   receiptSessionCounter: { _, _ in 0 })
                 for size in sizes {
@@ -73,7 +73,7 @@ final class MainWorkspaceTests: XCTestCase {
             AppLanguage.current = .chinese
             runtime.model.language = .chinese
             let window = MainWindowModel(destination: WorkspaceDestination(section: section))
-            let workspace = MainWorkspaceView(model: runtime.model, windowModel: window,
+            let workspace = MainWorkspaceView(model: runtime.model, operations: runtime.operations, windowModel: window,
                                               cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi,
                                               receiptSessionCounter: { start, end in
                 XCTAssertLessThanOrEqual(start, end)
@@ -359,7 +359,7 @@ final class MainWorkspaceTests: XCTestCase {
     @MainActor
     func testScreenModeAndDisabledState() throws {
         let model = PanelModel()
-        let view = ScreenWorkspaceView(model: model, theme: theme)
+        let view = ScreenWorkspaceView(model: model, operations: AsyncOperationStore(), theme: theme)
         let size = NSSize(width: 588, height: 500)
         model.deviceConnectionEnabled = false
         let disabled = render(view, size: size, "disabled screen")

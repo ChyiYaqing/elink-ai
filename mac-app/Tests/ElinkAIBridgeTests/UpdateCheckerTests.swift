@@ -1,0 +1,104 @@
+import Combine
+import XCTest
+@testable import ElinkAIBridge
+
+final class UpdateCheckerTests: XCTestCase {
+    @MainActor
+    func testUpdateProgressRetryAndDownloadCancellation() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
+        let contents = root.appendingPathComponent("Contents")
+        try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: root.lastPathComponent))
+        addTeardownBlock {
+            defaults.removePersistentDomain(forName: root.lastPathComponent)
+            try FileManager.default.removeItem(at: root)
+        }
+        let info = ["CFBundleIdentifier": "test.elink.update", "CFBundleExecutable": "Test",
+                    UpdateInstaller.publicKeyInfoKey: "invalid-test-key"]
+        try PropertyListEncoder().encode(info).write(to: contents.appendingPathComponent("Info.plist"))
+        let bundle = try XCTUnwrap(Bundle(url: root))
+        let release = """
+        [{"tag_name":"v2.0","draft":false,"prerelease":false,"html_url":"https://github.com/example",
+          "assets":[{"name":"elink-ai-v2.0.zip","browser_download_url":"https://github.com/example/update.zip"},
+                    {"name":"elink-ai-v2.0.zip.sig","browser_download_url":"https://github.com/example/update.sig"}]}]
+        """
+        let stopped = expectation(description: "Cancelled archive request")
+        let started = expectation(description: "Retry started")
+        var archive: OperationURLProtocol?
+        let session = OperationURLProtocol.session(for: self) { stub in
+            switch stub.request.url?.pathExtension {
+            case "sig": stub.respond(Data("invalid".utf8))
+            case "zip":
+                if archive == nil {
+                    archive = stub
+                    stub.respond(Data(repeating: 1, count: 65536), total: 131072)
+                } else {
+                    stub.stopped = { stopped.fulfill() }
+                    started.fulfill()
+                }
+            default: stub.respond(Data(release.utf8))
+            }
+        }
+        let updater = UpdateChecker(currentVersion: "1.0", session: session, defaults: defaults,
+                                    bundle: bundle, githubCLI: { nil })
+        let runtime = makeWindowRuntime(defaults: defaults, updater: updater)
+        let ops = runtime.operations
+        ops.successAutoDismissDelay = nil
+        let checked = expectation(description: "Release checked")
+        let halfway = expectation(description: "Delegate reported partial progress")
+        let failed = expectation(description: "Invalid test key stops installation")
+        var values: [Double] = []
+        var verifying = false
+        var subscriptions = Set<AnyCancellable>()
+        updater.$state.filter { $0 == .updateAvailable }.sink { _ in checked.fulfill() }.store(in: &subscriptions)
+        updater.$downloadProgress.compactMap { $0 }.sink { value in
+            values.append(value)
+            if value == 0.5 { halfway.fulfill() }
+        }.store(in: &subscriptions)
+        ops.$phases.sink { phases in
+            if case let .running(message, nil, false) = phases[.appUpdate],
+               message == tr("正在校验更新…", "Verifying update…") {
+                verifying = true
+            }
+        }.store(in: &subscriptions)
+        updater.$installState.sink { state in
+            if case .failed = state { failed.fulfill() }
+        }.store(in: &subscriptions)
+        updater.check()
+        XCTAssertTrue(ops.isRunning(.appUpdate))
+        wait(for: [checked], timeout: 3)
+        XCTAssertTrue(updater.canInstallAvailableUpdate)
+        updater.installAvailableUpdate()
+        wait(for: [halfway], timeout: 3)
+        guard case .running(_, 0.5, true) = ops.phase(for: .appUpdate) else {
+            updater.cancelInstall()
+            return XCTFail("Expected cancellable 50% download, got \(ops.phase(for: .appUpdate))")
+        }
+        let first = try XCTUnwrap(archive)
+        first.client?.urlProtocol(first, didLoad: Data(repeating: 2, count: 65536))
+        first.client?.urlProtocolDidFinishLoading(first)
+        wait(for: [failed], timeout: 3)
+        XCTAssertTrue(verifying)
+        XCTAssertEqual(values.first, 0)
+        XCTAssertEqual(values.last, 1)
+        XCTAssertEqual(values, values.sorted())
+        guard case .failed(_, true) = ops.phase(for: .appUpdate) else { return XCTFail() }
+        ops.retry(.appUpdate)
+        wait(for: [started], timeout: 3)
+        let staging = try XCTUnwrap(updater.downloadDirectory)
+        XCTAssertFalse(try FileManager.default.contentsOfDirectory(atPath: staging.path).isEmpty)
+        ops.cancel(.appUpdate)
+        wait(for: [stopped], timeout: 3)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: staging.path))
+        XCTAssertEqual(updater.installState, .idle)
+        XCTAssertNil(updater.downloadProgress)
+        XCTAssertEqual(ops.phase(for: .appUpdate), .idle)
+
+        let early = updater.installAvailableUpdate()
+        updater.cancelInstall()
+        XCTAssertTrue(early.isCancelled)
+        XCTAssertNil(updater.downloadDirectory)
+        XCTAssertEqual(updater.installState, .idle)
+        XCTAssertEqual(ops.phase(for: .appUpdate), .idle)
+    }
+}

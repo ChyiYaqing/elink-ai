@@ -19,14 +19,12 @@ final class PanelModel: ObservableObject {
     @Published var updatedText = tr("用量更新中…", "Updating usage…")
     @Published var previewImage: NSImage?
     @Published var deviceSummary = tr("正在连接设备…", "Connecting to device…")
-    @Published var deviceActionError: String?
     @Published var deviceReportedError: String?
     @Published var deviceBadge = tr("连接中", "Connecting")
     @Published var deviceHealthy = false
     @Published var mode = "dashboard"
     /// 屏幕此刻停在设备监控页（空闲填充页）上，而不是用量面板。
     @Published var showsMonitor = false
-    @Published var busy = false
     @Published var refreshingUsage = false
     /// 本机出口的 NAT 观测，由 LinkMonitor 经 AppRuntime 同步过来
     @Published var natObservation: StunObservation?
@@ -43,7 +41,6 @@ final class PanelModel: ObservableObject {
     @Published var deviceHost = ""
     @Published var bridgeAddress = ""
     @Published var deviceConnectionEnabled = true
-    @Published var settingsMessage: String?
     @Published var agentSessions: [AgentSession] = []
     @Published var agentSessionsEnabled = true
     @Published var claudeCredentialState: ClaudeCredentialState = .automatic
