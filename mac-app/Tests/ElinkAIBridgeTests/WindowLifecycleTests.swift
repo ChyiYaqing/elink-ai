@@ -2,13 +2,15 @@ import AppKit
 import XCTest
 @testable import ElinkAIBridge
 
-func makeWindowRuntime(defaults: UserDefaults, session: URLSession = .shared) -> AppRuntime {
+func makeWindowRuntime(defaults: UserDefaults, session: URLSession = .shared,
+                       kiwiStop: @escaping (KiwiVMMonitor) -> Void = { $0.stop() }) -> AppRuntime {
     let store = UsageStore(path: ":memory:")
     let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
         nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
     ))
     let usage = UsageFetcher(accounts: QuotaConfiguration(invalid: true), requestHandler: { _ in nil })
     var runtimeHooks = AppRuntime.Hooks()
+    runtimeHooks.kiwiStop = kiwiStop
     runtimeHooks.readClaudeToken = { nil }
     runtimeHooks.deviceConnectionEnabled = { false }
     runtimeHooks.localIPv4 = { "192.0.2.1" }
@@ -58,6 +60,7 @@ final class WindowLifecycleTests: XCTestCase {
                 self.menuTitles.append(AppMenu.makeMainMenu(target: router).items[1].title)
             },
             terminateApp: { self.terminations += 1 },
+            globalHotKeyHooks: .init(register: { _, _ in .success(NSObject()) }, unregister: { _ in }),
             presentMainWindow: { window in
                 XCTAssertFalse(window.isVisible)
                 XCTAssertEqual(window.frameAutosaveName, "")
@@ -201,7 +204,6 @@ final class WindowLifecycleTests: XCTestCase {
         let model = router.runtime.model
         model.agentSessionsEnabled = false
         model.deviceConnectionEnabled = false
-        model.overlay = .mesh
         let item = NSMenuItem()
         item.action = #selector(AppMenuActions.selectWorkspaceSection(_:))
         XCTAssertFalse(router.validateMenuItem(item))
@@ -212,7 +214,6 @@ final class WindowLifecycleTests: XCTestCase {
             XCTAssertEqual(router.mainWindows.count, 1)
             XCTAssertEqual(router.mainWindows.values.first?.model.destination,
                            WorkspaceDestination(section: section, provider: section == .usage ? "claude" : nil))
-            XCTAssertEqual(model.overlay, .mesh)
         }
         let controller = try XCTUnwrap(router.mainWindows.values.first)
         defer { controller.window?.close() }
@@ -226,21 +227,14 @@ final class WindowLifecycleTests: XCTestCase {
         XCTAssertEqual(mainPresentations.count, 7)
     }
 
-    func testSessionInspectionIsIndependentOfMainAndSettingsNavigation() {
+    func testSettingsPreserveMainWindowSessionDestination() {
         let router = makeRouter()
-        let controller = router.openMainWindow()
+        let destination = WorkspaceDestination(section: .sessions, sessionID: session.id)
+        let controller = router.openMainWindow(destination: destination)
         defer { controller.window?.close() }
-        let model = router.runtime.model
-        var closes = 0
-        model.onCloseSessionInspection = { closes += 1 }
-        model.inspectedSession = session
         router.openSettings(nil)
         router.settingsWindow.close()
-        router.openReceipt(nil)
-        XCTAssertEqual(model.overlay, .session(session))
-        XCTAssertEqual(closes, 0)
-        model.inspectedSession = nil
-        XCTAssertEqual(closes, 1)
+        XCTAssertEqual(controller.model.destination, destination)
     }
 
     func testUsageMenuKeepsTheActiveProviderAndDefaultsToClaude() throws {

@@ -10,14 +10,16 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
         self.runtime = runtime
         super.init()
         let hosting = NSHostingController(
-            rootView: UsagePanelView(model: runtime.model, cluster: runtime.cluster,
-                                     mesh: runtime.mesh, kiwi: runtime.kiwi)
+            rootView: CompactPopoverView(model: runtime.model, cluster: runtime.cluster,
+                                         mesh: runtime.mesh, kiwi: runtime.kiwi)
         )
         hosting.sizingOptions = .preferredContentSize
         popover.contentViewController = hosting
         popover.behavior = .transient
         popover.delegate = self
     }
+
+    var isShown: Bool { popover.isShown }
 
     func toggle(relativeTo button: NSStatusBarButton) {
         if popover.isShown {

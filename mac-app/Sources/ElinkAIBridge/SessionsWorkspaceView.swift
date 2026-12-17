@@ -17,12 +17,28 @@ struct SessionsWorkspaceView: View {
         }
     }
 
+    private func session(_ id: String, in roots: [AgentSession]) -> AgentSession? {
+        for root in roots {
+            if root.id == id { return root }
+            if let child = root.children.first(where: { $0.id == id }) { return child }
+        }
+        return nil
+    }
+
+    private func requiresAllSessions(_ destination: WorkspaceDestination) -> Bool {
+        guard destination.section == .sessions else { return false }
+        if destination.showAllSessions { return true }
+        guard let id = destination.sessionID else { return false }
+        return session(id, in: roots(liveOnly: true)) == nil && session(id, in: roots(liveOnly: false)) != nil
+    }
+
+    private func syncFilter(for destination: WorkspaceDestination) {
+        if liveOnly && requiresAllSessions(destination) { liveOnly = false }
+    }
+
     func selectedSession(in roots: [AgentSession]) -> AgentSession? {
-        if let id = windowModel.destination.sessionID {
-            for root in roots {
-                if root.id == id { return root }
-                if let child = root.children.first(where: { $0.id == id }) { return child }
-            }
+        if let id = windowModel.destination.sessionID, let selected = session(id, in: roots) {
+            return selected
         }
         if liveOnly, let root = roots.first, !root.isLive {
             return root.children.first(where: \.isLive)
@@ -78,6 +94,14 @@ struct SessionsWorkspaceView: View {
                     .foregroundStyle(theme.textSecondary)
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
                     .glassCard(theme)
+            }
+        }
+        .onAppear { syncFilter(for: windowModel.destination) }
+        .onChange(of: windowModel.destination) { syncFilter(for: $0) }
+        .onChange(of: liveOnly) { enabled in
+            // 手动切回运行中后，同一条弹窗路由也应能再次打开全部会话。
+            if enabled && requiresAllSessions(windowModel.destination) {
+                windowModel.navigate(to: WorkspaceDestination(section: .sessions))
             }
         }
     }

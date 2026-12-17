@@ -5,7 +5,6 @@ struct ScreenWorkspaceView: View {
     let theme: PanelTheme
 
     func setMode(_ mode: String) {
-        model.mode = mode
         model.onSetMode?(mode)
     }
 

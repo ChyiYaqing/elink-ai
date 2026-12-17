@@ -148,14 +148,30 @@ final class AppRuntime {
         guard activeSurfaces.remove(id) != nil, activeSurfaces.isEmpty else { return }
         uiPollTimer?.invalidate()
         uiPollTimer = nil
-        model.inspectedSession = nil
         // 后台桥接仍依赖存活追踪，不能 reset 整个监视器。
         sessionMonitor.clearInspectionCache()
         hooks.kiwiStop(kiwi)
     }
 
-    private func syncDeviceHost() {
+    private func resetDeviceAction() {
+        deviceActionGeneration += 1
+        if actionInFlight { model.busy = false }
+        actionInFlight = false
+        model.deviceActionError = nil
+        model.deviceReportedError = nil
+        operations.reset(.deviceAction)
+    }
+
+    private func syncDeviceHost(previousHost: String? = nil) {
         let host = DeviceClient.host
+        if let previous = previousHost ?? syncedDeviceHost, previous != host {
+            resetDeviceAction()
+            if model.deviceConnectionEnabled {
+                model.deviceSummary = tr("正在连接设备…", "Connecting device…")
+                model.deviceBadge = tr("连接中", "Connecting")
+                model.deviceHealthy = false
+            }
+        }
         syncedDeviceHost = host
         model.deviceHost = host
     }
@@ -163,6 +179,7 @@ final class AppRuntime {
     private func refreshPresentation() {
         model.vpsServers = vpsStore.servers()
         model.deviceConnectionEnabled = hooks.deviceConnectionEnabled()
+        if !model.deviceConnectionEnabled { model.deviceReportedError = nil }
         if activeSurfaces.count == 1 {
             let settingsOpen = isSettingsWindowOpen()
             if !settingsOpen || syncedDeviceHost == nil || model.deviceHost == syncedDeviceHost {
@@ -206,9 +223,13 @@ final class AppRuntime {
             self?.mesh.reconfigure(lighthouseURL: MeshMonitor.lighthouseURL(from: text))
         }
         model.onSetMode = { [weak self] mode in
-            guard let self else { return }
+            guard let self, self.model.deviceConnectionEnabled, !self.actionInFlight else { return }
             Log.user("change device display mode to \(mode)")
-            self.performAction(tr("正在切换页面…", "Switching page…")) { self.hooks.setMode(mode, $0) }
+            let previousMode = self.model.mode
+            self.model.mode = mode
+            self.performAction(tr("正在切换页面…", "Switching page…"), revertMode: previousMode) {
+                self.hooks.setMode(mode, $0)
+            }
         }
         model.onDeviceRefresh = { [weak self] kind in
             Log.user("refresh device display kind=\(kind)")
@@ -239,20 +260,19 @@ final class AppRuntime {
             } else {
                 self.autoPairGeneration += 1
                 self.model.previewImage = nil
+                self.resetDeviceAction()
                 self.model.deviceSummary = tr("屏幕连接已关闭", "Screen Connection off")
                 self.model.deviceBadge = tr("已关闭", "Off")
                 self.model.deviceHealthy = false
                 self.model.busy = false
-                self.deviceActionGeneration += 1
-                self.actionInFlight = false
-                self.operations.reset(.deviceAction)
                 self.operations.reset(.deviceAutoPair)
             }
         }
         model.onSaveHost = { [weak self] host in
+            let previousHost = DeviceClient.host
             DeviceClient.host = DeviceClient.normalizedHost(host)
             Log.user("save device address \(DeviceClient.host)")
-            self?.syncDeviceHost()
+            self?.syncDeviceHost(previousHost: previousHost)
             self?.model.settingsMessage = tr("地址已保存", "Address saved")
             self?.reload()
         }
@@ -260,6 +280,7 @@ final class AppRuntime {
             guard let self, self.model.deviceConnectionEnabled, !self.model.busy else { return }
             self.autoPairGeneration += 1
             let generation = self.autoPairGeneration
+            let previousHost = DeviceClient.host
             Log.user("start device auto-pair")
             self.model.busy = true
             self.setSettingsPhase(.running(message: tr("正在查找屏幕…", "Searching for screen…")),
@@ -272,7 +293,7 @@ final class AppRuntime {
                 self.autoPairGeneration += 1
                 self.model.busy = false
                 guard self.model.deviceConnectionEnabled else { return }
-                self.syncDeviceHost()
+                self.syncDeviceHost(previousHost: previousHost)
                 Log.user(
                     found.map { "device auto-pair succeeded: \($0)" }
                         ?? "device auto-pair failed: no device found",
@@ -338,15 +359,6 @@ final class AppRuntime {
         }
         model.onInspectSession = { [weak self] session, consumer, completion in
             self?.sessionMonitor.inspect(session: session, consumer: consumer, completion: completion)
-        }
-        model.onCloseSessionInspection = { [weak self] in
-            guard let self else { return }
-            self.sessionMonitor.cancelInspection(for: UISurfaceID.popover)
-            guard !self.activeSurfaces.contains(where: {
-                if case .mainWindow = $0 { return true }
-                return false
-            }) else { return }
-            self.sessionMonitor.clearInspectionCache()
         }
         model.onSaveClaudeToken = { [weak self] value, completion in
             guard let self else { completion(false); return }
@@ -610,7 +622,6 @@ final class AppRuntime {
         if !enabled {
             status.updateSessions([])
             if !model.agentSessions.isEmpty { model.agentSessions = [] }
-            model.inspectedSession = nil
         }
         return enabled
     }
@@ -689,35 +700,49 @@ final class AppRuntime {
     }
 
     private func reloadInfo() {
+        let host = DeviceClient.host
         DeviceClient.fetchInfo { [weak self] result in
-            guard let self, self.model.deviceConnectionEnabled,
+            guard let self, self.model.deviceConnectionEnabled, DeviceClient.host == host,
                   !self.actionInFlight else { return }
-            switch result {
-            case let .success(info):
-                self.model.mode = info.mode
-                self.model.showsMonitor = info.showsMonitor
-                self.model.deviceSummary = Self.deviceSummary(info)
-                self.model.deviceBadge = info.showsMonitor
-                    ? tr("监控页", "Monitor")
-                    : (info.stale ? tr("数据陈旧", "Stale") : tr("在线", "Online"))
-                self.model.deviceHealthy = !info.stale
-            case let .failure(error):
-                self.model.deviceSummary = tr("设备离线 · \(error.localizedDescription)",
-                                              "Device offline · \(error.localizedDescription)")
-                self.model.deviceBadge = tr("离线", "Offline")
-                self.model.deviceHealthy = false
-                self.model.showsMonitor = false
-            }
+            self.applyDeviceInfo(result)
         }
     }
 
-    private func performAction(_ progress: String,
+    func applyDeviceInfo(_ result: Result<DeviceInfo, Error>) {
+        switch result {
+        case let .success(info):
+            let reported = info.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasError = !(reported?.isEmpty ?? true)
+            model.mode = info.mode
+            model.showsMonitor = info.showsMonitor
+            model.deviceSummary = Self.deviceSummary(info)
+            model.deviceReportedError = hasError ? model.deviceSummary : nil
+            model.deviceHealthy = !info.stale && !hasError
+            if hasError {
+                model.deviceBadge = tr("送屏异常", "Error")
+            } else {
+                model.deviceBadge = info.showsMonitor
+                    ? tr("监控页", "Monitor")
+                    : (info.stale ? tr("数据陈旧", "Stale") : tr("在线", "Online"))
+            }
+        case let .failure(error):
+            model.deviceReportedError = nil
+            model.deviceSummary = tr("设备离线 · \(error.localizedDescription)",
+                                     "Device offline · \(error.localizedDescription)")
+            model.deviceBadge = tr("离线", "Offline")
+            model.deviceHealthy = false
+            model.showsMonitor = false
+        }
+    }
+
+    private func performAction(_ progress: String, revertMode: String? = nil,
                                action: (@escaping (Error?) -> Void) -> Void) {
         guard model.deviceConnectionEnabled, !actionInFlight else { return }
         deviceActionGeneration += 1
         let generation = deviceActionGeneration
         actionInFlight = true
         model.busy = true
+        model.deviceActionError = nil
         model.deviceSummary = progress
         operations.set(.running(message: progress), for: .deviceAction)
         action { [weak self] error in
@@ -727,10 +752,13 @@ final class AppRuntime {
             guard self.model.deviceConnectionEnabled else { return }
             if let error {
                 Log.warning("device action failed: \(error.localizedDescription)", category: "user")
+                if let revertMode { self.model.mode = revertMode }
                 self.model.deviceSummary = tr("操作失败 · \(error.localizedDescription)",
                                               "Action failed · \(error.localizedDescription)")
+                self.model.deviceActionError = self.model.deviceSummary
                 self.operations.set(.failed(message: self.model.deviceSummary), for: .deviceAction)
             } else {
+                self.model.deviceActionError = nil
                 self.model.deviceSummary = tr("请求已发送，等待设备完成送屏…",
                                               "Request sent, waiting for the device to finish updating the screen…")
                 self.operations.set(.succeeded(message: self.model.deviceSummary), for: .deviceAction)
@@ -763,7 +791,7 @@ final class AppRuntime {
                        "none": tr("尚未刷新", "Not refreshed yet")][info.refreshKind]
             ?? info.refreshKind
         let age = info.lastRefreshAge.map { tr(" · \(formatAge($0))前送屏", " · pushed \(formatAge($0)) ago") } ?? ""
-        if let error = info.error, !error.isEmpty {
+        if let error = info.error?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
             return "\(connection)\(version) · \(mode) · \(error)"
         }
         return "\(connection)\(version) · \(mode) · \(refresh)\(age)"

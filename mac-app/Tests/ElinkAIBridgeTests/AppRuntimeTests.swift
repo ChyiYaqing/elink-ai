@@ -46,49 +46,46 @@ final class AppRuntimeTests: XCTestCase {
         return runtime
     }
 
-    private func session(_ id: String, modified: Date = Date()) -> AgentSession {
+    private func session(_ id: String) -> AgentSession {
         AgentSession(id: id, kind: .claude, title: "Project", snippet: "", model: "Claude",
-                     lastModified: modified, isLive: true)
+                     lastModified: Date(), isLive: true)
     }
 
     @MainActor
-    func testPanelOverlayShimsOnlyDismissTheirOwnPage() throws {
-        let runtime = try makeRuntime()
+    func testDeviceReportedErrorTracksPollingIndependentlyOfActionFailure() throws {
+        let runtime = try makeRuntime { $0.deviceConnectionEnabled = { true } }
         let model = runtime.model
-        let view = UsagePanelView(model: model, cluster: runtime.cluster,
-                                  mesh: runtime.mesh, kiwi: runtime.kiwi)
-        XCTAssertFalse(view.overlayVisible)
-        model.showReceipt = true
-        model.showMesh = true
-        model.showReceipt = false
-        XCTAssertTrue(model.showMesh)
-        XCTAssertEqual(model.overlay, .mesh)
-        model.showReceipt = true
-        XCTAssertFalse(model.showMesh)
-        model.statsProvider = "codex"
-        XCTAssertFalse(model.showReceipt)
-        XCTAssertEqual(model.overlay, .stats(provider: "codex"))
-        model.showVPS = true
-        model.statsProvider = nil
-        model.inspectedSession = nil
-        XCTAssertTrue(model.showVPS)
-        let selected = session("one")
-        model.inspectedSession = selected
-        model.showVPS = false
-        XCTAssertEqual(model.overlay, .session(selected))
-        XCTAssertNotEqual(model.overlay, .session(session("one", modified: .distantPast)))
-        XCTAssertTrue(view.overlayVisible)
-        model.inspectedSession = nil
-        XCTAssertEqual(model.overlay, .none)
-        XCTAssertFalse(view.overlayVisible)
+        let failed = try DeviceInfo(json: ["device_type": "elink-agent", "stale": false,
+                                           "content": "monitor", "error": "Display busy"])
+        model.deviceActionError = "HTTP 500"
+        runtime.applyDeviceInfo(.success(failed))
+        XCTAssertEqual(model.deviceReportedError, AppRuntime.deviceSummary(failed))
+        XCTAssertTrue(model.deviceReportedError?.contains("Display busy") == true)
+        XCTAssertEqual(model.deviceBadge, tr("送屏异常", "Error"))
+        XCTAssertFalse(model.deviceHealthy)
+        for error in ["", "  \n"] {
+            let clean = try DeviceInfo(json: ["device_type": "elink-agent", "stale": false, "error": error])
+            runtime.applyDeviceInfo(.success(clean))
+            XCTAssertNil(model.deviceReportedError)
+            XCTAssertEqual(model.deviceBadge, tr("在线", "Online"))
+            XCTAssertTrue(model.deviceHealthy)
+            XCTAssertEqual(model.deviceActionError, "HTTP 500")
+        }
+        runtime.applyDeviceInfo(.success(failed))
+        runtime.applyDeviceInfo(.failure(BridgeError.message("offline")))
+        XCTAssertNil(model.deviceReportedError)
+        XCTAssertFalse(model.deviceHealthy)
+        XCTAssertEqual(model.deviceActionError, "HTTP 500")
+        runtime.applyDeviceInfo(.success(failed))
+        model.onSetDeviceConnectionEnabled?(false)
+        XCTAssertNil(model.deviceReportedError)
     }
 
     @MainActor
-    func testClosingPopoverDetailCancelsOnlyQueuedPopoverInspection() throws {
+    func testClosingPopoverPreservesQueuedMainWindowInspection() throws {
         let started = expectation(description: "inspection queue busy")
         let release = DispatchSemaphore(value: 0)
         let monitor = AgentSessionMonitor { session in
-            XCTAssertNotEqual(session.id, "popover")
             if session.id == "blocking" {
                 started.fulfill()
                 XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
@@ -99,37 +96,14 @@ final class AppRuntimeTests: XCTestCase {
         let window = UUID()
         runtime.registerSurface(.popover)
         runtime.registerSurface(.mainWindow(window))
-        defer {
-            runtime.unregisterSurface(.popover)
-            runtime.unregisterSurface(.mainWindow(window))
-        }
+        defer { runtime.unregisterSurface(.mainWindow(window)) }
         let delivered = expectation(description: "main window inspection delivered")
         monitor.inspect(session: session("blocking")) { _ in }
         wait(for: [started], timeout: 3)
-        runtime.model.onInspectSession?(session("popover"), UISurfaceID.popover) { _ in
-            XCTFail("Closed popover received result")
-        }
         runtime.model.onInspectSession?(session("window"), window) { _ in delivered.fulfill() }
-        runtime.model.onCloseSessionInspection?()
+        runtime.unregisterSurface(.popover)
         release.signal()
         wait(for: [delivered], timeout: 3)
-    }
-
-    @MainActor
-    func testSettingsSurfaceDoesNotReplacePanelDetails() throws {
-        let runtime = try makeRuntime()
-        let model = runtime.model
-        runtime.registerSurface(.popover)
-        let pages: [PanelOverlay] = [.stats(provider: "codex"), .receipt, .mesh, .vps, .session(session("one"))]
-        for page in pages {
-            model.overlay = page
-            runtime.registerSurface(.settings)
-            XCTAssertEqual(model.overlay, page)
-            runtime.unregisterSurface(.settings)
-            XCTAssertEqual(model.overlay, page)
-        }
-        runtime.unregisterSurface(.popover)
-        XCTAssertEqual(model.overlay, .none)
     }
 
     @MainActor
@@ -226,8 +200,12 @@ final class AppRuntimeTests: XCTestCase {
         restoreAfterDiscovery("after-save.local")
         XCTAssertEqual(model.deviceHost, "after-save.local")
 
+        model.deviceActionError = "offline"
+        model.deviceReportedError = "Display busy"
         model.onAutoPair?()
         XCTAssertEqual(model.deviceHost, "paired.local")
+        XCTAssertNil(model.deviceActionError)
+        XCTAssertNil(model.deviceReportedError)
         restoreAfterDiscovery("after-pair.local")
         XCTAssertEqual(model.deviceHost, "after-pair.local")
     }
@@ -257,14 +235,12 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.activeSurfaces, [.popover, window])
         XCTAssertEqual(presentations, 2)
         XCTAssertEqual(reloads, 2)
-        runtime.model.inspectedSession = session("one")
         runtime.unregisterSurface(.popover)
         XCTAssertEqual(runtime.activeSurfaces, [window])
         XCTAssertTrue(timer === runtime.uiPollTimer)
         XCTAssertTrue(timer.isValid)
         XCTAssertEqual(starts, 1)
         XCTAssertEqual(stops, 0)
-        XCTAssertEqual(runtime.model.inspectedSession?.id, "one")
 
         runtime.unregisterSurface(window)
         runtime.unregisterSurface(window)
@@ -272,7 +248,6 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertTrue(runtime.activeSurfaces.isEmpty)
         XCTAssertFalse(timer.isValid)
         XCTAssertNil(runtime.uiPollTimer)
-        XCTAssertNil(runtime.model.inspectedSession)
         XCTAssertEqual(stops, 1)
     }
 
@@ -328,12 +303,10 @@ final class AppRuntimeTests: XCTestCase {
         let timer = try XCTUnwrap(runtime.backgroundSessionTimer)
         finish?([live])
         XCTAssertFalse(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions.isEmpty)
-        model.inspectedSession = live
         timer.fire()
         AgentSessionMonitor.isEnabled = false
         timer.fire()
         XCTAssertFalse(model.agentSessionsEnabled)
-        XCTAssertNil(model.inspectedSession)
         XCTAssertTrue(model.agentSessions.isEmpty)
         XCTAssertTrue(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions.isEmpty)
         finish?([live])
@@ -347,12 +320,10 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(scans, 3)
         finish?([live])
         XCTAssertEqual(model.agentSessions.first?.id, live.id)
-        model.inspectedSession = live
         timer.fire()
         AgentSessionMonitor.isEnabled = false
         finish?([live])
         XCTAssertTrue(model.agentSessions.isEmpty)
-        XCTAssertEqual(model.overlay, .none)
     }
 
     @MainActor
@@ -627,6 +598,70 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(model.bridgeAddress, "http://127.0.0.1:8765/v1/status")
         XCTAssertEqual(model.settingsMessage, tr("未找到局域网地址，请连接局域网后重试",
                                                  "No LAN IPv4 address found; connect to your LAN and try again"))
+    }
+
+    @MainActor
+    func testSavingNewHostClearsDeviceErrorsAndIgnoresLateModeFailure() throws {
+        let previous = UserDefaults.standard.object(forKey: "elink_device_host")
+        defer { UserDefaults.standard.set(previous, forKey: "elink_device_host") }
+        DeviceClient.host = "first.local"
+        var finish: ((Error?) -> Void)?
+        let runtime = try makeRuntime {
+            $0.deviceConnectionEnabled = { true }
+            $0.setMode = { _, completion in finish = completion }
+        }
+        let model = runtime.model
+        model.onSetMode?("codex")
+        try XCTUnwrap(finish)(BridgeError.message("offline"))
+        let info = try DeviceInfo(json: ["device_type": "elink-agent", "error": "Display busy"])
+        runtime.applyDeviceInfo(.success(info))
+        XCTAssertNotNil(model.deviceActionError)
+        XCTAssertNotNil(model.deviceReportedError)
+
+        model.onSaveHost?("second.local")
+        XCTAssertNil(model.deviceActionError)
+        XCTAssertNil(model.deviceReportedError)
+        model.onSetMode?("claude")
+        let late = try XCTUnwrap(finish)
+        XCTAssertTrue(model.busy)
+        model.onSaveHost?("third.local")
+        XCTAssertFalse(model.busy)
+        late(BridgeError.message("late"))
+        XCTAssertNil(model.deviceActionError)
+        XCTAssertEqual(runtime.operations.phase(for: .deviceAction), .idle)
+        model.onSetMode?("gemini")
+        XCTAssertEqual(model.mode, "gemini")
+    }
+
+    @MainActor
+    func testFailedModeChangeRestoresConfirmedModeAndRetryClearsError() throws {
+        var finish: ((Error?) -> Void)?
+        let runtime = try makeRuntime {
+            $0.deviceConnectionEnabled = { true }
+            $0.setMode = { _, completion in finish = completion }
+        }
+        let model = runtime.model
+        model.mode = "claude"
+        model.onSetMode?("codex")
+        XCTAssertEqual(model.mode, "codex")
+        model.onSetMode?("gemini")
+        XCTAssertEqual(model.mode, "codex")
+        try XCTUnwrap(finish)(BridgeError.message("offline"))
+        XCTAssertEqual(model.mode, "claude")
+        XCTAssertTrue(model.deviceSummary.contains("offline"))
+        XCTAssertEqual(model.deviceActionError, model.deviceSummary)
+
+        model.onSetMode?("gemini")
+        XCTAssertNil(model.deviceActionError)
+        try XCTUnwrap(finish)(nil)
+        XCTAssertNil(model.deviceActionError)
+        XCTAssertEqual(model.mode, "gemini")
+        model.onSetMode?("claude")
+        try XCTUnwrap(finish)(BridgeError.message("offline"))
+        model.onSetDeviceConnectionEnabled?(false)
+        XCTAssertNil(model.deviceActionError)
+        model.onSetMode?("codex")
+        XCTAssertEqual(model.mode, "gemini")
     }
 
     @MainActor

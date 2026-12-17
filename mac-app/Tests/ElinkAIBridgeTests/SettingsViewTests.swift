@@ -56,6 +56,32 @@ final class SettingsViewTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testGlobalShortcutControlsAndSelection() throws {
+        let view = settings(.general)
+        let model = view.windowModel
+        var enabled: Bool?
+        var binding: HotKeyBinding?
+        model.onSelectGlobalHotKeyEnabled = { enabled = $0 }
+        model.onSelectGlobalHotKeyBinding = { binding = $0 }
+        XCTAssertTrue(model.globalHotKeyEnabled)
+        XCTAssertEqual(model.globalHotKeyBinding, .defaultMainWindow)
+        let host = render(view, size: SettingsWindowController.minimumSize)
+        XCTAssertEqual(host.descendants.filter { $0 is NSSwitch }.count, 2)
+        model.selectGlobalHotKeyEnabled(false)
+        model.selectGlobalHotKeyBinding(HotKeyBinding.presets[1])
+        XCTAssertEqual(enabled, false)
+        XCTAssertEqual(binding, HotKeyBinding.presets[1])
+        XCTAssertEqual(model.globalHotKeyBinding, binding)
+        XCTAssertFalse(model.globalHotKeyEnabled)
+        model.globalHotKeyConflict = "系统保留的快捷键"
+        model.globalHotKeyError = "无法注册快捷键"
+        host.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTUnwrap(scroll.documentView)
+        XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width)
+    }
+
     func testSectionAndWindowBehaviorCallbacks() {
         let model = SettingsWindowModel()
         XCTAssertEqual(model.section, .general)

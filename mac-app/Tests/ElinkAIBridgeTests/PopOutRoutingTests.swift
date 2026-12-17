@@ -1,0 +1,325 @@
+import AppKit
+import SwiftUI
+import XCTest
+@testable import ElinkAIBridge
+
+final class PopOutRoutingTests: XCTestCase {
+    private var defaults: UserDefaults!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let suite = UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults = preferences
+        addTeardownBlock { preferences.removePersistentDomain(forName: suite) }
+    }
+
+    @MainActor
+    func testHandoffKeepsPollingUntilLastWindowCloses() throws {
+        var stops = 0
+        let runtime = makeWindowRuntime(defaults: defaults, kiwiStop: { _ in stops += 1 })
+        runtime.registerSurface(.popover)
+        let timer = try XCTUnwrap(runtime.uiPollTimer)
+        var events: [String] = []
+        let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
+            applyActivationPolicy: { policy in
+                if policy == .regular {
+                    XCTAssertEqual(runtime.activeSurfaces.count, 2)
+                    events.append("regular")
+                }
+            },
+            activateApp: { XCTFail("不应激活应用") },
+            closePopover: { popover in
+                XCTAssertEqual(runtime.activeSurfaces.count, 2)
+                popover.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+                XCTAssertTrue(timer.isValid)
+                events.append("close")
+            },
+            presentMainWindow: { window in
+                XCTAssertFalse(window.isVisible)
+                XCTAssertTrue(runtime.activeSurfaces.contains(.popover))
+                XCTAssertTrue(runtime.uiPollTimer === timer)
+                events.append("show")
+            }
+        ))
+        let main = router.popOut()
+        XCTAssertEqual(events, ["regular", "show", "close"])
+        XCTAssertEqual(runtime.activeSurfaces, [main.surfaceID])
+        XCTAssertEqual(router.openRegularWindows, [main.surfaceID])
+        XCTAssertEqual(stops, 0)
+        XCTAssertTrue(runtime.uiPollTimer === timer)
+        main.window?.close()
+        XCTAssertEqual(stops, 1)
+        XCTAssertFalse(timer.isValid)
+    }
+
+    @MainActor
+    func testPlainPopOutPreservesActiveSectionUnlessCreatingWindow() {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
+            applyActivationPolicy: { _ in }, activateApp: {}, presentMainWindow: { _ in }
+        ))
+        let first = router.popOut(to: .init(section: .receipt))
+        let reused = router.popOut(to: nil, createNew: false)
+        XCTAssertTrue(reused === first)
+        XCTAssertEqual(reused.model.destination.section, .receipt)
+        let second = router.popOut(to: nil, createNew: true)
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertEqual(second.model.destination.section, .overview)
+        second.window?.close()
+        first.window?.close()
+    }
+
+    @MainActor
+    func testPopOutRoutesAndIndependentWindows() throws {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        var quits = 0
+        let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
+            applyActivationPolicy: { _ in }, activateApp: { XCTFail("不应激活应用") },
+            terminateApp: { quits += 1 }, presentMainWindow: { XCTAssertFalse($0.isVisible) }
+        ))
+        let first = router.popOut()
+        let destinations: [WorkspaceDestination] = [
+            .init(section: .overview), .init(section: .usage, provider: "claude"),
+            .init(section: .usage, provider: "codex"), .init(section: .usage, provider: "gemini"),
+            .init(section: .sessions, sessionID: "live-child"), .init(section: .receipt),
+            .init(section: .mesh), .init(section: .vps), .init(section: .screen),
+        ]
+        let popOut = try XCTUnwrap(runtime.model.onPopOut)
+        for destination in destinations {
+            popOut(destination, false)
+            XCTAssertEqual(first.model.destination, destination)
+            XCTAssertEqual(router.mainWindows.count, 1)
+        }
+        let second = router.popOut(to: .init(section: .receipt), createNew: true)
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertEqual(first.model.destination, destinations.last)
+        XCTAssertEqual(second.model.destination, .init(section: .receipt))
+        XCTAssertEqual(runtime.activeSurfaces, [first.surfaceID, second.surfaceID])
+        second.window?.close()
+        first.window?.close()
+        runtime.model.onQuitApp?()
+        XCTAssertEqual(quits, 1)
+    }
+
+    func testOptionOpensANewWindow() {
+        XCTAssertFalse(CompactPopoverView.shouldCreateNewWindow(modifierFlags: []))
+        XCTAssertFalse(CompactPopoverView.shouldCreateNewWindow(modifierFlags: [.command, .shift]))
+        XCTAssertTrue(CompactPopoverView.shouldCreateNewWindow(modifierFlags: [.option, .command]))
+    }
+
+    private func session(_ id: String, _ time: TimeInterval, live: Bool = false) -> AgentSession {
+        AgentSession(id: id, kind: .claude, title: id, snippet: "", model: "Claude",
+                     lastModified: Date(timeIntervalSince1970: time), isLive: live)
+    }
+
+    func testCompactSessionsPrioritizeLiveChildrenAndFallBackToRecentRoots() {
+        var parent = session("parent", 100)
+        parent.children = [session("child", 6, live: true), session("old", 200)]
+        let roots = [parent, session("one", 1, live: true), session("two", 2, live: true),
+                     session("three", 3, live: true), session("recent", 300)]
+        XCTAssertEqual(CompactPopoverView.compactSessions(from: roots).map(\.id), ["child", "three", "two"])
+        XCTAssertEqual(CompactPopoverView.compactSessions(from: roots, limit: 1).first?.id, "child")
+        XCTAssertTrue(CompactPopoverView.compactSessions(from: roots, limit: -1).isEmpty)
+        parent.children.removeFirst()
+        let inactive = [parent, session("latest", 400), session("older", 0), session("other", 101)]
+        XCTAssertEqual(CompactPopoverView.compactSessions(from: inactive).map(\.id), ["latest", "parent", "other"])
+    }
+
+    func testCompactSessionTitlePrefersSubagentNickname() {
+        var child = session("subagent", 1, live: true)
+        child.nickname = "Atlas"
+        XCTAssertEqual(CompactPopoverView.sessionTitle(child), "Atlas")
+        XCTAssertEqual(CompactPopoverView.sessionTitle(session("project", 1)), "project")
+        XCTAssertEqual(CompactPopoverView.sessionTitle(session("", 1)), AgentKind.claude.rawValue)
+    }
+
+    func testCompactSessionsSortByActivityThenModificationTime() {
+        var idle = session("idle", 300, live: true)
+        idle.lastActivity = Date(timeIntervalSince1970: 100)
+        let roots = [session("tie", 100, live: true), idle, session("active", 200, live: true)]
+        XCTAssertEqual(CompactPopoverView.compactSessions(from: roots).map(\.id), ["active", "idle", "tie"])
+    }
+
+    @MainActor
+    func testSessionDestinationsClearIncompatibleLiveFilterOnReusedView() throws {
+        let model = PanelModel()
+        model.agentSessionsEnabled = true
+        var root = session("root", 1, live: true)
+        root.children = [session("finished", 2), session("live", 3, live: true)]
+        model.agentSessions = [root, session("old", 4)]
+        let window = MainWindowModel(destination: .init(section: .sessions))
+        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: PanelTheme(.light))
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+        host.layoutSubtreeIfNeeded()
+        let picker = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }.first)
+        let destinations: [WorkspaceDestination] = [
+            .init(section: .sessions, sessionID: "live"),
+            .init(section: .sessions, sessionID: "finished"),
+            .init(section: .sessions, sessionID: "old", showAllSessions: true),
+            .init(section: .sessions, showAllSessions: true),
+            .init(section: .sessions, showAllSessions: true),
+        ]
+        for destination in destinations {
+            picker.selectedSegment = 1
+            picker.sendAction(picker.action, to: picker.target)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(picker.selectedSegment, 1)
+            window.navigate(to: destination)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(picker.selectedSegment, destination.sessionID == "live" ? 1 : 0)
+        }
+    }
+
+    func testVpsHealthDistinguishesStalePendingAndFailedReadings() throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let response = KiwiVMMonitor.HTTPResult(data: Data(#"{"plan":"test","ve_status":"running"}"#.utf8), status: 200)
+        let server = try KiwiVMMonitor.parse(response, credential: .init(veid: "1", label: "", apiKey: ""), now: now).get()
+        let fresh = CompactPopoverView.vpsHealth(servers: [server], failures: [:], updatedAt: now, now: now)
+        XCTAssertTrue(fresh.healthy)
+        XCTAssertEqual(fresh.value, "1/1")
+        let partial = CompactPopoverView.vpsHealth(configuredVeids: ["1", "2"], servers: [server],
+                                                   failures: [:], updatedAt: now, now: now)
+        XCTAssertFalse(partial.healthy)
+        XCTAssertEqual(partial.value, "1/2 · " + tr("更新中", "updating"))
+        let mixed = CompactPopoverView.vpsHealth(configuredVeids: ["1", "2"], servers: [server],
+                                                 failures: ["2": .unreachable], updatedAt: now, now: now)
+        XCTAssertFalse(mixed.healthy)
+        XCTAssertEqual(mixed.value, "1/2 · " + tr("失败", "err"))
+        let old = now.addingTimeInterval(-3600)
+        var cached = server
+        cached.veid = "2"
+        cached.fetchedAt = old
+        let stale = CompactPopoverView.vpsHealth(servers: [server, cached], failures: [:], updatedAt: now, now: now)
+        XCTAssertFalse(stale.healthy)
+        XCTAssertEqual(stale.value, "2/2 · " + tr("旧", "stale"))
+        XCTAssertEqual(stale.tooltip, VpsCard.subtitle(total: 2, running: 2, updatedAt: old, now: now))
+        for snapshot in [server, cached] {
+            let error = CompactPopoverView.vpsHealth(servers: [snapshot], failures: [snapshot.veid: .unreachable],
+                                                     updatedAt: now, now: now)
+            XCTAssertFalse(error.healthy)
+            XCTAssertEqual(error.value, "1/1 · " + tr("失败", "err"))
+            XCTAssertEqual(error.tooltip, tr("部分或全部服务器读取失败 · ", "One or more server reads failed · ")
+                + VpsCard.subtitle(total: 1, running: 1, updatedAt: snapshot.fetchedAt, now: now))
+        }
+        let pending = CompactPopoverView.vpsHealth(configuredVeids: ["2"], servers: [server],
+                                                   failures: ["1": .unreachable], updatedAt: nil, now: now)
+        XCTAssertFalse(pending.healthy)
+        XCTAssertEqual(pending.value, tr("更新中", "Updating"))
+        let failed = CompactPopoverView.vpsHealth(servers: [], failures: ["1": .unreachable], updatedAt: now, now: now)
+        XCTAssertFalse(failed.healthy)
+        XCTAssertEqual(failed.value, tr("读取失败", "Failed"))
+    }
+
+    func testMeshHealthRequiresConfigurationICMPAndHosts() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let host = MeshHostView(name: "test", overlay: "10.0.0.1", state: .online)
+        let unset = CompactPopoverView.meshHealth(configured: false, icmpAvailable: true,
+                                                  lighthouseReachable: true, hosts: [], updatedAt: nil)
+        XCTAssertFalse(unset.healthy)
+        XCTAssertEqual(unset.value, tr("未配置", "Not set"))
+        let unavailable = CompactPopoverView.meshHealth(configured: true, icmpAvailable: false,
+                                                        lighthouseReachable: true, hosts: [host], updatedAt: nil)
+        XCTAssertFalse(unavailable.healthy)
+        XCTAssertEqual(unavailable.value, tr("不可测", "No ICMP"))
+        let pending = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
+                                                    lighthouseReachable: false, hosts: [], updatedAt: nil)
+        XCTAssertFalse(pending.healthy)
+        XCTAssertEqual(pending.value, tr("等待读取", "Pending"))
+        for reachable in [true, false] {
+            let empty = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
+                                                      lighthouseReachable: reachable, hosts: [], updatedAt: now)
+            XCTAssertFalse(empty.healthy)
+            XCTAssertEqual(empty.value, reachable ? tr("暂无节点", "No hosts") : tr("读取失败", "Failed"))
+            XCTAssertEqual(empty.tooltip, reachable
+                ? tr("Lighthouse 名册为空", "Lighthouse roster is empty")
+                : tr("无法读取 Lighthouse 节点名册", "Failed to fetch Lighthouse roster"))
+            let populated = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
+                                                          lighthouseReachable: reachable, hosts: [host],
+                                                          updatedAt: now, now: now)
+            XCTAssertEqual(populated.healthy, reachable)
+            XCTAssertEqual(populated.value, reachable ? "1/1" : "1/1 · " + tr("失联", "err"))
+            let old = now.addingTimeInterval(-121)
+            let stale = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
+                                                      lighthouseReachable: reachable, hosts: [host],
+                                                      updatedAt: old, now: now)
+            XCTAssertFalse(stale.healthy)
+            XCTAssertEqual(stale.value, "1/1 · " + tr("旧", "stale"))
+            XCTAssertEqual(stale.tooltip, UsagePanelView.meshSubtitle(total: 1, reachable: 1, updatedAt: old, now: now))
+        }
+    }
+
+    @MainActor
+    func testDeviceStripShowsReportedErrorAndPrioritizesActionError() throws {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        runtime.model.deviceConnectionEnabled = true
+        let view = CompactPopoverView(model: runtime.model, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
+        func height() -> CGFloat {
+            NSHostingController(rootView: view.deviceStrip(PanelTheme(.light)))
+                .sizeThatFits(in: NSSize(width: 400, height: 300)).height
+        }
+        let normal = height()
+        let info = try DeviceInfo(json: ["device_type": "elink-agent", "stale": false,
+                                         "error": "Render failed\nDisplay busy"])
+        runtime.applyDeviceInfo(.success(info))
+        let reported = height()
+        XCTAssertGreaterThan(reported, normal)
+        runtime.model.deviceActionError = "HTTP 500"
+        let action = height()
+        XCTAssertGreaterThan(action, normal)
+        XCTAssertLessThan(action, reported)
+    }
+
+    @MainActor
+    func testOffscreenWidthsAndDeviceControls() throws {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let kiwi = KiwiVMMonitor(credentials: [.init(veid: "1", label: "Test", apiKey: "")], requestHandler: { _ in nil })
+        let model = runtime.model
+        model.agentSessionsEnabled = true
+        model.agentSessions = [session("Process usage history", Date().timeIntervalSince1970, live: true)]
+        model.claude.needsInput = true
+        model.claude.primary.percent = 100
+        model.codex = model.claude
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            model.language = language
+            model.updatedText = AppRuntime.updatedText(nil)
+            model.deviceBadge = tr("连接中", "Connecting")
+            for gemini in [false, true] {
+                model.gemini = gemini ? model.claude : AgentStatus()
+                let width: CGFloat = gemini ? 600 : 440
+                for enabled in [false, true] {
+                    model.deviceConnectionEnabled = enabled
+                    let view = CompactPopoverView(model: model, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: kiwi)
+                    let host = NSHostingView(rootView: view)
+                    let size = host.fittingSize
+                    XCTAssertEqual(size.width, width)
+                    XCTAssertGreaterThan(size.height, 180)
+                    XCTAssertLessThanOrEqual(size.height, model.panelMaxHeight)
+                    host.frame = NSRect(origin: .zero, size: size)
+                    host.layoutSubtreeIfNeeded()
+                    let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
+                    let document = try XCTUnwrap(scroll.documentView)
+                    XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width)
+                    let row = NSHostingController(rootView: view.providers(PanelTheme(.light)))
+                    let available = scroll.contentSize.width - 6
+                    let required = row.sizeThatFits(in: NSSize(width: available, height: 700))
+                    XCTAssertLessThanOrEqual(required.width, available)
+                    // 最长英文状态和三位百分比不应把卡片标题挤成两行。
+                    let wide = row.sizeThatFits(in: NSSize(width: 900, height: 700))
+                    XCTAssertEqual(required.height, wide.height, accuracy: 1)
+                    let pickers = host.descendants.compactMap { $0 as? NSSegmentedControl }
+                    XCTAssertEqual(pickers.map(\.segmentCount), enabled ? [4] : [])
+                    for control in host.descendants where control is NSControl || control is NSScrollView {
+                        let frame = host.convert(control.bounds, from: control)
+                        XCTAssertGreaterThanOrEqual(frame.minX, 0)
+                        XCTAssertLessThanOrEqual(frame.maxX, width)
+                    }
+                }
+            }
+        }
+    }
+}
