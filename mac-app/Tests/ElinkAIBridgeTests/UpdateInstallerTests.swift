@@ -150,7 +150,7 @@ final class UpdateInstallerTests: XCTestCase {
 
     // MARK: - 端到端：与 build-dmg.sh 相同的方式打包 → 验签 → 解压 → 校验
 
-    private func makeApp(version: String, in root: URL) throws -> URL {
+    private static func makeApp(version: String, in root: URL) throws -> URL {
         let app = root.appendingPathComponent("Elink AI.app", isDirectory: true)
         let macOS = app.appendingPathComponent("Contents/MacOS", isDirectory: true)
         try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
@@ -163,15 +163,20 @@ final class UpdateInstallerTests: XCTestCase {
         return app
     }
 
-    private func shell(_ tool: String, _ arguments: String...) throws {
+    private static func shell(_ tool: String, _ arguments: String...) throws {
         let outcome = try UpdateChecker.runCLI(URL(fileURLWithPath: tool), arguments: arguments, timeout: 120)
         XCTAssertEqual(outcome.status, 0, String(decoding: outcome.stderr, as: UTF8.self))
     }
 
-    func testSignedArchiveYieldsAValidatedApp() throws {
-        let app = try makeApp(version: "0.2.0", in: directory.appendingPathComponent("build", isDirectory: true))
-        let archive = directory.appendingPathComponent("elink-ai-v0.2.0.zip")
+    static func makeArchive(version: String, in directory: URL) throws -> URL {
+        let app = try makeApp(version: version, in: directory.appendingPathComponent("build", isDirectory: true))
+        let archive = directory.appendingPathComponent("elink-ai-v\(version).zip")
         try shell("/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app.path, archive.path)
+        return archive
+    }
+
+    func testSignedArchiveYieldsAValidatedApp() throws {
+        let archive = try Self.makeArchive(version: "0.2.0", in: directory)
         let key = Curve25519.Signing.PrivateKey()
         let signature = Data(try key.signature(for: Data(contentsOf: archive)).base64EncodedString().utf8)
         try UpdateInstaller.verifySignature(of: archive, signature: signature,
@@ -190,10 +195,10 @@ final class UpdateInstallerTests: XCTestCase {
 
     func testArchiveWithExtraEntriesIsRejected() throws {
         let root = directory.appendingPathComponent("build", isDirectory: true)
-        _ = try makeApp(version: "0.2.0", in: root)
+        _ = try Self.makeApp(version: "0.2.0", in: root)
         try Data("x".utf8).write(to: root.appendingPathComponent("extra.txt"))
         let archive = directory.appendingPathComponent("extra.zip")
-        try shell("/usr/bin/ditto", "-c", "-k", root.path, archive.path)
+        try Self.shell("/usr/bin/ditto", "-c", "-k", root.path, archive.path)
         XCTAssertThrowsError(try UpdateInstaller.extractApp(fromArchive: archive,
                                                             into: directory.appendingPathComponent("staging"))) {
             guard case .packageInvalid = $0 as? UpdateInstallError else { return XCTFail("\($0)") }

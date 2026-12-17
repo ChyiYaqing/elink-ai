@@ -112,7 +112,6 @@ final class CloudAccount: ObservableObject {
     private func setError(_ message: String?, sync: Bool = false) {
         if sync {
             syncErrorMessage = message
-            accountErrorMessage = nil
         } else {
             accountErrorMessage = message
         }

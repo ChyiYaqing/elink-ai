@@ -1067,7 +1067,11 @@ struct SettingsView: View {
                 updateStatus(theme).font(.system(size: 9, weight: .semibold))
             }
 
-            if updater.state == .updateAvailable {
+            if case .relaunchFailed = updater.installState {
+                WideButton(title: updateInstallTitle, icon: "arrow.clockwise", theme: theme) {
+                    updater.relaunchInstalledUpdate()
+                }
+            } else if updater.state == .updateAvailable {
                 if updater.canInstallAvailableUpdate {
                     WideButton(title: updateInstallTitle, icon: "arrow.triangle.2.circlepath", theme: theme) {
                         updater.installAvailableUpdate()
@@ -1171,6 +1175,7 @@ struct SettingsView: View {
         case .downloading: return tr("正在下载…", "Downloading…")
         case .verifying: return tr("正在校验…", "Verifying…")
         case .installing: return tr("正在安装…", "Installing…")
+        case .relaunchFailed: return tr("重新启动 Elink AI", "Relaunch Elink AI")
         case .idle, .failed:
             return tr("更新到 v\(updater.latestVersion ?? "最新版") 并重启",
                       "Update to v\(updater.latestVersion ?? "latest") and Relaunch")

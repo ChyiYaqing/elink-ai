@@ -1,10 +1,13 @@
 import Combine
+import CryptoKit
 import XCTest
 @testable import ElinkAIBridge
 
 final class UpdateCheckerTests: XCTestCase {
     @MainActor
-    private func makeUpdateRuntime(archive: @escaping (OperationURLProtocol) -> Void) throws -> AppRuntime {
+    private func makeUpdateRuntime(publicKey: String = "invalid-test-key", signature: Data = Data("invalid".utf8),
+                                   relaunch: @escaping (URL) throws -> Void = { _ in XCTFail("Unexpected relaunch") },
+                                   archive: @escaping (OperationURLProtocol) -> Void) throws -> AppRuntime {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
         let contents = root.appendingPathComponent("Contents")
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
@@ -13,8 +16,8 @@ final class UpdateCheckerTests: XCTestCase {
             defaults.removePersistentDomain(forName: root.lastPathComponent)
             try FileManager.default.removeItem(at: root)
         }
-        let info = ["CFBundleIdentifier": "test.elink.update", "CFBundleExecutable": "Test",
-                    UpdateInstaller.publicKeyInfoKey: "invalid-test-key"]
+        let info = ["CFBundleIdentifier": "local.elink-ai.bridge", "CFBundleExecutable": "ElinkAIBridge",
+                    UpdateInstaller.publicKeyInfoKey: publicKey]
         try PropertyListEncoder().encode(info).write(to: contents.appendingPathComponent("Info.plist"))
         let bundle = try XCTUnwrap(Bundle(url: root))
         let release = """
@@ -24,7 +27,7 @@ final class UpdateCheckerTests: XCTestCase {
         """
         let session = OperationURLProtocol.session(for: self) { stub in
             switch stub.request.url?.pathExtension {
-            case "sig": stub.respond(Data("invalid".utf8))
+            case "sig": stub.respond(signature)
             case "zip":
                 archive(stub)
             default: stub.respond(Data(release.utf8))
@@ -34,8 +37,58 @@ final class UpdateCheckerTests: XCTestCase {
         try Data("#!/bin/sh\nexec /bin/sleep 5\n".utf8).write(to: cli)
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         let updater = UpdateChecker(currentVersion: "1.0", session: session, defaults: defaults,
-                                    bundle: bundle, githubCLI: { cli })
+                                    bundle: bundle, githubCLI: { cli }, relaunch: relaunch)
         return makeWindowRuntime(defaults: defaults, updater: updater)
+    }
+
+    @MainActor
+    func testRelaunchFailureRetriesWithoutDownloadingAgain() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let archive = try Data(contentsOf: UpdateInstallerTests.makeArchive(version: "2.0", in: directory))
+        let key = Curve25519.Signing.PrivateKey()
+        let signature = try key.signature(for: archive).base64EncodedData()
+        var launches: [URL] = []
+        let runtime = try makeUpdateRuntime(publicKey: key.publicKey.rawRepresentation.base64EncodedString(),
+                                            signature: signature, relaunch: { url in
+            launches.append(url)
+            throw UpdateInstallError.relaunchFailed
+        }) { stub in stub.respond(archive) }
+        let updater = runtime.updater
+        let ops = runtime.operations
+        let checked = expectation(description: "Release checked")
+        let failed = expectation(description: "Relaunch failed")
+        var subscriptions = Set<AnyCancellable>()
+        updater.$state.filter { $0 == .updateAvailable }.first()
+            .sink { _ in checked.fulfill() }.store(in: &subscriptions)
+        ops.$phases.sink { phases in
+            if case .failed = phases[.appUpdate] { failed.fulfill() }
+        }.store(in: &subscriptions)
+        updater.check()
+        wait(for: [checked], timeout: 3)
+        updater.installAvailableUpdate()
+        wait(for: [failed], timeout: 5)
+        let error = UpdateInstallError.relaunchFailed.localizedDescription
+        XCTAssertEqual(updater.installState, .relaunchFailed(error))
+        XCTAssertFalse(updater.isInstalling)
+        XCTAssertEqual(ops.phase(for: .appUpdate), .failed(message: error, retryable: true))
+        let installed = try XCTUnwrap(launches.first)
+        let executable = installed.appendingPathComponent("Contents/MacOS/ElinkAIBridge")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: executable.path))
+        updater.$installState.filter { $0 == .downloading }
+            .sink { _ in XCTFail("Retry started another download") }.store(in: &subscriptions)
+        defer { updater.cancelInstall() }
+        ops.retry(.appUpdate)
+        XCTAssertEqual(launches, [installed, installed])
+        XCTAssertEqual(updater.installState, .relaunchFailed(error))
+        XCTAssertNil(updater.downloadProgress)
+
+        let rechecked = expectation(description: "Checked again before relaunch")
+        updater.$state.dropFirst().filter { $0 == .updateAvailable }
+            .sink { _ in rechecked.fulfill() }.store(in: &subscriptions)
+        updater.check()
+        wait(for: [rechecked], timeout: 3)
+        XCTAssertEqual(updater.installState, .relaunchFailed(error))
     }
 
     @MainActor

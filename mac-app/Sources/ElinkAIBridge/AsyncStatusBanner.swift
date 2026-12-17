@@ -6,6 +6,10 @@ struct AsyncStatusBanner: View {
     let theme: PanelTheme
     var compact = false
 
+    var isRetryDisabled: Bool {
+        (scope == .deviceAction || scope == .deviceAutoPair) && operations.isDeviceBusy
+    }
+
     var body: some View {
         let phase = operations.phase(for: scope)
         Group {
@@ -35,6 +39,7 @@ struct AsyncStatusBanner: View {
                         label(message).foregroundStyle(theme.statusWarning)
                         if retryable {
                             Button(tr("重试", "Retry")) { operations.retry(scope) }
+                                .disabled(isRetryDisabled)
                         }
                         dismiss
                     }

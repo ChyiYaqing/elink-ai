@@ -1017,6 +1017,38 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testSuccessfulSyncPreservesConcurrentLogoutFailure() async throws {
+        let started = expectation(description: "Sync request in flight")
+        var pending: OperationURLProtocol?
+        let session = OperationURLProtocol.session(for: self) { stub in
+            if stub.request.url?.path == "/v1/sync" {
+                pending = stub
+                started.fulfill()
+            } else if stub.request.httpMethod == "DELETE" {
+                stub.client?.urlProtocol(stub, didFailWithError: URLError(.notConnectedToInternet))
+            } else {
+                stub.respond(Data(#"{"devices":[]}"#.utf8))
+            }
+        }
+        let account = CloudSession(email: "test@example.com", token: "test",
+                                   secret: .generate(timezone: TimeZone.current.identifier))
+        let runtime = try makeRuntime(cloud: .active(account), cloudAPI: CloudAPI(session: session))
+        let cloud = runtime.cluster.cloud
+        let sync = Task { await cloud.syncNow() }
+        await fulfillment(of: [started], timeout: 3)
+        let loggedOut = await cloud.logout()
+        XCTAssertFalse(loggedOut)
+        XCTAssertTrue(cloud.syncing)
+        let error = try XCTUnwrap(cloud.accountErrorMessage)
+        try XCTUnwrap(pending).respond(Data(#"{"records":[],"cursor":0,"has_more":false}"#.utf8))
+        let synced = await sync.value
+        XCTAssertTrue(synced)
+        XCTAssertNil(cloud.syncErrorMessage)
+        XCTAssertEqual(cloud.accountErrorMessage, error)
+        XCTAssertEqual(runtime.operations.phase(for: .cloudSync), .failed(message: error))
+    }
+
+    @MainActor
     func testDeviceListRefreshPreservesCloudSyncFailureAndDismissal() async throws {
         let runtime = try makeCloudRuntime()
         let cloud = runtime.cluster.cloud

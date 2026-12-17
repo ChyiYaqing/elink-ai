@@ -69,6 +69,7 @@ enum UpdateInstallState: Equatable {
     case verifying
     case installing
     case failed(String)
+    case relaunchFailed(String)
 }
 
 final class UpdateChecker: ObservableObject {
@@ -101,6 +102,7 @@ final class UpdateChecker: ObservableObject {
     private let session: URLSession
     private let defaults: UserDefaults
     private let bundle: Bundle
+    private let relaunch: (URL) throws -> Void
     private let githubCLI: () -> URL?
     private var lastAttemptAt: Date?
     private var availableRelease: GitHubRelease?
@@ -109,12 +111,14 @@ final class UpdateChecker: ObservableObject {
          session: URLSession = .shared,
          defaults: UserDefaults = .standard,
          bundle: Bundle = .main,
-         githubCLI: @escaping () -> URL? = UpdateChecker.githubCLIURL) {
+         githubCLI: @escaping () -> URL? = UpdateChecker.githubCLIURL,
+         relaunch: @escaping (URL) throws -> Void = UpdateInstaller.relaunch) {
         self.currentVersion = currentVersion
         self.session = session
         self.defaults = defaults
         self.bundle = bundle
         self.githubCLI = githubCLI
+        self.relaunch = relaunch
         self.automaticallyChecks = defaults.object(forKey: DefaultsKey.automaticallyChecks) == nil
             ? true
             : defaults.bool(forKey: DefaultsKey.automaticallyChecks)
@@ -187,7 +191,7 @@ final class UpdateChecker: ObservableObject {
     var isInstalling: Bool {
         switch installState {
         case .downloading, .verifying, .installing: return true
-        case .idle, .failed: return false
+        case .idle, .failed, .relaunchFailed: return false
         }
     }
 
@@ -231,10 +235,7 @@ final class UpdateChecker: ObservableObject {
                 Log.info("update v\(release.version) installed, relaunching")
                 DispatchQueue.main.async {
                     self.installOperation = nil
-                    do { try UpdateInstaller.relaunch(bundleURL) } catch {
-                        Log.warning("relaunch after update failed", category: "update")
-                        self.installState = .failed(error.localizedDescription)
-                    }
+                    self.relaunchInstalledUpdate()
                 }
             } catch {
                 DispatchQueue.main.async {
@@ -249,6 +250,15 @@ final class UpdateChecker: ObservableObject {
             }
         }
         return op
+    }
+
+    func relaunchInstalledUpdate() {
+        do {
+            try relaunch(bundle.bundleURL)
+        } catch {
+            Log.warning("relaunch after update failed", category: "update")
+            installState = .relaunchFailed(error.localizedDescription)
+        }
     }
 
     func cancelInstall() {
@@ -389,7 +399,7 @@ final class UpdateChecker: ObservableObject {
 
     private func finish(_ result: Result<GitHubRelease?, Error>) {
         isChecking = false
-        if !isInstalling { installState = .idle }
+        if case .failed = installState { installState = .idle }
         switch result {
         case let .success(release):
             let checkedAt = Date()

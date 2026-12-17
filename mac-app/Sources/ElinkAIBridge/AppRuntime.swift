@@ -274,6 +274,8 @@ final class AppRuntime {
                 self.operations.start(.appUpdate, message: tr("正在安装更新…", "Installing update…"))
             case let .failed(error):
                 self.operations.fail(.appUpdate, message: error) { [weak self] in self?.updater.installAvailableUpdate() }
+            case let .relaunchFailed(error):
+                self.operations.fail(.appUpdate, message: error) { [weak self] in self?.updater.relaunchInstalledUpdate() }
             }
         }.store(in: &feedbackChanges)
         updater.$downloadProgress.removeDuplicates().sink { [weak self] value in

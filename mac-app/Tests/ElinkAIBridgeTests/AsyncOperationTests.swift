@@ -167,6 +167,27 @@ final class AsyncOperationTests: XCTestCase {
     }
 
     @MainActor
+    func testDeviceRetryDisabledOnlyWhileOtherDeviceOperationRuns() {
+        let store = AsyncOperationStore()
+        for (failed, active) in [(AsyncOperationScope.deviceAction, AsyncOperationScope.deviceAutoPair),
+                                 (.deviceAutoPair, .deviceAction)] {
+            store.fail(failed, message: "Offline", retry: {})
+            let banner = AsyncStatusBanner(operations: store, scope: failed, theme: PanelTheme(.light))
+            XCTAssertFalse(banner.isRetryDisabled)
+            store.start(active, message: "Busy", handle: CancellableOperation())
+            XCTAssertTrue(banner.isRetryDisabled)
+            XCTAssertFalse(AsyncStatusBanner(operations: store, scope: .cloudSync,
+                                             theme: PanelTheme(.light)).isRetryDisabled)
+            if active == .deviceAutoPair {
+                store.cancel(active)
+            } else {
+                store.succeed(active, message: "Done")
+            }
+            XCTAssertFalse(banner.isRetryDisabled)
+        }
+    }
+
+    @MainActor
     func testBannerFitsOffscreen() {
         let phases: [AsyncOperationPhase] = [
             .idle, .running(message: "Please wait", cancellable: true),
