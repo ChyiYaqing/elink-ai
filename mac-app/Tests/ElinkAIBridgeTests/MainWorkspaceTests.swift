@@ -102,6 +102,17 @@ final class MainWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testReceiptExportPathChangesWithLanguage() {
+        let receipt = UsageReceipt.make(range: .day, usage: [:], modelCategories: [:], sessions: 0, table: [:])
+        for layout in [WorkspaceLayoutStyle.regular, .compact] {
+            var view = ReceiptView(theme: theme, clusterEnabled: false, layout: layout, language: .chinese, onBack: {})
+            let chinese = view.exportURL(for: receipt, seed: 42)
+            view.language = .english
+            XCTAssertNotEqual(view.exportURL(for: receipt, seed: 42), chinese)
+        }
+    }
+
+    @MainActor
     func testNavigationBelongsToEachWindow() throws {
         let runtime = try makeRuntime()
         let first = MainWindowController(runtime: runtime, presentWindow: { _ in })
@@ -165,6 +176,25 @@ final class MainWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testLiveFilterDefaultsToLiveChildOfFinishedParent() throws {
+        let model = PanelModel()
+        let window = MainWindowModel(destination: WorkspaceDestination(section: .sessions))
+        var root = session("root", live: false)
+        root.children = [session("child")]
+        model.agentSessions = [root]
+        var inspected: String?
+        model.onInspectSession = { session, _, _ in inspected = session.id }
+        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: theme)
+        let host = render(view, size: NSSize(width: 588, height: 500), "live filter")
+        XCTAssertEqual(inspected, "root")
+        let picker = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }.first)
+        picker.selectedSegment = 1
+        picker.sendAction(picker.action, to: picker.target)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(inspected, "child")
+    }
+
+    @MainActor
     func testAccountScopeChangesOnLogoutAccountSwitchAndClusterToggle() {
         let first = CloudSession(email: "first@example.com", token: "one", secret: .generate(timezone: "UTC"))
         let second = CloudSession(email: "second@example.com", token: "two", secret: .generate(timezone: "UTC"))
@@ -207,6 +237,38 @@ final class MainWorkspaceTests: XCTestCase {
         release.signal()
         wait(for: [latest], timeout: 3)
         XCTAssertEqual(deliveries, [1, 3])
+    }
+
+    @MainActor
+    func testQueuedConsumerRunsBeforeSameSessionRefreshes() {
+        let started = expectation(description: "first parse started")
+        let release = DispatchSemaphore(value: 0)
+        var parses = 0
+        let monitor = AgentSessionMonitor { session in
+            parses += 1
+            if parses == 1 {
+                started.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
+            }
+            return SessionInspection(metrics: session.metrics, steps: [], totalStepCount: parses)
+        }
+        let live = session("live")
+        let other = expectation(description: "queued consumer parsed second")
+        let refreshed = expectation(description: "coalesced refresh parsed third")
+        monitor.inspect(session: live, consumer: "A") { XCTAssertEqual($0.totalStepCount, 1) }
+        wait(for: [started], timeout: 3)
+        monitor.inspect(session: session("other"), consumer: "B") { result in
+            XCTAssertEqual(result.totalStepCount, 2)
+            other.fulfill()
+        }
+        for _ in 0..<10 {
+            monitor.inspect(session: live, consumer: "A") { result in
+                XCTAssertEqual(result.totalStepCount, 3)
+                refreshed.fulfill()
+            }
+        }
+        release.signal()
+        wait(for: [other, refreshed], timeout: 3)
     }
 
     @MainActor

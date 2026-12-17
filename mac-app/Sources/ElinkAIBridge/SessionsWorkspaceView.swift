@@ -24,6 +24,9 @@ struct SessionsWorkspaceView: View {
                 if let child = root.children.first(where: { $0.id == id }) { return child }
             }
         }
+        if liveOnly, let root = roots.first, !root.isLive {
+            return root.children.first(where: \.isLive)
+        }
         return roots.first
     }
 

@@ -340,7 +340,9 @@ final class AppRuntime {
             self?.sessionMonitor.inspect(session: session, consumer: consumer, completion: completion)
         }
         model.onCloseSessionInspection = { [weak self] in
-            guard let self, !self.activeSurfaces.contains(where: {
+            guard let self else { return }
+            self.sessionMonitor.cancelInspection(for: UISurfaceID.popover)
+            guard !self.activeSurfaces.contains(where: {
                 if case .mainWindow = $0 { return true }
                 return false
             }) else { return }

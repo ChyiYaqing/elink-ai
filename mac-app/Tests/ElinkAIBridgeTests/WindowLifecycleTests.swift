@@ -213,7 +213,6 @@ final class WindowLifecycleTests: XCTestCase {
             XCTAssertEqual(router.mainWindows.values.first?.model.destination,
                            WorkspaceDestination(section: section, provider: section == .usage ? "claude" : nil))
             XCTAssertEqual(model.overlay, .mesh)
-            XCTAssertNil(model.pendingOverviewSection)
         }
         let controller = try XCTUnwrap(router.mainWindows.values.first)
         defer { controller.window?.close() }

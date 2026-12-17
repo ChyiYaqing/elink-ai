@@ -5,6 +5,7 @@ import XCTest
 final class AppRuntimeTests: XCTestCase {
     private func makeRuntime(kiwiResponse: KiwiVMMonitor.HTTPResult? = nil,
                              usageFetcher: UsageFetcher? = nil,
+                             sessionMonitor: AgentSessionMonitor = AgentSessionMonitor(),
                              configure: (inout AppRuntime.Hooks) -> Void = { _ in }) throws -> AppRuntime {
         let directory = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent(UUID().uuidString)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -39,7 +40,8 @@ final class AppRuntimeTests: XCTestCase {
             link: LinkMonitor(store: store, nodeID: { "local" }),
             mesh: MeshMonitor(store: store, lighthouseURL: nil),
             kiwi: KiwiVMMonitor(credentials: [], requestHandler: { _ in kiwiResponse }),
-            port: 8765, updater: updater, vpsStore: KiwiVMCredentialStore(store: store), hooks: hooks
+            port: 8765, updater: updater, vpsStore: KiwiVMCredentialStore(store: store),
+            sessionMonitor: sessionMonitor, hooks: hooks
         )
         return runtime
     }
@@ -79,6 +81,38 @@ final class AppRuntimeTests: XCTestCase {
         model.inspectedSession = nil
         XCTAssertEqual(model.overlay, .none)
         XCTAssertFalse(view.overlayVisible)
+    }
+
+    @MainActor
+    func testClosingPopoverDetailCancelsOnlyQueuedPopoverInspection() throws {
+        let started = expectation(description: "inspection queue busy")
+        let release = DispatchSemaphore(value: 0)
+        let monitor = AgentSessionMonitor { session in
+            XCTAssertNotEqual(session.id, "popover")
+            if session.id == "blocking" {
+                started.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
+            }
+            return SessionInspection(metrics: session.metrics, steps: [])
+        }
+        let runtime = try makeRuntime(sessionMonitor: monitor)
+        let window = UUID()
+        runtime.registerSurface(.popover)
+        runtime.registerSurface(.mainWindow(window))
+        defer {
+            runtime.unregisterSurface(.popover)
+            runtime.unregisterSurface(.mainWindow(window))
+        }
+        let delivered = expectation(description: "main window inspection delivered")
+        monitor.inspect(session: session("blocking")) { _ in }
+        wait(for: [started], timeout: 3)
+        runtime.model.onInspectSession?(session("popover"), UISurfaceID.popover) { _ in
+            XCTFail("Closed popover received result")
+        }
+        runtime.model.onInspectSession?(session("window"), window) { _ in delivered.fulfill() }
+        runtime.model.onCloseSessionInspection?()
+        release.signal()
+        wait(for: [delivered], timeout: 3)
     }
 
     @MainActor

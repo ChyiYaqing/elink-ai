@@ -2157,12 +2157,23 @@ final class AgentSessionMonitor {
                     && self.consumerStates[consumer]?.switchGeneration == generation
             }
         }
-        while let (session, completion, generation) = next() {
-            let result = inspectSession?(session) ?? scanner.inspect(session: session)
-            guard isCurrent(generation) else { continue }
+        guard let (session, completion, generation) = next() else { return }
+        let result = inspectSession?(session) ?? scanner.inspect(session: session)
+        if isCurrent(generation) {
             DispatchQueue.main.async {
                 guard isCurrent(generation) else { return }
                 completion(result)
+            }
+        }
+        inspectLock.withLock {
+            guard inspectGeneration == clearGen, consumerStates[consumer]?.id == stateID else { return }
+            guard consumerStates[consumer]?.pending != nil else {
+                consumerStates[consumer]?.running = false
+                return
+            }
+            // 合并后的刷新排到队尾，让其他窗口先解析。
+            inspectionQueue.async { [weak self] in
+                self?.runInspections(for: consumer, stateID: stateID, clearGen: clearGen)
             }
         }
     }

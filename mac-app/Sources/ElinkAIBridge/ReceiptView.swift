@@ -673,16 +673,21 @@ struct ReceiptView: View {
         if savedURL == nil { saveImage() }
     }
 
+    func exportURL(for receipt: UsageReceipt, seed: UInt64) -> URL {
+        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
+        // 同一秒内多个主窗口也能分别导出，避免覆盖另一个窗口的分享文件。
+        let suffix = layout == .regular ? "-\(receipt.range.rawValue)-\(String(seed, radix: 16))" : ""
+        let resolved = language == .auto ? AppLanguage.systemDefault : language
+        return downloads.appendingPathComponent(
+            "elink-ai-receipt-\(ReceiptPaper.serial(receipt.issuedAt))\(suffix)-\(resolved.rawValue).png")
+    }
+
     private func saveImage() {
         guard let receipt, let png = sharePNG else {
             exportFailed = true
             return
         }
-        let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
-        // 同一秒内多个主窗口也能分别导出，避免覆盖另一个窗口的分享文件。
-        let suffix = layout == .regular ? "-\(receipt.range.rawValue)-\(String(tear.seed, radix: 16))" : ""
-        let url = downloads.appendingPathComponent(
-            "elink-ai-receipt-\(ReceiptPaper.serial(receipt.issuedAt))\(suffix).png")
+        let url = exportURL(for: receipt, seed: tear.seed)
         do {
             try png.write(to: url, options: .atomic)
             savedURL = url
