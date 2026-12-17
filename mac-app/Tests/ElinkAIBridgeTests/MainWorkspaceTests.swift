@@ -52,13 +52,53 @@ final class MainWorkspaceTests: XCTestCase {
                 let window = MainWindowModel()
                 window.selectSection(section)
                 let workspace = MainWorkspaceView(model: runtime.model, windowModel: window,
-                                                  cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
+                                                  cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi,
+                                                  receiptSessionCounter: { _, _ in 0 })
                 for size in sizes {
                     let host = render(workspace, size: size, "\(language) \(section) \(size)")
                     XCTAssertTrue(host.descendants.contains { $0 is NSSplitView }, section.rawValue)
                 }
             }
         }
+    }
+
+    @MainActor
+    func testOpenUsageAndReceiptFollowLanguageWithoutResettingRange() throws {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
+        let runtime = try makeRuntime()
+        let counted = expectation(description: "receipt uses injected session counter")
+        counted.assertForOverFulfill = false
+        for section in [WorkspaceSection.usage, .receipt] {
+            AppLanguage.current = .chinese
+            runtime.model.language = .chinese
+            let window = MainWindowModel(destination: WorkspaceDestination(section: section))
+            let workspace = MainWorkspaceView(model: runtime.model, windowModel: window,
+                                              cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi,
+                                              receiptSessionCounter: { start, end in
+                XCTAssertLessThanOrEqual(start, end)
+                counted.fulfill()
+                return 0
+            })
+            let host = render(workspace, size: MainWindowController.defaultSize, section.rawValue)
+            func rangePicker() throws -> NSSegmentedControl {
+                try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }
+                    .first { $0.segmentCount == 4 })
+            }
+            let picker = try rangePicker()
+            XCTAssertEqual(picker.label(forSegment: 0), "日")
+            picker.selectedSegment = 2
+            picker.sendAction(picker.action, to: picker.target)
+            for language in [AppLanguage.english, .chinese] {
+                AppLanguage.current = language
+                runtime.model.language = language
+                host.layoutSubtreeIfNeeded()
+                let updated = try rangePicker()
+                XCTAssertEqual(updated.label(forSegment: 0), language == .english ? "Day" : "日", section.rawValue)
+                XCTAssertEqual(updated.selectedSegment, 2, section.rawValue)
+            }
+        }
+        wait(for: [counted], timeout: 3)
     }
 
     @MainActor
@@ -135,6 +175,63 @@ final class MainWorkspaceTests: XCTestCase {
         XCTAssertNotEqual(key, MainWorkspaceView.accountScopeKey(identity: .active(second), clusterEnabled: true))
         XCTAssertNotEqual(key, MainWorkspaceView.accountScopeKey(identity: .active(reset), clusterEnabled: true))
         XCTAssertNotEqual(key, MainWorkspaceView.accountScopeKey(identity: identity, clusterEnabled: false))
+    }
+
+    @MainActor
+    func testLiveRefreshDeliversRunningInspectionAndCoalescesPendingUpdates() {
+        let started = expectation(description: "first parse started")
+        let release = DispatchSemaphore(value: 0)
+        var parses = 0
+        let monitor = AgentSessionMonitor { session in
+            parses += 1
+            if parses == 1 {
+                started.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
+            }
+            return SessionInspection(metrics: session.metrics, steps: [], totalStepCount: parses)
+        }
+        let window = UUID()
+        var live = session("live")
+        var deliveries: [Int] = []
+        let latest = expectation(description: "latest refresh delivered")
+        for version in 1...3 {
+            live.metrics.totalTokens = version
+            monitor.inspect(session: live, consumer: window) { result in
+                deliveries.append(version)
+                XCTAssertEqual(result.metrics.totalTokens, version)
+                XCTAssertEqual(result.totalStepCount, deliveries.count)
+                if version == 3 { latest.fulfill() }
+            }
+            if version == 1 { wait(for: [started], timeout: 3) }
+        }
+        release.signal()
+        wait(for: [latest], timeout: 3)
+        XCTAssertEqual(deliveries, [1, 3])
+    }
+
+    @MainActor
+    func testCancelDropsRunningAndQueuedInspectionsWithoutAffectingOtherWindows() {
+        let started = expectation(description: "first window parsing")
+        let release = DispatchSemaphore(value: 0)
+        let monitor = AgentSessionMonitor { session in
+            XCTAssertNotEqual(session.id, "queued")
+            if session.id == "running" {
+                started.fulfill()
+                XCTAssertEqual(release.wait(timeout: .now() + 3), .success)
+            }
+            return SessionInspection(metrics: session.metrics, steps: [])
+        }
+        let window = UUID()
+        let other = expectation(description: "other window delivered")
+        let resumed = expectation(description: "reopened window delivered")
+        monitor.inspect(session: session("running"), consumer: window) { _ in XCTFail("Cancelled result") }
+        wait(for: [started], timeout: 3)
+        monitor.inspect(session: session("queued"), consumer: window) { _ in XCTFail("Cancelled follow-up") }
+        monitor.inspect(session: session("other"), consumer: UUID()) { _ in other.fulfill() }
+        monitor.cancelInspection(for: window)
+        monitor.inspect(session: session("resumed"), consumer: window) { _ in resumed.fulfill() }
+        release.signal()
+        wait(for: [other, resumed], timeout: 3, enforceOrder: true)
     }
 
     @MainActor
@@ -236,7 +333,7 @@ final class MainWorkspaceTests: XCTestCase {
         selector.sendAction(selector.action, to: selector.target)
         XCTAssertEqual(provider, "codex")
         render(ReceiptView(theme: theme, clusterEnabled: false, store: runtime.cluster.store,
-                           layout: .regular, onBack: {}), size: size, "receipt")
+                           layout: .regular, sessionCounter: { _, _ in 0 }, onBack: {}), size: size, "receipt")
         render(MeshDetailView(mesh: runtime.mesh, panel: runtime.model, theme: theme,
                               layout: .regular, onBack: {}), size: size, "mesh")
         render(VpsDetailView(monitor: runtime.kiwi, theme: theme, onRename: { _, _ in },

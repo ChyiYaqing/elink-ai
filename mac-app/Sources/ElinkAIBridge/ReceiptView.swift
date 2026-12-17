@@ -4,6 +4,7 @@ import SwiftUI
 /// 小票纸面。颜色固定为热敏纸的米白与墨黑，不跟随面板主题——它模拟的是一张实物。
 struct ReceiptPaper: View {
     let receipt: UsageReceipt
+    var language: AppLanguage = AppLanguage.current
     /// 开了集群时费用与 token 是全集群的，会话数却只能数本机的 transcript
     var sessionsLocalOnly = false
     /// 顶边已沿切刀撕开的比例（0 = 还整条连在出纸口上，1 = 已撕下），
@@ -19,7 +20,7 @@ struct ReceiptPaper: View {
     static let faint = Color(red: 0.42, green: 0.42, blue: 0.40)
 
     var body: some View {
-        ReceiptContent(receipt: receipt, sessionsLocalOnly: sessionsLocalOnly)
+        ReceiptContent(receipt: receipt, sessionsLocalOnly: sessionsLocalOnly, language: language)
             .equatable()
             .clipShape(ReceiptEdge(torn: torn, fromRight: tearFromRight, seed: tearSeed))
     }
@@ -74,6 +75,7 @@ struct ReceiptPaper: View {
 private struct ReceiptContent: View, Equatable {
     let receipt: UsageReceipt
     let sessionsLocalOnly: Bool
+    let language: AppLanguage
 
     var body: some View {
         VStack(spacing: 10) {
@@ -339,6 +341,8 @@ struct ReceiptView: View {
     let clusterEnabled: Bool
     var store: UsageStore = .shared
     var layout: WorkspaceLayoutStyle = .compact
+    var language: AppLanguage = AppLanguage.current
+    var sessionCounter: ((Date, Date) -> Int)? = nil
     let onBack: () -> Void
 
     private enum Phase { case printing, ready, detached, settled }
@@ -406,6 +410,7 @@ struct ReceiptView: View {
             printTask?.cancel()
         }
         .onChange(of: clusterEnabled) { _ in load() }
+        .onChange(of: language) { _ in handleLanguageChange() }
         .onChange(of: range) { value in
             Log.user("change receipt range to \(value.rawValue)")
             load()
@@ -418,6 +423,7 @@ struct ReceiptView: View {
             Picker(tr("时间范围", "Time range"), selection: $range) {
                 ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
             }
+            .id(language)
             .pickerStyle(.segmented)
             .labelsHidden()
             .controlSize(.small)
@@ -472,6 +478,7 @@ struct ReceiptView: View {
             Picker("", selection: $range) {
                 ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
             }
+            .id(language)
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 150)
@@ -540,7 +547,7 @@ struct ReceiptView: View {
     // MARK: 出纸与撕拉
 
     private func stage(size: CGSize) -> some View {
-        ReceiptTearStage(receipt: receipt, sessionsLocalOnly: clusterEnabled, state: tear,
+        ReceiptTearStage(receipt: receipt, language: language, sessionsLocalOnly: clusterEnabled, state: tear,
                          attached: phase == .printing || phase == .ready,
                          showStub: receipt != nil, size: size,
                          paperHeight: $paperHeight, gesture: tearGesture) { inside in
@@ -703,7 +710,9 @@ struct ReceiptView: View {
         let range = range
         let store = store
         let now = Date()
-        let since = StatusService.dayKey(UsageReceipt.windowStart(range: range, now: now))
+        let start = UsageReceipt.windowStart(range: range, now: now)
+        let since = StatusService.dayKey(start)
+        let sessionCounter = sessionCounter
         let home = FileManager.default.homeDirectoryForCurrentUser
         DispatchQueue.global(qos: .userInitiated).async {
             var usage: [String: [DailyModelUsage]] = [:]
@@ -712,8 +721,8 @@ struct ReceiptView: View {
                 usage[key] = store.usage(provider: key, since: since)
                 categories[key] = store.modelCategoryUsage(provider: key, since: since)
             }
-            let sessions = UsageReceipt.sessionCount(
-                since: UsageReceipt.windowStart(range: range, now: now),
+            let sessions = sessionCounter?(start, now) ?? UsageReceipt.sessionCount(
+                since: start,
                 claudeRoot: home.appendingPathComponent(".claude/projects"),
                 codexRoot: home.appendingPathComponent(".codex/sessions"))
             let result = UsageReceipt.make(range: range, now: now, usage: usage,
@@ -732,6 +741,15 @@ struct ReceiptView: View {
     private func resetPrint() {
         printTask?.cancel()
         phase = .printing
+        clearExport()
+    }
+
+    private func handleLanguageChange() {
+        clearExport()
+        if phase != .printing { prepareImage() }
+    }
+
+    private func clearExport() {
         shareImage = nil
         sharePNG = nil
         savedURL = nil
@@ -790,6 +808,7 @@ struct TearState: Equatable {
 /// 撕口的转轴、手势位移和纸的位置才能对得上。
 struct ReceiptTearStage<G: Gesture>: View {
     let receipt: UsageReceipt?
+    let language: AppLanguage
     let sessionsLocalOnly: Bool
     let state: TearState
     /// 还连在出纸口上（出纸中或待撕）
@@ -875,7 +894,7 @@ struct ReceiptTearStage<G: Gesture>: View {
                                      angle: angle, stage: stage, paperSize: paperSize,
                                      fromRight: state.fromRight)
         }
-        return ReceiptPaper(receipt: receipt, sessionsLocalOnly: sessionsLocalOnly,
+        return ReceiptPaper(receipt: receipt, language: language, sessionsLocalOnly: sessionsLocalOnly,
                             torn: progress, tearFromRight: state.fromRight, tearSeed: state.seed)
             .fixedSize(horizontal: false, vertical: true)
             .background(GeometryReader { paper in

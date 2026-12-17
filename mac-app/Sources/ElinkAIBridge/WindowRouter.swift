@@ -184,6 +184,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         if visible {
             runtime.registerSurface(controller.surfaceID)
         } else {
+            runtime.sessionMonitor.cancelInspection(for: controller.id)
             runtime.unregisterSurface(controller.surfaceID)
         }
     }
@@ -256,6 +257,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
             }
             controller.onClose = { [weak self] id in
                 guard let self else { return }
+                self.runtime.sessionMonitor.cancelInspection(for: id)
                 self.mainWindows.removeValue(forKey: id)
                 if self.lastFocusedMainWindowID == id {
                     self.lastFocusedMainWindowID = self.mainWindows.keys.first

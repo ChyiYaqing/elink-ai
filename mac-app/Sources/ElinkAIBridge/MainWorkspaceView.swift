@@ -7,18 +7,21 @@ struct MainWorkspaceView: View {
     @ObservedObject private var cloud: CloudAccount
     let mesh: MeshMonitor
     let kiwi: KiwiVMMonitor
+    var receiptSessionCounter: ((Date, Date) -> Int)? = nil
     let onNewWindow: (() -> Void)?
     @Environment(\.colorScheme) private var scheme
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
 
     init(model: PanelModel, windowModel: MainWindowModel, cluster: ClusterManager,
-         mesh: MeshMonitor, kiwi: KiwiVMMonitor, onNewWindow: (() -> Void)? = nil) {
+         mesh: MeshMonitor, kiwi: KiwiVMMonitor, receiptSessionCounter: ((Date, Date) -> Int)? = nil,
+         onNewWindow: (() -> Void)? = nil) {
         self.model = model
         self.windowModel = windowModel
         self.cluster = cluster
         self.cloud = cluster.cloud
         self.mesh = mesh
         self.kiwi = kiwi
+        self.receiptSessionCounter = receiptSessionCounter
         self.onNewWindow = onNewWindow
     }
 
@@ -147,7 +150,8 @@ struct MainWorkspaceView: View {
                                : activeProvider == "codex" ? PixelPet.codex : PixelPet.claude,
                            accent: providerAccent, theme: theme,
                            clusterNodes: cluster.enabled ? cluster.nodes : [], store: cluster.store,
-                           layout: .regular, onSelectProvider: { windowModel.destination.provider = $0 },
+                           layout: .regular, language: model.language,
+                           onSelectProvider: { windowModel.destination.provider = $0 },
                            onBack: {})
                 .id("\(activeProvider)|\(accountScopeKey)")
                 .glassCard(theme)
@@ -155,7 +159,8 @@ struct MainWorkspaceView: View {
             SessionsWorkspaceView(model: model, windowModel: windowModel, theme: theme)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
-                        layout: .regular, onBack: {})
+                        layout: .regular, language: model.language,
+                        sessionCounter: receiptSessionCounter, onBack: {})
                 .id(accountScopeKey)
                 .glassCard(theme)
         case .mesh:

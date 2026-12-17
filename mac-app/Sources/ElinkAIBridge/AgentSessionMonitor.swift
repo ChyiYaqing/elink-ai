@@ -2082,13 +2082,26 @@ final class AgentSessionMonitor {
 
     private let discovery = ProcessDiscovery()
     private let scanner = SessionScanner()
+    private let inspectSession: ((AgentSession) -> SessionInspection)?
     private var tracker = LivenessTracker()
     private let queue = DispatchQueue(label: "ai.elink.agent-sessions", qos: .utility)
     /// 独立的详情解析队列：打开长会话时绝不阻塞 3 秒一次的存活轮询。
     private let inspectionQueue = DispatchQueue(label: "ai.elink.agent-session-inspect", qos: .userInitiated)
     private let inspectLock = NSLock()
     private var inspectGeneration: UInt64 = 0
-    private var consumerGenerations: [AnyHashable: UInt64] = [:]
+    private struct ConsumerInspectionState {
+        // 窗口隐藏后立即恢复时会复用 consumer，旧任务不能接管新请求。
+        let id = UUID()
+        var sessionID: String
+        var switchGeneration: UInt64 = 1
+        var running = false
+        var pending: (session: AgentSession, completion: (SessionInspection) -> Void)?
+    }
+    private var consumerStates: [AnyHashable: ConsumerInspectionState] = [:]
+
+    init(inspectSession: ((AgentSession) -> SessionInspection)? = nil) {
+        self.inspectSession = inspectSession
+    }
 
     func poll(completion: @escaping ([AgentSession]) -> Void) {
         queue.async { [weak self] in
@@ -2104,31 +2117,64 @@ final class AgentSessionMonitor {
 
     func inspect(session: AgentSession, consumer: AnyHashable = "default",
                  completion: @escaping (SessionInspection) -> Void) {
-        let (clearGen, reqGen) = inspectLock.withLock {
-            consumerGenerations[consumer, default: 0] &+= 1
-            return (inspectGeneration, consumerGenerations[consumer]!)
-        }
-        let isCurrent = { [weak self] in
-            guard let self else { return false }
-            return self.inspectLock.withLock {
-                self.inspectGeneration == clearGen && self.consumerGenerations[consumer] == reqGen
+        inspectLock.withLock {
+            var state = consumerStates[consumer] ?? ConsumerInspectionState(sessionID: session.id)
+            // 同会话刷新只合并下一次请求，不能让正在解析的快照失效。
+            if state.sessionID != session.id {
+                state.sessionID = session.id
+                state.switchGeneration &+= 1
+            }
+            state.pending = (session, completion)
+            let running = state.running
+            state.running = true
+            consumerStates[consumer] = state
+            guard !running else { return }
+            let clearGen = inspectGeneration
+            let stateID = state.id
+            inspectionQueue.async { [weak self] in
+                self?.runInspections(for: consumer, stateID: stateID, clearGen: clearGen)
             }
         }
-        inspectionQueue.async { [weak self] in
-            guard let self, isCurrent() else { return }
-            let result = self.scanner.inspect(session: session)
-            guard isCurrent() else { return }
+    }
+
+    private func runInspections(for consumer: AnyHashable, stateID: UUID, clearGen: UInt64) {
+        func next() -> (AgentSession, (SessionInspection) -> Void, UInt64)? {
+            inspectLock.withLock {
+                guard inspectGeneration == clearGen, let state = consumerStates[consumer],
+                      state.id == stateID else { return nil }
+                guard let pending = state.pending else {
+                    consumerStates[consumer]?.running = false
+                    return nil
+                }
+                consumerStates[consumer]?.pending = nil
+                return (pending.session, pending.completion, state.switchGeneration)
+            }
+        }
+        let isCurrent = { [weak self] (generation: UInt64) in
+            guard let self else { return false }
+            return self.inspectLock.withLock {
+                self.inspectGeneration == clearGen && self.consumerStates[consumer]?.id == stateID
+                    && self.consumerStates[consumer]?.switchGeneration == generation
+            }
+        }
+        while let (session, completion, generation) = next() {
+            let result = inspectSession?(session) ?? scanner.inspect(session: session)
+            guard isCurrent(generation) else { continue }
             DispatchQueue.main.async {
-                guard isCurrent() else { return }
+                guard isCurrent(generation) else { return }
                 completion(result)
             }
         }
     }
 
+    func cancelInspection(for consumer: AnyHashable) {
+        inspectLock.withLock { consumerStates[consumer] = nil }
+    }
+
     func clearInspectionCache() {
         inspectLock.withLock {
             inspectGeneration &+= 1
-            consumerGenerations.removeAll()
+            consumerStates.removeAll()
             inspectionQueue.async { [weak self] in self?.scanner.clearInspectionCache() }
         }
     }

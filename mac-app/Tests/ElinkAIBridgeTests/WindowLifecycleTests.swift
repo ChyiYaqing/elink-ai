@@ -304,6 +304,28 @@ final class WindowLifecycleTests: XCTestCase {
         XCTAssertEqual(policies, [.accessory, .regular, .accessory])
     }
 
+    @MainActor
+    func testMinimizeAndCloseCancelOnlyTheAffectedWindowInspection() throws {
+        let router = makeRouter()
+        let first = router.openMainWindow()
+        let second = router.openMainWindow(createNew: true)
+        let window = try XCTUnwrap(first.window)
+        defer { second.window?.close() }
+        let monitor = router.runtime.sessionMonitor
+        func waitForSecondWindow() {
+            let delivered = expectation(description: "remaining window received result")
+            monitor.inspect(session: session, consumer: second.id) { _ in delivered.fulfill() }
+            wait(for: [delivered], timeout: 3)
+        }
+        monitor.inspect(session: session, consumer: first.id) { _ in XCTFail("Minimized window received result") }
+        first.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: window))
+        waitForSecondWindow()
+        first.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        monitor.inspect(session: session, consumer: first.id) { _ in XCTFail("Closed window received result") }
+        window.close()
+        waitForSecondWindow()
+    }
+
     func testMinimizeAndHideRestoreOnlyVisibleMainWindowsAndSettings() throws {
         let router = makeRouter()
         let first = router.openMainWindow()

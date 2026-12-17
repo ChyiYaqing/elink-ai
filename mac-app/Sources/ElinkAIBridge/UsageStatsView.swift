@@ -416,6 +416,7 @@ struct UsageStatsView: View {
     /// 测试去开用户的真实数据库——读是小事，建表和写入不是。
     var store: UsageStore = .shared
     var layout: WorkspaceLayoutStyle = .compact
+    var language: AppLanguage = AppLanguage.current
     var onSelectProvider: ((String) -> Void)? = nil
     var availableProviders: [String] = ["claude", "codex", "gemini"]
     let onBack: () -> Void
@@ -569,6 +570,7 @@ struct UsageStatsView: View {
         Picker(tr("时间范围", "Time range"), selection: $range) {
             ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
         }
+        .id(language)
         .pickerStyle(.segmented)
         .labelsHidden()
         .frame(maxWidth: .infinity)
