@@ -42,6 +42,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
     let model = SettingsWindowModel()
     private(set) var window: NSWindow?
     var onClose: (() -> Void)?
+    var onVisibilityChange: ((Bool) -> Void)?
     private let runtime: AppRuntime
     private let frameAutosaveName: String?
     private let presentWindow: ((NSWindow) -> Void)?
@@ -92,6 +93,16 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
 
     func close() {
         window?.close()
+    }
+
+    func windowDidMiniaturize(_ notification: Notification) {
+        guard let minimized = notification.object as? NSWindow, minimized === window else { return }
+        onVisibilityChange?(false)
+    }
+
+    func windowDidDeminiaturize(_ notification: Notification) {
+        guard let restored = notification.object as? NSWindow, restored === window else { return }
+        onVisibilityChange?(true)
     }
 
     func windowWillClose(_ notification: Notification) {

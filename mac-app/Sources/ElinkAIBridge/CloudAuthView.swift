@@ -44,8 +44,8 @@ struct CloudAuthView: View {
                 Spacer(minLength: 12)
                 if cloud.signedIn {
                     Text(tr("已开启同步", "Sync is on")).font(.system(size: 28, weight: .bold))
-                    Text(tr("你可以在菜单栏的「多机同步」中管理设备。",
-                            "Manage devices in Multi-Host Sync in the menu bar."))
+                    Text(tr("你可以在「设置 → 账号与同步」中管理设备。",
+                            "Manage devices in Settings → Accounts & Sync."))
                         .foregroundStyle(.primary.opacity(0.68)).padding(.top, 10).padding(.bottom, 24)
                     primaryButton(tr("完成", "Done"), action: close)
                 } else {

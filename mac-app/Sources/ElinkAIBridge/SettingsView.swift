@@ -703,8 +703,7 @@ struct SettingsView: View {
                     .textSelection(.enabled)
                 Spacer()
                 PillButton(title: tr("复制桥接地址", "Copy Bridge Address"), icon: "doc.on.doc", theme: theme) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(baseURL, forType: .string)
+                    model.onCopyBridgeAddress?()
                 }
             }
         }

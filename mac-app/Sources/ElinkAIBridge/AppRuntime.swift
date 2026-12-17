@@ -14,6 +14,7 @@ final class AppRuntime {
     let kiwi: KiwiVMMonitor
     let port: UInt16
     let sessionMonitor: AgentSessionMonitor
+    var isSettingsWindowOpen: () -> Bool = { false }
     private(set) var activeSurfaces: Set<UISurfaceID> = []
     private(set) var uiPollTimer: Timer?
     private(set) var backgroundSessionTimer: Timer?
@@ -43,6 +44,10 @@ final class AppRuntime {
             runtime.reloadPreview()
         }
         var localIPv4 = DeviceClient.localIPv4
+        var copyToPasteboard: (String) -> Void = { value in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(value, forType: .string)
+        }
         var setBridge = DeviceClient.setBridge
         var setMode = DeviceClient.setMode
         var reloadSnapshot: (AppRuntime) -> Void = { $0.reloadSnapshot() }
@@ -151,7 +156,7 @@ final class AppRuntime {
     private func refreshPresentation() {
         model.vpsServers = vpsStore.servers()
         model.deviceConnectionEnabled = hooks.deviceConnectionEnabled()
-        if activeSurfaces.count == 1 {
+        if activeSurfaces.count == 1 && !isSettingsWindowOpen() {
             model.deviceHost = DeviceClient.host
             model.lighthouseURL = MeshMonitor.lighthouse
             model.settingsMessage = nil
@@ -268,6 +273,19 @@ final class AppRuntime {
                                       for: .deviceAutoPair)
                 self.reload()
             }
+        }
+        model.onCopyBridgeAddress = { [weak self] in
+            guard let self else { return }
+            guard let ip = self.hooks.localIPv4() else {
+                self.model.bridgeAddress = "http://127.0.0.1:\(self.port)/v1/status"
+                self.model.settingsMessage = tr("未找到局域网地址，请连接局域网后重试",
+                                                "No LAN IPv4 address found; connect to your LAN and try again")
+                return
+            }
+            let base = "http://\(ip):\(self.port)"
+            self.model.bridgeAddress = "\(base)/v1/status"
+            self.hooks.copyToPasteboard(base)
+            self.model.settingsMessage = tr("已复制桥接地址：\(base)", "Copied bridge address: \(base)")
         }
         model.onPointHere = { [weak self] in
             guard let self, self.model.deviceConnectionEnabled, !self.actionInFlight else { return }

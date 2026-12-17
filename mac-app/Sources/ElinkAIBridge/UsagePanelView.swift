@@ -67,6 +67,7 @@ final class PanelModel: ObservableObject {
     var onSetDeviceConnectionEnabled: ((Bool) -> Void)?
     var onAutoPair: (() -> Void)?
     var onPointHere: (() -> Void)?
+    var onCopyBridgeAddress: (() -> Void)?
     var onOpenDeviceStatus: (() -> Void)?
     var onSetAgentSessionsEnabled: ((Bool) -> Void)?
     var onInspectSession: ((AgentSession, @escaping (SessionInspection) -> Void) -> Void)?

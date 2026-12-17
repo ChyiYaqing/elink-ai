@@ -337,6 +337,35 @@ final class WindowLifecycleTests: XCTestCase {
         controller.close()
     }
 
+    func testMinimizingSettingsPausesPollingWithoutClosingTheWindow() throws {
+        let router = makeRouter()
+        router.setWindowCloseBehavior(.quitApp)
+        router.openSettings(nil)
+        let controller = router.settingsWindow
+        let window = try XCTUnwrap(controller.window)
+        let runtime = router.runtime
+        let timer = try XCTUnwrap(runtime.uiPollTimer)
+        runtime.model.deviceHost = "draft.local:9999"
+
+        controller.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: window))
+        XCTAssertTrue(runtime.activeSurfaces.isEmpty)
+        XCTAssertFalse(timer.isValid)
+        XCTAssertNil(runtime.uiPollTimer)
+        XCTAssertEqual(router.openRegularWindows, [.settings])
+        XCTAssertTrue(controller.window === window)
+        XCTAssertEqual(policies, [.accessory, .regular])
+        XCTAssertEqual(terminations, 0)
+
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        XCTAssertEqual(runtime.activeSurfaces, [.settings])
+        XCTAssertTrue(try XCTUnwrap(runtime.uiPollTimer).isValid)
+        XCTAssertEqual(runtime.model.deviceHost, "draft.local:9999")
+        XCTAssertEqual(policies, [.accessory, .regular])
+        XCTAssertEqual(terminations, 0)
+        controller.close()
+        XCTAssertEqual(terminations, 1)
+    }
+
     func testSettingsBehaviorSyncAndQuitOnLastClose() {
         let router = makeRouter()
         AppBehaviorSettings.setDockVisibilityPolicy(.always, in: defaults)

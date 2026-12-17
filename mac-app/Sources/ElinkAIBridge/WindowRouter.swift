@@ -34,9 +34,17 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         self.defaults = defaults
         self.hooks = hooks
         super.init()
+        runtime.isSettingsWindowOpen = { [weak self] in self?.settingsWindow.window != nil }
         runtime.model.onOpenSettings = { [weak self] section in self?.showSettingsWindow(section: section) }
         settingsWindow.model.onSelectWindowCloseBehavior = { [weak self] in self?.setWindowCloseBehavior($0) }
         settingsWindow.model.onSelectDockVisibilityPolicy = { [weak self] in self?.setDockVisibilityPolicy($0) }
+        settingsWindow.onVisibilityChange = { [weak self] visible in
+            if visible {
+                self?.runtime.registerSurface(.settings)
+            } else {
+                self?.runtime.unregisterSurface(.settings)
+            }
+        }
         settingsWindow.onClose = { [weak self] in
             self?.runtime.unregisterSurface(.settings)
             self?.unregisterRegularWindow(.settings)

@@ -525,6 +525,34 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testCopyBridgeAddressUsesCurrentLANAddressAndSkipsCopyWhenOffline() throws {
+        var ip: String? = "192.168.1.10"
+        var copied: [String] = []
+        let runtime = try makeRuntime {
+            $0.localIPv4 = { ip }
+            $0.copyToPasteboard = { copied.append($0) }
+        }
+        runtime.registerSurface(.settings)
+        defer { runtime.unregisterSurface(.settings) }
+        let model = runtime.model
+        XCTAssertEqual(model.bridgeAddress, "http://192.168.1.10:8765/v1/status")
+
+        ip = "192.168.2.20"
+        model.onCopyBridgeAddress?()
+        let base = "http://192.168.2.20:8765"
+        XCTAssertEqual(copied, [base])
+        XCTAssertEqual(model.bridgeAddress, "\(base)/v1/status")
+        XCTAssertEqual(model.settingsMessage, tr("已复制桥接地址：\(base)", "Copied bridge address: \(base)"))
+
+        ip = nil
+        model.onCopyBridgeAddress?()
+        XCTAssertEqual(copied, [base])
+        XCTAssertEqual(model.bridgeAddress, "http://127.0.0.1:8765/v1/status")
+        XCTAssertEqual(model.settingsMessage, tr("未找到局域网地址，请连接局域网后重试",
+                                                 "No LAN IPv4 address found; connect to your LAN and try again"))
+    }
+
+    @MainActor
     func testSupersededBridgeResponseCannotOverwriteDeviceAction() throws {
         var bridges: [(Error?) -> Void] = []
         var finishMode: ((Error?) -> Void)?
