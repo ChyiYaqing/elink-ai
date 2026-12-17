@@ -20,6 +20,7 @@ final class PanelModel: ObservableObject {
     @Published var previewImage: NSImage?
     @Published var deviceSummary = tr("正在连接设备…", "Connecting to device…")
     @Published var deviceActionError: String?
+    @Published var deviceReportedError: String?
     @Published var deviceBadge = tr("连接中", "Connecting")
     @Published var deviceHealthy = false
     @Published var mode = "dashboard"
@@ -27,13 +28,6 @@ final class PanelModel: ObservableObject {
     @Published var showsMonitor = false
     @Published var busy = false
     @Published var refreshingUsage = false
-    @Published var overlay: PanelOverlay = .none {
-        didSet {
-            guard case .session = oldValue else { return }
-            if case .session = overlay { return }
-            onCloseSessionInspection?()
-        }
-    }
     /// 本机出口的 NAT 观测，由 LinkMonitor 经 AppRuntime 同步过来
     @Published var natObservation: StunObservation?
     @Published var natUnavailable = false
@@ -74,52 +68,8 @@ final class PanelModel: ObservableObject {
     var onOpenDeviceStatus: (() -> Void)?
     var onSetAgentSessionsEnabled: ((Bool) -> Void)?
     var onInspectSession: ((AgentSession, AnyHashable, @escaping (SessionInspection) -> Void) -> Void)?
-    var onCloseSessionInspection: (() -> Void)?
     var onSaveClaudeToken: ((String, @escaping (Bool) -> Void) -> Void)?
     var onRemoveClaudeToken: (() -> Bool)?
-
-    // 兼容现有绑定。旧页面的关闭回调不能关掉后来打开的页面。
-    var showReceipt: Bool {
-        get { overlay == .receipt }
-        set { setOverlay(.receipt, visible: newValue) }
-    }
-
-    var showMesh: Bool {
-        get { overlay == .mesh }
-        set { setOverlay(.mesh, visible: newValue) }
-    }
-
-    var showVPS: Bool {
-        get { overlay == .vps }
-        set { setOverlay(.vps, visible: newValue) }
-    }
-
-    private func setOverlay(_ page: PanelOverlay, visible: Bool) {
-        if visible { overlay = page }
-        else if overlay == page { overlay = .none }
-    }
-
-    var statsProvider: String? {
-        get {
-            if case let .stats(provider) = overlay { return provider }
-            return nil
-        }
-        set {
-            if let newValue { overlay = .stats(provider: newValue) }
-            else if case .stats = overlay { overlay = .none }
-        }
-    }
-
-    var inspectedSession: AgentSession? {
-        get {
-            if case let .session(session) = overlay { return session }
-            return nil
-        }
-        set {
-            if let newValue { overlay = .session(newValue) }
-            else if case .session = overlay { overlay = .none }
-        }
-    }
 
     var showGeminiCard: Bool {
         gemini.accounts?.isEmpty == false
@@ -135,328 +85,7 @@ final class PanelModel: ObservableObject {
     }
 }
 
-struct UsagePanelView: View {
-    @ObservedObject var model: PanelModel
-    @ObservedObject var cluster: ClusterManager
-    @ObservedObject private var cloud: CloudAccount
-    @ObservedObject var mesh: MeshMonitor
-    @ObservedObject var kiwi: KiwiVMMonitor
-    @Environment(\.colorScheme) private var scheme
-    @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
-
-    init(model: PanelModel, cluster: ClusterManager, mesh: MeshMonitor, kiwi: KiwiVMMonitor) {
-        self.model = model
-        self.cluster = cluster
-        self.cloud = cluster.cloud
-        self.mesh = mesh
-        self.kiwi = kiwi
-    }
-
-    var body: some View {
-        let theme = PanelTheme(appearance.scheme ?? scheme, model.theme)
-        VStack(spacing: 12) {
-            header(theme)
-            // 详情页作为覆盖层，保持面板尺寸稳定，避免弹窗因高度突变而跳位
-            ZStack(alignment: .top) {
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 12) {
-                        // fixedSize 让 HStack 取最高卡片的高度，卡片再撑满对齐
-                        HStack(alignment: .top, spacing: 10) {
-                            ProviderCard(name: "Claude", pet: PixelPet.claude,
-                                         accent: PanelTheme.claudeColor(dark: theme.dark),
-                                         status: model.claude, theme: theme,
-                                         localAccount: model.localAccounts.claude.map {
-                                             (tr("本机 Claude Code 配置", "Local Claude Code profile"), $0)
-                                         },
-                                         cost: model.claudeCost) {
-                                Log.user("open Claude usage statistics")
-                                withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "claude" }
-                            }
-                            ProviderCard(name: "Codex", pet: PixelPet.codex,
-                                         accent: PanelTheme.codexColor(dark: theme.dark),
-                                         status: model.codex, theme: theme,
-                                         cost: model.codexCost) {
-                                Log.user("open Codex usage statistics")
-                                withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "codex" }
-                            }
-                            if model.showGeminiCard {
-                                ProviderCard(name: "Gemini", pet: PixelPet.gemini,
-                                             accent: PanelTheme.geminiColor(dark: theme.dark),
-                                             status: model.gemini, theme: theme,
-                                             localAccount: model.localAccounts.antigravity.map {
-                                                 (tr("本机 Antigravity 登录", "Local Antigravity login"), $0)
-                                             },
-                                             cost: model.geminiCost, primaryIsFiveHour: false) {
-                                    Log.user("open Gemini usage statistics")
-                                    withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "gemini" }
-                                }
-                            }
-                        }
-                        .fixedSize(horizontal: false, vertical: true)
-                        if model.agentSessionsEnabled && !model.agentSessions.isEmpty {
-                            AgentSessionsCard(sessions: model.agentSessions, theme: theme) { session in
-                                withAnimation(.easeOut(duration: 0.2)) {
-                                    model.inspectedSession = session
-                                }
-                            }
-                        }
-                        if kiwi.configured {
-                            VpsCard(monitor: kiwi, theme: theme) {
-                                Log.user("open vps detail")
-                                withAnimation(.easeOut(duration: 0.2)) { model.showVPS = true }
-                            }
-                        }
-                        meshCard(theme)
-                        if model.deviceConnectionEnabled || overlayVisible {
-                            deviceCard(theme)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                }
-                .opacity(overlayVisible ? 0 : 1)
-                .allowsHitTesting(!overlayVisible)
-                switch model.overlay {
-                case .none:
-                    EmptyView()
-                case let .stats(provider):
-                    statsCard(provider, theme)
-                        .transition(.opacity)
-                case .receipt:
-                    ReceiptView(theme: theme, clusterEnabled: cluster.enabled) {
-                        Log.user("close usage receipt")
-                        withAnimation(.easeOut(duration: 0.2)) { model.showReceipt = false }
-                    }
-                    .glassCard(theme)
-                    .transition(.opacity)
-                case .mesh:
-                    meshDetail(theme)
-                        .transition(.opacity)
-                case .vps:
-                    VpsDetailView(monitor: kiwi, theme: theme, onRename: { veid, label in
-                        model.onRenameVPS?(veid, label)
-                    }, onOpenSettings: {
-                        model.onOpenSettings?(.network)
-                    }) {
-                        Log.user("close vps detail")
-                        withAnimation(.easeOut(duration: 0.2)) { model.showVPS = false }
-                    }
-                    .transition(.opacity)
-                case let .session(session):
-                    SessionDetailView(
-                        session: activeInspectedSession(session),
-                        theme: theme,
-                        loadInspection: { target, completion in
-                            if let loader = model.onInspectSession {
-                                loader(target, UISurfaceID.popover, completion)
-                            } else {
-                                DispatchQueue.global(qos: .userInitiated).async {
-                                    let res = SessionScanner.inspectFile(
-                                        URL(fileURLWithPath: target.id),
-                                        kind: target.kind,
-                                        fallbackModel: target.model,
-                                        mtime: target.lastModified
-                                    )
-                                    DispatchQueue.main.async { completion(res) }
-                                }
-                            }
-                        },
-                        onBack: {
-                            Log.user("close session detail")
-                            withAnimation(.easeOut(duration: 0.2)) { model.inspectedSession = nil }
-                        }
-                    )
-                    .glassCard(theme)
-                    .transition(.opacity)
-                }
-            }
-            footer(theme)
-        }
-        .padding(16)
-        .frame(width: model.showGeminiCard ? 648 : 440)
-        .frame(maxHeight: model.panelMaxHeight)
-        .background(theme.backgroundGradient)
-        .environment(\.colorScheme, appearance.scheme ?? scheme)
-    }
-
-    private func activeInspectedSession(_ current: AgentSession) -> AgentSession {
-        for root in model.agentSessions {
-            if root.id == current.id { return root }
-            if let child = root.children.first(where: { $0.id == current.id }) { return child }
-        }
-        return current
-    }
-
-    /// 设置、用量统计、对账单、Nebula、VPS、会话详情几页互斥，都盖在主列表上。
-    var overlayVisible: Bool { model.overlay != .none }
-
-    private func header(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 10) {
-            Group {
-                if let logo = AppLogo.image {
-                    Image(nsImage: logo)
-                        .resizable()
-                        .interpolation(.high)
-                        .aspectRatio(contentMode: .fit)
-                } else {
-                    RoundedRectangle(cornerRadius: 8).fill(theme.accentGradient)
-                }
-            }
-            .frame(width: 30, height: 30)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Elink AI")
-                    .font(.system(size: 16, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                Text(model.updatedText)
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(theme.textTertiary)
-            }
-            Spacer()
-            if cloud.needsLogin {
-                PillButton(title: tr("重新登录", "Sign In"), icon: "person.crop.circle.badge.exclamationmark", theme: theme) {
-                    model.onOpenSettings?(.accounts)
-                }
-                .disabled(overlayVisible)
-            } else if cluster.enabled {
-                StateBadge(
-                    text: tr("\(max(1, cluster.nodes.filter { $0.isOnline() }.count))/\(max(1, cluster.nodes.count)) 台",
-                             "\(max(1, cluster.nodes.filter { $0.isOnline() }.count))/\(max(1, cluster.nodes.count)) Hosts"),
-                    color: cluster.nodes.allSatisfy { $0.isOnline() }
-                        ? theme.statusHealthy : theme.statusWarning
-                )
-            }
-            PillButton(title: tr("对账单", "Receipt"), icon: "printer", theme: theme) {
-                Log.user("open usage receipt")
-                withAnimation(.easeOut(duration: 0.2)) { model.showReceipt = true }
-            }
-            .disabled(overlayVisible)
-            PillButton(title: model.refreshingUsage ? tr("刷新中", "Refreshing") : tr("刷新", "Refresh"),
-                       icon: "arrow.clockwise", theme: theme) {
-                model.onRefreshAll?()
-            }
-            .disabled(model.refreshingUsage)
-        }
-    }
-
-    private func deviceCard(_ theme: PanelTheme) -> some View {
-        VStack(spacing: 10) {
-            HStack(spacing: 6) {
-                Image(systemName: "display")
-                    .font(.system(size: 10, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary)
-                Text(tr("电子纸屏幕", "E-Paper Screen"))
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                Spacer()
-                StateBadge(text: model.deviceBadge,
-                           color: model.deviceHealthy ? theme.statusHealthy : theme.statusWarning)
-            }
-            if let image = model.previewImage {
-                Image(nsImage: image)
-                    .resizable()
-                    .aspectRatio(contentMode: .fit)
-                    .clipShape(RoundedRectangle(cornerRadius: 8))
-                    .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.glassBorder, lineWidth: 1))
-            } else {
-                RoundedRectangle(cornerRadius: 8)
-                    .fill(theme.progressTrack)
-                    .frame(height: 140)
-                    .overlay(
-                        Text(tr("等待设备画面…", "Waiting for device screen…"))
-                            .font(.system(size: 10))
-                            .foregroundStyle(theme.textTertiary)
-                    )
-            }
-            if model.showsMonitor {
-                // 屏上是监控页时，下面的模式选择器决定的是「切回用量面板后」的排版，
-                // 不是此刻屏幕的内容。不说清楚就会以为选择器坏了。
-                Text(tr("屏幕空闲中，正显示设备监控页；有 AI 活动时自动切回用量面板。",
-                        "Idle: the panel is showing the device monitor and returns to usage when AI activity resumes."))
-                    .font(.system(size: 10))
-                    .foregroundStyle(theme.textTertiary)
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            VStack(spacing: 8) {
-                Picker("", selection: Binding(
-                    get: { model.mode },
-                    set: { model.onSetMode?($0) }
-                )) {
-                    Text(tr("总览", "Overview")).tag("dashboard")
-                    Text("Claude").tag("claude")
-                    Text("Codex").tag("codex")
-                    Text("Gemini").tag("gemini")
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .tint(theme.controlAccent)
-                .frame(maxWidth: .infinity)
-                HStack(spacing: 8) {
-                    Spacer()
-                    PillButton(title: tr("智能刷新", "Smart Refresh"), icon: "wand.and.stars", theme: theme) {
-                        model.onDeviceRefresh?("smart")
-                    }
-                    PillButton(title: tr("完整刷新", "Full Refresh"), icon: "arrow.triangle.2.circlepath", theme: theme) {
-                        model.onDeviceRefresh?("full")
-                    }
-                }
-            }
-            .disabled(model.busy)
-            Text(model.deviceSummary)
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(theme.textTertiary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .frame(maxWidth: .infinity, alignment: .leading)
-        }
-        .padding(12)
-        .glassCard(theme)
-    }
-
-    private func statsCard(_ provider: String, _ theme: PanelTheme) -> some View {
-        let title: String
-        let pet: [String]
-        let accent: Color
-        switch provider {
-        case "claude":
-            title = "Claude"
-            pet = PixelPet.claude
-            accent = PanelTheme.claudeColor(dark: theme.dark)
-        case "gemini":
-            title = "Gemini"
-            pet = PixelPet.gemini
-            accent = PanelTheme.geminiColor(dark: theme.dark)
-        default:
-            title = "Codex"
-            pet = PixelPet.codex
-            accent = PanelTheme.codexColor(dark: theme.dark)
-        }
-        return UsageStatsView(
-            provider: provider,
-            title: title,
-            pet: pet,
-            accent: accent,
-            theme: theme,
-            clusterNodes: cluster.enabled ? cluster.nodes : [],
-            onBack: {
-                Log.user("close \(title) usage statistics")
-                withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = nil }
-            }
-        )
-        .id(provider)
-        .glassCard(theme)
-    }
-
-    private func meshDetail(_ theme: PanelTheme) -> some View {
-        MeshDetailView(mesh: mesh, panel: model, theme: theme) {
-            Log.user("close nebula overlay")
-            withAnimation(.easeOut(duration: 0.2)) { model.showMesh = false }
-        }
-        // 和用量统计页同一层外壳：表头也在卡里，两页翻过去边界不跳
-        .glassCard(theme)
-    }
-
-    // MARK: - Nebula overlay
-
+enum UsagePanelView {
     /// 微秒是存储单位，因为到同网段主机的 overlay 往返不到一毫秒；亚毫秒保留两位小数，
     /// 否则它们会全都渲染成同一个 "0ms"。
     static func meshLatency(_ micros: Int) -> String {
@@ -485,73 +114,6 @@ struct UsagePanelView: View {
         case .tunnelDown, .unreachable: return theme.statusWarning
         }
     }
-
-    /// nebula overlay：每一台有证书的设备，以及本机能到达哪些。
-    /// 与多机同步刻意分开——那是另一批机器，回答的是另一个问题。
-    ///
-    /// 卡片只回答「现在几台通」，点开在面板内翻到历史那一页，和点 Claude 卡片进用量
-    /// 统计是同一个动作。
-    private func meshCard(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                Log.user("open nebula overlay")
-                withAnimation(.easeOut(duration: 0.2)) { model.showMesh = true }
-            } label: {
-                // 紧凑头部：与主列表里的 Agent 会话、电子纸屏幕保持同一套样式。
-                // settingsHeader 那种 26pt 彩色圆加副标题是设置页的样式，混进来会让
-                // 这张卡比邻居高出一截。
-                HStack(spacing: 6) {
-                    Image(systemName: "network")
-                        .font(.system(size: 10, weight: .semibold))
-                        .foregroundStyle(theme.textSecondary)
-                    Text(tr("Nebula 网络", "Nebula Overlay"))
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
-                        .foregroundStyle(theme.textPrimary)
-                    Spacer()
-                    StateBadge(
-                        text: "\(mesh.hosts.filter { $0.state == .online }.count)/\(mesh.hosts.count)",
-                        color: mesh.hosts.isEmpty || mesh.hosts.contains { $0.state != .online }
-                            ? theme.statusWarning : theme.statusHealthy
-                    )
-                    Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(theme.textTertiary)
-                }
-                .padding(.horizontal, 12)
-                .padding(.top, 12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityLabel(tr("Nebula 网络", "Nebula Overlay"))
-            .accessibilityHint(tr("展开完整的网格视图", "Opens the full overlay view"))
-
-            VStack(alignment: .leading, spacing: 5) {
-                Text(Self.meshSubtitle(
-                    total: mesh.hosts.count,
-                    reachable: mesh.hosts.filter { $0.state == .online }.count,
-                    updatedAt: mesh.updatedAt
-                ))
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(theme.textTertiary)
-                if !mesh.icmpAvailable {
-                    meshNotice(tr("无法打开 ICMP socket，本机可达性暂时测不了",
-                                  "No ICMP socket: reachability unavailable on this host"),
-                               theme: theme)
-                }
-                if let notice = Self.meshRosterNotice(configured: mesh.configured,
-                                                      reachable: mesh.lighthouseReachable) {
-                    meshNotice(notice, theme: theme)
-                }
-            }
-            .padding(.horizontal, 12)
-            .padding(.top, 5)
-            .padding(.bottom, 12)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
 
     /// 名册缺席的两种原因要分开说：没配地址是「去填一个」，连不上是「只能等，先看旧的」。
     /// 合成一句「lighthouse 不可达」会把从没发出过请求的情形说成网络故障。
@@ -614,12 +176,6 @@ struct UsagePanelView: View {
         return head + tr(" · 丢 \(lost)", " · \(lost) lost")
     }
 
-    private func meshNotice(_ text: String, theme: PanelTheme) -> some View {
-        Text(text)
-            .font(.system(size: 8, weight: .medium))
-            .foregroundStyle(theme.statusWarning)
-    }
-
     /// 陈述事实而非好坏：保端口是端口争抢的前提条件，被改写反而不参与争抢，
     /// 所以两种结果都不加警示色，只有判据本身失效时才需要提醒。
     static func clusterNatDetail(_ value: StunObservation?, unavailable: Bool) -> String? {
@@ -643,21 +199,6 @@ struct UsagePanelView: View {
                                    stunUnavailable: Bool = false) -> [SettingsView.ClusterNodeDetailRow] {
         SettingsView.clusterNodeDetails(node, isLocal: isLocal, localEndpoint: localEndpoint,
                                         peers: peers, stun: stun, stunUnavailable: stunUnavailable)
-    }
-
-    private func footer(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            Spacer()
-            CircleIconButton(icon: "gearshape.fill", theme: theme) {
-                Log.user("open settings")
-                model.onOpenSettings?(nil)
-            }
-            CircleIconButton(icon: "power", theme: theme) {
-                Log.user("quit application")
-                Log.flush()
-                NSApp.terminate(nil)
-            }
-        }
     }
 }
 

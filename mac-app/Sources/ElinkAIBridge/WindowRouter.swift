@@ -31,6 +31,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     private let defaults: UserDefaults
     private let hooks: Hooks
     private var languageChanges: AnyCancellable?
+    private var inputSourceChanges: AnyCancellable?
     private var currentActivationPolicy: NSApplication.ActivationPolicy?
     private var appHidden = false
     private var terminating = false
@@ -80,6 +81,10 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     func installMenuAndInitialPolicy(into app: NSApplication) {
         hooks.installMainMenu(app, self)
         applyGlobalHotKey()
+        inputSourceChanges = DistributedNotificationCenter.default()
+            .publisher(for: Notification.Name(kTISNotifySelectedKeyboardInputSourceChanged as String))
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.applyGlobalHotKey() }
         languageChanges = runtime.model.$language.removeDuplicates().dropFirst().sink { [weak self, weak app] language in
             guard let self, let app else { return }
             // tr 读取共享偏好，也支持直接通过模型切换语言。
@@ -268,6 +273,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        inputSourceChanges = nil
         hotKeyManager.unregister()
         Log.flush()
     }

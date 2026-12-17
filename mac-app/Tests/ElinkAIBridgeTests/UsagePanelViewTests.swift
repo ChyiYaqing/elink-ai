@@ -87,7 +87,7 @@ final class UsagePanelViewTests: XCTestCase {
         ))
         let model = PanelModel()
         model.panelMaxHeight = 320
-        let view = UsagePanelView(
+        let view = CompactPopoverView(
             model: model,
             cluster: cluster,
             mesh: MeshMonitor(store: store, lighthouseURL: nil),
@@ -130,29 +130,13 @@ final class UsagePanelViewTests: XCTestCase {
         XCTAssertLessThanOrEqual(pickerFrame.maxX, host.bounds.maxX)
     }
 
-    /// Nebula 那一页现在开在面板里，和用量统计一样是一层覆盖。它原先是 720pt 宽的
-    /// 独立窗口，搬进 440pt 的面板后，页面上的控件不能越出面板宽度。
     @MainActor
-    func testMeshPageOpensInsideThePanelAndFitsItsWidth() {
-        let path = NSTemporaryDirectory() + "elink-panel-\(UUID().uuidString).db"
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        let store = UsageStore(path: path)
-        let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
-            nodeID: "local-node",
-            nodeName: "Local Mac",
-            clusterID: nil,
-            clusterSecret: nil,
-            timezone: nil
-        ))
+    func testMeshDetailFitsNarrowWidthAndRoutesToNetworkSettings() {
+        let store = UsageStore(path: ":memory:")
         let model = PanelModel()
-        model.showMesh = true
-        let view = UsagePanelView(
-            model: model,
-            cluster: cluster,
-            mesh: MeshMonitor(store: store, lighthouseURL: nil),
-            kiwi: KiwiVMMonitor(credentials: [])
-        )
-        let host = NSHostingView(rootView: view)
+        let detail = MeshDetailView(mesh: MeshMonitor(store: store, lighthouseURL: nil),
+                                    panel: model, theme: PanelTheme(.light), onBack: {})
+        let host = NSHostingView(rootView: detail)
         host.frame = NSRect(x: 0, y: 0, width: 440, height: 900)
         host.layoutSubtreeIfNeeded()
 
@@ -161,11 +145,9 @@ final class UsagePanelViewTests: XCTestCase {
         XCTAssertFalse(placeholders.contains { $0.localizedCaseInsensitiveContains("lighthouse") })
         var requested: SettingsSection?
         model.onOpenSettings = { requested = $0 }
-        let detail = MeshDetailView(mesh: view.mesh, panel: model, theme: PanelTheme(.light), onBack: {})
         XCTAssertEqual(detail.configureLighthouseButton.title, "配置 Lighthouse…")
         detail.configureLighthouseButton.action()
         XCTAssertEqual(requested, .network)
-        XCTAssertEqual(model.overlay, .mesh)
         for view in host.descendants
             where view is NSTextField || view is NSSegmentedControl {
             let frame = host.convert(view.bounds, from: view)

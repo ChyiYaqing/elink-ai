@@ -204,7 +204,6 @@ final class WindowLifecycleTests: XCTestCase {
         let model = router.runtime.model
         model.agentSessionsEnabled = false
         model.deviceConnectionEnabled = false
-        model.overlay = .mesh
         let item = NSMenuItem()
         item.action = #selector(AppMenuActions.selectWorkspaceSection(_:))
         XCTAssertFalse(router.validateMenuItem(item))
@@ -215,7 +214,6 @@ final class WindowLifecycleTests: XCTestCase {
             XCTAssertEqual(router.mainWindows.count, 1)
             XCTAssertEqual(router.mainWindows.values.first?.model.destination,
                            WorkspaceDestination(section: section, provider: section == .usage ? "claude" : nil))
-            XCTAssertEqual(model.overlay, .mesh)
         }
         let controller = try XCTUnwrap(router.mainWindows.values.first)
         defer { controller.window?.close() }
@@ -229,21 +227,14 @@ final class WindowLifecycleTests: XCTestCase {
         XCTAssertEqual(mainPresentations.count, 7)
     }
 
-    func testSessionInspectionIsIndependentOfMainAndSettingsNavigation() {
+    func testSettingsPreserveMainWindowSessionDestination() {
         let router = makeRouter()
-        let controller = router.openMainWindow()
+        let destination = WorkspaceDestination(section: .sessions, sessionID: session.id)
+        let controller = router.openMainWindow(destination: destination)
         defer { controller.window?.close() }
-        let model = router.runtime.model
-        var closes = 0
-        model.onCloseSessionInspection = { closes += 1 }
-        model.inspectedSession = session
         router.openSettings(nil)
         router.settingsWindow.close()
-        router.openReceipt(nil)
-        XCTAssertEqual(model.overlay, .session(session))
-        XCTAssertEqual(closes, 0)
-        model.inspectedSession = nil
-        XCTAssertEqual(closes, 1)
+        XCTAssertEqual(controller.model.destination, destination)
     }
 
     func testUsageMenuKeepsTheActiveProviderAndDefaultsToClaude() throws {

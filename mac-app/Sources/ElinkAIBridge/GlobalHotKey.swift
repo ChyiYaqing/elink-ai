@@ -29,12 +29,40 @@ struct HotKeyBinding: Equatable, Hashable, Codable {
         kVK_ANSI_Semicolon: ";", kVK_ANSI_Quote: "'", kVK_ANSI_Slash: "/",
     ]
 
-    var keyEquivalent: String? { Self.keys[Int(keyCode)] }
+    var keyEquivalent: String? { Self.keyEquivalent(for: keyCode) }
+
+    static func keyEquivalent(for keyCode: UInt32) -> String? {
+        guard keyCode != kVK_Space else { return " " }
+        guard let source = TISCopyCurrentKeyboardLayoutInputSource()?.takeRetainedValue() else {
+            return keys[Int(keyCode)]
+        }
+        // 布局数据由输入源持有，翻译完成前不能释放它。
+        return withExtendedLifetime(source) {
+            keyEquivalent(for: keyCode) {
+                guard let property = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) else { return nil }
+                let data = Unmanaged<CFData>.fromOpaque(property).takeUnretainedValue()
+                return UnsafeRawPointer(CFDataGetBytePtr(data))?.assumingMemoryBound(to: UCKeyboardLayout.self)
+            }
+        }
+    }
+
+    static func keyEquivalent(for keyCode: UInt32, layoutProvider: () -> UnsafePointer<UCKeyboardLayout>?) -> String? {
+        guard keyCode != kVK_Space else { return " " }
+        guard let code = UInt16(exactly: keyCode), let layout = layoutProvider() else { return keys[Int(keyCode)] }
+        var state: UInt32 = 0
+        var length = 0
+        var characters = [UniChar](repeating: 0, count: 8)
+        let status = UCKeyTranslate(layout, code, UInt16(kUCKeyActionDisplay), 0, UInt32(LMGetKbdType()),
+                                    OptionBits(kUCKeyTranslateNoDeadKeysMask), &state, characters.count,
+                                    &length, &characters)
+        guard status == noErr, length > 0 else { return keys[Int(keyCode)] }
+        return String(utf16CodeUnits: characters, count: length).lowercased()
+    }
 
     var isValid: Bool {
         modifiers & UInt32(cmdKey | optionKey | controlKey) != 0
             && modifiers & ~UInt32(cmdKey | optionKey | controlKey | shiftKey) == 0
-            && keyEquivalent != nil
+            && Self.keys[Int(keyCode)] != nil
     }
 
     var cocoaModifiers: NSEvent.ModifierFlags {
@@ -46,7 +74,10 @@ struct HotKeyBinding: Equatable, Hashable, Codable {
         return result
     }
 
-    var displayString: String {
+    var displayString: String { displayString(translating: Self.keyEquivalent(for:)) }
+
+    func displayString(translating translate: (UInt32) -> String?) -> String {
+        let keyEquivalent = translate(keyCode)
         let flags = cocoaModifiers
         var text = ""
         if flags.contains(.control) { text += "⌃" }
@@ -56,17 +87,23 @@ struct HotKeyBinding: Equatable, Hashable, Codable {
         return text + (keyEquivalent == " " ? "Space" : keyEquivalent?.uppercased() ?? "?")
     }
 
-    func conflictDescription(against menu: NSMenu?) -> String? {
+    func conflictDescription(against menu: NSMenu?,
+                             translating translate: (UInt32) -> String? = Self.keyEquivalent(for:)) -> String? {
+        let keyEquivalent = translate(keyCode)
         if cocoaModifiers == .command,
            keyCode == UInt32(kVK_Tab) || ["q", "w", "h", "m", " "].contains(keyEquivalent ?? "") {
             return tr("系统保留的快捷键", "Reserved by macOS")
         }
         guard let keyEquivalent else { return nil }
+        return menuConflict(in: menu, keyEquivalent: keyEquivalent)
+    }
+
+    private func menuConflict(in menu: NSMenu?, keyEquivalent: String) -> String? {
         for item in menu?.items ?? [] {
             if item.keyEquivalent.lowercased() == keyEquivalent && item.keyEquivalentModifierMask == cocoaModifiers {
                 return tr("与「\(item.title)」冲突", "Conflicts with “\(item.title)”")
             }
-            if let submenu = item.submenu, let conflict = conflictDescription(against: submenu) {
+            if let submenu = item.submenu, let conflict = menuConflict(in: submenu, keyEquivalent: keyEquivalent) {
                 return conflict
             }
         }

@@ -14,10 +14,27 @@ final class GlobalHotKeyTests: XCTestCase {
         addTeardownBlock { preferences.removePersistentDomain(forName: suite) }
     }
 
+    private func fallback(_ code: UInt32) -> String? {
+        HotKeyBinding.keyEquivalent(for: code, layoutProvider: { nil })
+    }
+
+    func testTranslatedKeyDrivesDisplayAndMenuConflict() {
+        let binding = HotKeyBinding.defaultMainWindow
+        let menu = NSMenu()
+        let item = menu.addItem(withTitle: "Dot", action: nil, keyEquivalent: ".")
+        item.keyEquivalentModifierMask = binding.cocoaModifiers
+        let translate: (UInt32) -> String? = { code in
+            code == UInt32(kVK_ANSI_E) ? "." : nil
+        }
+        XCTAssertEqual(binding.displayString(translating: translate), "⌥⌘.")
+        XCTAssertNil(binding.conflictDescription(against: menu, translating: fallback))
+        XCTAssertTrue(binding.conflictDescription(against: menu, translating: translate)?.contains("Dot") == true)
+    }
+
     func testDefaultRoundTripAndCorruptPreferences() throws {
         XCTAssertTrue(GlobalHotKeySettings.isEnabled(in: defaults))
         XCTAssertEqual(GlobalHotKeySettings.binding(in: defaults), .defaultMainWindow)
-        XCTAssertEqual(HotKeyBinding.defaultMainWindow.displayString, "⌥⌘E")
+        XCTAssertEqual(HotKeyBinding.defaultMainWindow.displayString(translating: fallback), "⌥⌘E")
         GlobalHotKeySettings.setEnabled(false, in: defaults)
         GlobalHotKeySettings.setBinding(HotKeyBinding.presets[1], in: defaults)
         XCTAssertFalse(GlobalHotKeySettings.isEnabled(in: defaults))
@@ -32,16 +49,17 @@ final class GlobalHotKeyTests: XCTestCase {
 
     func testBindingsAndConflicts() {
         let menu = AppMenu.makeMainMenu(target: nil)
-        XCTAssertEqual(HotKeyBinding.presets.map(\.displayString), ["⌥⌘E", "⌃⌥E", "⇧⌘E", "⌥⌘Space"])
+        XCTAssertEqual(HotKeyBinding.presets.map { $0.displayString(translating: fallback) },
+                        ["⌥⌘E", "⌃⌥E", "⇧⌘E", "⌥⌘Space"])
         for binding in HotKeyBinding.presets {
             XCTAssertTrue(binding.isValid)
-            XCTAssertNil(binding.conflictDescription(against: menu))
+            XCTAssertNil(binding.conflictDescription(against: menu, translating: fallback))
         }
         var binding = HotKeyBinding.defaultMainWindow
         XCTAssertEqual(binding.cocoaModifiers, [.option, .command])
-        XCTAssertEqual(binding.keyEquivalent, "e")
+        XCTAssertEqual(fallback(binding.keyCode), "e")
         binding.modifiers = UInt32(controlKey | optionKey | shiftKey | cmdKey)
-        XCTAssertEqual(binding.displayString, "⌃⌥⇧⌘E")
+        XCTAssertEqual(binding.displayString(translating: fallback), "⌃⌥⇧⌘E")
         for modifiers in [0, shiftKey, cmdKey | alphaLock] {
             binding.modifiers = UInt32(modifiers)
             XCTAssertFalse(binding.isValid)
@@ -52,12 +70,12 @@ final class GlobalHotKeyTests: XCTestCase {
         for code in [kVK_ANSI_Comma, kVK_ANSI_N, kVK_ANSI_1] {
             binding.keyCode = UInt32(code)
             XCTAssertTrue(binding.isValid)
-            XCTAssertNil(binding.conflictDescription(against: nil))
-            XCTAssertNotNil(binding.conflictDescription(against: menu))
+            XCTAssertNil(binding.conflictDescription(against: nil, translating: fallback))
+            XCTAssertNotNil(binding.conflictDescription(against: menu, translating: fallback))
         }
         for code in [kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_H, kVK_ANSI_M, kVK_Tab, kVK_Space] {
             binding.keyCode = UInt32(code)
-            XCTAssertNotNil(binding.conflictDescription(against: nil))
+            XCTAssertNotNil(binding.conflictDescription(against: nil, translating: fallback))
         }
     }
 
@@ -66,7 +84,7 @@ final class GlobalHotKeyTests: XCTestCase {
         var trigger: (() -> Void)?
         var manager: GlobalHotKeyManager? = GlobalHotKeyManager(hooks: .init(
             register: { binding, callback in
-                events.append(binding.displayString)
+                events.append(binding.displayString(translating: self.fallback))
                 trigger = callback
                 return .success(NSObject())
             }, unregister: { _ in
@@ -140,7 +158,7 @@ final class GlobalHotKeyTests: XCTestCase {
         let settings = router.settingsWindow.model
         XCTAssertEqual(registered, [.defaultMainWindow])
         XCTAssertTrue(settings.globalHotKeyEnabled)
-        XCTAssertEqual(runtime.model.globalHotKeyDisplay, "⌥⌘E")
+        XCTAssertEqual(runtime.model.globalHotKeyDisplay, HotKeyBinding.defaultMainWindow.displayString)
         trigger?()
         let first = try XCTUnwrap(router.mainWindows.values.first)
         first.model.selectSection(.mesh)
@@ -150,12 +168,12 @@ final class GlobalHotKeyTests: XCTestCase {
         XCTAssertEqual(first.model.destination.section, .mesh)
         settings.selectGlobalHotKeyBinding(HotKeyBinding.presets[1])
         XCTAssertEqual(GlobalHotKeySettings.binding(in: defaults), HotKeyBinding.presets[1])
-        XCTAssertEqual(runtime.model.globalHotKeyDisplay, "⌃⌥E")
+        XCTAssertEqual(runtime.model.globalHotKeyDisplay, HotKeyBinding.presets[1].displayString)
         settings.selectGlobalHotKeyEnabled(false)
         XCTAssertFalse(GlobalHotKeySettings.isEnabled(in: defaults))
         XCTAssertNil(runtime.model.globalHotKeyDisplay)
         XCTAssertNil(trigger)
-        settings.selectGlobalHotKeyBinding(.init(keyCode: UInt32(kVK_ANSI_Q), modifiers: UInt32(cmdKey)))
+        settings.selectGlobalHotKeyBinding(.init(keyCode: UInt32(kVK_Space), modifiers: UInt32(cmdKey)))
         settings.selectGlobalHotKeyEnabled(true)
         XCTAssertNotNil(settings.globalHotKeyConflict)
         XCTAssertEqual(registered.count, 2)

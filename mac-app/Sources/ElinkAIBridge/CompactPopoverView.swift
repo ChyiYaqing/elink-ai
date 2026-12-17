@@ -166,19 +166,38 @@ struct CompactPopoverView: View {
     }
 
     static func meshHealth(configured: Bool, icmpAvailable: Bool, lighthouseReachable: Bool,
-                           hosts: [MeshHostView]) -> (value: String, healthy: Bool) {
-        guard configured else { return (tr("未配置", "Not set"), false) }
-        guard icmpAvailable else { return (tr("不可测", "No ICMP"), false) }
+                           hosts: [MeshHostView], updatedAt: Date?, now: Date = Date())
+        -> (value: String, healthy: Bool, tooltip: String) {
+        guard configured else {
+            return (tr("未配置", "Not set"), false, tr("未配置 Nebula Lighthouse", "Nebula Lighthouse not configured"))
+        }
+        guard icmpAvailable else {
+            return (tr("不可测", "No ICMP"), false, tr("无法打开 ICMP socket", "ICMP socket unavailable"))
+        }
+        guard let updatedAt else {
+            return (tr("等待读取", "Pending"), false, tr("正在读取 Nebula 节点状态", "Loading Nebula host status"))
+        }
         guard !hosts.isEmpty else {
-            return (lighthouseReachable ? tr("暂无节点", "No hosts") : tr("等待读取", "Pending"), false)
+            guard lighthouseReachable else {
+                return (tr("读取失败", "Failed"), false, tr("无法读取 Lighthouse 节点名册", "Failed to fetch Lighthouse roster"))
+            }
+            return (tr("暂无节点", "No hosts"), false, tr("Lighthouse 名册为空", "Lighthouse roster is empty"))
         }
         let reachable = hosts.filter { $0.state == .online }.count
-        return ("\(reachable)/\(hosts.count)", lighthouseReachable && reachable == hosts.count)
+        let value = "\(reachable)/\(hosts.count)"
+        let subtitle = UsagePanelView.meshSubtitle(total: hosts.count, reachable: reachable, updatedAt: updatedAt, now: now)
+        if MeshMonitor.isStale(updatedAt, maxAge: 120, now: now) {
+            return ("\(value) · \(tr("旧", "stale"))", false, subtitle)
+        }
+        if !lighthouseReachable {
+            return ("\(value) · \(tr("失联", "err"))", false, subtitle)
+        }
+        return (value, reachable == hosts.count, subtitle)
     }
 
     static func vpsHealth(servers: [VpsSnapshot], failures: [String: VpsFetchError], updatedAt: Date?,
                           now: Date = Date()) -> (value: String, healthy: Bool, tooltip: String) {
-        guard let updatedAt, !servers.isEmpty || !failures.isEmpty else {
+        guard updatedAt != nil, !servers.isEmpty || !failures.isEmpty else {
             return (tr("更新中", "Updating"), false, tr("正在读取服务器状态", "Loading server status"))
         }
         guard !servers.isEmpty else {
@@ -186,18 +205,24 @@ struct CompactPopoverView: View {
         }
         let running = servers.filter(\.isRunning).count
         let value = "\(running)/\(servers.count)"
-        let tooltip = VpsCard.subtitle(total: servers.count, running: running, updatedAt: updatedAt, now: now)
-        if KiwiVMMonitor.isStale(updatedAt, maxAge: 600, now: now) {
-            return ("\(value) · \(tr("旧", "stale"))", false, tooltip)
+        // 失败时也会发布 updatedAt，缓存快照的年龄要按实际读取时间计算。
+        let oldestFetchedAt = servers.map(\.fetchedAt).min()
+        let subtitle = VpsCard.subtitle(total: servers.count, running: running, updatedAt: oldestFetchedAt, now: now)
+        if !failures.isEmpty {
+            return ("\(value) · \(tr("失败", "err"))", false, tr("最近读取失败 · ", "Latest read failed · ") + subtitle)
         }
-        return (value, running > 0 && running == servers.count && failures.isEmpty, tooltip)
+        if KiwiVMMonitor.isStale(oldestFetchedAt, maxAge: 600, now: now) {
+            return ("\(value) · \(tr("旧", "stale"))", false, subtitle)
+        }
+        return (value, running > 0 && running == servers.count, subtitle)
     }
 
     private func healthStrip(_ theme: PanelTheme) -> some View {
         let nebula = Self.meshHealth(configured: mesh.configured, icmpAvailable: mesh.icmpAvailable,
-                                     lighthouseReachable: mesh.lighthouseReachable, hosts: mesh.hosts)
+                                     lighthouseReachable: mesh.lighthouseReachable, hosts: mesh.hosts,
+                                     updatedAt: mesh.updatedAt)
         return HStack(spacing: 6) {
-            healthPill("Nebula", nebula.value, nebula.healthy, .mesh, theme)
+            healthPill("Nebula", nebula.value, nebula.healthy, .mesh, theme, tooltip: nebula.tooltip)
             if kiwi.configured {
                 let vps = Self.vpsHealth(servers: kiwi.servers, failures: kiwi.failures, updatedAt: kiwi.updatedAt)
                 healthPill("KiwiVM", vps.value, vps.healthy, .vps, theme, tooltip: vps.tooltip)
@@ -226,10 +251,10 @@ struct CompactPopoverView: View {
         .help(tooltip ?? "\(AppMenu.title(for: section)) · \(value)")
     }
 
-    private func deviceStrip(_ theme: PanelTheme) -> some View {
+    func deviceStrip(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             deviceControls(theme)
-            if let error = model.deviceActionError {
+            if let error = model.deviceActionError ?? model.deviceReportedError {
                 Text(error).font(.caption).foregroundStyle(theme.statusWarning).lineLimit(2)
             }
         }

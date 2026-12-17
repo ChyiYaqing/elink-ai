@@ -129,7 +129,6 @@ final class MainWorkspaceTests: XCTestCase {
         XCTAssertEqual(second.model.destination, WorkspaceDestination(section: .sessions, sessionID: "child"))
         second.model.selectSection(.usage)
         XCTAssertEqual(second.model.destination, WorkspaceDestination(section: .usage, provider: "claude"))
-        XCTAssertEqual(runtime.model.overlay, .none)
     }
 
     @MainActor

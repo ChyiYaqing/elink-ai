@@ -90,7 +90,6 @@ final class PopOutRoutingTests: XCTestCase {
             popOut(destination, false)
             XCTAssertEqual(first.model.destination, destination)
             XCTAssertEqual(router.mainWindows.count, 1)
-            XCTAssertEqual(runtime.model.overlay, .none)
         }
         let second = router.popOut(to: .init(section: .receipt), createNew: true)
         XCTAssertNotEqual(first.id, second.id)
@@ -173,10 +172,21 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertTrue(fresh.healthy)
         XCTAssertEqual(fresh.value, "1/1")
         let old = now.addingTimeInterval(-3600)
-        let stale = CompactPopoverView.vpsHealth(servers: [server], failures: [:], updatedAt: old, now: now)
+        var cached = server
+        cached.veid = "2"
+        cached.fetchedAt = old
+        let stale = CompactPopoverView.vpsHealth(servers: [server, cached], failures: [:], updatedAt: now, now: now)
         XCTAssertFalse(stale.healthy)
-        XCTAssertEqual(stale.value, "1/1 · " + tr("旧", "stale"))
-        XCTAssertEqual(stale.tooltip, VpsCard.subtitle(total: 1, running: 1, updatedAt: old, now: now))
+        XCTAssertEqual(stale.value, "2/2 · " + tr("旧", "stale"))
+        XCTAssertEqual(stale.tooltip, VpsCard.subtitle(total: 2, running: 2, updatedAt: old, now: now))
+        for snapshot in [server, cached] {
+            let error = CompactPopoverView.vpsHealth(servers: [snapshot], failures: [snapshot.veid: .unreachable],
+                                                     updatedAt: now, now: now)
+            XCTAssertFalse(error.healthy)
+            XCTAssertEqual(error.value, "1/1 · " + tr("失败", "err"))
+            XCTAssertEqual(error.tooltip, tr("最近读取失败 · ", "Latest read failed · ")
+                + VpsCard.subtitle(total: 1, running: 1, updatedAt: snapshot.fetchedAt, now: now))
+        }
         let pending = CompactPopoverView.vpsHealth(servers: [server], failures: [:], updatedAt: nil, now: now)
         XCTAssertFalse(pending.healthy)
         XCTAssertEqual(pending.value, tr("更新中", "Updating"))
@@ -186,25 +196,62 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     func testMeshHealthRequiresConfigurationICMPAndHosts() {
+        let now = Date(timeIntervalSince1970: 10_000)
         let host = MeshHostView(name: "test", overlay: "10.0.0.1", state: .online)
         let unset = CompactPopoverView.meshHealth(configured: false, icmpAvailable: true,
-                                                  lighthouseReachable: true, hosts: [])
+                                                  lighthouseReachable: true, hosts: [], updatedAt: nil)
         XCTAssertFalse(unset.healthy)
         XCTAssertEqual(unset.value, tr("未配置", "Not set"))
         let unavailable = CompactPopoverView.meshHealth(configured: true, icmpAvailable: false,
-                                                        lighthouseReachable: true, hosts: [host])
+                                                        lighthouseReachable: true, hosts: [host], updatedAt: nil)
         XCTAssertFalse(unavailable.healthy)
         XCTAssertEqual(unavailable.value, tr("不可测", "No ICMP"))
+        let pending = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
+                                                    lighthouseReachable: false, hosts: [], updatedAt: nil)
+        XCTAssertFalse(pending.healthy)
+        XCTAssertEqual(pending.value, tr("等待读取", "Pending"))
         for reachable in [true, false] {
             let empty = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
-                                                      lighthouseReachable: reachable, hosts: [])
+                                                      lighthouseReachable: reachable, hosts: [], updatedAt: now)
             XCTAssertFalse(empty.healthy)
-            XCTAssertEqual(empty.value, reachable ? tr("暂无节点", "No hosts") : tr("等待读取", "Pending"))
+            XCTAssertEqual(empty.value, reachable ? tr("暂无节点", "No hosts") : tr("读取失败", "Failed"))
+            XCTAssertEqual(empty.tooltip, reachable
+                ? tr("Lighthouse 名册为空", "Lighthouse roster is empty")
+                : tr("无法读取 Lighthouse 节点名册", "Failed to fetch Lighthouse roster"))
             let populated = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
-                                                          lighthouseReachable: reachable, hosts: [host])
+                                                          lighthouseReachable: reachable, hosts: [host],
+                                                          updatedAt: now, now: now)
             XCTAssertEqual(populated.healthy, reachable)
-            XCTAssertEqual(populated.value, "1/1")
+            XCTAssertEqual(populated.value, reachable ? "1/1" : "1/1 · " + tr("失联", "err"))
+            let old = now.addingTimeInterval(-121)
+            let stale = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
+                                                      lighthouseReachable: reachable, hosts: [host],
+                                                      updatedAt: old, now: now)
+            XCTAssertFalse(stale.healthy)
+            XCTAssertEqual(stale.value, "1/1 · " + tr("旧", "stale"))
+            XCTAssertEqual(stale.tooltip, UsagePanelView.meshSubtitle(total: 1, reachable: 1, updatedAt: old, now: now))
         }
+    }
+
+    @MainActor
+    func testDeviceStripShowsReportedErrorAndPrioritizesActionError() throws {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        runtime.model.deviceConnectionEnabled = true
+        let view = CompactPopoverView(model: runtime.model, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
+        func height() -> CGFloat {
+            NSHostingController(rootView: view.deviceStrip(PanelTheme(.light)))
+                .sizeThatFits(in: NSSize(width: 400, height: 300)).height
+        }
+        let normal = height()
+        let info = try DeviceInfo(json: ["device_type": "elink-agent", "stale": false,
+                                         "error": "Render failed\nDisplay busy"])
+        runtime.applyDeviceInfo(.success(info))
+        let reported = height()
+        XCTAssertGreaterThan(reported, normal)
+        runtime.model.deviceActionError = "HTTP 500"
+        let action = height()
+        XCTAssertGreaterThan(action, normal)
+        XCTAssertLessThan(action, reported)
     }
 
     @MainActor

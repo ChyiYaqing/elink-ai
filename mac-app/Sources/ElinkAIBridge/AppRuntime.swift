@@ -148,7 +148,6 @@ final class AppRuntime {
         guard activeSurfaces.remove(id) != nil, activeSurfaces.isEmpty else { return }
         uiPollTimer?.invalidate()
         uiPollTimer = nil
-        model.inspectedSession = nil
         // 后台桥接仍依赖存活追踪，不能 reset 整个监视器。
         sessionMonitor.clearInspectionCache()
         hooks.kiwiStop(kiwi)
@@ -163,6 +162,7 @@ final class AppRuntime {
     private func refreshPresentation() {
         model.vpsServers = vpsStore.servers()
         model.deviceConnectionEnabled = hooks.deviceConnectionEnabled()
+        if !model.deviceConnectionEnabled { model.deviceReportedError = nil }
         if activeSurfaces.count == 1 {
             let settingsOpen = isSettingsWindowOpen()
             if !settingsOpen || syncedDeviceHost == nil || model.deviceHost == syncedDeviceHost {
@@ -244,6 +244,7 @@ final class AppRuntime {
                 self.autoPairGeneration += 1
                 self.model.previewImage = nil
                 self.model.deviceActionError = nil
+                self.model.deviceReportedError = nil
                 self.model.deviceSummary = tr("屏幕连接已关闭", "Screen Connection off")
                 self.model.deviceBadge = tr("已关闭", "Off")
                 self.model.deviceHealthy = false
@@ -343,15 +344,6 @@ final class AppRuntime {
         }
         model.onInspectSession = { [weak self] session, consumer, completion in
             self?.sessionMonitor.inspect(session: session, consumer: consumer, completion: completion)
-        }
-        model.onCloseSessionInspection = { [weak self] in
-            guard let self else { return }
-            self.sessionMonitor.cancelInspection(for: UISurfaceID.popover)
-            guard !self.activeSurfaces.contains(where: {
-                if case .mainWindow = $0 { return true }
-                return false
-            }) else { return }
-            self.sessionMonitor.clearInspectionCache()
         }
         model.onSaveClaudeToken = { [weak self] value, completion in
             guard let self else { completion(false); return }
@@ -615,7 +607,6 @@ final class AppRuntime {
         if !enabled {
             status.updateSessions([])
             if !model.agentSessions.isEmpty { model.agentSessions = [] }
-            model.inspectedSession = nil
         }
         return enabled
     }
@@ -697,22 +688,34 @@ final class AppRuntime {
         DeviceClient.fetchInfo { [weak self] result in
             guard let self, self.model.deviceConnectionEnabled,
                   !self.actionInFlight else { return }
-            switch result {
-            case let .success(info):
-                self.model.mode = info.mode
-                self.model.showsMonitor = info.showsMonitor
-                self.model.deviceSummary = Self.deviceSummary(info)
-                self.model.deviceBadge = info.showsMonitor
+            self.applyDeviceInfo(result)
+        }
+    }
+
+    func applyDeviceInfo(_ result: Result<DeviceInfo, Error>) {
+        switch result {
+        case let .success(info):
+            let reported = info.error?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let hasError = !(reported?.isEmpty ?? true)
+            model.mode = info.mode
+            model.showsMonitor = info.showsMonitor
+            model.deviceSummary = Self.deviceSummary(info)
+            model.deviceReportedError = hasError ? model.deviceSummary : nil
+            model.deviceHealthy = !info.stale && !hasError
+            if hasError {
+                model.deviceBadge = tr("送屏异常", "Error")
+            } else {
+                model.deviceBadge = info.showsMonitor
                     ? tr("监控页", "Monitor")
                     : (info.stale ? tr("数据陈旧", "Stale") : tr("在线", "Online"))
-                self.model.deviceHealthy = !info.stale
-            case let .failure(error):
-                self.model.deviceSummary = tr("设备离线 · \(error.localizedDescription)",
-                                              "Device offline · \(error.localizedDescription)")
-                self.model.deviceBadge = tr("离线", "Offline")
-                self.model.deviceHealthy = false
-                self.model.showsMonitor = false
             }
+        case let .failure(error):
+            model.deviceReportedError = nil
+            model.deviceSummary = tr("设备离线 · \(error.localizedDescription)",
+                                     "Device offline · \(error.localizedDescription)")
+            model.deviceBadge = tr("离线", "Offline")
+            model.deviceHealthy = false
+            model.showsMonitor = false
         }
     }
 
@@ -772,7 +775,7 @@ final class AppRuntime {
                        "none": tr("尚未刷新", "Not refreshed yet")][info.refreshKind]
             ?? info.refreshKind
         let age = info.lastRefreshAge.map { tr(" · \(formatAge($0))前送屏", " · pushed \(formatAge($0)) ago") } ?? ""
-        if let error = info.error, !error.isEmpty {
+        if let error = info.error?.trimmingCharacters(in: .whitespacesAndNewlines), !error.isEmpty {
             return "\(connection)\(version) · \(mode) · \(error)"
         }
         return "\(connection)\(version) · \(mode) · \(refresh)\(age)"
