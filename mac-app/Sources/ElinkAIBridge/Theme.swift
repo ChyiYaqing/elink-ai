@@ -320,6 +320,20 @@ struct VioletPalette: PanelPaletteSpec {
 
 /// 面板主题。未显式选择时用「和纸墨」。
 enum AppTheme: String, CaseIterable {
+    enum Appearance: String {
+        case auto, light, dark
+
+        static let defaultsKey = "elink_appearance"
+
+        var scheme: ColorScheme? {
+            switch self {
+            case .auto: return nil
+            case .light: return .light
+            case .dark: return .dark
+            }
+        }
+    }
+
     case washi
     case violet
 

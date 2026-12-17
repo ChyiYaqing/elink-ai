@@ -155,6 +155,7 @@ struct MeshDetailView: View {
             model.startAutoReload(mesh: mesh)
         }
         .onDisappear { model.stopAutoReload() }
+        .onChange(of: panel.lighthouseURL) { _ in model.load(mesh: mesh) }
         .onChange(of: model.span) { _ in model.load(mesh: mesh) }
     }
 
@@ -214,6 +215,12 @@ struct MeshDetailView: View {
         }
     }
 
+    var configureLighthouseButton: PillButton {
+        PillButton(title: tr("配置 Lighthouse…", "Configure Lighthouse…"), icon: "gearshape.fill", theme: theme) {
+            panel.onOpenSettings?(.network)
+        }
+    }
+
     private var settings: some View {
         VStack(alignment: .leading, spacing: 7) {
             if let nat = UsagePanelView.clusterNatDetail(panel.natObservation,
@@ -229,15 +236,18 @@ struct MeshDetailView: View {
                 }
             }
             HStack(spacing: 8) {
-                TextField(tr("lighthouse 地址，例如 192.168.100.200:8767",
-                             "Lighthouse address, e.g. 192.168.100.200:8767"),
-                          text: $panel.lighthouseURL)
-                    .textFieldStyle(.roundedBorder)
+                Text("Lighthouse")
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(theme.textTertiary)
+                    .frame(width: 62, alignment: .leading)
+                let address = panel.lighthouseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+                Text(address.isEmpty ? tr("未配置", "Not configured") : address)
                     .font(.system(size: 10, design: .monospaced))
-                PillButton(title: tr("保存", "Save"), icon: "checkmark", theme: theme) {
-                    panel.onSaveLighthouse?(panel.lighthouseURL)
-                    model.load(mesh: mesh)
-                }
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                configureLighthouseButton
             }
             Text(tr("设备清单由跑着 elink-tui --headless 的 lighthouse 提供；留空则关闭本视图。",
                     "The roster comes from a lighthouse running elink-tui --headless; empty disables this view."))

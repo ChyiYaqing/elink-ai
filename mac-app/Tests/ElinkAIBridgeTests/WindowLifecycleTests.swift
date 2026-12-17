@@ -6,6 +6,8 @@ final class WindowLifecycleTests: XCTestCase {
     private var defaults: UserDefaults!
     private var policies: [NSApplication.ActivationPolicy] = []
     private var menuTitles: [String] = []
+    private var settingsPresentations = 0
+    private var settingsMiniaturized = false
     private var terminations = 0
     private var openedURLs: [URL] = []
     private let session = AgentSession(id: "one", kind: .claude, title: "Project", snippet: "", model: "Claude",
@@ -28,6 +30,10 @@ final class WindowLifecycleTests: XCTestCase {
         var runtimeHooks = AppRuntime.Hooks()
         runtimeHooks.readClaudeToken = { nil }
         runtimeHooks.deviceConnectionEnabled = { false }
+        runtimeHooks.localIPv4 = { "192.0.2.1" }
+        runtimeHooks.reloadSnapshot = { _ in }
+        runtimeHooks.pollSessions = { _, completion in completion([]) }
+        runtimeHooks.meshRefreshIfStale = { _ in }
         let runtime = AppRuntime(
             status: StatusService(usage: usage, store: store, cluster: cluster), usage: usage, cluster: cluster,
             link: LinkMonitor(store: store, nodeID: { "local" }),
@@ -36,6 +42,7 @@ final class WindowLifecycleTests: XCTestCase {
             port: 8765, updater: UpdateChecker(session: session, defaults: defaults),
             vpsStore: KiwiVMCredentialStore(store: store), hooks: runtimeHooks
         )
+        runtime.updater.setAutomaticallyChecks(false)
         let hooks = WindowRouter.Hooks(
             applyActivationPolicy: { self.policies.append($0) },
             activateApp: { XCTFail("路由测试不应激活应用") },
@@ -44,6 +51,12 @@ final class WindowLifecycleTests: XCTestCase {
                 self.menuTitles.append(AppMenu.makeMainMenu(target: router).items[1].title)
             },
             terminateApp: { self.terminations += 1 },
+            presentSettingsWindow: { window in
+                XCTAssertFalse(window.isVisible)
+                XCTAssertEqual(window.frameAutosaveName, "")
+                self.settingsPresentations += 1
+            },
+            isWindowMiniaturized: { self.settingsMiniaturized || $0.isMiniaturized },
             openURL: { self.openedURLs.append($0); return true }
         )
         let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: hooks)
@@ -154,10 +167,15 @@ final class WindowLifecycleTests: XCTestCase {
         AppLanguage.current = .chinese
         let router = makeRouter()
         XCTAssertEqual(menuTitles, ["文件"])
+        router.openSettings(nil)
+        XCTAssertEqual(router.settingsWindow.window?.title, "设置")
         router.runtime.model.language = .english
+        XCTAssertEqual(router.settingsWindow.window?.title, "Settings")
         router.runtime.model.language = .english
         router.runtime.model.language = .chinese
         XCTAssertEqual(menuTitles, ["文件", "File", "文件"])
+        XCTAssertEqual(router.settingsWindow.window?.title, "设置")
+        router.settingsWindow.close()
     }
 
     func testWorkspaceMenuRoutesEachSectionAndIgnoresInvalidValues() {
@@ -172,7 +190,7 @@ final class WindowLifecycleTests: XCTestCase {
         ]
         let item = NSMenuItem()
         for section in WorkspaceSection.allCases {
-            model.overlay = .settings
+            model.overlay = .session(session)
             let targetsOverview = [WorkspaceSection.overview, .sessions, .screen].contains(section)
             model.pendingOverviewSection = targetsOverview ? nil : .overview
             item.representedObject = section.rawValue
@@ -231,7 +249,7 @@ final class WindowLifecycleTests: XCTestCase {
         XCTAssertEqual(model.pendingOverviewSection, .screen)
     }
 
-    func testSessionInspectionClosesOnceOnExitAndSurvivesSettingsBack() {
+    func testSessionInspectionClosesOnceOnExitAndSurvivesOpeningSettings() {
         let router = makeRouter()
         let model = router.runtime.model
         var closes = 0
@@ -245,11 +263,14 @@ final class WindowLifecycleTests: XCTestCase {
             XCTAssertEqual(closes, 1, section.rawValue)
         }
 
+        let main = UISurfaceID.mainWindow(UUID())
+        router.runtime.registerSurface(main)
+        defer { router.runtime.unregisterSurface(main) }
         model.inspectedSession = session
         closes = 0
         router.openSettings(nil)
         XCTAssertEqual(closes, 0)
-        model.showSettings = false
+        router.settingsWindow.close()
         XCTAssertEqual(model.overlay, .session(session))
         XCTAssertEqual(closes, 0)
         model.inspectedSession = nil
@@ -262,6 +283,7 @@ final class WindowLifecycleTests: XCTestCase {
         router.selectWorkspaceSection(item)
         XCTAssertEqual(model.overlay, .receipt)
         XCTAssertEqual(closes, 2)
+        router.settingsWindow.close()
     }
 
     func testUsageMenuKeepsTheActiveProviderAndDefaultsToClaude() {
@@ -287,6 +309,123 @@ final class WindowLifecycleTests: XCTestCase {
         XCTAssertNil(router.runtime.uiPollTimer)
     }
 
+    func testSettingsReuseRoutingAndLastClose() throws {
+        let router = makeRouter()
+        router.openSettings(nil)
+        let controller = router.settingsWindow
+        let first = try XCTUnwrap(controller.window)
+        XCTAssertEqual(first.contentView?.frame.size, NSSize(width: 720, height: 520))
+        XCTAssertEqual(first.minSize, NSSize(width: 640, height: 460))
+        XCTAssertFalse(first.isReleasedWhenClosed)
+        XCTAssertEqual(controller.model.section, .general)
+        router.runtime.model.onOpenSettings?(.network)
+        XCTAssertEqual(controller.model.section, .network)
+        XCTAssertTrue(first === controller.window)
+        XCTAssertEqual(router.runtime.activeSurfaces, [.settings])
+        XCTAssertEqual(router.openRegularWindows, [.settings])
+        XCTAssertEqual(policies, [.accessory, .regular])
+
+        controller.close()
+        XCTAssertNil(controller.window)
+        XCTAssertTrue(router.runtime.activeSurfaces.isEmpty)
+        XCTAssertNil(router.runtime.uiPollTimer)
+        XCTAssertTrue(router.openRegularWindows.isEmpty)
+        XCTAssertEqual(policies, [.accessory, .regular, .accessory])
+        XCTAssertEqual(terminations, 0)
+        router.openSettings(nil)
+        XCTAssertNotNil(controller.window)
+        XCTAssertFalse(first === controller.window)
+        XCTAssertEqual(controller.model.section, .network)
+        controller.close()
+    }
+
+    func testMinimizingSettingsPausesPollingWithoutClosingTheWindow() throws {
+        let router = makeRouter()
+        router.setWindowCloseBehavior(.quitApp)
+        router.openSettings(nil)
+        let controller = router.settingsWindow
+        let window = try XCTUnwrap(controller.window)
+        let runtime = router.runtime
+        let timer = try XCTUnwrap(runtime.uiPollTimer)
+        runtime.model.deviceHost = "draft.local:9999"
+
+        controller.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: window))
+        XCTAssertTrue(runtime.activeSurfaces.isEmpty)
+        XCTAssertFalse(timer.isValid)
+        XCTAssertNil(runtime.uiPollTimer)
+        XCTAssertEqual(router.openRegularWindows, [.settings])
+        XCTAssertTrue(controller.window === window)
+        XCTAssertEqual(policies, [.accessory, .regular])
+        XCTAssertEqual(terminations, 0)
+
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        XCTAssertEqual(runtime.activeSurfaces, [.settings])
+        XCTAssertTrue(try XCTUnwrap(runtime.uiPollTimer).isValid)
+        XCTAssertEqual(runtime.model.deviceHost, "draft.local:9999")
+        XCTAssertEqual(policies, [.accessory, .regular])
+        XCTAssertEqual(terminations, 0)
+        controller.close()
+        XCTAssertEqual(terminations, 1)
+    }
+
+    func testHidingAppPausesSettingsPollingWithoutClosingTheWindow() throws {
+        let router = makeRouter()
+        router.setWindowCloseBehavior(.quitApp)
+        router.openSettings(nil)
+        let controller = router.settingsWindow
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        let runtime = router.runtime
+        let timer = try XCTUnwrap(runtime.uiPollTimer)
+        let hide = Notification(name: NSApplication.didHideNotification, object: NSApplication.shared)
+        let unhide = Notification(name: NSApplication.didUnhideNotification, object: NSApplication.shared)
+
+        router.applicationDidHide(hide)
+        XCTAssertTrue(runtime.activeSurfaces.isEmpty)
+        XCTAssertFalse(timer.isValid)
+        XCTAssertNil(runtime.uiPollTimer)
+        XCTAssertEqual(router.openRegularWindows, [.settings])
+        XCTAssertEqual(policies, [.accessory, .regular])
+        XCTAssertEqual(terminations, 0)
+
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        XCTAssertTrue(runtime.activeSurfaces.isEmpty)
+        router.applicationDidUnhide(unhide)
+        XCTAssertEqual(runtime.activeSurfaces, [.settings])
+        XCTAssertTrue(try XCTUnwrap(runtime.uiPollTimer).isValid)
+
+        settingsMiniaturized = true
+        controller.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: window))
+        router.applicationDidHide(hide)
+        router.applicationDidUnhide(unhide)
+        XCTAssertTrue(runtime.activeSurfaces.isEmpty)
+        XCTAssertNil(runtime.uiPollTimer)
+        XCTAssertEqual(router.openRegularWindows, [.settings])
+        XCTAssertEqual(terminations, 0)
+    }
+
+    func testSettingsBehaviorSyncAndQuitOnLastClose() {
+        let router = makeRouter()
+        AppBehaviorSettings.setDockVisibilityPolicy(.always, in: defaults)
+        router.runtime.model.onOpenSettings?(.accounts)
+        let model = router.settingsWindow.model
+        XCTAssertEqual(model.section, .accounts)
+        XCTAssertEqual(model.dockVisibilityPolicy, .always)
+        model.selectDockVisibilityPolicy(.whileWindowsOpen)
+        XCTAssertEqual(AppBehaviorSettings.dockVisibilityPolicy(in: defaults), .whileWindowsOpen)
+        router.setDockVisibilityPolicy(.always)
+        XCTAssertEqual(model.dockVisibilityPolicy, .always)
+        router.setWindowCloseBehavior(.quitApp)
+        XCTAssertEqual(model.windowCloseBehavior, .quitApp)
+        router.setWindowCloseBehavior(.keepRunningInMenuBar)
+        model.selectWindowCloseBehavior(.quitApp)
+        XCTAssertEqual(AppBehaviorSettings.windowCloseBehavior(in: defaults), .quitApp)
+        router.settingsWindow.close()
+        XCTAssertEqual(terminations, 1)
+        XCTAssertTrue(router.runtime.activeSurfaces.isEmpty)
+        XCTAssertTrue(router.openRegularWindows.isEmpty)
+    }
+
     func testCheckForUpdatesTargetsSoftwareUpdateInSettings() {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [CloudAPIStub.self]
@@ -297,9 +436,17 @@ final class WindowLifecycleTests: XCTestCase {
         }
         defer { CloudAPIStub.handler = nil }
         let router = makeRouter(session: URLSession(configuration: config))
-        router.checkForUpdates(nil)
-        XCTAssertEqual(router.runtime.model.pendingSettingsTarget, .updates)
-        XCTAssertEqual(router.runtime.model.overlay, .settings)
+        let model = router.settingsWindow.model
+        for requestID in 1...3 {
+            router.checkForUpdates(nil)
+            XCTAssertEqual(model.section, .advanced)
+            XCTAssertEqual(model.scrollAnchor, .updates)
+            XCTAssertEqual(model.scrollRequestID, requestID)
+            model.scrollAnchor = nil
+        }
+        XCTAssertEqual(router.runtime.activeSurfaces, [.settings])
+        XCTAssertEqual(router.openRegularWindows, [.settings])
+        router.settingsWindow.close()
         wait(for: [requested], timeout: 2)
     }
 
@@ -315,8 +462,13 @@ final class WindowLifecycleTests: XCTestCase {
         router.openReceipt(nil)
         XCTAssertEqual(router.runtime.model.overlay, .receipt)
         router.openSettings(nil)
-        XCTAssertEqual(router.runtime.model.overlay, .settings)
-        XCTAssertEqual(presentations, 4)
+        XCTAssertEqual(router.runtime.model.overlay, .receipt)
+        XCTAssertTrue(router.applicationShouldHandleReopen(.shared, hasVisibleWindows: false))
+        XCTAssertEqual(settingsPresentations, 2)
+        XCTAssertTrue(router.applicationShouldHandleReopen(.shared, hasVisibleWindows: true))
+        XCTAssertEqual(settingsPresentations, 2)
+        XCTAssertEqual(presentations, 3)
+        router.settingsWindow.close()
         var refreshes = 0
         router.runtime.model.onRefreshAll = { refreshes += 1 }
         router.refreshUsage(nil)

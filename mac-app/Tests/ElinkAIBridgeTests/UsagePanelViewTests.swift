@@ -1,5 +1,4 @@
 import AppKit
-import CryptoKit
 import SwiftUI
 import XCTest
 @testable import ElinkAIBridge
@@ -90,7 +89,6 @@ final class UsagePanelViewTests: XCTestCase {
         model.panelMaxHeight = 320
         let view = UsagePanelView(
             model: model,
-            updater: UpdateChecker(currentVersion: "0.1.21-rc1"),
             cluster: cluster,
             mesh: MeshMonitor(store: store, lighthouseURL: nil),
             kiwi: KiwiVMMonitor(credentials: [])
@@ -132,102 +130,6 @@ final class UsagePanelViewTests: XCTestCase {
         XCTAssertLessThanOrEqual(pickerFrame.maxX, host.bounds.maxX)
     }
 
-    @MainActor
-    func testScreenConnectionSettingsAreCollapsedByDefault() {
-        XCTAssertFalse(deviceSettingsPlaceholders(
-            enabled: true,
-            expanded: false
-        ).contains("例如 192.168.1.50:8766"))
-        XCTAssertFalse(deviceSettingsPlaceholders(
-            enabled: false,
-            expanded: true
-        ).contains("例如 192.168.1.50:8766"))
-    }
-
-    @MainActor
-    func testExpandedScreenConnectionSettingsShowDeviceAddressControls() {
-        XCTAssertTrue(deviceSettingsPlaceholders(
-            enabled: true,
-            expanded: true
-        ).contains("例如 192.168.1.50:8766"))
-    }
-
-    @MainActor
-    func testClaudeCredentialSettingsUseSecureInputAndFitPanel() throws {
-        let cases: [(ClaudeCredentialState, String)] = [
-            (.automatic, "粘贴长期 token"),
-            (.configured, "粘贴新 token 以替换"),
-            (.invalid, "粘贴新 token 以修复"),
-        ]
-        for (state, placeholder) in cases {
-            let path = NSTemporaryDirectory() + "elink-panel-\(UUID().uuidString).db"
-            defer { try? FileManager.default.removeItem(atPath: path) }
-            let store = UsageStore(path: path)
-            let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
-                nodeID: "local-node",
-                nodeName: "Local Mac",
-                clusterID: nil,
-                clusterSecret: nil,
-                timezone: nil
-            ))
-            let model = PanelModel()
-            model.showSettings = true
-            model.claudeCredentialState = state
-            let host = NSHostingView(rootView: UsagePanelView(
-                model: model,
-                updater: UpdateChecker(currentVersion: "0.1.21-rc3"),
-                cluster: cluster,
-                mesh: MeshMonitor(store: store, lighthouseURL: nil),
-            kiwi: KiwiVMMonitor(credentials: [])
-            ))
-            host.frame = NSRect(x: 0, y: 0, width: 440, height: 900)
-            host.layoutSubtreeIfNeeded()
-
-            let field = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSecureTextField }.first)
-            let frame = host.convert(field.bounds, from: field)
-            XCTAssertGreaterThanOrEqual(frame.minX, host.bounds.minX)
-            XCTAssertLessThanOrEqual(frame.maxX, host.bounds.maxX)
-            XCTAssertEqual(
-                field.placeholderString,
-                placeholder
-            )
-            if state == .invalid {
-                XCTAssertTrue(model.canRemoveClaudeCredential)
-            }
-        }
-    }
-
-    @MainActor
-    private func deviceSettingsPlaceholders(enabled: Bool, expanded: Bool) -> [String] {
-        let path = NSTemporaryDirectory() + "elink-panel-\(UUID().uuidString).db"
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        let store = UsageStore(path: path)
-        let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
-            nodeID: "local-node",
-            nodeName: "Local Mac",
-            clusterID: nil,
-            clusterSecret: nil,
-            timezone: nil
-        ))
-        let model = PanelModel()
-        model.showSettings = true
-        model.deviceConnectionEnabled = enabled
-        let view = UsagePanelView(
-            model: model,
-            updater: UpdateChecker(currentVersion: "0.1.21-rc1"),
-            cluster: cluster,
-            mesh: MeshMonitor(store: store, lighthouseURL: nil),
-            kiwi: KiwiVMMonitor(credentials: []),
-            initialDeviceSettingsExpanded: expanded
-        )
-        let host = NSHostingView(rootView: view)
-        host.frame = NSRect(x: 0, y: 0, width: 440, height: 900)
-        host.layoutSubtreeIfNeeded()
-
-        return host.descendants
-            .compactMap { ($0 as? NSTextField)?.placeholderString }
-    }
-
     /// Nebula 那一页现在开在面板里，和用量统计一样是一层覆盖。它原先是 720pt 宽的
     /// 独立窗口，搬进 440pt 的面板后，页面上的控件不能越出面板宽度。
     @MainActor
@@ -246,7 +148,6 @@ final class UsagePanelViewTests: XCTestCase {
         model.showMesh = true
         let view = UsagePanelView(
             model: model,
-            updater: UpdateChecker(currentVersion: "0.1.21-rc1"),
             cluster: cluster,
             mesh: MeshMonitor(store: store, lighthouseURL: nil),
             kiwi: KiwiVMMonitor(credentials: [])
@@ -257,223 +158,20 @@ final class UsagePanelViewTests: XCTestCase {
 
         let placeholders = host.descendants
             .compactMap { ($0 as? NSTextField)?.placeholderString }
-        XCTAssertTrue(
-            placeholders.contains { $0.contains("lighthouse 地址") },
-            "面板里应直接显示 Nebula 页面，实际输入框：\(placeholders)"
-        )
+        XCTAssertFalse(placeholders.contains { $0.localizedCaseInsensitiveContains("lighthouse") })
+        var requested: SettingsSection?
+        model.onOpenSettings = { requested = $0 }
+        let detail = MeshDetailView(mesh: view.mesh, panel: model, theme: PanelTheme(.light), onBack: {})
+        XCTAssertEqual(detail.configureLighthouseButton.title, "配置 Lighthouse…")
+        detail.configureLighthouseButton.action()
+        XCTAssertEqual(requested, .network)
+        XCTAssertEqual(model.overlay, .mesh)
         for view in host.descendants
             where view is NSTextField || view is NSSegmentedControl {
             let frame = host.convert(view.bounds, from: view)
             XCTAssertGreaterThanOrEqual(frame.minX, host.bounds.minX)
             XCTAssertLessThanOrEqual(frame.maxX, host.bounds.maxX)
         }
-    }
-
-    @MainActor
-    func testLegacyClusterOffersCloudSignInInsteadOfPairing() {
-        let path = NSTemporaryDirectory() + "elink-panel-\(UUID().uuidString).db"
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        let store = UsageStore(path: path)
-        let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
-            nodeID: "local-node",
-            nodeName: "Local Mac",
-            clusterID: "cluster-test",
-            clusterSecret: Data(repeating: 1, count: 32).base64EncodedString(),
-            timezone: "Asia/Singapore"
-        ))
-        let model = PanelModel()
-        model.showSettings = true
-        let view = UsagePanelView(
-            model: model,
-            updater: UpdateChecker(currentVersion: "0.1.21-rc1"),
-            cluster: cluster,
-            mesh: MeshMonitor(store: store, lighthouseURL: nil),
-            kiwi: KiwiVMMonitor(credentials: []),
-            initialClusterExpanded: true
-        )
-        let host = NSHostingView(rootView: view)
-        host.frame = NSRect(x: 0, y: 0, width: 440, height: 900)
-        host.layoutSubtreeIfNeeded()
-
-        let placeholders = host.descendants
-            .compactMap { ($0 as? NSTextField)?.placeholderString }
-        XCTAssertFalse(placeholders.contains("Elink 密码"))
-        XCTAssertFalse(placeholders.contains { $0.contains("配对码") || $0.contains("集群主机地址") })
-        let auth = NSHostingView(rootView: CloudAuthView(cloud: cluster.cloud, close: {}))
-        auth.frame = NSRect(origin: .zero, size: CloudAuthView.size)
-        auth.layoutSubtreeIfNeeded()
-        XCTAssertTrue(auth.descendants.contains { ($0 as? NSSecureTextField)?.placeholderString == "Elink 密码" })
-        XCTAssertTrue(auth.descendants.contains { ($0 as? NSTextField)?.placeholderString == "name@example.com" })
-    }
-
-    @MainActor
-    func testCloudSettingsPreview() async throws {
-        let path = NSTemporaryDirectory() + "elink-cloud-preview-\(UUID().uuidString).db"
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        let store = UsageStore(path: path)
-        let session = CloudSession(email: "elink.test@gmail.com", token: "preview",
-                                   secret: .generate(timezone: "Asia/Singapore"))
-        let config = URLSessionConfiguration.ephemeral
-        config.protocolClasses = [CloudAPIStub.self]
-        CloudAPIStub.handler = { request in
-            if request.url?.path == "/v1/sync" {
-                XCTAssertEqual(request.httpMethod, "POST")
-                return (200, #"{"cursor":0,"records":[],"has_more":false}"#)
-            }
-            XCTAssertEqual(request.url?.path, "/v1/devices")
-            XCTAssertEqual(request.httpMethod, "GET")
-            return (200, """
-            {"current":"mac","devices":[
-                {"id":"mac","name":"MacBook Air","last_seen_at":1797249600},
-                {"id":"mini","name":"Mac mini","last_seen_at":1797249400}
-            ]}
-            """)
-        }
-        defer { CloudAPIStub.handler = nil }
-        let modes: [(String, CloudIdentity?)] = [
-            ("entry", nil), ("login", nil), ("register", nil), ("expired", .expired(CloudIdentity.active(session).owner)),
-            ("devices", .active(session))
-        ]
-        for (mode, identity) in modes {
-            if mode == "devices" {
-                store.upsertClusterNode(ClusterNodeRecord(nodeID: "mini", name: "Mac mini",
-                                                          lastSeenAt: Date(), lastSyncAt: Date()))
-            }
-            let credentials = ClusterCredentials(nodeID: "mac", nodeName: "MacBook Air", cloud: identity)
-            let cluster = ClusterManager(store: store, credentials: credentials,
-                                         cloudAPI: CloudAPI(session: URLSession(configuration: config)))
-            if mode == "devices" {
-                let synced = await cluster.cloud.syncNow()
-                XCTAssertTrue(synced)
-                let refreshed = await cluster.cloud.refreshDevices()
-                XCTAssertTrue(refreshed)
-                XCTAssertEqual(cluster.cloud.devices.map(\.id), ["mac", "mini"])
-            }
-            let model = PanelModel()
-            model.showSettings = true
-            model.theme = .washi
-            let view = UsagePanelView(
-                model: model, updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
-                mesh: MeshMonitor(store: store, lighthouseURL: nil), kiwi: KiwiVMMonitor(credentials: []),
-                initialClusterExpanded: true
-            )
-            let host: NSView
-            let inPanel = mode == "devices" || mode == "entry"
-            if inPanel {
-                host = NSHostingView(rootView: view)
-                host.frame = NSRect(x: 0, y: 0, width: 440, height: 700)
-            } else {
-                XCTAssertNotNil(CloudAuthView.artwork)
-                let auth = CloudAuthView(cloud: cluster.cloud, registering: mode == "register", close: {})
-                host = NSHostingView(rootView: auth.environment(\.colorScheme, mode == "expired" ? .dark : .light))
-                host.frame = NSRect(origin: .zero, size: CloudAuthView.size)
-            }
-            host.layoutSubtreeIfNeeded()
-
-            let fields = host.descendants.compactMap { $0 as? NSTextField }
-            let secure = fields.compactMap { ($0 as? NSSecureTextField)?.placeholderString }
-            if !inPanel { XCTAssertEqual(secure.count, mode == "register" ? 3 : 1) }
-            XCTAssertEqual(secure.contains("Elink 密码"), mode == "login" || mode == "expired")
-            XCTAssertEqual(secure.contains("新密码，至少 12 个字符"), mode == "register")
-            XCTAssertEqual(secure.contains("确认新密码"), mode == "register")
-            XCTAssertEqual(secure.contains("6 位邮件验证码"), mode == "register")
-            for field in fields {
-                let frame = host.convert(field.bounds, from: field)
-                XCTAssertGreaterThanOrEqual(frame.minX, host.bounds.minX)
-                XCTAssertLessThanOrEqual(frame.maxX, host.bounds.maxX)
-                if !inPanel {
-                    XCTAssertGreaterThanOrEqual(frame.minY, host.bounds.minY)
-                    XCTAssertLessThanOrEqual(frame.maxY, host.bounds.maxY)
-                    XCTAssertLessThanOrEqual(frame.maxX, host.bounds.midX)
-                }
-            }
-
-            if let directory = ProcessInfo.processInfo.environment["ELINK_CLOUD_PREVIEW_DIR"] {
-                let url = URL(fileURLWithPath: directory, isDirectory: true)
-                try FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
-                let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
-                host.cacheDisplay(in: host.bounds, to: image)
-                let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
-                try png.write(to: url.appendingPathComponent("cloud-\(mode).png"))
-            }
-        }
-    }
-
-    func testClusterNodeDetailsResolveAddressForRemoteAndLocalNodes() {
-        let remote = UsagePanelView.clusterNodeDetails(
-            ClusterNodeRecord(nodeID: "node-b", name: "Studio",
-                              endpoint: "http://10.1.7.106:8765",
-                              lastSeenAt: Date(timeIntervalSince1970: 1_700_000_000),
-                              lastSyncAt: nil),
-            isLocal: false, localEndpoint: "http://192.168.1.2:8765", peers: []
-        ).map(\.value)
-        XCTAssertEqual(remote.first, "http://10.1.7.106:8765")
-        XCTAssertTrue(remote.contains("node-b"), "详情应包含节点 ID，实际：\(remote)")
-        XCTAssertTrue(remote.contains("尚未同步"), "从未同步的节点应说明未同步，实际：\(remote)")
-
-        // 尚未记录 endpoint 时回落到 Bonjour 发现结果
-        let discovered = UsagePanelView.clusterNodeDetails(
-            ClusterNodeRecord(nodeID: "node-b", name: "Studio", endpoint: nil,
-                              lastSeenAt: nil, lastSyncAt: nil),
-            isLocal: false, localEndpoint: nil,
-            peers: [DiscoveredClusterPeer(nodeID: "node-b", name: "Studio",
-                                          endpoint: "http://10.1.7.9:8765",
-                                          clusterID: "cluster-test", pairable: false)]
-        ).map(\.value)
-        XCTAssertEqual(discovered.first, "http://10.1.7.9:8765")
-
-        // 本机节点记录不含 endpoint，改用局域网地址
-        let local = UsagePanelView.clusterNodeDetails(
-            ClusterNodeRecord(nodeID: "local-node", name: "Air", endpoint: nil,
-                              lastSeenAt: Date(), lastSyncAt: nil),
-            isLocal: true, localEndpoint: "http://192.168.1.2:8765", peers: []
-        ).map(\.value)
-        XCTAssertEqual(local, ["http://192.168.1.2:8765", "local-node"])
-    }
-
-    @MainActor
-    func testTappedClusterNodeRevealsConnectionDetail() {
-        let path = NSTemporaryDirectory() + "elink-panel-\(UUID().uuidString).db"
-        defer { try? FileManager.default.removeItem(atPath: path) }
-        let store = UsageStore(path: path)
-        store.upsertClusterNode(ClusterNodeRecord(
-            nodeID: "node-b", name: "Studio",
-            endpoint: "http://10.1.7.106:8765",
-            lastSeenAt: Date(), lastSyncAt: Date()
-        ))
-        let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
-            nodeID: "local-node",
-            nodeName: "Local Host",
-            clusterID: "cluster-test",
-            clusterSecret: Data(repeating: 1, count: 32).base64EncodedString(),
-            timezone: "Asia/Singapore"
-        ))
-
-        func clusterCardHeight(expandedNodeID: String?) -> CGFloat {
-            let model = PanelModel()
-            model.showSettings = true
-            model.panelMaxHeight = 3000
-            let view = UsagePanelView(
-                model: model,
-                updater: UpdateChecker(currentVersion: "0.1.21-rc1"),
-                cluster: cluster,
-                mesh: MeshMonitor(store: store, lighthouseURL: nil),
-            kiwi: KiwiVMMonitor(credentials: []),
-                initialClusterExpanded: true,
-                initialExpandedNodeID: expandedNodeID
-            )
-            let host = NSHostingView(rootView: view)
-            host.frame = NSRect(x: 0, y: 0, width: 440, height: 1)
-            host.layoutSubtreeIfNeeded()
-            return host.fittingSize.height
-        }
-
-        XCTAssertGreaterThan(clusterCardHeight(expandedNodeID: "node-b"),
-                             clusterCardHeight(expandedNodeID: nil),
-                             "点击节点后应展开连接信息，面板应变高")
-        XCTAssertEqual(clusterCardHeight(expandedNodeID: "missing-node"),
-                       clusterCardHeight(expandedNodeID: nil),
-                       "只有被点击的节点会展开")
     }
 
     func testQuotaOwnerUsesAliasesAndDisambiguatesDuplicatesWithoutGuessing() {
@@ -674,7 +372,7 @@ final class UsagePanelViewTests: XCTestCase {
     }
 }
 
-private extension NSView {
+extension NSView {
     var descendants: [NSView] {
         subviews + subviews.flatMap(\.descendants)
     }

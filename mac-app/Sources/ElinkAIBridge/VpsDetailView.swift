@@ -245,7 +245,7 @@ struct VpsDetailView: View {
     /// 而后者才是看这一行的原因。
     static func resetText(_ date: Date, now: Date = Date()) -> String {
         let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: AppLanguage.current == .chinese ? "zh_CN" : "en_US")
+        formatter.locale = Locale(identifier: AppLanguage.resolved == .chinese ? "zh_CN" : "en_US")
         formatter.setLocalizedDateFormatFromTemplate("MMMd")
         let day = formatter.string(from: date)
         let days = Calendar.current.dateComponents([.day], from: now, to: date).day ?? 0

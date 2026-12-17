@@ -11,11 +11,14 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
             Log.flush()
             NSApp.terminate(nil)
         }
+        var presentSettingsWindow: ((NSWindow) -> Void)?
+        var isWindowMiniaturized: (NSWindow) -> Bool = { $0.isMiniaturized }
         var openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     }
 
     let runtime: AppRuntime
     let popover: PreviewPopoverController
+    let settingsWindow: SettingsWindowController
     var statusBarButtonProvider: (() -> NSStatusBarButton?)?
     private var accountWindow: NSWindow?
     private(set) var openRegularWindows: Set<UISurfaceID> = []
@@ -23,14 +26,33 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     private let hooks: Hooks
     private var languageChanges: AnyCancellable?
     private var currentActivationPolicy: NSApplication.ActivationPolicy?
+    private var appHidden = false
     private var terminating = false
 
     init(runtime: AppRuntime, defaults: UserDefaults = .standard, hooks: Hooks = Hooks()) {
         self.runtime = runtime
         self.popover = PreviewPopoverController(runtime: runtime)
+        self.settingsWindow = SettingsWindowController(runtime: runtime, presentWindow: hooks.presentSettingsWindow)
         self.defaults = defaults
         self.hooks = hooks
         super.init()
+        runtime.isSettingsWindowOpen = { [weak self] in self?.settingsWindow.window != nil }
+        runtime.model.onOpenSettings = { [weak self] section in self?.showSettingsWindow(section: section) }
+        settingsWindow.model.onSelectWindowCloseBehavior = { [weak self] in self?.setWindowCloseBehavior($0) }
+        settingsWindow.model.onSelectDockVisibilityPolicy = { [weak self] in self?.setDockVisibilityPolicy($0) }
+        settingsWindow.onVisibilityChange = { [weak self] visible in
+            guard let self else { return }
+            if visible {
+                guard !self.appHidden else { return }
+                self.runtime.registerSurface(.settings)
+            } else {
+                self.runtime.unregisterSurface(.settings)
+            }
+        }
+        settingsWindow.onClose = { [weak self] in
+            self?.runtime.unregisterSurface(.settings)
+            self?.unregisterRegularWindow(.settings)
+        }
         runtime.model.onOpenCloudAccount = { [weak self] in self?.showAccountWindow() }
     }
 
@@ -41,6 +63,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
             // tr 读取共享偏好，也支持直接通过模型切换语言。
             if AppLanguage.current != language { AppLanguage.current = language }
             self.hooks.installMainMenu(app, self)
+            self.settingsWindow.updateTitle()
             self.accountWindow?.title = tr("Elink AI 账户", "Elink AI Account")
         }
         syncActivationPolicy()
@@ -87,12 +110,30 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func setWindowCloseBehavior(_ behavior: WindowCloseBehavior) {
         AppBehaviorSettings.setWindowCloseBehavior(behavior, in: defaults)
+        syncBehaviorSettings()
         syncActivationPolicy()
     }
 
     func setDockVisibilityPolicy(_ policy: DockVisibilityPolicy) {
         AppBehaviorSettings.setDockVisibilityPolicy(policy, in: defaults)
+        syncBehaviorSettings()
         syncActivationPolicy()
+    }
+
+    private func syncBehaviorSettings() {
+        settingsWindow.syncBehaviorSettings(
+            closeBehavior: AppBehaviorSettings.windowCloseBehavior(in: defaults),
+            dockPolicy: AppBehaviorSettings.dockVisibilityPolicy(in: defaults)
+        )
+    }
+
+    func showSettingsWindow(section: SettingsSection?, anchor: SettingsWindowModel.ScrollAnchor? = nil) {
+        popover.close()
+        appHidden = false
+        runtime.registerSurface(.settings)
+        registerRegularWindow(.settings)
+        syncBehaviorSettings()
+        settingsWindow.show(section: section, anchor: anchor, activate: hooks.activateApp)
     }
 
     func showAccountWindow() {
@@ -135,6 +176,20 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    func applicationDidHide(_ notification: Notification) {
+        appHidden = true
+        if settingsWindow.window != nil {
+            runtime.unregisterSurface(.settings)
+        }
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        appHidden = false
+        if let window = settingsWindow.window, !hooks.isWindowMiniaturized(window) {
+            runtime.registerSurface(.settings)
+        }
+    }
+
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
         Log.flush()
@@ -144,6 +199,8 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         guard !hasVisibleWindows else { return true }
         if let accountWindow {
             bringAccountWindowToFront(accountWindow)
+        } else if settingsWindow.window != nil {
+            showSettingsWindow(section: nil)
         } else {
             showMainWindow(nil)
         }
@@ -154,7 +211,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         popover.toggle(relativeTo: button)
     }
 
-    // 主窗口与独立设置窗口接入前，菜单命令共用现有面板。
+    // 主窗口接入前，菜单命令共用现有面板。
     func showMainWindow(_ sender: Any?) {
         guard let button = statusBarButtonProvider?() else { return }
         popover.show(relativeTo: button)
@@ -165,8 +222,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     func openSettings(_ sender: Any?) {
-        runtime.model.showSettings = true
-        showMainWindow(sender)
+        showSettingsWindow(section: nil)
     }
 
     func openReceipt(_ sender: Any?) {
@@ -179,9 +235,8 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     func checkForUpdates(_ sender: Any?) {
-        runtime.model.pendingSettingsTarget = .updates
         runtime.updater.check()
-        openSettings(sender)
+        showSettingsWindow(section: .advanced, anchor: .updates)
     }
 
     func isWorkspaceSectionAvailable(_ section: WorkspaceSection) -> Bool {

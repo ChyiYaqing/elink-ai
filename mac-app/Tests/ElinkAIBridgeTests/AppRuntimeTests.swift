@@ -53,14 +53,12 @@ final class AppRuntimeTests: XCTestCase {
     func testPanelOverlayShimsOnlyDismissTheirOwnPage() throws {
         let runtime = try makeRuntime()
         let model = runtime.model
-        let view = UsagePanelView(model: model, updater: runtime.updater, cluster: runtime.cluster,
+        let view = UsagePanelView(model: model, cluster: runtime.cluster,
                                   mesh: runtime.mesh, kiwi: runtime.kiwi)
         XCTAssertFalse(view.overlayVisible)
-        model.showSettings = true
-        XCTAssertEqual(model.overlay, .settings)
+        model.showReceipt = true
         model.showMesh = true
-        XCTAssertFalse(model.showSettings)
-        model.showSettings = false
+        model.showReceipt = false
         XCTAssertTrue(model.showMesh)
         XCTAssertEqual(model.overlay, .mesh)
         model.showReceipt = true
@@ -83,26 +81,20 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertFalse(view.overlayVisible)
     }
 
-    func testSettingsRestoresOnlyTheDetailItWasOpenedFrom() {
-        let model = PanelModel()
+    @MainActor
+    func testSettingsSurfaceDoesNotReplacePanelDetails() throws {
+        let runtime = try makeRuntime()
+        let model = runtime.model
+        runtime.registerSurface(.popover)
         let pages: [PanelOverlay] = [.stats(provider: "codex"), .receipt, .mesh, .vps, .session(session("one"))]
         for page in pages {
             model.overlay = page
-            model.showSettings.toggle()
-            model.showSettings = true
-            XCTAssertEqual(model.overlay, .settings)
-            XCTAssertNil(model.inspectedSession)
-            model.showSettings.toggle()
+            runtime.registerSurface(.settings)
+            XCTAssertEqual(model.overlay, page)
+            runtime.unregisterSurface(.settings)
             XCTAssertEqual(model.overlay, page)
         }
-        model.showSettings = true
-        model.showMesh = true
-        model.showSettings = false
-        XCTAssertEqual(model.overlay, .mesh)
-        model.overlay = .settings
-        model.overlay = .none
-        model.showSettings = true
-        model.showSettings = false
+        runtime.unregisterSurface(.popover)
         XCTAssertEqual(model.overlay, .none)
     }
 
@@ -161,6 +153,49 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(model.lighthouseURL, MeshMonitor.lighthouse)
         XCTAssertNil(model.settingsMessage)
         runtime.unregisterSurface(.popover)
+    }
+
+    @MainActor
+    func testRestoringSettingsSyncsDiscoveredHostUnlessEdited() throws {
+        let previous = UserDefaults.standard.object(forKey: "elink_device_host")
+        defer { UserDefaults.standard.set(previous, forKey: "elink_device_host") }
+        DeviceClient.host = "initial.local"
+        let runtime = try makeRuntime {
+            $0.deviceConnectionEnabled = { true }
+            $0.autoPair = { _, finish in
+                DeviceClient.host = "paired.local"
+                finish(DeviceClient.host)
+            }
+        }
+        let model = runtime.model
+        runtime.registerSurface(.settings)
+        defer { runtime.unregisterSurface(.settings) }
+        runtime.isSettingsWindowOpen = { true }
+        func restoreAfterDiscovery(_ host: String) {
+            runtime.unregisterSurface(.settings)
+            DeviceClient.host = host
+            runtime.registerSurface(.settings)
+        }
+
+        model.lighthouseURL = "https://draft.invalid"
+        model.settingsMessage = "editing"
+        restoreAfterDiscovery("discovered.local")
+        XCTAssertEqual(model.deviceHost, "discovered.local")
+        XCTAssertEqual(model.lighthouseURL, "https://draft.invalid")
+        XCTAssertEqual(model.settingsMessage, "editing")
+
+        model.deviceHost = "draft.local"
+        restoreAfterDiscovery("changed.local")
+        XCTAssertEqual(model.deviceHost, "draft.local")
+
+        model.onSaveHost?(model.deviceHost)
+        restoreAfterDiscovery("after-save.local")
+        XCTAssertEqual(model.deviceHost, "after-save.local")
+
+        model.onAutoPair?()
+        XCTAssertEqual(model.deviceHost, "paired.local")
+        restoreAfterDiscovery("after-pair.local")
+        XCTAssertEqual(model.deviceHost, "after-pair.local")
     }
 
     @MainActor
@@ -279,12 +314,10 @@ final class AppRuntimeTests: XCTestCase {
         finish?([live])
         XCTAssertEqual(model.agentSessions.first?.id, live.id)
         model.inspectedSession = live
-        model.showSettings = true
         timer.fire()
         AgentSessionMonitor.isEnabled = false
         finish?([live])
         XCTAssertTrue(model.agentSessions.isEmpty)
-        model.showSettings = false
         XCTAssertEqual(model.overlay, .none)
     }
 
@@ -532,6 +565,34 @@ final class AppRuntimeTests: XCTestCase {
         let failure = try XCTUnwrap(model.settingsMessage)
         current.progress("late")
         XCTAssertEqual(runtime.operations.phase(for: .deviceAutoPair), .failed(message: failure))
+    }
+
+    @MainActor
+    func testCopyBridgeAddressUsesCurrentLANAddressAndSkipsCopyWhenOffline() throws {
+        var ip: String? = "192.168.1.10"
+        var copied: [String] = []
+        let runtime = try makeRuntime {
+            $0.localIPv4 = { ip }
+            $0.copyToPasteboard = { copied.append($0) }
+        }
+        runtime.registerSurface(.settings)
+        defer { runtime.unregisterSurface(.settings) }
+        let model = runtime.model
+        XCTAssertEqual(model.bridgeAddress, "http://192.168.1.10:8765/v1/status")
+
+        ip = "192.168.2.20"
+        model.onCopyBridgeAddress?()
+        let base = "http://192.168.2.20:8765"
+        XCTAssertEqual(copied, [base])
+        XCTAssertEqual(model.bridgeAddress, "\(base)/v1/status")
+        XCTAssertEqual(model.settingsMessage, tr("已复制桥接地址：\(base)", "Copied bridge address: \(base)"))
+
+        ip = nil
+        model.onCopyBridgeAddress?()
+        XCTAssertEqual(copied, [base])
+        XCTAssertEqual(model.bridgeAddress, "http://127.0.0.1:8765/v1/status")
+        XCTAssertEqual(model.settingsMessage, tr("未找到局域网地址，请连接局域网后重试",
+                                                 "No LAN IPv4 address found; connect to your LAN and try again"))
     }
 
     @MainActor

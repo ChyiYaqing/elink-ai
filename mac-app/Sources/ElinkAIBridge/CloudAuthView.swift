@@ -14,6 +14,7 @@ struct CloudAuthView: View {
     let close: () -> Void
 
     @Environment(\.colorScheme) private var scheme
+    @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
     @State private var email = ""
     @State private var password = ""
     @State private var confirmation = ""
@@ -25,8 +26,9 @@ struct CloudAuthView: View {
     @FocusState private var focus: Field?
 
     private enum Field { case email, code, password, confirmation }
+    private var effectiveScheme: ColorScheme { appearance.scheme ?? scheme }
     private var blue: Color { Color(red: 0.02, green: 0.34, blue: 0.89) }
-    private var link: Color { scheme == .dark ? Color(red: 0.45, green: 0.72, blue: 1) : blue }
+    private var link: Color { effectiveScheme == .dark ? Color(red: 0.45, green: 0.72, blue: 1) : blue }
 
     var body: some View {
         HStack(spacing: 0) {
@@ -42,8 +44,8 @@ struct CloudAuthView: View {
                 Spacer(minLength: 12)
                 if cloud.signedIn {
                     Text(tr("已开启同步", "Sync is on")).font(.system(size: 28, weight: .bold))
-                    Text(tr("你可以在菜单栏的「多机同步」中管理设备。",
-                            "Manage devices in Multi-Host Sync in the menu bar."))
+                    Text(tr("你可以在「设置 → 账号与同步」中管理设备。",
+                            "Manage devices in Settings → Accounts & Sync."))
                         .foregroundStyle(.primary.opacity(0.68)).padding(.top, 10).padding(.bottom, 24)
                     primaryButton(tr("完成", "Done"), action: close)
                 } else {
@@ -56,7 +58,7 @@ struct CloudAuthView: View {
             .padding(.bottom, 20)
             .frame(width: 404)
             .frame(maxHeight: .infinity, alignment: .leading)
-            .background(scheme == .dark ? Color(white: 0.115) : .white)
+            .background(effectiveScheme == .dark ? Color(white: 0.115) : .white)
             ZStack {
                 Color(red: 0.86, green: 0.91, blue: 1)
                 if let art = Self.artwork {
@@ -65,6 +67,7 @@ struct CloudAuthView: View {
             }
         }
         .frame(width: Self.size.width, height: Self.size.height)
+        .environment(\.colorScheme, effectiveScheme)
         .ignoresSafeArea()
         .onAppear {
             if email.isEmpty { email = cloud.email ?? "" }
