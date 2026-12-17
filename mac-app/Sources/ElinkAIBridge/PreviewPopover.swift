@@ -10,7 +10,7 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
         self.runtime = runtime
         super.init()
         let hosting = NSHostingController(
-            rootView: UsagePanelView(model: runtime.model, updater: runtime.updater, cluster: runtime.cluster,
+            rootView: UsagePanelView(model: runtime.model, cluster: runtime.cluster,
                                      mesh: runtime.mesh, kiwi: runtime.kiwi)
         )
         hosting.sizingOptions = .preferredContentSize

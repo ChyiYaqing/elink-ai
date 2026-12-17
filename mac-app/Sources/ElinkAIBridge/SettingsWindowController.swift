@@ -1,0 +1,95 @@
+import AppKit
+import SwiftUI
+
+final class SettingsWindowModel: ObservableObject {
+    @Published var section: SettingsSection
+    @Published var windowCloseBehavior: WindowCloseBehavior = .keepRunningInMenuBar
+    @Published var dockVisibilityPolicy: DockVisibilityPolicy = .whileWindowsOpen
+    var onSelectWindowCloseBehavior: ((WindowCloseBehavior) -> Void)?
+    var onSelectDockVisibilityPolicy: ((DockVisibilityPolicy) -> Void)?
+
+    init(section: SettingsSection = .general) {
+        self.section = section
+    }
+
+    func selectWindowCloseBehavior(_ behavior: WindowCloseBehavior) {
+        windowCloseBehavior = behavior
+        onSelectWindowCloseBehavior?(behavior)
+    }
+
+    func selectDockVisibilityPolicy(_ policy: DockVisibilityPolicy) {
+        dockVisibilityPolicy = policy
+        onSelectDockVisibilityPolicy?(policy)
+    }
+}
+
+final class SettingsWindowController: NSObject, NSWindowDelegate {
+    static let defaultSize = NSSize(width: 720, height: 520)
+    static let minimumSize = NSSize(width: 640, height: 460)
+
+    let model = SettingsWindowModel()
+    private(set) var window: NSWindow?
+    var onClose: (() -> Void)?
+    private let runtime: AppRuntime
+    private let frameAutosaveName: String?
+    private let presentWindow: ((NSWindow) -> Void)?
+
+    init(runtime: AppRuntime, frameAutosaveName: String? = "ElinkAISettingsWindow",
+         presentWindow: ((NSWindow) -> Void)? = nil) {
+        self.runtime = runtime
+        self.frameAutosaveName = presentWindow == nil ? frameAutosaveName : nil
+        self.presentWindow = presentWindow
+    }
+
+    func show(section: SettingsSection?, activate: () -> Void) {
+        if let section { model.section = section }
+        let window = self.window ?? makeWindow()
+        self.window = window
+        updateTitle()
+        if let presentWindow {
+            presentWindow(window)
+            return
+        }
+        activate()
+        if window.isMiniaturized { window.deminiaturize(nil) }
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private func makeWindow() -> NSWindow {
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: Self.defaultSize),
+                              styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                              backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        window.delegate = self
+        let host = NSHostingView(rootView: SettingsView(
+            model: runtime.model, windowModel: model, updater: runtime.updater,
+            cluster: runtime.cluster, mesh: runtime.mesh
+        ))
+        host.sizingOptions = []
+        window.contentView = host
+        window.setContentSize(Self.defaultSize)
+        window.minSize = Self.minimumSize
+        window.center()
+        if let frameAutosaveName { window.setFrameAutosaveName(frameAutosaveName) }
+        return window
+    }
+
+    func updateTitle() {
+        window?.title = tr("设置", "Settings")
+    }
+
+    func close() {
+        window?.close()
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        guard let closing = notification.object as? NSWindow, closing === window else { return }
+        window = nil
+        onClose?()
+    }
+
+    func syncBehaviorSettings(closeBehavior: WindowCloseBehavior, dockPolicy: DockVisibilityPolicy) {
+        if model.windowCloseBehavior != closeBehavior { model.windowCloseBehavior = closeBehavior }
+        if model.dockVisibilityPolicy != dockPolicy { model.dockVisibilityPolicy = dockPolicy }
+    }
+}

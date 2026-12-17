@@ -53,14 +53,12 @@ final class AppRuntimeTests: XCTestCase {
     func testPanelOverlayShimsOnlyDismissTheirOwnPage() throws {
         let runtime = try makeRuntime()
         let model = runtime.model
-        let view = UsagePanelView(model: model, updater: runtime.updater, cluster: runtime.cluster,
+        let view = UsagePanelView(model: model, cluster: runtime.cluster,
                                   mesh: runtime.mesh, kiwi: runtime.kiwi)
         XCTAssertFalse(view.overlayVisible)
-        model.showSettings = true
-        XCTAssertEqual(model.overlay, .settings)
+        model.showReceipt = true
         model.showMesh = true
-        XCTAssertFalse(model.showSettings)
-        model.showSettings = false
+        model.showReceipt = false
         XCTAssertTrue(model.showMesh)
         XCTAssertEqual(model.overlay, .mesh)
         model.showReceipt = true
@@ -83,26 +81,20 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertFalse(view.overlayVisible)
     }
 
-    func testSettingsRestoresOnlyTheDetailItWasOpenedFrom() {
-        let model = PanelModel()
+    @MainActor
+    func testSettingsSurfaceDoesNotReplacePanelDetails() throws {
+        let runtime = try makeRuntime()
+        let model = runtime.model
+        runtime.registerSurface(.popover)
         let pages: [PanelOverlay] = [.stats(provider: "codex"), .receipt, .mesh, .vps, .session(session("one"))]
         for page in pages {
             model.overlay = page
-            model.showSettings.toggle()
-            model.showSettings = true
-            XCTAssertEqual(model.overlay, .settings)
-            XCTAssertNil(model.inspectedSession)
-            model.showSettings.toggle()
+            runtime.registerSurface(.settings)
+            XCTAssertEqual(model.overlay, page)
+            runtime.unregisterSurface(.settings)
             XCTAssertEqual(model.overlay, page)
         }
-        model.showSettings = true
-        model.showMesh = true
-        model.showSettings = false
-        XCTAssertEqual(model.overlay, .mesh)
-        model.overlay = .settings
-        model.overlay = .none
-        model.showSettings = true
-        model.showSettings = false
+        runtime.unregisterSurface(.popover)
         XCTAssertEqual(model.overlay, .none)
     }
 
@@ -279,12 +271,10 @@ final class AppRuntimeTests: XCTestCase {
         finish?([live])
         XCTAssertEqual(model.agentSessions.first?.id, live.id)
         model.inspectedSession = live
-        model.showSettings = true
         timer.fire()
         AgentSessionMonitor.isEnabled = false
         finish?([live])
         XCTAssertTrue(model.agentSessions.isEmpty)
-        model.showSettings = false
         XCTAssertEqual(model.overlay, .none)
     }
 

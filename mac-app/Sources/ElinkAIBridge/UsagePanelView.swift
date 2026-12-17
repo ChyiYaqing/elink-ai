@@ -8,10 +8,6 @@ enum ClaudeCredentialState {
     case unavailable
 }
 
-enum SettingsPanelTarget: Hashable {
-    case updates, vps
-}
-
 final class PanelModel: ObservableObject {
     @Published var claude = AgentStatus()
     @Published var codex = AgentStatus()
@@ -30,17 +26,12 @@ final class PanelModel: ObservableObject {
     @Published var showsMonitor = false
     @Published var busy = false
     @Published var refreshingUsage = false
-    private var returnOverlayBeforeSettings: PanelOverlay = .none
-    @Published var pendingSettingsTarget: SettingsPanelTarget?
     @Published var pendingOverviewSection: WorkspaceSection?
     @Published var overlay: PanelOverlay = .none {
         didSet {
-            guard overlay != oldValue else { return }
-            let previousReturn = returnOverlayBeforeSettings
-            returnOverlayBeforeSettings = overlay == .settings ? oldValue : .none
-            let wasInspectingSession = isInspectingSession(oldValue, returningTo: previousReturn)
-            let keepsSession = isInspectingSession(overlay, returningTo: returnOverlayBeforeSettings)
-            if wasInspectingSession && !keepsSession { onCloseSessionInspection?() }
+            guard case .session = oldValue else { return }
+            if case .session = overlay { return }
+            onCloseSessionInspection?()
         }
     }
     /// 本机出口的 NAT 观测，由 LinkMonitor 经 AppRuntime 同步过来
@@ -69,6 +60,7 @@ final class PanelModel: ObservableObject {
 
     var onSetMode: ((String) -> Void)?
     var onDeviceRefresh: ((String) -> Void)?
+    var onOpenSettings: ((SettingsSection?) -> Void)?
     var onOpenCloudAccount: (() -> Void)?
     var onRefreshAll: (() -> Void)?
     var onSaveHost: ((String) -> Void)?
@@ -83,14 +75,6 @@ final class PanelModel: ObservableObject {
     var onRemoveClaudeToken: (() -> Bool)?
 
     // 兼容现有绑定。旧页面的关闭回调不能关掉后来打开的页面。
-    var showSettings: Bool {
-        get { overlay == .settings }
-        set {
-            if newValue { overlay = .settings }
-            else if showSettings { overlay = returnOverlayBeforeSettings }
-        }
-    }
-
     var showReceipt: Bool {
         get { overlay == .receipt }
         set { setOverlay(.receipt, visible: newValue) }
@@ -104,13 +88,6 @@ final class PanelModel: ObservableObject {
     var showVPS: Bool {
         get { overlay == .vps }
         set { setOverlay(.vps, visible: newValue) }
-    }
-
-    private func isInspectingSession(_ page: PanelOverlay, returningTo previous: PanelOverlay) -> Bool {
-        switch (page, previous) {
-        case (.session, _), (.settings, .session): return true
-        default: return false
-        }
     }
 
     private func setOverlay(_ page: PanelOverlay, visible: Bool) {
@@ -137,7 +114,6 @@ final class PanelModel: ObservableObject {
         set {
             if let newValue { overlay = .session(newValue) }
             else if case .session = overlay { overlay = .none }
-            else if case .session = returnOverlayBeforeSettings { returnOverlayBeforeSettings = .none }
         }
     }
 
@@ -148,50 +124,26 @@ final class PanelModel: ObservableObject {
 
 struct UsagePanelView: View {
     @ObservedObject var model: PanelModel
-    @ObservedObject var updater: UpdateChecker
     @ObservedObject var cluster: ClusterManager
     @ObservedObject private var cloud: CloudAccount
     @ObservedObject var mesh: MeshMonitor
     @ObservedObject var kiwi: KiwiVMMonitor
     @Environment(\.colorScheme) private var scheme
-    @State private var updatesExpanded = false
-    @State private var deviceSettingsExpanded = false
-    @State private var clusterExpanded = false
-    @State private var claudeTokenInput = ""
-    @State private var showRemoveClaudeTokenConfirmation = false
-    @State private var expandedNodeID: String?
-    @State private var vpsExpanded = false
-    @State private var vpsVeidInput = ""
-    @State private var vpsLabelInput = ""
-    @State private var vpsKeyInput = ""
-    @State private var vpsPendingRemoval: String?
-    @State private var vpsEditingVeid: String?
-    @State private var vpsEditLabel = ""
-    @State private var vpsEditKey = ""
+    @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
 
-    init(model: PanelModel, updater: UpdateChecker, cluster: ClusterManager,
-         mesh: MeshMonitor, kiwi: KiwiVMMonitor,
-         initialDeviceSettingsExpanded: Bool = false,
-         initialClusterExpanded: Bool = false,
-         initialExpandedNodeID: String? = nil,
-         initialVPSExpanded: Bool = false) {
+    init(model: PanelModel, cluster: ClusterManager, mesh: MeshMonitor, kiwi: KiwiVMMonitor) {
         self.model = model
-        self.updater = updater
         self.cluster = cluster
         self.cloud = cluster.cloud
         self.mesh = mesh
         self.kiwi = kiwi
-        _deviceSettingsExpanded = State(initialValue: initialDeviceSettingsExpanded)
-        _clusterExpanded = State(initialValue: initialClusterExpanded)
-        _expandedNodeID = State(initialValue: initialExpandedNodeID)
-        _vpsExpanded = State(initialValue: initialVPSExpanded)
     }
 
     var body: some View {
-        let theme = PanelTheme(scheme, model.theme)
+        let theme = PanelTheme(appearance.scheme ?? scheme, model.theme)
         VStack(spacing: 12) {
             header(theme)
-            // 设置页作为覆盖层，保持面板尺寸稳定，避免弹窗因高度突变而跳位
+            // 详情页作为覆盖层，保持面板尺寸稳定，避免弹窗因高度突变而跳位
             ZStack(alignment: .top) {
                 ScrollViewReader { proxy in
                     ScrollView(.vertical, showsIndicators: false) {
@@ -263,9 +215,6 @@ struct UsagePanelView: View {
                 switch model.overlay {
                 case .none:
                     EmptyView()
-                case .settings:
-                    settingsCard(theme)
-                        .transition(.opacity)
                 case let .stats(provider):
                     statsCard(provider, theme)
                         .transition(.opacity)
@@ -283,8 +232,7 @@ struct UsagePanelView: View {
                     VpsDetailView(monitor: kiwi, theme: theme, onRename: { veid, label in
                         model.onRenameVPS?(veid, label)
                     }, onOpenSettings: {
-                        model.pendingSettingsTarget = .vps
-                        model.showSettings = true
+                        model.onOpenSettings?(.network)
                     }) {
                         Log.user("close vps detail")
                         withAnimation(.easeOut(duration: 0.2)) { model.showVPS = false }
@@ -324,6 +272,7 @@ struct UsagePanelView: View {
         .frame(width: showGeminiCard ? 648 : 440)
         .frame(maxHeight: model.panelMaxHeight)
         .background(theme.backgroundGradient)
+        .environment(\.colorScheme, appearance.scheme ?? scheme)
     }
 
     private func focusPendingOverviewSection(using proxy: ScrollViewProxy) {
@@ -376,8 +325,7 @@ struct UsagePanelView: View {
             Spacer()
             if cloud.needsLogin {
                 PillButton(title: tr("重新登录", "Sign In"), icon: "person.crop.circle.badge.exclamationmark", theme: theme) {
-                    clusterExpanded = true
-                    model.showSettings = true
+                    model.onOpenSettings?(.accounts)
                 }
                 .disabled(overlayVisible)
             } else if cluster.enabled {
@@ -518,734 +466,6 @@ struct UsagePanelView: View {
         // 和用量统计页同一层外壳：表头也在卡里，两页翻过去边界不跳
         .glassCard(theme)
     }
-
-    private func settingsCard(_ theme: PanelTheme) -> some View {
-        VStack(spacing: 10) {
-            ZStack {
-                Text(tr("设置", "Settings"))
-                    .font(.system(size: 14, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                HStack {
-                    PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme) {
-                        Log.user("close settings")
-                        withAnimation(.easeOut(duration: 0.2)) { model.showSettings = false }
-                    }
-                    Spacer()
-                }
-            }
-            ScrollViewReader { proxy in
-                ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 10) {
-                        clusterSettings(theme)
-                        deviceSettings(theme)
-                        launchSettings(theme)
-                        languageSettings(theme)
-                        themeSettings(theme)
-                        agentSessionsSettings(theme)
-                        accountSettings(theme)
-                        claudeCredentialSettings(theme)
-                        vpsSettings(theme).id(SettingsPanelTarget.vps)
-                        logSettings(theme)
-                        updateSettings(theme).id(SettingsPanelTarget.updates)
-                        aboutSettings(theme)
-                        if let message = model.settingsMessage {
-                            Text(message)
-                                .font(.system(size: 9, weight: .medium))
-                                .foregroundStyle(theme.statusWarning)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                        }
-                    }
-                }
-                .onAppear { focusPendingSettings(using: proxy) }
-                .onChange(of: model.pendingSettingsTarget) { _ in focusPendingSettings(using: proxy) }
-            }
-        }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-    }
-
-    private func focusPendingSettings(using proxy: ScrollViewProxy) {
-        guard let target = model.pendingSettingsTarget else { return }
-        switch target {
-        case .updates: updatesExpanded = true
-        case .vps: vpsExpanded = true
-        }
-        model.pendingSettingsTarget = nil
-        DispatchQueue.main.async { proxy.scrollTo(target, anchor: .top) }
-    }
-
-    private func deviceSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    guard model.deviceConnectionEnabled else { return }
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        deviceSettingsExpanded.toggle()
-                    }
-                } label: {
-                    settingsHeader(
-                        theme,
-                        icon: "display",
-                        color: theme.statusInfo,
-                        title: tr("屏幕连接", "Screen Connection"),
-                        subtitle: model.deviceConnectionEnabled
-                            ? tr("树莓派电子纸的地址与配对", "Raspberry Pi e-paper address and pairing")
-                            : tr("已关闭 · 本机仅采集与同步用量", "Off · this host only collects and syncs usage"),
-                        expanded: deviceSettingsExpanded
-                    )
-                    .contentShape(Rectangle())
-                }
-                .buttonStyle(.plain)
-                .disabled(!model.deviceConnectionEnabled)
-                .accessibilityValue(deviceSettingsExpanded ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
-                Toggle("", isOn: Binding(
-                    get: { model.deviceConnectionEnabled },
-                    set: { enabled in
-                        if !enabled {
-                            withAnimation(.easeOut(duration: 0.2)) {
-                                deviceSettingsExpanded = false
-                            }
-                        }
-                        model.onSetDeviceConnectionEnabled?(enabled)
-                    }
-                ))
-                .toggleStyle(.switch)
-                .tint(theme.statusHealthy)
-                .scaleEffect(0.78)
-                .labelsHidden()
-                .accessibilityLabel(tr("屏幕连接", "Screen Connection"))
-                .accessibilityHint(model.deviceConnectionEnabled
-                    ? tr("关闭电子纸设备发现、轮询与刷新", "Turn off e-paper device discovery, polling and refresh")
-                    : tr("开启电子纸设备连接", "Turn on e-paper device connection"))
-            }
-
-            if model.deviceConnectionEnabled && deviceSettingsExpanded {
-                VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        TextField(tr("例如 192.168.1.50:8766", "e.g. 192.168.1.50:8766"), text: $model.deviceHost)
-                            .textFieldStyle(.roundedBorder)
-                            .font(.system(size: 11, design: .monospaced))
-                        PillButton(title: tr("保存", "Save"), icon: "checkmark", theme: theme) {
-                            model.onSaveHost?(model.deviceHost)
-                        }
-                    }
-                    HStack(spacing: 8) {
-                        PillButton(title: tr("自动配对屏幕", "Auto-Pair Screen"), icon: "antenna.radiowaves.left.and.right", theme: theme) {
-                            model.onAutoPair?()
-                        }
-                        PillButton(title: tr("设为数据桥接", "Set as Data Bridge"), icon: "point.3.connected.trianglepath.dotted", theme: theme) {
-                            model.onPointHere?()
-                        }
-                        PillButton(title: tr("设备状态页", "Device Status Page"), icon: "safari", theme: theme) {
-                            model.onOpenDeviceStatus?()
-                        }
-                    }
-                    .disabled(model.busy)
-                    Text(tr("桥接服务：\(model.bridgeAddress)", "Bridge service: \(model.bridgeAddress)"))
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
-                        .foregroundStyle(theme.textTertiary)
-                        .textSelection(.enabled)
-                }
-                .transition(.opacity)
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func launchSettings(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            settingsHeader(theme, icon: "power", color: theme.statusHealthy,
-                           title: tr("开机自启动", "Launch at Login"),
-                           subtitle: tr("登录 macOS 时自动启动 Elink AI", "Launch Elink AI automatically when you log in to macOS"))
-            Toggle("", isOn: Binding(
-                get: { model.launchAtLogin },
-                set: { enabled in
-                    do {
-                        try LaunchAtLogin.setEnabled(enabled)
-                        model.launchAtLogin = enabled
-                        Log.user("launch at login \(enabled ? "enabled" : "disabled")")
-                    } catch {
-                        Log.warning("set launch at login failed: \(error.localizedDescription)", category: "user")
-                        model.settingsMessage = tr("设置开机自启动失败：\(error.localizedDescription)",
-                                                   "Failed to set launch at login: \(error.localizedDescription)")
-                    }
-                }
-            ))
-            .toggleStyle(.switch)
-            .tint(theme.statusHealthy)
-            .scaleEffect(0.78)
-            .labelsHidden()
-            .accessibilityLabel(tr("开机自启动", "Launch at Login"))
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func languageSettings(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            settingsHeader(theme, icon: "globe",
-                           color: PanelTheme.codexColor(dark: theme.dark),
-                           title: tr("语言", "Language"),
-                           subtitle: tr("界面显示语言", "Interface display language"))
-            Picker("", selection: Binding(
-                get: { model.language },
-                set: { value in
-                    AppLanguage.current = value
-                    model.language = value
-                }
-            )) {
-                Text("中文").tag(AppLanguage.chinese)
-                Text("English").tag(AppLanguage.english)
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .tint(theme.controlAccent)
-            .frame(width: 140)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func themeSettings(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            settingsHeader(theme, icon: "paintpalette.fill",
-                           color: PanelTheme.claudeColor(dark: theme.dark),
-                           title: tr("主题", "Theme"),
-                           subtitle: tr("面板配色", "Panel color scheme"))
-            Picker("", selection: Binding(
-                get: { model.theme },
-                set: { value in
-                    Log.user("switch theme to \(value.rawValue)")
-                    AppTheme.current = value
-                    model.theme = value
-                }
-            )) {
-                ForEach(AppTheme.allCases, id: \.self) { option in
-                    Text(option.label).tag(option)
-                }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .tint(theme.controlAccent)
-            .frame(width: 140)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func agentSessionsSettings(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            settingsHeader(theme, icon: "terminal.fill",
-                           color: theme.textSecondary,
-                           title: tr("Agent 会话", "Agent Sessions"),
-                           subtitle: tr("在面板显示运行中的 Claude Code / Codex 会话",
-                                        "Show running Claude Code / Codex sessions in the panel"))
-            Toggle("", isOn: Binding(
-                get: { model.agentSessionsEnabled },
-                set: { model.onSetAgentSessionsEnabled?($0) }
-            ))
-            .toggleStyle(.switch)
-            .tint(theme.statusHealthy)
-            .scaleEffect(0.78)
-            .labelsHidden()
-            .accessibilityLabel(tr("Agent 会话", "Agent Sessions"))
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func accountSettings(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            settingsHeader(
-                theme, icon: "person.2.fill", color: theme.statusInfo,
-                title: tr("用量账号", "Usage accounts"),
-                subtitle: tr("同一台 Mac 使用多个服务账号时，可在此配置。",
-                             "Configure multiple provider accounts on this Mac.")
-            )
-            PillButton(title: tr("打开目录", "Open folder"), icon: "folder", theme: theme) {
-                NSWorkspace.shared.open(QuotaConfiguration.url.deletingLastPathComponent())
-            }
-        }
-        .padding(12)
-        .glassCard(theme)
-    }
-
-    private func claudeCredentialSettings(_ theme: PanelTheme) -> some View {
-        let configured = model.claudeCredentialState == .configured
-        let invalid = model.claudeCredentialState == .invalid
-        return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 8) {
-                settingsHeader(
-                    theme,
-                    icon: "key.fill",
-                    color: PanelTheme.claudeColor(dark: theme.dark),
-                    title: tr("Claude 认证", "Claude Authentication"),
-                    subtitle: claudeCredentialSubtitle
-                )
-                StateBadge(
-                    text: claudeCredentialBadge,
-                    color: model.claudeCredentialValidating ? theme.statusInfo
-                        : configured ? theme.statusHealthy
-                        : invalid || model.claudeCredentialState == .unavailable
-                            ? theme.statusWarning : theme.textTertiary
-                )
-            }
-
-            Text(tr("先运行 `claude setup-token`，再把生成的长期 token 粘贴到这里。Elink 不会将它写入配置或日志。",
-                    "Run `claude setup-token`, then paste the generated long-lived token here. Elink never writes it to settings or logs."))
-                .font(.system(size: 8, weight: .medium))
-                .foregroundStyle(theme.textTertiary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            HStack(spacing: 8) {
-                SecureField(
-                    configured
-                        ? tr("粘贴新 token 以替换", "Paste a new token to replace")
-                        : invalid
-                            ? tr("粘贴新 token 以修复", "Paste a new token to repair")
-                            : tr("粘贴长期 token", "Paste long-lived token"),
-                    text: $claudeTokenInput
-                )
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 10, design: .monospaced))
-                .onSubmit { saveClaudeToken() }
-                .disabled(model.claudeCredentialValidating)
-                PillButton(
-                    title: model.claudeCredentialValidating
-                        ? tr("验证中", "Validating")
-                        : configured ? tr("替换", "Replace")
-                            : invalid ? tr("修复", "Repair") : tr("保存", "Save"),
-                    icon: model.claudeCredentialValidating ? "hourglass" : "checkmark.shield.fill",
-                    theme: theme
-                ) { saveClaudeToken() }
-                .disabled(model.claudeCredentialValidating
-                          || claudeTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-
-            HStack(spacing: 8) {
-                WideButton(title: tr("复制生成命令", "Copy Setup Command"),
-                           icon: "doc.on.doc", theme: theme) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("claude setup-token", forType: .string)
-                    model.settingsMessage = tr("已复制：claude setup-token",
-                                               "Copied: claude setup-token")
-                }
-                if model.canRemoveClaudeCredential {
-                    DestructiveButton(title: invalid
-                                      ? tr("重置 Elink token", "Reset Elink Token")
-                                      : tr("移除 Elink token", "Remove Elink Token"),
-                                      icon: "trash", theme: theme,
-                                      hint: tr("删除 Elink 自己的 Keychain 条目并恢复自动凭据发现",
-                                               "Deletes Elink's Keychain item and restores automatic credential discovery")) {
-                        showRemoveClaudeTokenConfirmation = true
-                    }
-                    .disabled(model.claudeCredentialValidating)
-                }
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-        .alert(tr("移除 Elink 的 Claude token？", "Remove Elink's Claude token?"),
-               isPresented: $showRemoveClaudeTokenConfirmation) {
-            Button(tr("取消", "Cancel"), role: .cancel) {}
-            Button(tr("移除", "Remove"), role: .destructive) {
-                if model.onRemoveClaudeToken?() == true { claudeTokenInput = "" }
-            }
-        } message: {
-            Text(tr("只会删除 Elink 自己的 Keychain 条目；Claude Code 的登录不会改变。Elink 将恢复自动发现凭据。",
-                    "Only Elink's Keychain item is deleted. Claude Code stays signed in and Elink returns to automatic credential discovery."))
-        }
-    }
-
-    private var claudeCredentialSubtitle: String {
-        switch model.claudeCredentialState {
-        case .automatic:
-            return tr("独立于终端进程，避免短期凭据过期",
-                      "Independent of terminal processes and short-lived credentials")
-        case .configured:
-            return tr("长期 token 已安全存入本机 Keychain",
-                      "Long-lived token stored securely in this Mac's Keychain")
-        case .invalid:
-            return tr("Keychain 条目已损坏，请修复或重置",
-                      "The Keychain item is invalid; repair or reset it")
-        case .unavailable:
-            return tr("无法访问 Elink Keychain",
-                      "Elink's Keychain item is unavailable")
-        }
-    }
-
-    private var claudeCredentialBadge: String {
-        if model.claudeCredentialValidating { return tr("验证中", "Validating") }
-        switch model.claudeCredentialState {
-        case .automatic: return tr("自动", "Automatic")
-        case .configured: return tr("已配置", "Configured")
-        case .invalid: return tr("需重置", "Reset needed")
-        case .unavailable: return tr("不可用", "Unavailable")
-        }
-    }
-
-    private func saveClaudeToken() {
-        guard !model.claudeCredentialValidating else { return }
-        model.onSaveClaudeToken?(claudeTokenInput) { saved in
-            if saved { claudeTokenInput = "" }
-        }
-    }
-
-    // MARK: - KiwiVM
-
-    /// 搬瓦工 VPS 的接入。放在多机同步之后、日志之前：它和集群同属「外部服务」，
-    /// 而插进 Claude 认证与 Agent 会话中间会把那两节本地凭据的设置拆散。
-    private func vpsSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) { vpsExpanded.toggle() }
-            } label: {
-                settingsHeader(
-                    theme,
-                    icon: "server.rack",
-                    color: theme.statusInfo,
-                    title: tr("VPS 监控", "VPS Monitoring"),
-                    subtitle: Self.vpsSettingsSubtitle(count: model.vpsServers.count),
-                    expanded: vpsExpanded
-                )
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(vpsExpanded ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
-
-            if vpsExpanded {
-                VStack(alignment: .leading, spacing: 9) {
-                    Text(tr("在 KiwiVM 面板的 API 页面开启 API 并复制 VM ID 与 API key。Elink 只读取状态，不会执行开关机。",
-                            "Enable the API on KiwiVM's API page, then copy the VM ID and API key. Elink only reads status; it never starts or stops a VPS."))
-                        .font(.system(size: 8, weight: .medium))
-                        .foregroundStyle(theme.textTertiary)
-                        .fixedSize(horizontal: false, vertical: true)
-
-                    ForEach(model.vpsServers, id: \.veid) { server in
-                        if vpsEditingVeid == server.veid {
-                            vpsEditor(server, theme)
-                        } else {
-                            HStack(spacing: 8) {
-                                Text(server.label)
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(theme.textPrimary)
-                                    .lineLimit(1)
-                                Text(server.veid)
-                                    .font(.system(size: 9, design: .monospaced))
-                                    .foregroundStyle(theme.textTertiary)
-                                Spacer(minLength: 0)
-                                RowIconButton(
-                                    icon: "pencil", theme: theme,
-                                    label: tr("编辑 \(server.label)", "Edit \(server.label)"),
-                                    hint: tr("修改名称或更换 API key", "Rename it or replace its API key"),
-                                    hoverColor: theme.statusInfo
-                                ) {
-                                    vpsEditLabel = server.label
-                                    vpsEditKey = ""
-                                    vpsEditingVeid = server.veid
-                                }
-                                .disabled(model.vpsSaving)
-                                RowIconButton(
-                                    icon: "trash", theme: theme,
-                                    label: tr("移除 \(server.label)", "Remove \(server.label)"),
-                                    hint: tr("删除这台的 API key 并停止读取它",
-                                             "Deletes this server's API key and stops reading it")
-                                ) { vpsPendingRemoval = server.veid }
-                                .disabled(model.vpsSaving)
-                            }
-                        }
-                    }
-
-                    if model.vpsServers.count < KiwiVMCredentialStore.maxServers {
-                        HStack(spacing: 6) {
-                            TextField(tr("VM ID", "VM ID"), text: $vpsVeidInput)
-                                .frame(width: 76)
-                            TextField(tr("名称", "Name"), text: $vpsLabelInput)
-                                .frame(width: 96)
-                            SecureField(tr("API key", "API key"), text: $vpsKeyInput)
-                                .onSubmit { saveVPS() }
-                        }
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 10, design: .monospaced))
-                        .disabled(model.vpsSaving)
-
-                        PillButton(title: model.vpsSaving
-                                    ? tr("验证中", "Validating")
-                                    : tr("添加服务器", "Add Server"),
-                                   icon: model.vpsSaving ? "hourglass" : "checkmark.shield.fill",
-                                   theme: theme) { saveVPS() }
-                            .disabled(model.vpsSaving
-                                      || vpsVeidInput.trimmingCharacters(in: .whitespaces).isEmpty
-                                      || vpsKeyInput.trimmingCharacters(in: .whitespaces).isEmpty)
-                    } else {
-                        Text(tr("已达到 \(KiwiVMCredentialStore.maxServers) 台上限，移除一台后才能再添加",
-                                "At the \(KiwiVMCredentialStore.maxServers)-server limit; remove one to add another"))
-                            .font(.system(size: 8, weight: .medium))
-                            .foregroundStyle(theme.textTertiary)
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-        .alert(tr("移除这台服务器？", "Remove this server?"),
-               isPresented: Binding(get: { vpsPendingRemoval != nil },
-                                    set: { if !$0 { vpsPendingRemoval = nil } })) {
-            Button(tr("取消", "Cancel"), role: .cancel) { vpsPendingRemoval = nil }
-            Button(tr("移除", "Remove"), role: .destructive) {
-                if let veid = vpsPendingRemoval { model.onRemoveVPS?(veid) }
-                vpsPendingRemoval = nil
-            }
-        } message: {
-            Text(tr("只会删除本机保存的 API key，服务器本身不受影响。",
-                    "Only the API key stored on this Mac is deleted. The server itself is untouched."))
-        }
-    }
-
-    static func vpsSettingsSubtitle(count: Int) -> String {
-        count == 0
-            ? tr("未添加服务器 · 添加后在主页显示", "No servers yet · they appear on the main page once added")
-            : tr("\(count) 台 · 面板打开时每 5 分钟读取一次",
-                 "\(count) server(s) · read every 5 minutes while the panel is open")
-    }
-
-    /// VM ID 不给改：它是这台的身份，换 VM ID 就是换一台，走删除再添加。
-    private func vpsEditor(_ server: (veid: String, label: String), _ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(server.veid)
-                    .font(.system(size: 9, design: .monospaced))
-                    .foregroundStyle(theme.textTertiary)
-                    .frame(width: 76, alignment: .leading)
-                TextField(tr("名称", "Name"), text: $vpsEditLabel)
-                    .frame(width: 96)
-                SecureField(tr("新 API key（留空不换）", "New API key (blank keeps it)"),
-                            text: $vpsEditKey)
-                    .onSubmit { saveVPSEdit(server.veid) }
-            }
-            .textFieldStyle(.roundedBorder)
-            .font(.system(size: 10, design: .monospaced))
-            .disabled(model.vpsSaving)
-
-            HStack(spacing: 6) {
-                PillButton(title: model.vpsSaving ? tr("验证中", "Validating") : tr("保存", "Save"),
-                           icon: model.vpsSaving ? "hourglass" : "checkmark",
-                           theme: theme) { saveVPSEdit(server.veid) }
-                    .disabled(model.vpsSaving)
-                PillButton(title: tr("取消", "Cancel"), icon: "xmark", theme: theme) {
-                    vpsEditingVeid = nil
-                }
-                .disabled(model.vpsSaving)
-            }
-        }
-    }
-
-    /// 只改名不碰网络；换了 key 就和添加一样，先向 KiwiVM 验证再落盘。
-    private func saveVPSEdit(_ veid: String) {
-        guard !model.vpsSaving else { return }
-        if vpsEditKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            model.onRenameVPS?(veid, vpsEditLabel)
-            vpsEditingVeid = nil
-            return
-        }
-        model.onSaveVPS?(veid, vpsEditLabel, vpsEditKey) { saved in
-            if saved {
-                vpsEditKey = ""
-                vpsEditingVeid = nil
-            }
-        }
-    }
-
-    private func saveVPS() {
-        guard !model.vpsSaving else { return }
-        model.onSaveVPS?(vpsVeidInput, vpsLabelInput, vpsKeyInput) { saved in
-            if saved {
-                vpsVeidInput = ""
-                vpsLabelInput = ""
-                vpsKeyInput = ""
-            }
-        }
-    }
-
-    private var cloudSubtitle: String {
-        if cloud.needsLogin { return tr("登录已失效，请重新登录", "Session expired. Sign in again.") }
-        if cloud.signedIn {
-            if cloud.syncing { return tr("正在同步…", "Syncing…") }
-            if cloud.errorMessage != nil { return tr("同步遇到问题，展开查看", "Sync needs attention") }
-            if let last = cloud.lastSync {
-                let time = CloudAccountView.timestamp(last)
-                return tr("上次同步 \(time)", "Last sync \(time)")
-            }
-            return tr("等待首次同步", "Waiting for first sync")
-        }
-        return tr("登录 Elink，在设备间同步用量", "Sign in to sync usage across devices")
-    }
-
-    private func clusterSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) { clusterExpanded.toggle() }
-                if clusterExpanded && cloud.signedIn {
-                    Task { await cloud.refreshDevices() }
-                }
-            } label: {
-                settingsHeader(
-                    theme, icon: "icloud.fill",
-                    color: cloud.needsLogin ? theme.statusWarning : theme.statusInfo,
-                    title: tr("多机同步", "Multi-Host Sync"),
-                    subtitle: cloudSubtitle,
-                    expanded: clusterExpanded
-                )
-                .padding(12)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(clusterExpanded ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
-
-            if clusterExpanded {
-                VStack(alignment: .leading, spacing: 9) {
-                    if cloud.signedIn {
-                        CloudAccountView(cloud: cloud, nodes: cluster.nodes, theme: theme)
-                    } else {
-                        Button {
-                            model.onOpenCloudAccount?()
-                        } label: {
-                            Text(cloud.needsLogin ? tr("重新登录", "Sign In Again") : tr("登录或注册", "Sign In or Register"))
-                                .frame(maxWidth: .infinity)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.large)
-                        .tint(theme.controlAccent)
-                    }
-                    if cluster.enabled && cloud.email == nil {
-                        Divider()
-                        Text(tr("登录后停止直连，当前集群的用量历史会同步到该账号。",
-                                "Signing in ends direct sync and adds this cluster’s usage history to your account."))
-                            .font(.system(size: 10, weight: .medium))
-                            .foregroundStyle(theme.textSecondary)
-                        ForEach(cluster.nodes.prefix(6)) { node in
-                            clusterNodeRow(node, theme: theme)
-                        }
-                    }
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
-                .transition(.opacity)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func clusterNodeRow(_ node: ClusterNodeRecord, theme: PanelTheme) -> some View {
-        let local = node.nodeID == cluster.nodeID
-        let online = node.isOnline()
-        let expanded = expandedNodeID == node.nodeID
-        return VStack(alignment: .leading, spacing: 6) {
-            Button {
-                Log.user(expanded ? "collapse cluster node detail" : "expand cluster node detail")
-                withAnimation(.easeOut(duration: 0.16)) {
-                    expandedNodeID = expanded ? nil : node.nodeID
-                }
-            } label: {
-                clusterNodeSummary(node, local: local, online: online,
-                                   expanded: expanded, theme: theme)
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(expanded ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
-
-            if expanded {
-                VStack(alignment: .leading, spacing: 3) {
-                    ForEach(Self.clusterNodeDetails(node, isLocal: local,
-                                                    localEndpoint: cluster.localEndpoint,
-                                                    peers: cluster.discoveredPeers,
-                                                    stun: local ? model.natObservation : nil,
-                                                    stunUnavailable: local && model.natUnavailable),
-                            id: \.label) { row in
-                        HStack(alignment: .top, spacing: 6) {
-                            Text(row.label)
-                                .font(.system(size: 8, weight: .medium))
-                                .foregroundStyle(theme.textTertiary)
-                                .frame(width: 54, alignment: .leading)
-                            Text(row.value)
-                                .font(.system(size: 8, weight: .semibold, design: .rounded))
-                                .foregroundStyle(theme.textSecondary)
-                                .textSelection(.enabled)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 0)
-                        }
-                    }
-                }
-                .padding(.leading, 34)
-            }
-        }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 9)
-                .fill(theme.glassBackground.opacity(theme.dark ? 0.72 : 0.58))
-        )
-    }
-
-    private func clusterNodeSummary(_ node: ClusterNodeRecord, local: Bool, online: Bool,
-                                    expanded: Bool, theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: local ? "laptopcomputer" : "desktopcomputer")
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(online ? theme.statusInfo : theme.textTertiary)
-                .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill((online ? theme.statusInfo : theme.textTertiary).opacity(theme.dark ? 0.16 : 0.08))
-                )
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 5) {
-                    Text(node.name)
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                    if local {
-                        Text(tr("本机", "This Host"))
-                            .font(.system(size: 7, weight: .bold, design: .rounded))
-                            .foregroundStyle(theme.textSecondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(theme.glassBackground))
-                    }
-                }
-                Text(local
-                     ? tr("本机节点", "This node")
-                     : node.lastSyncAt.map { tr("同步于 \($0.formatted(date: .omitted, time: .shortened))",
-                                               "Synced at \($0.formatted(date: .omitted, time: .shortened))") }
-                        ?? (online ? tr("已连接，等待首次同步", "Connected, awaiting first sync")
-                                   : tr("尚未同步", "Not synced yet")))
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(theme.textTertiary)
-            }
-            Spacer(minLength: 6)
-            StateBadge(
-                text: online ? tr("在线", "Online") : tr("离线", "Offline"),
-                color: online ? theme.statusHealthy : theme.textTertiary
-            )
-            Image(systemName: "chevron.down")
-                .font(.system(size: 7, weight: .bold))
-                .foregroundStyle(theme.textTertiary)
-                .rotationEffect(.degrees(expanded ? 0 : -90))
-        }
-        .contentShape(Rectangle())
-    }
-
 
     // MARK: - Nebula overlay
 
@@ -1412,12 +632,6 @@ struct UsagePanelView: View {
             .foregroundStyle(theme.statusWarning)
     }
 
-    struct ClusterNodeDetailRow: Equatable {
-        let label: String
-        let value: String
-    }
-
-    /// 节点详情：连接地址优先用已记录的 endpoint，其次用 Bonjour 发现结果，本机则用局域网地址
     /// 陈述事实而非好坏：保端口是端口争抢的前提条件，被改写反而不参与争抢，
     /// 所以两种结果都不加警示色，只有判据本身失效时才需要提醒。
     static func clusterNatDetail(_ value: StunObservation?, unavailable: Bool) -> String? {
@@ -1438,279 +652,17 @@ struct UsagePanelView: View {
                                    localEndpoint: String?,
                                    peers: [DiscoveredClusterPeer],
                                    stun: StunObservation? = nil,
-                                   stunUnavailable: Bool = false) -> [ClusterNodeDetailRow] {
-        let address = isLocal
-            ? localEndpoint
-            : (node.endpoint ?? peers.first { $0.nodeID == node.nodeID }?.endpoint)
-        var rows = [
-            ClusterNodeDetailRow(label: tr("连接地址", "Address"),
-                                 value: address ?? tr("未知", "Unknown")),
-            ClusterNodeDetailRow(label: tr("节点 ID", "Node ID"), value: node.nodeID)
-        ]
-        // 出口 NAT 是本机自己的属性，只挂在本机这一行上
-        if isLocal, let nat = Self.clusterNatDetail(stun, unavailable: stunUnavailable) {
-            rows.append(ClusterNodeDetailRow(label: tr("出口 NAT", "Egress NAT"), value: nat))
-        }
-        guard !isLocal else { return rows }
-        rows.append(ClusterNodeDetailRow(
-            label: tr("最后在线", "Last seen"),
-            value: node.lastSeenAt.map(Self.clusterTimestamp) ?? tr("未知", "Unknown")
-        ))
-        rows.append(ClusterNodeDetailRow(
-            label: tr("最后同步", "Last sync"),
-            value: node.lastSyncAt.map(Self.clusterTimestamp) ?? tr("尚未同步", "Not synced yet")
-        ))
-        return rows
-    }
-
-    private static func clusterTimestamp(_ date: Date) -> String {
-        date.formatted(date: .abbreviated, time: .shortened)
-    }
-
-    private func logSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            settingsHeader(theme, icon: "doc.text.fill", color: theme.textTertiary,
-                           title: tr("日志", "Logs"), subtitle: tr("查看桥接应用运行日志", "View the bridge app's runtime logs"))
-            WideButton(title: tr("打开日志文件", "Open Log File"), icon: "doc.text", theme: theme) {
-                let url = Log.fileURL()
-                Log.user("open log file in Console \(url.path)")
-                Log.flush()
-                if NSWorkspace.shared.open(url) {
-                    model.settingsMessage = tr("日志文件：\(url.path)", "Log file: \(url.path)")
-                } else {
-                    Log.warning("Console failed to open log file \(url.path)", category: "user")
-                    model.settingsMessage = tr("无法使用 Console 打开日志文件：\(url.path)",
-                                               "Could not open the log file with Console: \(url.path)")
-                }
-            }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func aboutSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            settingsHeader(theme, icon: "info.circle.fill", color: theme.statusCritical,
-                           title: tr("关于", "About"), subtitle: tr("版本 \(AppInfo.version)", "Version \(AppInfo.version)"))
-            WideButton(title: tr("在 GitHub 查看", "View on GitHub"), icon: "link", theme: theme) {
-                Log.user("open project page on GitHub")
-                NSWorkspace.shared.open(AppInfo.repoURL)
-            }
-            Text(tr("在 GitHub 反馈问题或参与贡献", "Report issues or contribute on GitHub"))
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(theme.textTertiary)
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func updateSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 0) {
-            Button {
-                withAnimation(.easeOut(duration: 0.2)) {
-                    updatesExpanded.toggle()
-                }
-            } label: {
-                settingsHeader(theme, icon: "arrow.down.circle.fill", color: theme.statusHealthy,
-                               title: tr("软件更新", "Software Update"),
-                               subtitle: tr("当前版本 \(updater.currentVersion)", "Current version \(updater.currentVersion)"),
-                               expanded: updatesExpanded)
-                    .padding(12)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .contentShape(Rectangle())
-            }
-            .buttonStyle(.plain)
-
-            if updatesExpanded {
-                VStack(alignment: .leading, spacing: 9) {
-                    UpdateCheckButton(checking: updater.isChecking, theme: theme) {
-                        Log.user("check for application updates")
-                        updater.check()
-                    }
-                    .disabled(updater.isChecking || updater.isInstalling)
-
-                    HStack(alignment: .firstTextBaseline, spacing: 5) {
-                        if updater.isChecking {
-                            ProgressView()
-                                .controlSize(.small)
-                                .scaleEffect(0.7)
-                                .frame(width: 10, height: 10)
-                        } else {
-                            Image(systemName: updateStatusIcon)
-                                .font(.system(size: 8, weight: .semibold))
-                        }
-                        Text(updateStatusText)
-                            .font(.system(size: 9, weight: .semibold))
-                            .lineLimit(2)
-                        Spacer(minLength: 0)
-                    }
-                    .foregroundStyle(updateStatusColor(theme))
-
-                    if updater.state == .updateAvailable {
-                        if updater.canInstallAvailableUpdate {
-                            WideButton(title: updateInstallTitle, icon: "arrow.triangle.2.circlepath", theme: theme) {
-                                updater.installAvailableUpdate()
-                            }
-                            .disabled(updater.isInstalling)
-                        }
-                        if case let .failed(message) = updater.installState {
-                            Text(message)
-                                .font(.system(size: 9, weight: .semibold))
-                                .foregroundStyle(theme.statusWarning)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                        // 不能自动安装、或自动安装失败时，保留手动下载入口。
-                        if !updater.canInstallAvailableUpdate || updateInstallFailed {
-                            WideButton(title: tr("下载 v\(updater.latestVersion ?? "最新版") DMG",
-                                                 "Download v\(updater.latestVersion ?? "latest") DMG"),
-                                       icon: "arrow.down.to.line.compact", theme: theme) {
-                                updater.openAvailableUpdate()
-                            }
-                        }
-                    }
-
-                    if let lastCheckedAt = updater.lastCheckedAt {
-                        HStack(spacing: 4) {
-                            Image(systemName: "clock.fill").font(.system(size: 8))
-                            Text(tr("上次检查：\(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))",
-                                    "Last checked: \(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))"))
-                                .font(.system(size: 9, weight: .medium))
-                        }
-                        .foregroundStyle(theme.textTertiary)
-                    }
-
-                    Divider().opacity(0.4)
-
-                    updateToggle(
-                        title: tr("自动检查更新", "Check for updates automatically"),
-                        subtitle: tr("打开菜单时定期检查 GitHub Releases", "Periodically check GitHub Releases when the menu opens"),
-                        isOn: Binding(
-                            get: { updater.automaticallyChecks },
-                            set: { updater.setAutomaticallyChecks($0) }
-                        ),
-                        theme: theme
-                    )
-                    updateToggle(
-                        title: tr("包含测试版本", "Include pre-releases"),
-                        subtitle: tr("同时检查 GitHub prerelease 版本", "Also check GitHub prerelease versions"),
-                        isOn: Binding(
-                            get: { updater.includesPrereleases },
-                            set: { updater.setIncludesPrereleases($0) }
-                        ),
-                        theme: theme
-                    )
-                    // 安装期间改偏好不会触发重新检查，失败后会继续推荐已取消订阅的版本。
-                    .disabled(updater.isInstalling)
-                }
-                .padding(.horizontal, 12)
-                .padding(.bottom, 12)
-                .transition(.opacity)
-            }
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
-    }
-
-    private func updateToggle(title: String, subtitle: String,
-                              isOn: Binding<Bool>, theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                Text(subtitle)
-                    .font(.system(size: 8, weight: .medium))
-                    .foregroundStyle(theme.textTertiary)
-            }
-            Spacer()
-            Toggle("", isOn: isOn)
-                .toggleStyle(.switch)
-                .tint(theme.statusHealthy)
-                .scaleEffect(0.78)
-                .labelsHidden()
-        }
-    }
-
-    private var updateStatusText: String {
-        if updater.isChecking { return tr("正在检查 GitHub Releases…", "Checking GitHub Releases…") }
-        switch updater.state {
-        case .idle: return tr("尚未检查更新", "Not checked yet")
-        case .upToDate: return tr("已是最新版", "Up to date")
-        case .updateAvailable: return tr("发现新版本 v\(updater.latestVersion ?? "")", "New version v\(updater.latestVersion ?? "") available")
-        case let .failed(message): return tr("检查失败：\(message)", "Check failed: \(message)")
-        }
-    }
-
-    private var updateInstallFailed: Bool {
-        if case .failed = updater.installState { return true }
-        return false
-    }
-
-    private var updateInstallTitle: String {
-        switch updater.installState {
-        case .downloading: return tr("正在下载…", "Downloading…")
-        case .verifying: return tr("正在校验…", "Verifying…")
-        case .installing: return tr("正在安装…", "Installing…")
-        case .idle, .failed:
-            return tr("更新到 v\(updater.latestVersion ?? "最新版") 并重启",
-                      "Update to v\(updater.latestVersion ?? "latest") and Relaunch")
-        }
-    }
-
-    private var updateStatusIcon: String {
-        switch updater.state {
-        case .idle: return "clock.fill"
-        case .upToDate: return "checkmark.circle.fill"
-        case .updateAvailable: return "arrow.down.circle.fill"
-        case .failed: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private func updateStatusColor(_ theme: PanelTheme) -> Color {
-        switch updater.state {
-        case .upToDate, .updateAvailable: return theme.statusHealthy
-        case .failed: return theme.statusWarning
-        case .idle: return theme.textTertiary
-        }
-    }
-
-    private func settingsHeader(_ theme: PanelTheme, icon: String, color: Color,
-                                title: String, subtitle: String,
-                                expanded: Bool? = nil) -> some View {
-        HStack(spacing: 8) {
-            ZStack {
-                Circle().fill(color)
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
-            }
-            .frame(width: 26, height: 26)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                Text(subtitle)
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(theme.textTertiary)
-            }
-            Spacer()
-            if let expanded {
-                Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(theme.textTertiary)
-                    .rotationEffect(.degrees(expanded ? 90 : 0))
-            }
-        }
+                                   stunUnavailable: Bool = false) -> [SettingsView.ClusterNodeDetailRow] {
+        SettingsView.clusterNodeDetails(node, isLocal: isLocal, localEndpoint: localEndpoint,
+                                        peers: peers, stun: stun, stunUnavailable: stunUnavailable)
     }
 
     private func footer(_ theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
             Spacer()
-            CircleIconButton(icon: model.showSettings ? "xmark" : "gearshape.fill", theme: theme) {
-                Log.user(model.showSettings ? "close settings" : "open settings")
-                withAnimation(.easeOut(duration: 0.2)) { model.showSettings.toggle() }
+            CircleIconButton(icon: "gearshape.fill", theme: theme) {
+                Log.user("open settings")
+                model.onOpenSettings?(nil)
             }
             CircleIconButton(icon: "power", theme: theme) {
                 Log.user("quit application")
@@ -1721,7 +673,7 @@ struct UsagePanelView: View {
     }
 }
 
-private struct CircleIconButton: View {
+struct CircleIconButton: View {
     let icon: String
     let theme: PanelTheme
     let action: () -> Void
@@ -2262,7 +1214,7 @@ struct PillButton: View {
     }
 }
 
-private struct WideButton: View {
+struct WideButton: View {
     let title: String
     let icon: String
     let theme: PanelTheme
@@ -2283,119 +1235,6 @@ private struct WideButton: View {
                                         : AnyShapeStyle(theme.glassBackground))
             )
             .overlay(Capsule().stroke(theme.glassBorder, lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .onHover { hovering = $0 }
-    }
-}
-
-/// 列表行末尾的图标按钮。
-///
-/// 与 `DestructiveButton` 分开是因为它们回答的不是同一个问题：那个是设置页里一段
-/// 独立操作的主按钮，理应显眼且占满半行；这个挂在一行内容的末尾，行的主体是内容
-/// 本身，动作要退到后面去。破坏性的提示交给悬停时的红色和之后的二次确认，常态
-/// 不喊——一列常驻的红按钮会让整节看起来像是在推销删除。
-private struct RowIconButton: View {
-    let icon: String
-    let theme: PanelTheme
-    let label: String
-    let hint: String
-    var hoverColor: Color?
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        let accent = hoverColor ?? theme.statusCritical
-        Button(action: action) {
-            Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
-                .foregroundStyle(hovering ? accent : theme.textTertiary)
-                .frame(width: 20, height: 20)
-                .background(
-                    Circle().fill(hovering ? accent.opacity(0.12) : .clear)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .onHover { hovering = $0 }
-        .accessibilityLabel(label)
-        .accessibilityHint(hint)
-    }
-}
-
-private struct DestructiveButton: View {
-    let title: String
-    let icon: String
-    let theme: PanelTheme
-    let hint: String
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                    .font(.system(size: 9, weight: .semibold))
-                Text(title)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
-            }
-            .foregroundStyle(hovering ? theme.accentForeground : theme.statusCritical)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
-            .background(
-                Capsule().fill(
-                    hovering ? theme.statusCritical : theme.statusCritical.opacity(theme.dark ? 0.13 : 0.07)
-                )
-            )
-            .overlay(Capsule().stroke(theme.statusCritical.opacity(0.42), lineWidth: 1))
-        }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .onHover { hovering = $0 }
-        .accessibilityLabel(title)
-        .accessibilityHint(hint)
-    }
-}
-
-private struct UpdateCheckButton: View {
-    let checking: Bool
-    let theme: PanelTheme
-    let action: () -> Void
-    @State private var hovering = false
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 6) {
-                if checking {
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.7)
-                        .frame(width: 12, height: 12)
-                        .tint(.white)
-                } else {
-                    Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10, weight: .semibold))
-                }
-                Text(checking ? tr("正在检查…", "Checking…") : tr("检查更新", "Check for Updates"))
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-            }
-            .foregroundStyle(.white)
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(
-                Capsule().fill(
-                    LinearGradient(
-                        colors: hovering
-                            ? [theme.statusHealthy.opacity(0.88), theme.statusHealthy]
-                            : [theme.statusHealthy, theme.statusHealthy.opacity(0.82)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-            )
-            .scaleEffect(hovering && !checking ? 1.008 : 1)
         }
         .buttonStyle(.plain)
         .animation(.easeOut(duration: 0.15), value: hovering)

@@ -25,7 +25,6 @@ enum UISurfaceID: Hashable {
 
 enum PanelOverlay: Equatable {
     case none
-    case settings
     case stats(provider: String)
     case receipt
     case mesh
@@ -34,7 +33,7 @@ enum PanelOverlay: Equatable {
 
     static func == (lhs: PanelOverlay, rhs: PanelOverlay) -> Bool {
         switch (lhs, rhs) {
-        case (.none, .none), (.settings, .settings), (.receipt, .receipt),
+        case (.none, .none), (.receipt, .receipt),
              (.mesh, .mesh), (.vps, .vps):
             return true
         case let (.stats(a), .stats(b)):
