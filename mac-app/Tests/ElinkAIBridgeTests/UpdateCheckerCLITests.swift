@@ -56,6 +56,18 @@ final class UpdateCheckerCLITests: XCTestCase {
         XCTAssertLessThan(Date().timeIntervalSince(start), 5)
     }
 
+    func testCancellationKillsChildIgnoringSIGTERM() {
+        let op = CancellableOperation()
+        let start = Date()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { op.cancel() }
+        XCTAssertThrowsError(try UpdateChecker.runCLI(
+            URL(fileURLWithPath: "/usr/bin/perl"),
+            arguments: ["-e", #"$SIG{TERM} = "IGNORE"; sleep 30"#],
+            timeout: 30, op: op
+        )) { XCTAssertTrue($0 is CancellationError) }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 5)
+    }
+
     /// 正常退出的失败要保留 stderr 详情，供 CheckError.githubCLI 展示。
     func testNonZeroExitKeepsStderrDetail() throws {
         let (exe, args) = sh("echo 'gh: not authenticated' >&2; exit 4")

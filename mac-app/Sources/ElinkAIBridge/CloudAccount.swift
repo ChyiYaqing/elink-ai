@@ -30,11 +30,13 @@ final class CloudAccount: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var syncing = false
     @Published private(set) var lastSync: Date?
-    private(set) var lastErrorWasSync = false
-    @Published private(set) var errorMessage: String?
+    @Published private(set) var syncErrorMessage: String?
+    @Published private(set) var accountErrorMessage: String?
     @Published private(set) var devices: [CloudDevice] = []
     @Published private var resendDeadlines: [String: ContinuousClock.Instant] = [:]
 
+    var errorMessage: String? { accountErrorMessage ?? syncErrorMessage }
+    var lastErrorWasSync: Bool { accountErrorMessage == nil && syncErrorMessage != nil }
     var email: String? { identity?.owner.email }
     var signedIn: Bool { identity?.session != nil }
     var needsLogin: Bool {
@@ -95,7 +97,8 @@ final class CloudAccount: ObservableObject {
         identity = next
         devices = []
         lastSync = nil
-        setError(nil)
+        syncErrorMessage = nil
+        accountErrorMessage = nil
         if !signedIn {
             pending?.cancel()
             pending = nil
@@ -107,8 +110,12 @@ final class CloudAccount: ObservableObject {
 
     @MainActor
     private func setError(_ message: String?, sync: Bool = false) {
-        lastErrorWasSync = sync && message != nil
-        errorMessage = message
+        if sync {
+            syncErrorMessage = message
+            accountErrorMessage = nil
+        } else {
+            accountErrorMessage = message
+        }
     }
 
     @MainActor
@@ -132,18 +139,20 @@ final class CloudAccount: ObservableObject {
     }
 
     @MainActor
-    private func perform(_ operation: () async throws -> Void) async -> Bool {
+    private func perform(refreshingDevices: Bool = false, _ operation: () async throws -> Void) async -> Bool {
         guard !busy, checkIdentity() else { return false }
         // 手动刷新、移除设备或退出后，不再采用更早的后台设备列表。
         accountOperationID += 1
         busy = true
         defer { busy = false }
-        setError(nil)
+        accountErrorMessage = nil
         do {
             try await operation()
             return true
         } catch {
-            handle(error)
+            if !refreshingDevices || syncErrorMessage == nil || error as? CloudAPIError == .unauthorized {
+                handle(error)
+            }
             return false
         }
     }
@@ -188,7 +197,7 @@ final class CloudAccount: ObservableObject {
     @MainActor @discardableResult
     func refreshDevices() async -> Bool {
         guard let session = identity?.session else { return false }
-        return await perform { try await loadDevices(for: session) }
+        return await perform(refreshingDevices: true) { try await loadDevices(for: session) }
     }
 
     @MainActor
@@ -242,7 +251,7 @@ final class CloudAccount: ObservableObject {
             guard identity?.session == session, checkIdentity(sync: true) else { return false }
             manager.acceptCloudUpdates(updates)
             lastSync = Date()
-            setError(nil)
+            setError(nil, sync: true)
         } catch {
             if identity?.session == session, !(error is CancellationError) {
                 manager.restoreCloudUpdates()

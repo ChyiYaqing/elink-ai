@@ -816,7 +816,7 @@ struct SettingsView: View {
                         ) {
                             vpsEditLabel = server.label
                             vpsEditKey = ""
-                            vpsEditingVeid = server.veid
+                            Self.changeVPSEdit(to: server.veid, editing: $vpsEditingVeid, operations: operations)
                         }
                         .disabled(model.vpsSaving)
                         RowIconButton(
@@ -907,11 +907,19 @@ struct SettingsView: View {
                            theme: theme) { saveVPSEdit(server.veid) }
                     .disabled(model.vpsSaving)
                 PillButton(title: tr("取消", "Cancel"), icon: "xmark", theme: theme) {
-                    vpsEditingVeid = nil
+                    Self.changeVPSEdit(to: nil, editing: $vpsEditingVeid, operations: operations)
                 }
                 .disabled(model.vpsSaving)
             }
         }
+    }
+
+    static func changeVPSEdit(to veid: String?, editing: Binding<String?>, operations: AsyncOperationStore) {
+        guard editing.wrappedValue != veid, !operations.isRunning(.vpsValidation) else { return }
+        if case .failed = operations.phase(for: .vpsValidation) {
+            operations.dismiss(.vpsValidation)
+        }
+        editing.wrappedValue = veid
     }
 
     /// 只改名不碰网络；换了 key 就和添加一样，先向 KiwiVM 验证再落盘。

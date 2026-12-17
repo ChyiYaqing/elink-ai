@@ -700,6 +700,37 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testActionStartedAfterBackgroundHostChangeSurvivesPolling() throws {
+        let previous = UserDefaults.standard.object(forKey: "elink_device_host")
+        defer { UserDefaults.standard.set(previous, forKey: "elink_device_host") }
+        DeviceClient.host = "first.local"
+        let request = CancellableOperation()
+        var finish: ((Error?) -> Void)?
+        let runtime = try makeRuntime {
+            $0.deviceConnectionEnabled = { true }
+            $0.refreshDevice = { _, completion in
+                XCTAssertEqual(DeviceClient.host, "second.local")
+                finish = completion
+                return request
+            }
+        }
+        runtime.registerSurface(.settings)
+        defer { runtime.unregisterSurface(.settings) }
+        runtime.model.deviceHost = "draft.local"
+        DeviceClient.host = "second.local"
+        runtime.model.onDeviceRefresh?("smart")
+        runtime.uiPollTimer?.fire()
+        XCTAssertFalse(request.isCancelled)
+        XCTAssertTrue(runtime.operations.isRunning(.deviceAction))
+        XCTAssertEqual(runtime.model.deviceHost, "draft.local")
+
+        try XCTUnwrap(finish)(BridgeError.message("offline"))
+        runtime.uiPollTimer?.fire()
+        guard case let .failed(message, true) = runtime.operations.phase(for: .deviceAction) else { return XCTFail() }
+        XCTAssertTrue(message.contains("offline"))
+    }
+
+    @MainActor
     func testFailedModeChangeRestoresConfirmedModeAndRetryClearsError() throws {
         var finish: ((Error?) -> Void)?
         let runtime = try makeRuntime {
@@ -976,17 +1007,54 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
-    func testCloudSyncFailureRetriesOnlyCloudOperation() async throws {
+    private func makeCloudRuntime() throws -> AppRuntime {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [CloudAPIStub.self]
         let session = CloudSession(email: "test@example.com", token: "test",
                                    secret: .generate(timezone: TimeZone.current.identifier))
-        let runtime = try makeRuntime(cloud: .active(session), cloudAPI: CloudAPI(session: URLSession(configuration: config)))
+        addTeardownBlock { CloudAPIStub.handler = nil }
+        return try makeRuntime(cloud: .active(session), cloudAPI: CloudAPI(session: URLSession(configuration: config)))
+    }
+
+    @MainActor
+    func testDeviceListRefreshPreservesCloudSyncFailureAndDismissal() async throws {
+        let runtime = try makeCloudRuntime()
+        let cloud = runtime.cluster.cloud
+        let ops = runtime.operations
+        CloudAPIStub.handler = { _ in throw URLError(.notConnectedToInternet) }
+        await cloud.syncNow()
+        let failure = ops.phase(for: .cloudSync)
+        guard case let .failed(message, true) = failure else { return XCTFail() }
+
+        let offline = await cloud.refreshDevices()
+        XCTAssertFalse(offline)
+        XCTAssertEqual(ops.phase(for: .cloudSync), failure)
+        CloudAPIStub.handler = { _ in (200, #"{"devices":[]}"#) }
+        let refreshed = await cloud.refreshDevices()
+        XCTAssertTrue(refreshed)
+        XCTAssertEqual(cloud.errorMessage, message)
+        XCTAssertEqual(ops.phase(for: .cloudSync), failure)
+
+        ops.dismiss(.cloudSync)
+        await cloud.refreshDevices()
+        XCTAssertEqual(ops.phase(for: .cloudSync), .idle)
+        XCTAssertEqual(cloud.errorMessage, message)
+
+        CloudAPIStub.handler = { _ in (401, "{}") }
+        await cloud.refreshDevices()
+        XCTAssertTrue(cloud.needsLogin)
+        XCTAssertNil(cloud.syncErrorMessage)
+        guard case .failed(_, false) = ops.phase(for: .cloudSync) else { return XCTFail() }
+    }
+
+    @MainActor
+    func testCloudSyncFailureRetriesOnlyCloudOperation() async throws {
+        let runtime = try makeCloudRuntime()
         let ops = runtime.operations
         ops.start(.claudeTokenValidation, message: "Claude")
-        defer { CloudAPIStub.handler = nil }
         CloudAPIStub.handler = { _ in throw URLError(.notConnectedToInternet) }
         await runtime.cluster.cloud.syncNow()
+        await runtime.cluster.cloud.refreshDevices()
         XCTAssertTrue(runtime.cluster.cloud.lastErrorWasSync)
         guard case .failed(_, true) = ops.phase(for: .cloudSync) else { return XCTFail() }
         CloudAPIStub.handler = { request in
@@ -995,6 +1063,8 @@ final class AppRuntimeTests: XCTestCase {
             }
             return (200, #"{"devices":[]}"#)
         }
+        await runtime.cluster.cloud.refreshDevices()
+        guard case .failed(_, true) = ops.phase(for: .cloudSync) else { return XCTFail() }
         let completed = expectation(description: "Retry succeeded")
         let subscription = ops.$phases.sink { phases in
             if case .succeeded = phases[.cloudSync] { completed.fulfill() }
@@ -1003,6 +1073,8 @@ final class AppRuntimeTests: XCTestCase {
         await fulfillment(of: [completed], timeout: 3)
         subscription.cancel()
         XCTAssertFalse(runtime.cluster.cloud.lastErrorWasSync)
+        XCTAssertNotNil(runtime.cluster.cloud.lastSync)
+        XCTAssertNil(runtime.cluster.cloud.errorMessage)
         XCTAssertTrue(ops.isRunning(.claudeTokenValidation))
 
         CloudAPIStub.handler = { _ in throw URLError(.notConnectedToInternet) }

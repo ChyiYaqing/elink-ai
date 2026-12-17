@@ -281,7 +281,7 @@ final class UpdateChecker: ObservableObject {
         // 取消与进入验签在主队列串行，避免取消后仍替换应用。
         try DispatchQueue.main.sync {
             guard !op.isCancelled else { throw CancellationError() }
-            self.downloadProgress = 1
+            if self.downloadProgress != nil { self.downloadProgress = 1 }
             guard !op.isCancelled else { throw CancellationError() }
             // @Published 在赋值前通知订阅者，切到验签时释放下载句柄不能再取消安装。
             self.canCancelDownload = false
@@ -306,7 +306,8 @@ final class UpdateChecker: ObservableObject {
             try fetch(assets.archive, to: archive, op: op) { [weak self] value in
                 DispatchQueue.main.async {
                     guard let self, self.installOperation === op, !op.isCancelled,
-                          let current = self.downloadProgress, value > current, value < 1 else { return }
+                          let current = self.downloadProgress else { return }
+                    if let value, value <= current || value >= 1 { return }
                     self.downloadProgress = value
                 }
             }
@@ -334,7 +335,7 @@ final class UpdateChecker: ObservableObject {
     }
 
     private func fetch(_ url: URL, to destination: URL, op: CancellableOperation,
-                       progress: @escaping (Double) -> Void = { _ in }) throws {
+                       progress: @escaping (Double?) -> Void = { _ in }) throws {
         guard !op.isCancelled else { throw CancellationError() }
         var request = URLRequest(url: url)
         request.setValue("Elink-AI/\(currentVersion)", forHTTPHeaderField: "User-Agent")
@@ -354,11 +355,11 @@ final class UpdateChecker: ObservableObject {
     private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
         let done = DispatchSemaphore(value: 0)
         let destination: URL
-        let progress: (Double) -> Void
+        let progress: (Double?) -> Void
         // URLSession 串行调用代理，下载线程只在 done 之后读取结果。
         var result: Result<Void, Error> = .failure(UpdateInstallError.download(""))
 
-        init(destination: URL, progress: @escaping (Double) -> Void) {
+        init(destination: URL, progress: @escaping (Double?) -> Void) {
             self.destination = destination
             self.progress = progress
         }
@@ -366,8 +367,8 @@ final class UpdateChecker: ObservableObject {
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
                         didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
                         totalBytesExpectedToWrite total: Int64) {
-            guard total > 0, (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
-            progress(Double(totalBytesWritten) / Double(total))
+            guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
+            progress(total > 0 ? Double(totalBytesWritten) / Double(total) : nil)
         }
 
         func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
@@ -498,17 +499,18 @@ final class UpdateChecker: ObservableObject {
         process.standardOutput = output
         process.standardError = errors
         try process.run()
-        op?.addCleanup { [weak process] in
-            if let process, process.isRunning { process.terminate() }
-        }
 
         // pid 被收割后可能立即复用，届时 SIGKILL 会打到无关进程上。
         let pid = process.processIdentifier
         let lock = NSLock()
         var reaped = false
+        func killIfRunning() {
+            lock.holding { if !reaped { kill(pid, SIGKILL) } }
+        }
+        op?.addCleanup(killIfRunning)
         let killer = DispatchSource.makeTimerSource(queue: cliReaper)
         killer.schedule(deadline: .now() + timeout)
-        killer.setEventHandler { lock.holding { if !reaped { kill(pid, SIGKILL) } } }
+        killer.setEventHandler(handler: killIfRunning)
         killer.resume()
 
         var errorData = Data()
@@ -523,6 +525,7 @@ final class UpdateChecker: ObservableObject {
         process.waitUntilExit()
         lock.holding { reaped = true }
         killer.cancel()
+        if op?.isCancelled == true { throw CancellationError() }
 
         return CLIOutcome(stdout: outputData, stderr: errorData,
                           status: process.terminationStatus,

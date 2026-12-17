@@ -4,7 +4,7 @@ import XCTest
 
 final class UpdateCheckerTests: XCTestCase {
     @MainActor
-    func testUpdateProgressRetryAndDownloadCancellation() throws {
+    private func makeUpdateRuntime(archive: @escaping (OperationURLProtocol) -> Void) throws -> AppRuntime {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".app")
         let contents = root.appendingPathComponent("Contents")
         try FileManager.default.createDirectory(at: contents, withIntermediateDirectories: true)
@@ -22,20 +22,11 @@ final class UpdateCheckerTests: XCTestCase {
           "assets":[{"name":"elink-ai-v2.0.zip","browser_download_url":"https://github.com/example/update.zip"},
                     {"name":"elink-ai-v2.0.zip.sig","browser_download_url":"https://github.com/example/update.sig"}]}]
         """
-        let stopped = expectation(description: "Cancelled archive request")
-        let started = expectation(description: "Retry started")
-        var archive: OperationURLProtocol?
         let session = OperationURLProtocol.session(for: self) { stub in
             switch stub.request.url?.pathExtension {
             case "sig": stub.respond(Data("invalid".utf8))
             case "zip":
-                if archive == nil {
-                    archive = stub
-                    stub.respond(Data(repeating: 1, count: 65536), total: 131072)
-                } else {
-                    stub.stopped = { stopped.fulfill() }
-                    started.fulfill()
-                }
+                archive(stub)
             default: stub.respond(Data(release.utf8))
             }
         }
@@ -44,7 +35,61 @@ final class UpdateCheckerTests: XCTestCase {
         try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: cli.path)
         let updater = UpdateChecker(currentVersion: "1.0", session: session, defaults: defaults,
                                     bundle: bundle, githubCLI: { cli })
-        let runtime = makeWindowRuntime(defaults: defaults, updater: updater)
+        return makeWindowRuntime(defaults: defaults, updater: updater)
+    }
+
+    @MainActor
+    func testUnknownArchiveLengthShowsCancellableIndeterminateProgress() throws {
+        var archive: OperationURLProtocol?
+        let runtime = try makeUpdateRuntime { stub in
+            archive = stub
+            let response = HTTPURLResponse(url: stub.request.url!, statusCode: 200, httpVersion: "HTTP/1.1",
+                                           headerFields: [:])!
+            XCTAssertEqual(response.expectedContentLength, NSURLSessionTransferSizeUnknown)
+            stub.client?.urlProtocol(stub, didReceive: response, cacheStoragePolicy: .notAllowed)
+            stub.client?.urlProtocol(stub, didLoad: Data(repeating: 1, count: 65536))
+        }
+        let updater = runtime.updater
+        let ops = runtime.operations
+        let checked = expectation(description: "Release checked")
+        let downloading = expectation(description: "Indeterminate archive download")
+        let failed = expectation(description: "Invalid test signature")
+        var values: [Double] = []
+        var subscriptions = Set<AnyCancellable>()
+        updater.$state.filter { $0 == .updateAvailable }.sink { _ in checked.fulfill() }.store(in: &subscriptions)
+        updater.$downloadProgress.compactMap { $0 }.sink { values.append($0) }.store(in: &subscriptions)
+        ops.$phases.sink { phases in
+            if case .running(_, nil, true) = phases[.appUpdate] { downloading.fulfill() }
+            if case .failed = phases[.appUpdate] { failed.fulfill() }
+        }.store(in: &subscriptions)
+        updater.check()
+        wait(for: [checked], timeout: 3)
+        updater.installAvailableUpdate()
+        wait(for: [downloading], timeout: 3)
+        XCTAssertNil(updater.downloadProgress)
+        XCTAssertEqual(ops.phase(for: .appUpdate),
+                       .running(message: tr("正在下载更新…", "Downloading update…"), progress: nil, cancellable: true))
+        let stub = try XCTUnwrap(archive)
+        stub.client?.urlProtocolDidFinishLoading(stub)
+        wait(for: [failed], timeout: 3)
+        XCTAssertEqual(values, [0])
+    }
+
+    @MainActor
+    func testUpdateProgressRetryAndDownloadCancellation() throws {
+        let stopped = expectation(description: "Cancelled archive request")
+        let started = expectation(description: "Retry started")
+        var archive: OperationURLProtocol?
+        let runtime = try makeUpdateRuntime { stub in
+            if archive == nil {
+                archive = stub
+                stub.respond(Data(repeating: 1, count: 65536), total: 131072)
+            } else {
+                stub.stopped = { stopped.fulfill() }
+                started.fulfill()
+            }
+        }
+        let updater = runtime.updater
         let ops = runtime.operations
         ops.successAutoDismissDelay = nil
         let checked = expectation(description: "Release checked")

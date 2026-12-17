@@ -183,6 +183,15 @@ final class AppRuntime {
         syncedDeviceHost = host
     }
 
+    private func syncDeviceHostIfNeeded() {
+        if DeviceClient.host != syncedDeviceHost { syncDeviceHost(preserveDraft: true) }
+    }
+
+    private func prepareDeviceAction() -> Bool {
+        syncDeviceHostIfNeeded()
+        return model.deviceConnectionEnabled && !operations.isDeviceBusy
+    }
+
     private func refreshPresentation() {
         model.vpsServers = vpsStore.servers()
         model.deviceConnectionEnabled = hooks.deviceConnectionEnabled()
@@ -211,14 +220,15 @@ final class AppRuntime {
     }
 
     private func observeFeedback() {
-        cluster.cloud.$syncing.combineLatest(cluster.cloud.$errorMessage)
-            .sink { [weak self] syncing, error in
+        cluster.cloud.$syncing.combineLatest(cluster.cloud.$syncErrorMessage, cluster.cloud.$accountErrorMessage)
+            .removeDuplicates(by: ==)
+            .sink { [weak self] syncing, syncError, accountError in
                 guard let self else { return }
                 if syncing {
                     self.operations.start(.cloudSync, message: tr("云同步中…", "Syncing…"))
-                } else if let error {
+                } else if let error = accountError ?? syncError {
                     let cloud = self.cluster.cloud
-                    if cloud.signedIn && cloud.lastErrorWasSync {
+                    if cloud.signedIn && accountError == nil {
                         self.operations.fail(.cloudSync, message: error) { [weak cloud] in
                             Task { await cloud?.syncNow() }
                         }
@@ -280,7 +290,7 @@ final class AppRuntime {
             self?.mesh.reconfigure(lighthouseURL: MeshMonitor.lighthouseURL(from: text))
         }
         model.onSetMode = { [weak self] mode in
-            guard let self, self.model.deviceConnectionEnabled, !self.operations.isDeviceBusy else { return }
+            guard let self, self.prepareDeviceAction() else { return }
             Log.user("change device display mode to \(mode)")
             let previousMode = self.model.mode
             self.model.mode = mode
@@ -335,7 +345,7 @@ final class AppRuntime {
             self.reload()
         }
         model.onAutoPair = { [weak self] in
-            guard let self, self.model.deviceConnectionEnabled, !self.operations.isDeviceBusy else { return }
+            guard let self, self.prepareDeviceAction() else { return }
             let previousHost = DeviceClient.host
             Log.user("start device auto-pair")
             let op = CancellableOperation()
@@ -379,7 +389,7 @@ final class AppRuntime {
             self.operations.succeed(.bridgeAddress, message: tr("已复制桥接地址：\(base)", "Copied bridge address: \(base)"))
         }
         model.onPointHere = { [weak self] in
-            guard let self, self.model.deviceConnectionEnabled, !self.operations.isDeviceBusy else { return }
+            guard let self, self.prepareDeviceAction() else { return }
             Log.user("set this host as device bridge")
             let retry: () -> Void = { [weak self] in self?.model.onPointHere?() }
             guard let ip = self.hooks.localIPv4() else {
@@ -473,7 +483,9 @@ final class AppRuntime {
             }
         }
         model.onOpenDeviceStatus = { [weak self] in
-            guard let self, !self.operations.isDeviceBusy else { return }
+            guard let self else { return }
+            self.syncDeviceHostIfNeeded()
+            guard !self.operations.isDeviceBusy else { return }
             guard let base = DeviceClient.baseURL else {
                 Log.warning("open device status failed: device address is not configured", category: "user")
                 self.operations.set(.failed(message: tr("请先设置屏幕地址", "Set the screen address first")), for: .deviceAction)
@@ -611,7 +623,7 @@ final class AppRuntime {
     }
 
     private func reload() {
-        if DeviceClient.host != syncedDeviceHost { syncDeviceHost(preserveDraft: true) }
+        syncDeviceHostIfNeeded()
         hooks.reloadSnapshot(self)
         reloadAgentSessions()
         model.natObservation = link.observation
@@ -820,7 +832,7 @@ final class AppRuntime {
     private func performAction(_ progress: String, revertMode: String? = nil, success: String? = nil,
                                retry: @escaping () -> Void,
                                action: (@escaping (Error?) -> Void) -> CancellableOperation) {
-        guard model.deviceConnectionEnabled, !operations.isDeviceBusy else { return }
+        guard prepareDeviceAction() else { return }
         let op = CancellableOperation()
         actionInFlight = true
         op.addCleanup { [weak self] in

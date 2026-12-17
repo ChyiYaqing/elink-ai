@@ -124,6 +124,32 @@ final class SettingsViewTests: XCTestCase {
     }
 
     @MainActor
+    func testAbandoningVPSEditDropsOnlyFailedRetry() {
+        let ops = AsyncOperationStore()
+        var editing: String?
+        let binding = Binding(get: { editing }, set: { editing = $0 })
+        var retries = 0
+        for next: String? in [nil, "456"] {
+            editing = "123"
+            ops.fail(.vpsValidation, message: "Invalid key") { retries += 1 }
+            SettingsView.changeVPSEdit(to: next, editing: binding, operations: ops)
+            XCTAssertEqual(editing, next)
+            XCTAssertEqual(ops.phase(for: .vpsValidation), .idle)
+            ops.retry(.vpsValidation)
+            XCTAssertEqual(retries, 0)
+        }
+
+        ops.fail(.vpsValidation, message: "Invalid key") { retries += 1 }
+        SettingsView.changeVPSEdit(to: "456", editing: binding, operations: ops)
+        ops.retry(.vpsValidation)
+        XCTAssertEqual(retries, 1)
+        let request = CancellableOperation()
+        ops.start(.vpsValidation, message: "Validating", handle: request)
+        SettingsView.changeVPSEdit(to: nil, editing: binding, operations: ops)
+        XCTAssertTrue(ops.isCurrent(request, for: .vpsValidation))
+    }
+
+    @MainActor
     func testVPSKeyRetryPreservesEditedLabel() throws {
         let model = PanelModel()
         var editing: String? = "123"
