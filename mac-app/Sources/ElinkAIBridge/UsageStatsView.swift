@@ -415,6 +415,10 @@ struct UsageStatsView: View {
     /// 默认是全局那一份。可注入是为了测试：渲染这个视图会读库，用共享实例就等于让
     /// 测试去开用户的真实数据库——读是小事，建表和写入不是。
     var store: UsageStore = .shared
+    var layout: WorkspaceLayoutStyle = .compact
+    var language: AppLanguage = AppLanguage.current
+    var onSelectProvider: ((String) -> Void)? = nil
+    var availableProviders: [String] = ["claude", "codex", "gemini"]
     let onBack: () -> Void
 
     @State private var range: StatsRange = .week
@@ -459,7 +463,7 @@ struct UsageStatsView: View {
         let hasHeatmapData = yearHeatmapWeeks.contains { $0.contains { $0.tokens > 0 } }
         return VStack(spacing: 10) {
             header
-            if clusterNodes.count > 1 { nodeFilter }
+            if layout == .compact && clusterNodes.count > 1 { nodeFilter }
             if order.isEmpty && !hasHeatmapData {
                 emptyState
             } else {
@@ -468,28 +472,42 @@ struct UsageStatsView: View {
                 }
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 10) {
-                        if !order.isEmpty {
-                            detail(buckets: buckets, order: order, colors: colors)
-                        }
-                        if range == .year && hasHeatmapData {
+                        if layout == .regular && hasHeatmapData {
                             heatmapSection(weeks: yearHeatmapWeeks)
                         }
-                        if effectiveNodeID == nil {
-                            categorySection(
-                                UsageStats.categoryTotals(rows: categoryRows, range: range))
-                        }
-                        costSection(
-                            UsageStats.costTotal(rows: activeModelCategories, range: range),
-                            cacheEfficiency: UsageStats.cacheEfficiency(rows: activeModelCategories, range: range),
-                            // 与金额同一个窗口的 token 总量，用来判断覆盖了多少
-                            windowTokens: buckets.reduce(0) { $0 + $1.total })
-                        if UsageStats.showsDeviceShare(
-                            clusterNodes: clusterNodes.count,
-                            filteredToOneHost: effectiveNodeID != nil,
-                            devicesWithUsage: rangeDevices.count
-                        ) {
-                            deviceSection(devices: devices, order: order, colors: colors,
-                                          heading: deviceHeading(buckets))
+                        let columns = layout == .regular
+                            ? AnyLayout(HStackLayout(alignment: .top, spacing: 20))
+                            : AnyLayout(VStackLayout(spacing: 10))
+                        columns {
+                            VStack(spacing: 10) {
+                                if !order.isEmpty {
+                                    detail(buckets: buckets, order: order, colors: colors)
+                                }
+                                if layout == .compact && hasHeatmapData {
+                                    heatmapSection(weeks: yearHeatmapWeeks)
+                                }
+                                if effectiveNodeID == nil {
+                                    categorySection(
+                                        UsageStats.categoryTotals(rows: categoryRows, range: range))
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
+                            VStack(spacing: 10) {
+                                costSection(
+                                    UsageStats.costTotal(rows: activeModelCategories, range: range),
+                                    cacheEfficiency: UsageStats.cacheEfficiency(rows: activeModelCategories, range: range),
+                                    // 与金额同一个窗口的 token 总量，用来判断覆盖了多少
+                                    windowTokens: buckets.reduce(0) { $0 + $1.total })
+                                if UsageStats.showsDeviceShare(
+                                    clusterNodes: clusterNodes.count,
+                                    filteredToOneHost: effectiveNodeID != nil,
+                                    devicesWithUsage: rangeDevices.count
+                                ) {
+                                    deviceSection(devices: devices, order: order, colors: colors,
+                                                  heading: deviceHeading(buckets))
+                                }
+                            }
+                            .frame(maxWidth: .infinity)
                         }
                     }
                 }
@@ -523,7 +541,42 @@ struct UsageStatsView: View {
         }
     }
 
+    @ViewBuilder
     private var header: some View {
+        if layout == .regular {
+            HStack(spacing: 8) {
+                providerPicker
+                rangePicker
+                if clusterNodes.count > 1 { nodePicker.frame(width: 112) }
+            }
+            .controlSize(.small)
+        } else {
+            compactHeader
+        }
+    }
+
+    private var providerPicker: some View {
+        Picker(tr("客户端", "Client"), selection: Binding(
+            get: { provider }, set: { onSelectProvider?($0) }
+        )) {
+            ForEach(availableProviders, id: \.self) { Text($0.capitalized).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(minWidth: 210)
+    }
+
+    private var rangePicker: some View {
+        Picker(tr("时间范围", "Time range"), selection: $range) {
+            ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
+        }
+        .id(language)
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .frame(maxWidth: .infinity)
+    }
+
+    private var compactHeader: some View {
         VStack(spacing: 8) {
             HStack(spacing: 8) {
                 PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme, action: onBack)
@@ -534,13 +587,18 @@ struct UsageStatsView: View {
                     .foregroundStyle(theme.textPrimary)
                 Spacer()
             }
-            Picker("", selection: $range) {
-                ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
-            }
-            .pickerStyle(.segmented)
-            .labelsHidden()
-            .frame(maxWidth: .infinity)
+            rangePicker
         }
+    }
+
+    private var nodePicker: some View {
+        Picker(tr("数据来源", "Data Source"), selection: $selectedNodeID) {
+            Text(tr("全部主机", "All Hosts")).tag("")
+            ForEach(clusterNodes) { node in
+                Text(node.name).tag(node.nodeID)
+            }
+        }
+        .labelsHidden()
     }
 
     private var nodeFilter: some View {
@@ -552,14 +610,7 @@ struct UsageStatsView: View {
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(theme.textSecondary)
             Spacer()
-            Picker(tr("数据来源", "Data Source"), selection: $selectedNodeID) {
-                Text(tr("全部主机", "All Hosts")).tag("")
-                ForEach(clusterNodes) { node in
-                    Text(node.name).tag(node.nodeID)
-                }
-            }
-            .labelsHidden()
-            .frame(width: 150)
+            nodePicker.frame(width: 150)
         }
     }
 
@@ -727,27 +778,30 @@ struct UsageStatsView: View {
                 Text(heading)
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
-                ScrollView(.horizontal, showsIndicators: false) {
-                    HStack(spacing: 2) {
-                        ForEach(weeks.indices, id: \.self) { col in
-                            VStack(spacing: 2) {
-                                ForEach(weeks[col]) { day in
-                                    RoundedRectangle(cornerRadius: 1.5)
-                                        .fill(heatmapColor(day))
-                                        .frame(width: 7, height: 7)
-                                        .onHover { inside in
-                                            guard day.isInRange else { return }
-                                            if inside {
-                                                hoveredHeatmapDay = day
-                                            } else if hoveredHeatmapDay?.id == day.id {
-                                                hoveredHeatmapDay = nil
-                                            }
+                let cells = HStack(spacing: 2) {
+                    ForEach(weeks.indices, id: \.self) { col in
+                        VStack(spacing: 2) {
+                            ForEach(weeks[col]) { day in
+                                RoundedRectangle(cornerRadius: 1.5)
+                                    .fill(heatmapColor(day))
+                                    .frame(width: layout == .compact ? 7 : nil, height: layout == .compact ? 7 : 11)
+                                    .onHover { inside in
+                                        guard day.isInRange else { return }
+                                        if inside {
+                                            hoveredHeatmapDay = day
+                                        } else if hoveredHeatmapDay?.id == day.id {
+                                            hoveredHeatmapDay = nil
                                         }
-                                }
+                                    }
                             }
                         }
                     }
-                    .padding(.vertical, 2)
+                }
+                .padding(.vertical, 2)
+                if layout == .regular {
+                    cells
+                } else {
+                    ScrollView(.horizontal, showsIndicators: false) { cells }
                 }
             }
             .frame(maxWidth: .infinity, alignment: .leading)

@@ -4,6 +4,7 @@ import SwiftUI
 /// 小票纸面。颜色固定为热敏纸的米白与墨黑，不跟随面板主题——它模拟的是一张实物。
 struct ReceiptPaper: View {
     let receipt: UsageReceipt
+    var language: AppLanguage = AppLanguage.current
     /// 开了集群时费用与 token 是全集群的，会话数却只能数本机的 transcript
     var sessionsLocalOnly = false
     /// 顶边已沿切刀撕开的比例（0 = 还整条连在出纸口上，1 = 已撕下），
@@ -19,7 +20,7 @@ struct ReceiptPaper: View {
     static let faint = Color(red: 0.42, green: 0.42, blue: 0.40)
 
     var body: some View {
-        ReceiptContent(receipt: receipt, sessionsLocalOnly: sessionsLocalOnly)
+        ReceiptContent(receipt: receipt, sessionsLocalOnly: sessionsLocalOnly, language: language)
             .equatable()
             .clipShape(ReceiptEdge(torn: torn, fromRight: tearFromRight, seed: tearSeed))
     }
@@ -74,6 +75,7 @@ struct ReceiptPaper: View {
 private struct ReceiptContent: View, Equatable {
     let receipt: UsageReceipt
     let sessionsLocalOnly: Bool
+    let language: AppLanguage
 
     var body: some View {
         VStack(spacing: 10) {
@@ -338,6 +340,9 @@ struct ReceiptView: View {
     let theme: PanelTheme
     let clusterEnabled: Bool
     var store: UsageStore = .shared
+    var layout: WorkspaceLayoutStyle = .compact
+    var language: AppLanguage = AppLanguage.current
+    var sessionCounter: ((Date, Date) -> Int)? = nil
     let onBack: () -> Void
 
     private enum Phase { case printing, ready, detached, settled }
@@ -345,6 +350,7 @@ struct ReceiptView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var range: StatsRange = .day
     @State private var receipt: UsageReceipt?
+    @State private var loadGeneration: UInt64 = 0
     @State private var paperHeight: CGFloat = 520
     @State private var phase: Phase = .printing
     @State private var printTask: Task<Void, Never>?
@@ -376,22 +382,87 @@ struct ReceiptView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
-            header
-            GeometryReader { geo in
-                stage(size: geo.size)
-                    .overlay(alignment: .bottom) { if phase == .settled { deliveryNote } }
+        Group {
+            if layout == .regular {
+                HStack(alignment: .top, spacing: 12) {
+                    ScrollView {
+                        summary.padding(8)
+                    }
+                    .frame(width: 240)
+                    GeometryReader { geo in stage(size: geo.size) }
+                }
+            } else {
+                VStack(spacing: 10) {
+                    header
+                    GeometryReader { geo in
+                        stage(size: geo.size)
+                            .overlay(alignment: .bottom) { if phase == .settled { deliveryNote } }
+                    }
+                    footer
+                }
             }
-            footer
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { load() }
-        .onDisappear { printTask?.cancel() }
+        .onDisappear {
+            loadGeneration &+= 1
+            printTask?.cancel()
+        }
+        .onChange(of: clusterEnabled) { _ in load() }
+        .onChange(of: language) { _ in handleLanguageChange() }
         .onChange(of: range) { value in
             Log.user("change receipt range to \(value.rawValue)")
             load()
         }
+    }
+
+    private var summary: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Label(ReceiptPaper.title(range), systemImage: "printer").font(.headline)
+            Picker(tr("时间范围", "Time range"), selection: $range) {
+                ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
+            }
+            .id(language)
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .controlSize(.small)
+            if let receipt, receipt.range == range {
+                Text(ReceiptPaper.periodText(receipt)).font(.callout)
+                Text("US" + UsageFormat.money(receipt.totalCost))
+                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .lineLimit(1).minimumScaleFactor(0.6)
+                Text(tr("API 等价估算 · 非实际账单", "API-equivalent estimate · not a bill"))
+                    .font(.caption).foregroundStyle(theme.textSecondary)
+                if !receipt.unpriced.isEmpty || receipt.coverage < 0.995 && receipt.totalTokens > 0 {
+                    Text(tr("部分用量未计价", "Some usage is unpriced"))
+                        .font(.caption).foregroundStyle(theme.statusWarning)
+                }
+                Text("\(UsageFormat.tokens(receipt.totalTokens)) tokens").monospacedDigit()
+                Divider()
+                if phase == .settled {
+                    deliveryNote
+                    footer
+                } else {
+                    footer
+                    if phase == .ready {
+                        HStack {
+                            copyButton
+                            PillButton(title: tr("保存图片", "Save Image"), icon: "arrow.down.to.line", theme: theme) {
+                                saveImage()
+                            }
+                        }
+                        shareButton
+                        if let savedURL {
+                            Text(savedURL.lastPathComponent).font(.caption).textSelection(.enabled)
+                        } else if exportFailed {
+                            deliveryNote
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 
     private var header: some View {
@@ -407,22 +478,29 @@ struct ReceiptView: View {
             Picker("", selection: $range) {
                 ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
             }
+            .id(language)
             .pickerStyle(.segmented)
             .labelsHidden()
             .frame(width: 150)
         }
     }
 
+    private var copyButton: some View {
+        PillButton(title: copied ? tr("已复制", "Copied") : tr("复制图片", "Copy Image"),
+                   icon: copied ? "checkmark" : "doc.on.doc", theme: theme) {
+            Log.user("copy usage receipt image")
+            copied = copyToPasteboard()
+        }
+    }
+
     @ViewBuilder
     private var footer: some View {
-        HStack(spacing: 8) {
+        let actions = layout == .regular ? AnyLayout(VStackLayout(alignment: .leading, spacing: 10))
+                                         : AnyLayout(HStackLayout(spacing: 8))
+        actions {
             if phase == .settled {
                 shareButton
-                PillButton(title: copied ? tr("已复制", "Copied") : tr("复制图片", "Copy Image"),
-                           icon: copied ? "checkmark" : "doc.on.doc", theme: theme) {
-                    Log.user("copy usage receipt image")
-                    copied = copyToPasteboard()
-                }
+                copyButton
                 if let savedURL {
                     PillButton(title: tr("访达", "Finder"), icon: "folder", theme: theme) {
                         NSWorkspace.shared.activateFileViewerSelecting([savedURL])
@@ -431,6 +509,7 @@ struct ReceiptView: View {
                 Spacer()
                 PillButton(title: tr("再出一张", "Print again"), icon: "printer", theme: theme) {
                     Log.user("reprint usage receipt")
+                    resetPrint()
                     startPrint()
                 }
             } else {
@@ -445,7 +524,7 @@ struct ReceiptView: View {
             }
         }
         .font(.system(size: 9, weight: .medium))
-        .frame(height: 24)
+        .frame(height: layout == .compact ? 24 : nil)
     }
 
     /// 撕下后在纸下方说一声图片去了哪里
@@ -468,7 +547,7 @@ struct ReceiptView: View {
     // MARK: 出纸与撕拉
 
     private func stage(size: CGSize) -> some View {
-        ReceiptTearStage(receipt: receipt, sessionsLocalOnly: clusterEnabled, state: tear,
+        ReceiptTearStage(receipt: receipt, language: language, sessionsLocalOnly: clusterEnabled, state: tear,
                          attached: phase == .printing || phase == .ready,
                          showStub: receipt != nil, size: size,
                          paperHeight: $paperHeight, gesture: tearGesture) { inside in
@@ -586,15 +665,29 @@ struct ReceiptView: View {
 
     /// 撕下即交付：复制到剪贴板，并存一份到「下载」
     private func deliver() {
-        guard let receipt else { return }
         if sharePNG == nil { prepareImage() }
-        guard let png = sharePNG, copyToPasteboard() else {
+        guard copyToPasteboard() else {
             exportFailed = true
             return
         }
+        if savedURL == nil { saveImage() }
+    }
+
+    func exportURL(for receipt: UsageReceipt, seed: UInt64) -> URL {
         let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask)[0]
-        let url = downloads.appendingPathComponent(
-            "elink-ai-receipt-\(ReceiptPaper.serial(receipt.issuedAt)).png")
+        // 同一秒内多个主窗口也能分别导出，避免覆盖另一个窗口的分享文件。
+        let suffix = layout == .regular ? "-\(receipt.range.rawValue)-\(String(seed, radix: 16))" : ""
+        let resolved = language == .auto ? AppLanguage.systemDefault : language
+        return downloads.appendingPathComponent(
+            "elink-ai-receipt-\(ReceiptPaper.serial(receipt.issuedAt))\(suffix)-\(resolved.rawValue).png")
+    }
+
+    private func saveImage() {
+        guard let receipt, let png = sharePNG else {
+            exportFailed = true
+            return
+        }
+        let url = exportURL(for: receipt, seed: tear.seed)
         do {
             try png.write(to: url, options: .atomic)
             savedURL = url
@@ -615,10 +708,16 @@ struct ReceiptView: View {
     }
 
     private func load() {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        resetPrint()
+        receipt = nil
         let range = range
         let store = store
         let now = Date()
-        let since = StatusService.dayKey(UsageReceipt.windowStart(range: range, now: now))
+        let start = UsageReceipt.windowStart(range: range, now: now)
+        let since = StatusService.dayKey(start)
+        let sessionCounter = sessionCounter
         let home = FileManager.default.homeDirectoryForCurrentUser
         DispatchQueue.global(qos: .userInitiated).async {
             var usage: [String: [DailyModelUsage]] = [:]
@@ -627,15 +726,14 @@ struct ReceiptView: View {
                 usage[key] = store.usage(provider: key, since: since)
                 categories[key] = store.modelCategoryUsage(provider: key, since: since)
             }
-            let sessions = UsageReceipt.sessionCount(
-                since: UsageReceipt.windowStart(range: range, now: now),
+            let sessions = sessionCounter?(start, now) ?? UsageReceipt.sessionCount(
+                since: start,
                 claudeRoot: home.appendingPathComponent(".claude/projects"),
                 codexRoot: home.appendingPathComponent(".codex/sessions"))
             let result = UsageReceipt.make(range: range, now: now, usage: usage,
                                            modelCategories: categories, sessions: sessions)
             DispatchQueue.main.async {
-                // 读库期间又切了范围：丢掉过期结果
-                guard range == self.range else { return }
+                guard generation == loadGeneration, range == self.range else { return }
                 receipt = result
                 startPrint()
             }
@@ -645,21 +743,33 @@ struct ReceiptView: View {
     /// 出纸时长
     static let printDuration: TimeInterval = 1.4
 
-    /// 走纸：一段连续动画匀速吐出来，末尾放缓停下。
-    ///
-    /// 不再分步一顿一顿地走：停顿在屏幕上读出来就是掉帧，每一步还要把整张小票重算一遍。
-    private func startPrint() {
+    private func resetPrint() {
         printTask?.cancel()
         phase = .printing
-        tear.seed = UInt64.random(in: 1...UInt64.max)
-        tear.drag = .zero
-        tear.fromRight = false
-        tear.resting = false
+        clearExport()
+    }
+
+    private func handleLanguageChange() {
+        clearExport()
+        if phase != .printing { prepareImage() }
+    }
+
+    private func clearExport() {
         shareImage = nil
         sharePNG = nil
         savedURL = nil
         exportFailed = false
         copied = false
+    }
+
+    /// 走纸：一段连续动画匀速吐出来，末尾放缓停下。
+    ///
+    /// 不再分步一顿一顿地走：停顿在屏幕上读出来就是掉帧，每一步还要把整张小票重算一遍。
+    private func startPrint() {
+        tear.seed = UInt64.random(in: 1...UInt64.max)
+        tear.drag = .zero
+        tear.fromRight = false
+        tear.resting = false
         tear.printProgress = 0
         guard !reduceMotion else {
             tear.printProgress = 1
@@ -703,6 +813,7 @@ struct TearState: Equatable {
 /// 撕口的转轴、手势位移和纸的位置才能对得上。
 struct ReceiptTearStage<G: Gesture>: View {
     let receipt: UsageReceipt?
+    let language: AppLanguage
     let sessionsLocalOnly: Bool
     let state: TearState
     /// 还连在出纸口上（出纸中或待撕）
@@ -720,8 +831,8 @@ struct ReceiptTearStage<G: Gesture>: View {
     static var stubLength: CGFloat { 10 }
 
     var body: some View {
-        let scale = min(1, max(0.5, (size.height - Self.cutterY - Self.stubLength - 8)
-                                    / max(1, paperHeight)))
+        let availableHeight = size.height - Self.cutterY - Self.stubLength - 8
+        let scale = max(0.5, min(1, size.width / (ReceiptPaper.width + 32), availableHeight / max(1, paperHeight)))
         let width = size.width / scale
         let height = size.height / scale
         return ZStack(alignment: .top) {
@@ -788,7 +899,7 @@ struct ReceiptTearStage<G: Gesture>: View {
                                      angle: angle, stage: stage, paperSize: paperSize,
                                      fromRight: state.fromRight)
         }
-        return ReceiptPaper(receipt: receipt, sessionsLocalOnly: sessionsLocalOnly,
+        return ReceiptPaper(receipt: receipt, language: language, sessionsLocalOnly: sessionsLocalOnly,
                             torn: progress, tearFromRight: state.fromRight, tearSeed: state.seed)
             .fixedSize(horizontal: false, vertical: true)
             .background(GeometryReader { paper in

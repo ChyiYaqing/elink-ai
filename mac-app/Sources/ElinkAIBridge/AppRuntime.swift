@@ -336,11 +336,17 @@ final class AppRuntime {
             Log.user("agent sessions \(enabled ? "enabled" : "disabled")")
             self.reloadAgentSessions()
         }
-        model.onInspectSession = { [weak self] session, completion in
-            self?.sessionMonitor.inspect(session: session, completion: completion)
+        model.onInspectSession = { [weak self] session, consumer, completion in
+            self?.sessionMonitor.inspect(session: session, consumer: consumer, completion: completion)
         }
         model.onCloseSessionInspection = { [weak self] in
-            self?.sessionMonitor.clearInspectionCache()
+            guard let self else { return }
+            self.sessionMonitor.cancelInspection(for: UISurfaceID.popover)
+            guard !self.activeSurfaces.contains(where: {
+                if case .mainWindow = $0 { return true }
+                return false
+            }) else { return }
+            self.sessionMonitor.clearInspectionCache()
         }
         model.onSaveClaudeToken = { [weak self] value, completion in
             guard let self else { completion(false); return }

@@ -9,7 +9,6 @@ final class MenuBarController: NSObject {
         self.router = router
         self.status = router.runtime.status
         super.init()
-        router.statusBarButtonProvider = { [weak self] in self?.item.button }
         if let button = item.button {
             button.image = Self.menuBarImage(percent: nil)
             button.target = self; button.action = #selector(clicked)

@@ -23,7 +23,7 @@ final class ClusterManager: ObservableObject {
         var attempts: Int
     }
 
-    private let store: UsageStore
+    let store: UsageStore
     private let credentialStore: ClusterCredentialStore
     private let discovery = ClusterDiscovery()
     private let lock = NSLock()

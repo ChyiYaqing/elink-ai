@@ -1,0 +1,149 @@
+import SwiftUI
+
+struct SessionsWorkspaceView: View {
+    @ObservedObject var model: PanelModel
+    @ObservedObject var windowModel: MainWindowModel
+    let theme: PanelTheme
+    @State private var liveOnly = false
+    @State private var expanded = Set<String>()
+
+    func roots(liveOnly: Bool) -> [AgentSession] {
+        guard model.agentSessionsEnabled else { return [] }
+        guard liveOnly else { return model.agentSessions }
+        return model.agentSessions.filter(\.anyLive).map { session in
+            var root = session
+            root.children = session.children.filter(\.isLive)
+            return root
+        }
+    }
+
+    func selectedSession(in roots: [AgentSession]) -> AgentSession? {
+        if let id = windowModel.destination.sessionID {
+            for root in roots {
+                if root.id == id { return root }
+                if let child = root.children.first(where: { $0.id == id }) { return child }
+            }
+        }
+        if liveOnly, let root = roots.first, !root.isLive {
+            return root.children.first(where: \.isLive)
+        }
+        return roots.first
+    }
+
+    func select(_ session: AgentSession) {
+        windowModel.navigate(to: WorkspaceDestination(section: .sessions, sessionID: session.id))
+    }
+
+    var body: some View {
+        let roots = roots(liveOnly: liveOnly)
+        let selected = selectedSession(in: roots)
+        HStack(spacing: 12) {
+            VStack(spacing: 12) {
+                Picker(tr("筛选会话", "Filter sessions"), selection: $liveOnly) {
+                    Text(tr("全部", "All")).tag(false)
+                    Text(tr("运行中", "Live")).tag(true)
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .disabled(!model.agentSessionsEnabled)
+                if !model.agentSessionsEnabled {
+                    Text(tr("会话监控已关闭", "Session monitoring is off"))
+                    PillButton(title: tr("前往设置", "Open Settings"), icon: "gearshape", theme: theme) {
+                        model.onOpenSettings?(.advanced)
+                    }
+                } else if roots.isEmpty {
+                    Text(liveOnly ? tr("暂无运行中的会话", "No live sessions") : tr("暂无会话", "No sessions yet"))
+                } else {
+                    ScrollView {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(roots) { root in
+                                group(root, selectedID: selected?.id)
+                            }
+                        }
+                    }
+                }
+            }
+            .padding(12)
+            .frame(width: 260)
+            .frame(maxHeight: .infinity, alignment: .top)
+            .glassCard(theme)
+            if let selected {
+                SessionDetailView(session: selected, theme: theme, loadInspection: { target, completion in
+                    model.onInspectSession?(target, windowModel.id, completion)
+                }, layout: .regular, isVisible: windowModel.isVisible, onBack: {})
+                .id(selected.id)
+                .glassCard(theme)
+            } else {
+                Label(tr("选择会话查看详情", "Select a session to see details"), systemImage: "terminal")
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .glassCard(theme)
+            }
+        }
+    }
+
+    private func group(_ root: AgentSession, selectedID: String?) -> some View {
+        let open = expanded.contains(root.id) || root.children.contains { $0.id == selectedID }
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                row(root, selectedID: selectedID)
+                if !root.children.isEmpty {
+                    Button {
+                        if open {
+                            expanded.remove(root.id)
+                            if root.children.contains(where: { $0.id == selectedID }) { select(root) }
+                        } else {
+                            expanded.insert(root.id)
+                        }
+                    } label: {
+                        Image(systemName: open ? "chevron.down" : "chevron.right")
+                            .frame(width: 20, height: 28)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel(tr("子代理", "Subagents"))
+                }
+            }
+            if open {
+                ForEach(root.children) { child in
+                    row(child, selectedID: selectedID).padding(.leading, 16)
+                }
+            }
+        }
+    }
+
+    private func row(_ session: AgentSession, selectedID: String?) -> some View {
+        let selected = selectedID == session.id
+        return Button { select(session) } label: {
+            SessionSummaryRow(session: session, theme: theme)
+                .padding(8)
+                .background(RoundedRectangle(cornerRadius: 8)
+                    .fill(selected ? theme.controlAccent.opacity(0.18) : Color.clear))
+        }
+        .buttonStyle(WorkspaceButtonStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+}
+
+struct SessionSummaryRow: View {
+    let session: AgentSession
+    let theme: PanelTheme
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Circle().fill(session.isBusy ? theme.statusInfo : session.isLive ? theme.statusHealthy : theme.textTertiary)
+                .frame(width: 7, height: 7)
+            VStack(alignment: .leading, spacing: 4) {
+                Text(session.nickname ?? (session.title.isEmpty ? session.kind.rawValue : session.title))
+                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .foregroundStyle(theme.textPrimary)
+                Text("\(session.kind.rawValue) · \(AgentSessionsCard.tagText(session))")
+                    .font(.caption).foregroundStyle(theme.textSecondary)
+            }
+            .lineLimit(1)
+            .truncationMode(.middle)
+            Spacer(minLength: 0)
+        }
+        .contentShape(Rectangle())
+    }
+}

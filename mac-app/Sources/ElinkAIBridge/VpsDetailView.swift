@@ -10,6 +10,7 @@ struct VpsDetailView: View {
     /// (veid, 新名字)。名字只存在本机，改它不需要再问 KiwiVM。
     let onRename: (String, String) -> Void
     var onOpenSettings: (() -> Void)? = nil
+    var layout: WorkspaceLayoutStyle = .compact
     let onBack: () -> Void
     @State private var renamingVeid: String?
     @State private var labelDraft = ""
@@ -70,8 +71,16 @@ struct VpsDetailView: View {
                         }
                         .padding(.vertical, 24)
                     }
-                    ForEach(visibleServers, id: \.veid) { server in
+                    let servers = ForEach(visibleServers, id: \.veid) { server in
                         serverBlock(server)
+                    }
+                    if layout == .regular {
+                        LazyVGrid(columns: [GridItem(.adaptive(minimum: 320), spacing: 12, alignment: .top)],
+                                  spacing: 12) {
+                            servers
+                        }
+                    } else {
+                        servers
                     }
                 }
             }
@@ -85,7 +94,9 @@ struct VpsDetailView: View {
 
     private var header: some View {
         HStack(spacing: 8) {
-            PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme, action: onBack)
+            if layout == .compact {
+                PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme, action: onBack)
+            }
             Image(systemName: "server.rack")
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
@@ -157,7 +168,7 @@ struct VpsDetailView: View {
                     footnote: bandwidthFootnote(server))
             }
 
-            VStack(alignment: .leading, spacing: 3) {
+            let metadata = VStack(alignment: .leading, spacing: 3) {
                 field(tr("物理位置", "Location"), server.location)
                 field(tr("Node ID", "Node ID"), [server.nodeAlias, server.nodeIP]
                     .filter { !$0.isEmpty }.joined(separator: " · "))
@@ -168,6 +179,15 @@ struct VpsDetailView: View {
                 field(tr("操作系统", "Operating system"), server.os)
                 field(tr("主机名", "Hostname"), server.hostname)
                 field(tr("负载", "Load"), server.loadAverage ?? "")
+                if layout == .regular {
+                    field(tr("流量倍率", "Traffic multiplier"), String(format: "%g×", server.bandwidthMultiplier))
+                }
+            }
+            if layout == .regular {
+                DisclosureGroup(tr("服务器信息", "Server details")) { metadata.padding(.top, 6) }
+                    .font(.caption.weight(.semibold))
+            } else {
+                metadata
             }
         }
         .padding(12)

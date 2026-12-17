@@ -6,6 +6,8 @@ struct SessionDetailView: View {
     let session: AgentSession
     let theme: PanelTheme
     let loadInspection: (AgentSession, @escaping (SessionInspection) -> Void) -> Void
+    var layout: WorkspaceLayoutStyle = .compact
+    var isVisible: Bool = true
     let onBack: () -> Void
 
     @State private var inspection: SessionInspection?
@@ -52,20 +54,23 @@ struct SessionDetailView: View {
         }
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
-        .onAppear { refresh() }
-        .onChange(of: session.lastModified) { _ in refresh() }
-        .onChange(of: session.metrics) { _ in refresh() }
+        .onAppear { refresh(isVisible: isVisible) }
+        .onChange(of: isVisible) { visible in refresh(isVisible: visible) }
+        .onChange(of: session.lastModified) { _ in refresh(isVisible: isVisible) }
+        .onChange(of: session.metrics) { _ in refresh(isVisible: isVisible) }
         .onChange(of: session.id) { _ in
             onlyAnomalies = false
             inspection = nil
-            refresh()
+            refresh(isVisible: isVisible)
         }
     }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
-                PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme, action: onBack)
+                if layout == .compact {
+                    PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme, action: onBack)
+                }
                 PixelPetView(art: pet, color: accent)
                     .frame(width: 22, height: 15)
                 Text(session.nickname ?? (session.title.isEmpty ? session.kind.rawValue : session.title))
@@ -299,7 +304,8 @@ struct SessionDetailView: View {
         }
     }
 
-    private func refresh() {
+    private func refresh(isVisible: Bool) {
+        guard isVisible else { return }
         let target = session
         loadInspection(target) { result in
             if session.id == target.id {

@@ -90,7 +90,7 @@ enum AppMenu {
         return menu
     }
 
-    private static func title(for section: WorkspaceSection) -> String {
+    static func title(for section: WorkspaceSection) -> String {
         switch section {
         case .overview: return tr("总览", "Overview")
         case .usage: return tr("用量统计", "Usage")

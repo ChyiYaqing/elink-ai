@@ -26,7 +26,6 @@ final class PanelModel: ObservableObject {
     @Published var showsMonitor = false
     @Published var busy = false
     @Published var refreshingUsage = false
-    @Published var pendingOverviewSection: WorkspaceSection?
     @Published var overlay: PanelOverlay = .none {
         didSet {
             guard case .session = oldValue else { return }
@@ -70,7 +69,7 @@ final class PanelModel: ObservableObject {
     var onCopyBridgeAddress: (() -> Void)?
     var onOpenDeviceStatus: (() -> Void)?
     var onSetAgentSessionsEnabled: ((Bool) -> Void)?
-    var onInspectSession: ((AgentSession, @escaping (SessionInspection) -> Void) -> Void)?
+    var onInspectSession: ((AgentSession, AnyHashable, @escaping (SessionInspection) -> Void) -> Void)?
     var onCloseSessionInspection: (() -> Void)?
     var onSaveClaudeToken: ((String, @escaping (Bool) -> Void) -> Void)?
     var onRemoveClaudeToken: (() -> Bool)?
@@ -118,6 +117,15 @@ final class PanelModel: ObservableObject {
         }
     }
 
+    var showGeminiCard: Bool {
+        gemini.accounts?.isEmpty == false
+            || gemini.state != "offline"
+            || gemini.primary.percent != nil
+            || gemini.weekly.percent != nil
+            || gemini.tokensToday > 0
+            || gemini.error != nil
+    }
+
     var canRemoveClaudeCredential: Bool {
         claudeCredentialState == .configured || claudeCredentialState == .invalid
     }
@@ -146,70 +154,60 @@ struct UsagePanelView: View {
             header(theme)
             // 详情页作为覆盖层，保持面板尺寸稳定，避免弹窗因高度突变而跳位
             ZStack(alignment: .top) {
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical, showsIndicators: false) {
-                        VStack(spacing: 12) {
-                            // fixedSize 让 HStack 取最高卡片的高度，卡片再撑满对齐
-                            HStack(alignment: .top, spacing: 10) {
-                                ProviderCard(name: "Claude", pet: PixelPet.claude,
-                                             accent: PanelTheme.claudeColor(dark: theme.dark),
-                                             status: model.claude, theme: theme,
-                                             localAccount: model.localAccounts.claude.map {
-                                                 (tr("本机 Claude Code 配置", "Local Claude Code profile"), $0)
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 12) {
+                        // fixedSize 让 HStack 取最高卡片的高度，卡片再撑满对齐
+                        HStack(alignment: .top, spacing: 10) {
+                            ProviderCard(name: "Claude", pet: PixelPet.claude,
+                                         accent: PanelTheme.claudeColor(dark: theme.dark),
+                                         status: model.claude, theme: theme,
+                                         localAccount: model.localAccounts.claude.map {
+                                             (tr("本机 Claude Code 配置", "Local Claude Code profile"), $0)
+                                         },
+                                         cost: model.claudeCost) {
+                                Log.user("open Claude usage statistics")
+                                withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "claude" }
+                            }
+                            ProviderCard(name: "Codex", pet: PixelPet.codex,
+                                         accent: PanelTheme.codexColor(dark: theme.dark),
+                                         status: model.codex, theme: theme,
+                                         cost: model.codexCost) {
+                                Log.user("open Codex usage statistics")
+                                withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "codex" }
+                            }
+                            if model.showGeminiCard {
+                                ProviderCard(name: "Gemini", pet: PixelPet.gemini,
+                                             accent: PanelTheme.geminiColor(dark: theme.dark),
+                                             status: model.gemini, theme: theme,
+                                             localAccount: model.localAccounts.antigravity.map {
+                                                 (tr("本机 Antigravity 登录", "Local Antigravity login"), $0)
                                              },
-                                             cost: model.claudeCost) {
-                                    Log.user("open Claude usage statistics")
-                                    withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "claude" }
+                                             cost: model.geminiCost, primaryIsFiveHour: false) {
+                                    Log.user("open Gemini usage statistics")
+                                    withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "gemini" }
                                 }
-                                ProviderCard(name: "Codex", pet: PixelPet.codex,
-                                             accent: PanelTheme.codexColor(dark: theme.dark),
-                                             status: model.codex, theme: theme,
-                                             cost: model.codexCost) {
-                                    Log.user("open Codex usage statistics")
-                                    withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "codex" }
-                                }
-                                if showGeminiCard {
-                                    ProviderCard(name: "Gemini", pet: PixelPet.gemini,
-                                                 accent: PanelTheme.geminiColor(dark: theme.dark),
-                                                 status: model.gemini, theme: theme,
-                                                 localAccount: model.localAccounts.antigravity.map {
-                                                     (tr("本机 Antigravity 登录", "Local Antigravity login"), $0)
-                                                 },
-                                                 cost: model.geminiCost, primaryIsFiveHour: false) {
-                                        Log.user("open Gemini usage statistics")
-                                        withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = "gemini" }
-                                    }
-                                }
-                            }
-                            .fixedSize(horizontal: false, vertical: true)
-                            .id(WorkspaceSection.overview)
-                            if model.agentSessionsEnabled && !model.agentSessions.isEmpty {
-                                AgentSessionsCard(sessions: model.agentSessions, theme: theme) { session in
-                                    withAnimation(.easeOut(duration: 0.2)) {
-                                        model.inspectedSession = session
-                                    }
-                                }
-                                .id(WorkspaceSection.sessions)
-                            }
-                            if kiwi.configured {
-                                VpsCard(monitor: kiwi, theme: theme) {
-                                    Log.user("open vps detail")
-                                    withAnimation(.easeOut(duration: 0.2)) { model.showVPS = true }
-                                }
-                            }
-                            meshCard(theme)
-                            if model.deviceConnectionEnabled || overlayVisible {
-                                deviceCard(theme)
-                                    .id(WorkspaceSection.screen)
                             }
                         }
-                        .frame(maxWidth: .infinity)
+                        .fixedSize(horizontal: false, vertical: true)
+                        if model.agentSessionsEnabled && !model.agentSessions.isEmpty {
+                            AgentSessionsCard(sessions: model.agentSessions, theme: theme) { session in
+                                withAnimation(.easeOut(duration: 0.2)) {
+                                    model.inspectedSession = session
+                                }
+                            }
+                        }
+                        if kiwi.configured {
+                            VpsCard(monitor: kiwi, theme: theme) {
+                                Log.user("open vps detail")
+                                withAnimation(.easeOut(duration: 0.2)) { model.showVPS = true }
+                            }
+                        }
+                        meshCard(theme)
+                        if model.deviceConnectionEnabled || overlayVisible {
+                            deviceCard(theme)
+                        }
                     }
-                    .onAppear { focusPendingOverviewSection(using: proxy) }
-                    .onChange(of: model.pendingOverviewSection) { _ in focusPendingOverviewSection(using: proxy) }
-                    .onChange(of: model.overlay) { overlay in
-                        if overlay == .none { focusPendingOverviewSection(using: proxy) }
-                    }
+                    .frame(maxWidth: .infinity)
                 }
                 .opacity(overlayVisible ? 0 : 1)
                 .allowsHitTesting(!overlayVisible)
@@ -245,7 +243,7 @@ struct UsagePanelView: View {
                         theme: theme,
                         loadInspection: { target, completion in
                             if let loader = model.onInspectSession {
-                                loader(target, completion)
+                                loader(target, UISurfaceID.popover, completion)
                             } else {
                                 DispatchQueue.global(qos: .userInitiated).async {
                                     let res = SessionScanner.inspectFile(
@@ -270,16 +268,10 @@ struct UsagePanelView: View {
             footer(theme)
         }
         .padding(16)
-        .frame(width: showGeminiCard ? 648 : 440)
+        .frame(width: model.showGeminiCard ? 648 : 440)
         .frame(maxHeight: model.panelMaxHeight)
         .background(theme.backgroundGradient)
         .environment(\.colorScheme, appearance.scheme ?? scheme)
-    }
-
-    private func focusPendingOverviewSection(using proxy: ScrollViewProxy) {
-        guard model.overlay == .none, let section = model.pendingOverviewSection else { return }
-        model.pendingOverviewSection = nil
-        DispatchQueue.main.async { proxy.scrollTo(section, anchor: .top) }
     }
 
     private func activeInspectedSession(_ current: AgentSession) -> AgentSession {
@@ -288,15 +280,6 @@ struct UsagePanelView: View {
             if let child = root.children.first(where: { $0.id == current.id }) { return child }
         }
         return current
-    }
-
-    private var showGeminiCard: Bool {
-        model.gemini.accounts?.isEmpty == false
-            || model.gemini.state != "offline"
-            || model.gemini.primary.percent != nil
-            || model.gemini.weekly.percent != nil
-            || model.gemini.tokensToday > 0
-            || model.gemini.error != nil
     }
 
     /// 设置、用量统计、对账单、Nebula、VPS、会话详情几页互斥，都盖在主列表上。
