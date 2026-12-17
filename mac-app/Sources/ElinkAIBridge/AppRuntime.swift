@@ -23,6 +23,7 @@ final class AppRuntime {
     private(set) var kiwiConfigurationPending = false
     private var loadingPreview = false
     private var loadingSnapshot = false
+    private var syncedDeviceHost: String?
     private var accountChanges: AnyCancellable?
     private var kiwiConfigurationChanges: AnyCancellable?
     private var accountGeneration = 0
@@ -153,13 +154,24 @@ final class AppRuntime {
         hooks.kiwiStop(kiwi)
     }
 
+    private func syncDeviceHost() {
+        let host = DeviceClient.host
+        syncedDeviceHost = host
+        model.deviceHost = host
+    }
+
     private func refreshPresentation() {
         model.vpsServers = vpsStore.servers()
         model.deviceConnectionEnabled = hooks.deviceConnectionEnabled()
-        if activeSurfaces.count == 1 && !isSettingsWindowOpen() {
-            model.deviceHost = DeviceClient.host
-            model.lighthouseURL = MeshMonitor.lighthouse
-            model.settingsMessage = nil
+        if activeSurfaces.count == 1 {
+            let settingsOpen = isSettingsWindowOpen()
+            if !settingsOpen || syncedDeviceHost == nil || model.deviceHost == syncedDeviceHost {
+                syncDeviceHost()
+            }
+            if !settingsOpen {
+                model.lighthouseURL = MeshMonitor.lighthouse
+                model.settingsMessage = nil
+            }
         }
         model.bridgeAddress = "http://\(hooks.localIPv4() ?? "127.0.0.1"):\(port)/v1/status"
         model.launchAtLogin = LaunchAtLogin.isEnabled()
@@ -240,7 +252,7 @@ final class AppRuntime {
         model.onSaveHost = { [weak self] host in
             DeviceClient.host = DeviceClient.normalizedHost(host)
             Log.user("save device address \(DeviceClient.host)")
-            self?.model.deviceHost = DeviceClient.host
+            self?.syncDeviceHost()
             self?.model.settingsMessage = tr("地址已保存", "Address saved")
             self?.reload()
         }
@@ -260,7 +272,7 @@ final class AppRuntime {
                 self.autoPairGeneration += 1
                 self.model.busy = false
                 guard self.model.deviceConnectionEnabled else { return }
-                self.model.deviceHost = DeviceClient.host
+                self.syncDeviceHost()
                 Log.user(
                     found.map { "device auto-pair succeeded: \($0)" }
                         ?? "device auto-pair failed: no device found",

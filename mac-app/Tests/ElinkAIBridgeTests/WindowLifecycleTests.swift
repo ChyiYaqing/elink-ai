@@ -7,6 +7,7 @@ final class WindowLifecycleTests: XCTestCase {
     private var policies: [NSApplication.ActivationPolicy] = []
     private var menuTitles: [String] = []
     private var settingsPresentations = 0
+    private var settingsMiniaturized = false
     private var terminations = 0
     private var openedURLs: [URL] = []
     private let session = AgentSession(id: "one", kind: .claude, title: "Project", snippet: "", model: "Claude",
@@ -55,6 +56,7 @@ final class WindowLifecycleTests: XCTestCase {
                 XCTAssertEqual(window.frameAutosaveName, "")
                 self.settingsPresentations += 1
             },
+            isWindowMiniaturized: { self.settingsMiniaturized || $0.isMiniaturized },
             openURL: { self.openedURLs.append($0); return true }
         )
         let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: hooks)
@@ -364,6 +366,42 @@ final class WindowLifecycleTests: XCTestCase {
         XCTAssertEqual(terminations, 0)
         controller.close()
         XCTAssertEqual(terminations, 1)
+    }
+
+    func testHidingAppPausesSettingsPollingWithoutClosingTheWindow() throws {
+        let router = makeRouter()
+        router.setWindowCloseBehavior(.quitApp)
+        router.openSettings(nil)
+        let controller = router.settingsWindow
+        defer { controller.close() }
+        let window = try XCTUnwrap(controller.window)
+        let runtime = router.runtime
+        let timer = try XCTUnwrap(runtime.uiPollTimer)
+        let hide = Notification(name: NSApplication.didHideNotification, object: NSApplication.shared)
+        let unhide = Notification(name: NSApplication.didUnhideNotification, object: NSApplication.shared)
+
+        router.applicationDidHide(hide)
+        XCTAssertTrue(runtime.activeSurfaces.isEmpty)
+        XCTAssertFalse(timer.isValid)
+        XCTAssertNil(runtime.uiPollTimer)
+        XCTAssertEqual(router.openRegularWindows, [.settings])
+        XCTAssertEqual(policies, [.accessory, .regular])
+        XCTAssertEqual(terminations, 0)
+
+        controller.windowDidDeminiaturize(Notification(name: NSWindow.didDeminiaturizeNotification, object: window))
+        XCTAssertTrue(runtime.activeSurfaces.isEmpty)
+        router.applicationDidUnhide(unhide)
+        XCTAssertEqual(runtime.activeSurfaces, [.settings])
+        XCTAssertTrue(try XCTUnwrap(runtime.uiPollTimer).isValid)
+
+        settingsMiniaturized = true
+        controller.windowDidMiniaturize(Notification(name: NSWindow.didMiniaturizeNotification, object: window))
+        router.applicationDidHide(hide)
+        router.applicationDidUnhide(unhide)
+        XCTAssertTrue(runtime.activeSurfaces.isEmpty)
+        XCTAssertNil(runtime.uiPollTimer)
+        XCTAssertEqual(router.openRegularWindows, [.settings])
+        XCTAssertEqual(terminations, 0)
     }
 
     func testSettingsBehaviorSyncAndQuitOnLastClose() {

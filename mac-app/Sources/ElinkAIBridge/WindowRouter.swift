@@ -12,6 +12,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
             NSApp.terminate(nil)
         }
         var presentSettingsWindow: ((NSWindow) -> Void)?
+        var isWindowMiniaturized: (NSWindow) -> Bool = { $0.isMiniaturized }
         var openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
     }
 
@@ -25,6 +26,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     private let hooks: Hooks
     private var languageChanges: AnyCancellable?
     private var currentActivationPolicy: NSApplication.ActivationPolicy?
+    private var appHidden = false
     private var terminating = false
 
     init(runtime: AppRuntime, defaults: UserDefaults = .standard, hooks: Hooks = Hooks()) {
@@ -39,10 +41,12 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         settingsWindow.model.onSelectWindowCloseBehavior = { [weak self] in self?.setWindowCloseBehavior($0) }
         settingsWindow.model.onSelectDockVisibilityPolicy = { [weak self] in self?.setDockVisibilityPolicy($0) }
         settingsWindow.onVisibilityChange = { [weak self] visible in
+            guard let self else { return }
             if visible {
-                self?.runtime.registerSurface(.settings)
+                guard !self.appHidden else { return }
+                self.runtime.registerSurface(.settings)
             } else {
-                self?.runtime.unregisterSurface(.settings)
+                self.runtime.unregisterSurface(.settings)
             }
         }
         settingsWindow.onClose = { [weak self] in
@@ -125,6 +129,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func showSettingsWindow(section: SettingsSection?, anchor: SettingsWindowModel.ScrollAnchor? = nil) {
         popover.close()
+        appHidden = false
         runtime.registerSurface(.settings)
         registerRegularWindow(.settings)
         syncBehaviorSettings()
@@ -170,6 +175,20 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationDidHide(_ notification: Notification) {
+        appHidden = true
+        if settingsWindow.window != nil {
+            runtime.unregisterSurface(.settings)
+        }
+    }
+
+    func applicationDidUnhide(_ notification: Notification) {
+        appHidden = false
+        if let window = settingsWindow.window, !hooks.isWindowMiniaturized(window) {
+            runtime.registerSurface(.settings)
+        }
+    }
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true

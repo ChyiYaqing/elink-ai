@@ -156,6 +156,49 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testRestoringSettingsSyncsDiscoveredHostUnlessEdited() throws {
+        let previous = UserDefaults.standard.object(forKey: "elink_device_host")
+        defer { UserDefaults.standard.set(previous, forKey: "elink_device_host") }
+        DeviceClient.host = "initial.local"
+        let runtime = try makeRuntime {
+            $0.deviceConnectionEnabled = { true }
+            $0.autoPair = { _, finish in
+                DeviceClient.host = "paired.local"
+                finish(DeviceClient.host)
+            }
+        }
+        let model = runtime.model
+        runtime.registerSurface(.settings)
+        defer { runtime.unregisterSurface(.settings) }
+        runtime.isSettingsWindowOpen = { true }
+        func restoreAfterDiscovery(_ host: String) {
+            runtime.unregisterSurface(.settings)
+            DeviceClient.host = host
+            runtime.registerSurface(.settings)
+        }
+
+        model.lighthouseURL = "https://draft.invalid"
+        model.settingsMessage = "editing"
+        restoreAfterDiscovery("discovered.local")
+        XCTAssertEqual(model.deviceHost, "discovered.local")
+        XCTAssertEqual(model.lighthouseURL, "https://draft.invalid")
+        XCTAssertEqual(model.settingsMessage, "editing")
+
+        model.deviceHost = "draft.local"
+        restoreAfterDiscovery("changed.local")
+        XCTAssertEqual(model.deviceHost, "draft.local")
+
+        model.onSaveHost?(model.deviceHost)
+        restoreAfterDiscovery("after-save.local")
+        XCTAssertEqual(model.deviceHost, "after-save.local")
+
+        model.onAutoPair?()
+        XCTAssertEqual(model.deviceHost, "paired.local")
+        restoreAfterDiscovery("after-pair.local")
+        XCTAssertEqual(model.deviceHost, "after-pair.local")
+    }
+
+    @MainActor
     func testOnlyFirstAndLastSurfaceChangePolling() throws {
         var starts = 0, stops = 0, presentations = 0, reloads = 0
         let runtime = try makeRuntime {
