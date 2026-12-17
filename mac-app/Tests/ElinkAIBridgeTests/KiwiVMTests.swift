@@ -1,3 +1,4 @@
+import Combine
 import XCTest
 @testable import ElinkAIBridge
 
@@ -527,6 +528,36 @@ final class KiwiVMTests: XCTestCase {
         XCTAssertEqual(monitor.servers.first?.label, "VPS-US-2", "下一轮不能把旧名字写回来")
     }
 
+    func testRefreshIfStaleCoalescesRequestsUntilTheReadingFinishes() {
+        let release = DispatchSemaphore(value: 0)
+        let response = liveKVM()
+        var calls = 0
+        let monitor = KiwiVMMonitor(credentials: [credential]) { _ in
+            calls += 1
+            if calls == 1 { XCTAssertEqual(release.wait(timeout: .now() + 2), .success) }
+            return response
+        }
+
+        // 改名和抓取共用串行队列，等新名字上屏时，前面的抓取已全部完成。
+        func waitForQueue(label: String) {
+            let renamed = expectation(description: label)
+            let subscription = monitor.$servers.first { $0.first?.label == label }.sink { _ in renamed.fulfill() }
+            defer { subscription.cancel() }
+            monitor.relabel(veid: credential.veid, to: label)
+            wait(for: [renamed], timeout: 3)
+        }
+
+        monitor.refreshIfStale()
+        monitor.refreshIfStale()
+        release.signal()
+        waitForQueue(label: "first")
+        XCTAssertEqual(calls, 1)
+
+        monitor.refreshIfStale(now: Date().addingTimeInterval(121))
+        waitForQueue(label: "second")
+        XCTAssertEqual(calls, 2)
+    }
+
     func testRefreshIfStaleSkipsWhileTheReadingIsFresh() {
         var calls = 0
         let monitor = KiwiVMMonitor(credentials: [credential]) { _ in
@@ -545,6 +576,19 @@ final class KiwiVMTests: XCTestCase {
     }
 
     // MARK: - 文案
+
+    @MainActor
+    func testVpsDetailOnlyWaitsForAReadingWhenConfigured() {
+        let monitor = KiwiVMMonitor(credentials: []) { _ in nil }
+        let empty = VpsDetailView(monitor: monitor, theme: PanelTheme(.light), onRename: { _, _ in }, onBack: {})
+        XCTAssertEqual(empty.emptyStateTitle, "尚未配置服务器")
+
+        let configured = KiwiVMMonitor(credentials: [credential]) { _ in self.liveKVM() }
+        let detail = VpsDetailView(monitor: configured, theme: PanelTheme(.light), onRename: { _, _ in }, onBack: {})
+        XCTAssertEqual(detail.emptyStateTitle, "等待第一次读取…")
+        configured.runOnce()
+        XCTAssertNil(detail.emptyStateTitle)
+    }
 
     /// 陈旧必须可见：五分钟前的「运行中」和刚读到的长得一模一样。
     func testSubtitleAlwaysStatesTheAgeOfTheReading() {

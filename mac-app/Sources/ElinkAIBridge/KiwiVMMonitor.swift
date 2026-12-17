@@ -92,6 +92,8 @@ final class KiwiVMMonitor: ObservableObject {
     @Published private(set) var updatedAt: Date?
 
     private let queue = DispatchQueue(label: "ai.elink.kiwivm", qos: .utility)
+    private let refreshLock = NSLock()
+    private var refreshPending = false
     private let requestHandler: (URLRequest) -> HTTPResult?
     private var credentials: [VpsCredential]
     private var timer: Timer?
@@ -166,9 +168,21 @@ final class KiwiVMMonitor: ObservableObject {
     /// 得到的是同一个答案，代价却是一次计量调用。守卫本身不能省：一轮最坏 40 秒，
     /// 反复开关面板会把 15 秒级的请求排成队列。
     func refreshIfStale(maxAge: TimeInterval = 120, now: Date = Date()) {
-        guard !credentials.isEmpty, Self.isStale(updatedAt, maxAge: maxAge, now: now) else { return }
-        if let nextAllowed, now < nextAllowed { return }
-        queue.async { [weak self] in self?.runOnce() }
+        guard configured, Self.isStale(updatedAt, maxAge: maxAge, now: now) else { return }
+        refreshLock.lock()
+        defer { refreshLock.unlock() }
+        guard !refreshPending else { return }
+        refreshPending = true
+        queue.async { [weak self] in
+            guard let self else { return }
+            if now >= (self.nextAllowed ?? .distantPast) {
+                self.runOnce()
+            }
+            // 等主线程应用本轮 updatedAt 后，才允许下一次补刷新。
+            DispatchQueue.main.async {
+                self.refreshLock.withLock { self.refreshPending = false }
+            }
+        }
     }
 
     /// 从未抓过也算旧：那正是最需要补一轮的时候。

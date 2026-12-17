@@ -179,6 +179,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     func checkForUpdates(_ sender: Any?) {
+        runtime.model.pendingSettingsTarget = .updates
         runtime.updater.check()
         openSettings(sender)
     }
@@ -188,7 +189,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
               let section = WorkspaceSection(rawValue: raw) else { return }
         switch section {
         case .overview, .sessions, .screen: runtime.model.overlay = .none
-        case .usage: runtime.model.overlay = .stats(provider: "claude")
+        case .usage: runtime.model.overlay = .stats(provider: runtime.model.statsProvider ?? "claude")
         case .receipt: runtime.model.overlay = .receipt
         case .mesh: runtime.model.overlay = .mesh
         case .vps: runtime.model.overlay = .vps

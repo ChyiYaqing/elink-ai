@@ -35,14 +35,17 @@ final class PreviewPopoverController: NSObject, NSPopoverDelegate {
 
     func show(relativeTo button: NSStatusBarButton) {
         if !popover.isShown {
+            guard let window = button.window, window.isVisible else { return }
             Log.user("open menu panel")
-            let visibleHeight = button.window?.screen?.visibleFrame.height
+            let visibleHeight = window.screen?.visibleFrame.height
                 ?? NSScreen.main?.visibleFrame.height
                 ?? 724
             runtime.model.panelMaxHeight = max(320, visibleHeight - 24)
-            runtime.registerSurface(.popover)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            guard popover.isShown else { return }
+            runtime.registerSurface(.popover)
             // .accessory 模式下 transient 可能无法自动关闭，需额外监听外部点击。
+            if let clickMonitor { NSEvent.removeMonitor(clickMonitor) }
             clickMonitor = NSEvent.addGlobalMonitorForEvents(
                 matching: [.leftMouseDown, .rightMouseDown]
             ) { [weak self] _ in

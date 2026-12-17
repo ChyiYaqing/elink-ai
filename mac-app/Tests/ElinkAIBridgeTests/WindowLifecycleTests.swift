@@ -17,7 +17,7 @@ final class WindowLifecycleTests: XCTestCase {
         addTeardownBlock { preferences.removePersistentDomain(forName: suite) }
     }
 
-    private func makeRouter() -> WindowRouter {
+    private func makeRouter(session: URLSession = .shared) -> WindowRouter {
         let store = UsageStore(path: ":memory:")
         let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
             nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
@@ -31,7 +31,7 @@ final class WindowLifecycleTests: XCTestCase {
             link: LinkMonitor(store: store, nodeID: { "local" }),
             mesh: MeshMonitor(store: store, lighthouseURL: nil),
             kiwi: KiwiVMMonitor(credentials: [], requestHandler: { _ in nil }),
-            port: 8765, updater: UpdateChecker(defaults: defaults),
+            port: 8765, updater: UpdateChecker(session: session, defaults: defaults),
             vpsStore: KiwiVMCredentialStore(store: store), hooks: runtimeHooks
         )
         let hooks = WindowRouter.Hooks(
@@ -178,6 +178,45 @@ final class WindowLifecycleTests: XCTestCase {
         router.selectWorkspaceSection(item)
         router.selectWorkspaceSection(nil)
         XCTAssertEqual(router.runtime.model.overlay, .mesh)
+    }
+
+    func testUsageMenuKeepsTheActiveProviderAndDefaultsToClaude() {
+        let router = makeRouter()
+        let item = NSMenuItem()
+        item.representedObject = WorkspaceSection.usage.rawValue
+        for provider in ["codex", "gemini"] {
+            router.runtime.model.overlay = .stats(provider: provider)
+            router.selectWorkspaceSection(item)
+            XCTAssertEqual(router.runtime.model.overlay, .stats(provider: provider))
+        }
+        router.runtime.model.overlay = .vps
+        router.selectWorkspaceSection(item)
+        XCTAssertEqual(router.runtime.model.overlay, .stats(provider: "claude"))
+    }
+
+    func testUnattachedStatusButtonDoesNotStartPopoverPolling() {
+        let router = makeRouter()
+        let button = NSStatusBarButton(frame: .zero)
+        XCTAssertNil(button.window)
+        router.popover.show(relativeTo: button)
+        XCTAssertFalse(router.runtime.activeSurfaces.contains(.popover))
+        XCTAssertNil(router.runtime.uiPollTimer)
+    }
+
+    func testCheckForUpdatesTargetsSoftwareUpdateInSettings() {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        let requested = expectation(description: "check for updates")
+        CloudAPIStub.handler = { _ in
+            requested.fulfill()
+            return (200, "[]")
+        }
+        defer { CloudAPIStub.handler = nil }
+        let router = makeRouter(session: URLSession(configuration: config))
+        router.checkForUpdates(nil)
+        XCTAssertEqual(router.runtime.model.pendingSettingsTarget, .updates)
+        XCTAssertEqual(router.runtime.model.overlay, .settings)
+        wait(for: [requested], timeout: 2)
     }
 
     func testReopenAndMenuActionsWithoutAStatusButton() {

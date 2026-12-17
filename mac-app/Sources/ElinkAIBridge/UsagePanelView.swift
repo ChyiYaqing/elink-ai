@@ -8,6 +8,10 @@ enum ClaudeCredentialState {
     case unavailable
 }
 
+enum SettingsPanelTarget: Hashable {
+    case updates, vps
+}
+
 final class PanelModel: ObservableObject {
     @Published var claude = AgentStatus()
     @Published var codex = AgentStatus()
@@ -27,6 +31,7 @@ final class PanelModel: ObservableObject {
     @Published var busy = false
     @Published var refreshingUsage = false
     private var returnOverlayBeforeSettings: PanelOverlay = .none
+    @Published var pendingSettingsTarget: SettingsPanelTarget?
     @Published var overlay: PanelOverlay = .none {
         didSet {
             guard overlay != oldValue else { return }
@@ -253,8 +258,12 @@ struct UsagePanelView: View {
                     meshDetail(theme)
                         .transition(.opacity)
                 case .vps:
-                    VpsDetailView(monitor: kiwi, theme: theme,
-                                  onRename: { veid, label in model.onRenameVPS?(veid, label) }) {
+                    VpsDetailView(monitor: kiwi, theme: theme, onRename: { veid, label in
+                        model.onRenameVPS?(veid, label)
+                    }, onOpenSettings: {
+                        model.pendingSettingsTarget = .vps
+                        model.showSettings = true
+                    }) {
                         Log.user("close vps detail")
                         withAnimation(.easeOut(duration: 0.2)) { model.showVPS = false }
                     }
@@ -470,6 +479,7 @@ struct UsagePanelView: View {
                 withAnimation(.easeOut(duration: 0.2)) { model.statsProvider = nil }
             }
         )
+        .id(provider)
         .glassCard(theme)
     }
 
@@ -496,30 +506,44 @@ struct UsagePanelView: View {
                     Spacer()
                 }
             }
-            ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 10) {
-                    clusterSettings(theme)
-                    deviceSettings(theme)
-                    launchSettings(theme)
-                    languageSettings(theme)
-                    themeSettings(theme)
-                    agentSessionsSettings(theme)
-                    accountSettings(theme)
-                    claudeCredentialSettings(theme)
-                    vpsSettings(theme)
-                    logSettings(theme)
-                    updateSettings(theme)
-                    aboutSettings(theme)
-                    if let message = model.settingsMessage {
-                        Text(message)
-                            .font(.system(size: 9, weight: .medium))
-                            .foregroundStyle(theme.statusWarning)
-                            .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical, showsIndicators: false) {
+                    VStack(spacing: 10) {
+                        clusterSettings(theme)
+                        deviceSettings(theme)
+                        launchSettings(theme)
+                        languageSettings(theme)
+                        themeSettings(theme)
+                        agentSessionsSettings(theme)
+                        accountSettings(theme)
+                        claudeCredentialSettings(theme)
+                        vpsSettings(theme).id(SettingsPanelTarget.vps)
+                        logSettings(theme)
+                        updateSettings(theme).id(SettingsPanelTarget.updates)
+                        aboutSettings(theme)
+                        if let message = model.settingsMessage {
+                            Text(message)
+                                .font(.system(size: 9, weight: .medium))
+                                .foregroundStyle(theme.statusWarning)
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                        }
                     }
                 }
+                .onAppear { focusPendingSettings(using: proxy) }
+                .onChange(of: model.pendingSettingsTarget) { _ in focusPendingSettings(using: proxy) }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+    }
+
+    private func focusPendingSettings(using proxy: ScrollViewProxy) {
+        guard let target = model.pendingSettingsTarget else { return }
+        switch target {
+        case .updates: updatesExpanded = true
+        case .vps: vpsExpanded = true
+        }
+        model.pendingSettingsTarget = nil
+        DispatchQueue.main.async { proxy.scrollTo(target, anchor: .top) }
     }
 
     private func deviceSettings(_ theme: PanelTheme) -> some View {

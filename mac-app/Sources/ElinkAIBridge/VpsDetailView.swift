@@ -9,21 +9,42 @@ struct VpsDetailView: View {
     let theme: PanelTheme
     /// (veid, 新名字)。名字只存在本机，改它不需要再问 KiwiVM。
     let onRename: (String, String) -> Void
+    var onOpenSettings: (() -> Void)? = nil
     let onBack: () -> Void
     @State private var renamingVeid: String?
     @State private var labelDraft = ""
     @FocusState private var labelFocused: Bool
+
+    var emptyStateTitle: String? {
+        guard monitor.servers.isEmpty else { return nil }
+        return monitor.configured
+            ? tr("等待第一次读取…", "Waiting for the first reading…")
+            : tr("尚未配置服务器", "No servers configured")
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(alignment: .leading, spacing: 12) {
-                    if monitor.servers.isEmpty {
-                        Text(tr("等待第一次读取…", "Waiting for the first reading…"))
-                            .font(.system(size: 11))
-                            .foregroundStyle(theme.textTertiary)
-                            .padding(.vertical, 24)
+                    if let emptyStateTitle {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(emptyStateTitle)
+                                .font(.system(size: 11))
+                                .foregroundStyle(theme.textSecondary)
+                            if !monitor.configured {
+                                Text(tr("在设置中添加 KiwiVM 的 VM ID 和 API key，即可查看服务器状态。",
+                                        "Add your KiwiVM VM ID and API key in Settings to see server status."))
+                                    .font(.system(size: 10))
+                                    .foregroundStyle(theme.textTertiary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                if let onOpenSettings {
+                                    PillButton(title: tr("前往设置", "Open Settings"), icon: "gearshape.fill",
+                                               theme: theme, action: onOpenSettings)
+                                }
+                            }
+                        }
+                        .padding(.vertical, 24)
                     }
                     ForEach(monitor.servers, id: \.veid) { server in
                         serverBlock(server)
