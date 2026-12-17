@@ -2,7 +2,7 @@ import AppKit
 import Combine
 import SwiftUI
 
-final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, AppMenuActions {
+final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, AppMenuActions, NSMenuItemValidation {
     struct Hooks {
         var applyActivationPolicy: (NSApplication.ActivationPolicy) -> Void = { NSApp.setActivationPolicy($0) }
         var activateApp: () -> Void = { NSApp.activate(ignoringOtherApps: true) }
@@ -184,16 +184,38 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         openSettings(sender)
     }
 
-    func selectWorkspaceSection(_ sender: NSMenuItem?) {
-        guard let raw = sender?.representedObject as? String,
-              let section = WorkspaceSection(rawValue: raw) else { return }
+    func isWorkspaceSectionAvailable(_ section: WorkspaceSection) -> Bool {
         switch section {
-        case .overview, .sessions, .screen: runtime.model.overlay = .none
-        case .usage: runtime.model.overlay = .stats(provider: runtime.model.statsProvider ?? "claude")
-        case .receipt: runtime.model.overlay = .receipt
-        case .mesh: runtime.model.overlay = .mesh
-        case .vps: runtime.model.overlay = .vps
+        case .sessions: return runtime.model.agentSessionsEnabled && !runtime.model.agentSessions.isEmpty
+        case .screen: return runtime.model.deviceConnectionEnabled
+        case .overview, .usage, .receipt, .mesh, .vps: return true
         }
+    }
+
+    private func availableWorkspaceSection(for item: NSMenuItem?) -> WorkspaceSection? {
+        guard let raw = item?.representedObject as? String,
+              let section = WorkspaceSection(rawValue: raw),
+              isWorkspaceSectionAvailable(section) else { return nil }
+        return section
+    }
+
+    func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        guard menuItem.action == #selector(AppMenuActions.selectWorkspaceSection(_:)) else { return true }
+        return availableWorkspaceSection(for: menuItem) != nil
+    }
+
+    func selectWorkspaceSection(_ sender: NSMenuItem?) {
+        guard let section = availableWorkspaceSection(for: sender) else { return }
+        let overlay: PanelOverlay
+        switch section {
+        case .overview, .sessions, .screen: overlay = .none
+        case .usage: overlay = .stats(provider: runtime.model.statsProvider ?? "claude")
+        case .receipt: overlay = .receipt
+        case .mesh: overlay = .mesh
+        case .vps: overlay = .vps
+        }
+        runtime.model.overlay = overlay
+        runtime.model.pendingOverviewSection = overlay == .none ? section : nil
         showMainWindow(sender)
     }
 

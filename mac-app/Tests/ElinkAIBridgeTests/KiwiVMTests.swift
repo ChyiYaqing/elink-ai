@@ -582,12 +582,15 @@ final class KiwiVMTests: XCTestCase {
         let monitor = KiwiVMMonitor(credentials: []) { _ in nil }
         let empty = VpsDetailView(monitor: monitor, theme: PanelTheme(.light), onRename: { _, _ in }, onBack: {})
         XCTAssertEqual(empty.emptyStateTitle, "尚未配置服务器")
+        XCTAssertNil(empty.headerSubtitle)
 
         let configured = KiwiVMMonitor(credentials: [credential]) { _ in self.liveKVM() }
         let detail = VpsDetailView(monitor: configured, theme: PanelTheme(.light), onRename: { _, _ in }, onBack: {})
         XCTAssertEqual(detail.emptyStateTitle, "等待第一次读取…")
+        XCTAssertNil(detail.headerSubtitle)
         configured.runOnce()
         XCTAssertNil(detail.emptyStateTitle)
+        XCTAssertNotNil(detail.headerSubtitle)
     }
 
     /// 陈旧必须可见：五分钟前的「运行中」和刚读到的长得一模一样。

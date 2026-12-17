@@ -8,6 +8,8 @@ final class WindowLifecycleTests: XCTestCase {
     private var menuTitles: [String] = []
     private var terminations = 0
     private var openedURLs: [URL] = []
+    private let session = AgentSession(id: "one", kind: .claude, title: "Project", snippet: "", model: "Claude",
+                                       lastModified: Date(), isLive: true)
 
     override func setUpWithError() throws {
         try super.setUpWithError()
@@ -160,24 +162,106 @@ final class WindowLifecycleTests: XCTestCase {
 
     func testWorkspaceMenuRoutesEachSectionAndIgnoresInvalidValues() {
         let router = makeRouter()
+        let model = router.runtime.model
+        model.agentSessionsEnabled = true
+        model.agentSessions = [session]
+        model.deviceConnectionEnabled = true
         let expected: [WorkspaceSection: PanelOverlay] = [
             .overview: .none, .usage: .stats(provider: "claude"), .sessions: .none,
             .receipt: .receipt, .mesh: .mesh, .vps: .vps, .screen: .none,
         ]
         let item = NSMenuItem()
         for section in WorkspaceSection.allCases {
-            router.runtime.model.overlay = .settings
+            model.overlay = .settings
+            let targetsOverview = [WorkspaceSection.overview, .sessions, .screen].contains(section)
+            model.pendingOverviewSection = targetsOverview ? nil : .overview
             item.representedObject = section.rawValue
             router.selectWorkspaceSection(item)
-            XCTAssertEqual(router.runtime.model.overlay, expected[section])
+            XCTAssertEqual(model.overlay, expected[section])
+            XCTAssertEqual(model.pendingOverviewSection, targetsOverview ? section : nil)
         }
-        router.runtime.model.overlay = .mesh
+        model.overlay = .mesh
         item.representedObject = "unknown"
         router.selectWorkspaceSection(item)
         item.representedObject = 42
         router.selectWorkspaceSection(item)
         router.selectWorkspaceSection(nil)
-        XCTAssertEqual(router.runtime.model.overlay, .mesh)
+        XCTAssertEqual(model.overlay, .mesh)
+    }
+
+    func testWorkspaceMenuRequiresAvailableOverviewCards() {
+        let router = makeRouter()
+        let model = router.runtime.model
+        let item = NSMenuItem()
+        XCTAssertTrue(router.validateMenuItem(item))
+        item.action = #selector(AppMenuActions.selectWorkspaceSection(_:))
+        XCTAssertFalse(router.validateMenuItem(item))
+        model.overlay = .receipt
+        item.representedObject = WorkspaceSection.sessions.rawValue
+        model.agentSessions = [session]
+        model.agentSessionsEnabled = false
+        XCTAssertFalse(router.validateMenuItem(item))
+        router.selectWorkspaceSection(item)
+        XCTAssertEqual(model.overlay, .receipt)
+        XCTAssertNil(model.pendingOverviewSection)
+
+        model.agentSessionsEnabled = true
+        model.agentSessions = []
+        XCTAssertFalse(router.validateMenuItem(item))
+        router.selectWorkspaceSection(item)
+        XCTAssertEqual(model.overlay, .receipt)
+        XCTAssertNil(model.pendingOverviewSection)
+
+        model.agentSessions = [session]
+        XCTAssertTrue(router.validateMenuItem(item))
+        router.selectWorkspaceSection(item)
+        XCTAssertEqual(model.pendingOverviewSection, .sessions)
+
+        item.representedObject = WorkspaceSection.screen.rawValue
+        model.overlay = .receipt
+        model.deviceConnectionEnabled = false
+        XCTAssertFalse(router.validateMenuItem(item))
+        router.selectWorkspaceSection(item)
+        XCTAssertEqual(model.overlay, .receipt)
+        XCTAssertEqual(model.pendingOverviewSection, .sessions)
+
+        model.deviceConnectionEnabled = true
+        XCTAssertTrue(router.validateMenuItem(item))
+        router.selectWorkspaceSection(item)
+        XCTAssertEqual(model.pendingOverviewSection, .screen)
+    }
+
+    func testSessionInspectionClosesOnceOnExitAndSurvivesSettingsBack() {
+        let router = makeRouter()
+        let model = router.runtime.model
+        var closes = 0
+        model.onCloseSessionInspection = { closes += 1 }
+        let item = NSMenuItem()
+        for section in [WorkspaceSection.overview, .usage, .receipt, .mesh, .vps] {
+            model.inspectedSession = session
+            closes = 0
+            item.representedObject = section.rawValue
+            router.selectWorkspaceSection(item)
+            XCTAssertEqual(closes, 1, section.rawValue)
+        }
+
+        model.inspectedSession = session
+        closes = 0
+        router.openSettings(nil)
+        XCTAssertEqual(closes, 0)
+        model.showSettings = false
+        XCTAssertEqual(model.overlay, .session(session))
+        XCTAssertEqual(closes, 0)
+        model.inspectedSession = nil
+        XCTAssertEqual(closes, 1)
+
+        model.inspectedSession = session
+        router.openSettings(nil)
+        XCTAssertEqual(closes, 1)
+        item.representedObject = WorkspaceSection.receipt.rawValue
+        router.selectWorkspaceSection(item)
+        XCTAssertEqual(model.overlay, .receipt)
+        XCTAssertEqual(closes, 2)
     }
 
     func testUsageMenuKeepsTheActiveProviderAndDefaultsToClaude() {

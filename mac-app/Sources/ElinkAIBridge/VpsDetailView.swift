@@ -22,6 +22,13 @@ struct VpsDetailView: View {
             : tr("尚未配置服务器", "No servers configured")
     }
 
+    var headerSubtitle: String? {
+        guard !monitor.servers.isEmpty else { return nil }
+        return VpsCard.subtitle(total: monitor.servers.count,
+                                running: monitor.servers.filter(\.isRunning).count,
+                                updatedAt: monitor.updatedAt)
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             header
@@ -69,11 +76,11 @@ struct VpsDetailView: View {
                 .font(.system(size: 13, weight: .bold, design: .rounded))
                 .foregroundStyle(theme.textPrimary)
             Spacer()
-            Text(VpsCard.subtitle(total: monitor.servers.count,
-                                  running: monitor.servers.filter(\.isRunning).count,
-                                  updatedAt: monitor.updatedAt))
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(theme.textTertiary)
+            if let headerSubtitle {
+                Text(headerSubtitle)
+                    .font(.system(size: 9, weight: .medium))
+                    .foregroundStyle(theme.textTertiary)
+            }
         }
     }
 
