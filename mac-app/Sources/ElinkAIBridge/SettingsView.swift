@@ -73,23 +73,33 @@ struct SettingsView: View {
                         .sectionCard(theme)
                         .padding([.horizontal, .top], 16)
                 }
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 12) {
-                        Text(windowModel.section.title)
-                            .font(.system(size: 20, weight: .bold, design: .rounded))
-                            .foregroundStyle(theme.textPrimary)
-                        cards(theme)
+                ScrollViewReader { proxy in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 12) {
+                            Text(windowModel.section.title)
+                                .font(.system(size: 20, weight: .bold, design: .rounded))
+                                .foregroundStyle(theme.textPrimary)
+                            cards(theme)
+                        }
+                        .frame(idealWidth: 500, maxWidth: 540, alignment: .leading)
+                        .padding(16)
+                        .frame(maxWidth: .infinity)
                     }
-                    .frame(idealWidth: 500, maxWidth: 540, alignment: .leading)
-                    .padding(16)
-                    .frame(maxWidth: .infinity)
+                    .id(windowModel.section)
+                    .onAppear { scrollToPendingAnchor(using: proxy) }
+                    .onChange(of: windowModel.scrollRequestID) { _ in scrollToPendingAnchor(using: proxy) }
                 }
-                .id(windowModel.section)
             }
         }
         .background(theme.backgroundGradient)
         .environment(\.colorScheme, appearance.scheme ?? scheme)
         .onChange(of: model.lighthouseURL) { lighthouseDraft = $0 }
+    }
+
+    private func scrollToPendingAnchor(using proxy: ScrollViewProxy) {
+        guard let anchor = windowModel.scrollAnchor else { return }
+        windowModel.scrollAnchor = nil
+        DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) }
     }
 
     private func sidebar(_ theme: PanelTheme) -> some View {
@@ -146,6 +156,7 @@ struct SettingsView: View {
             vpsSettings(theme)
         case .advanced:
             updateSettings(theme)
+                .id(SettingsWindowModel.ScrollAnchor.updates)
             agentSessionsSettings(theme)
             systemSettings(theme)
             logSettings(theme)
@@ -619,6 +630,22 @@ struct SettingsView: View {
         }
     }
 
+    static func bridgeBaseURL(from address: String) -> String {
+        let trimmed = address.trimmingCharacters(in: .whitespacesAndNewlines)
+        if var components = URLComponents(string: trimmed), components.scheme != nil, components.host != nil {
+            components.path = ""
+            components.query = nil
+            components.fragment = nil
+            return components.string ?? trimmed
+        }
+        var base = trimmed
+        while base.hasSuffix("/") { base.removeLast() }
+        let suffix = "/v1/status"
+        if base.hasSuffix(suffix) { base.removeLast(suffix.count) }
+        while base.hasSuffix("/") { base.removeLast() }
+        return base
+    }
+
     private func deviceSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -669,14 +696,15 @@ struct SettingsView: View {
             }
             Divider()
             HStack {
-                Text(model.bridgeAddress)
+                let baseURL = Self.bridgeBaseURL(from: model.bridgeAddress)
+                Text(baseURL)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
                 Spacer()
                 PillButton(title: tr("复制桥接地址", "Copy Bridge Address"), icon: "doc.on.doc", theme: theme) {
                     NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString(model.bridgeAddress, forType: .string)
+                    NSPasteboard.general.setString(baseURL, forType: .string)
                 }
             }
         }

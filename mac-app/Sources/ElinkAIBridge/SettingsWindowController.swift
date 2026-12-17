@@ -2,7 +2,11 @@ import AppKit
 import SwiftUI
 
 final class SettingsWindowModel: ObservableObject {
+    enum ScrollAnchor: Hashable { case updates }
+
     @Published var section: SettingsSection
+    @Published var scrollAnchor: ScrollAnchor?
+    @Published var scrollRequestID = 0
     @Published var windowCloseBehavior: WindowCloseBehavior = .keepRunningInMenuBar
     @Published var dockVisibilityPolicy: DockVisibilityPolicy = .whileWindowsOpen
     var onSelectWindowCloseBehavior: ((WindowCloseBehavior) -> Void)?
@@ -10,6 +14,14 @@ final class SettingsWindowModel: ObservableObject {
 
     init(section: SettingsSection = .general) {
         self.section = section
+    }
+
+    func focus(section: SettingsSection?, anchor: ScrollAnchor? = nil) {
+        if let section { self.section = section }
+        if let anchor {
+            scrollAnchor = anchor
+            scrollRequestID += 1
+        }
     }
 
     func selectWindowCloseBehavior(_ behavior: WindowCloseBehavior) {
@@ -41,8 +53,8 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         self.presentWindow = presentWindow
     }
 
-    func show(section: SettingsSection?, activate: () -> Void) {
-        if let section { model.section = section }
+    func show(section: SettingsSection?, anchor: SettingsWindowModel.ScrollAnchor? = nil, activate: () -> Void) {
+        model.focus(section: section, anchor: anchor)
         let window = self.window ?? makeWindow()
         self.window = window
         updateTitle()

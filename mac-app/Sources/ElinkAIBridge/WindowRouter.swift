@@ -115,12 +115,12 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         )
     }
 
-    func showSettingsWindow(section: SettingsSection?) {
+    func showSettingsWindow(section: SettingsSection?, anchor: SettingsWindowModel.ScrollAnchor? = nil) {
         popover.close()
         runtime.registerSurface(.settings)
         registerRegularWindow(.settings)
         syncBehaviorSettings()
-        settingsWindow.show(section: section, activate: hooks.activateApp)
+        settingsWindow.show(section: section, anchor: anchor, activate: hooks.activateApp)
     }
 
     func showAccountWindow() {
@@ -209,7 +209,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func checkForUpdates(_ sender: Any?) {
         runtime.updater.check()
-        showSettingsWindow(section: .advanced)
+        showSettingsWindow(section: .advanced, anchor: .updates)
     }
 
     func isWorkspaceSectionAvailable(_ section: WorkspaceSection) -> Bool {

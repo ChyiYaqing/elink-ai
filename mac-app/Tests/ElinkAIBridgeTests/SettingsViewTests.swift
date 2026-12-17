@@ -73,6 +73,16 @@ final class SettingsViewTests: XCTestCase {
         XCTAssertEqual(model.dockVisibilityPolicy, dock)
     }
 
+    func testBridgeBaseURLStripsStatusEndpoint() {
+        for base in ["http://192.168.1.10:8765", "http://127.0.0.1:8765"] {
+            XCTAssertEqual(SettingsView.bridgeBaseURL(from: base + "/v1/status"), base)
+            XCTAssertEqual(SettingsView.bridgeBaseURL(from: base), base)
+            XCTAssertEqual(SettingsView.bridgeBaseURL(from: " \(base)/v1/status?check=1#info "), base)
+        }
+        XCTAssertEqual(SettingsView.bridgeBaseURL(from: "localhost:8765/v1/status/"), "localhost:8765")
+        XCTAssertEqual(SettingsView.bridgeBaseURL(from: ""), "")
+    }
+
     @MainActor
     func testDeviceAddressFollowsConnectionToggle() {
         for enabled in [true, false] {
@@ -190,6 +200,30 @@ final class SettingsViewTests: XCTestCase {
         auth.layoutSubtreeIfNeeded()
         XCTAssertTrue(auth.descendants.contains { ($0 as? NSSecureTextField)?.placeholderString == "Elink 密码" })
         XCTAssertTrue(auth.descendants.contains { ($0 as? NSTextField)?.placeholderString == "name@example.com" })
+    }
+
+    @MainActor
+    func testCloudAuthAppearanceOverridesSystemScheme() throws {
+        let key = AppTheme.Appearance.defaultsKey
+        let previous = UserDefaults.standard.object(forKey: key)
+        addTeardownBlock { UserDefaults.standard.set(previous, forKey: key) }
+        let cloud = settings(.accounts).cluster.cloud
+        let cases: [(AppTheme.Appearance, ColorScheme, ColorScheme)] = [
+            (.dark, .light, .dark), (.light, .dark, .light),
+            (.auto, .dark, .dark), (.auto, .light, .light)
+        ]
+        for (appearance, system, expected) in cases {
+            UserDefaults.standard.set(appearance.rawValue, forKey: key)
+            let auth = CloudAuthView(cloud: cloud, close: {})
+            let host = NSHostingView(rootView: auth.environment(\.colorScheme, system))
+            host.frame = NSRect(origin: .zero, size: CloudAuthView.size)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertTrue(host.descendants.contains { $0 is NSSecureTextField })
+            let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: image)
+            let background = try XCTUnwrap(image.colorAt(x: 10, y: 10)?.usingColorSpace(.sRGB))
+            XCTAssertEqual(background.brightnessComponent < 0.5, expected == .dark, "\(appearance), \(system)")
+        }
     }
 
     @MainActor

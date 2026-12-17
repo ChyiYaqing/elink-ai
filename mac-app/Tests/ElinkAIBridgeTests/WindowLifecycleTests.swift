@@ -369,8 +369,14 @@ final class WindowLifecycleTests: XCTestCase {
         }
         defer { CloudAPIStub.handler = nil }
         let router = makeRouter(session: URLSession(configuration: config))
-        router.checkForUpdates(nil)
-        XCTAssertEqual(router.settingsWindow.model.section, .advanced)
+        let model = router.settingsWindow.model
+        for requestID in 1...3 {
+            router.checkForUpdates(nil)
+            XCTAssertEqual(model.section, .advanced)
+            XCTAssertEqual(model.scrollAnchor, .updates)
+            XCTAssertEqual(model.scrollRequestID, requestID)
+            model.scrollAnchor = nil
+        }
         XCTAssertEqual(router.runtime.activeSurfaces, [.settings])
         XCTAssertEqual(router.openRegularWindows, [.settings])
         router.settingsWindow.close()
