@@ -3,6 +3,7 @@ import XCTest
 @testable import ElinkAIBridge
 
 func makeWindowRuntime(defaults: UserDefaults, session: URLSession = .shared,
+                       updater: UpdateChecker? = nil,
                        kiwiStop: @escaping (KiwiVMMonitor) -> Void = { $0.stop() }) -> AppRuntime {
     let store = UsageStore(path: ":memory:")
     let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
@@ -22,7 +23,7 @@ func makeWindowRuntime(defaults: UserDefaults, session: URLSession = .shared,
         link: LinkMonitor(store: store, nodeID: { "local" }),
         mesh: MeshMonitor(store: store, lighthouseURL: nil),
         kiwi: KiwiVMMonitor(credentials: [], requestHandler: { _ in nil }),
-        port: 8765, updater: UpdateChecker(session: session, defaults: defaults),
+        port: 8765, updater: updater ?? UpdateChecker(session: session, defaults: defaults),
         vpsStore: KiwiVMCredentialStore(store: store), hooks: runtimeHooks
     )
     runtime.updater.setAutomaticallyChecks(false)

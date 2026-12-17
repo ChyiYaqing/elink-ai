@@ -2,6 +2,7 @@ import SwiftUI
 
 struct MainWorkspaceView: View {
     @ObservedObject var model: PanelModel
+    @ObservedObject var operations: AsyncOperationStore
     @ObservedObject var windowModel: MainWindowModel
     @ObservedObject var cluster: ClusterManager
     @ObservedObject private var cloud: CloudAccount
@@ -12,10 +13,11 @@ struct MainWorkspaceView: View {
     @Environment(\.colorScheme) private var scheme
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
 
-    init(model: PanelModel, windowModel: MainWindowModel, cluster: ClusterManager,
+    init(model: PanelModel, operations: AsyncOperationStore, windowModel: MainWindowModel, cluster: ClusterManager,
          mesh: MeshMonitor, kiwi: KiwiVMMonitor, receiptSessionCounter: ((Date, Date) -> Int)? = nil,
          onNewWindow: (() -> Void)? = nil) {
         self.model = model
+        self.operations = operations
         self.windowModel = windowModel
         self.cluster = cluster
         self.cloud = cluster.cloud
@@ -47,6 +49,11 @@ struct MainWorkspaceView: View {
         } detail: {
             VStack(spacing: 14) {
                 bar(theme)
+                switch operations.phase(for: .usageRefresh) {
+                case .running, .failed:
+                    AsyncStatusBanner(operations: operations, scope: .usageRefresh, theme: theme, compact: true)
+                default: EmptyView()
+                }
                 content(theme)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
@@ -171,7 +178,7 @@ struct MainWorkspaceView: View {
             VpsDetailView(monitor: kiwi, theme: theme, onRename: { model.onRenameVPS?($0, $1) },
                           onOpenSettings: { model.onOpenSettings?(.network) }, layout: .regular, onBack: {})
         case .screen:
-            ScreenWorkspaceView(model: model, theme: theme)
+            ScreenWorkspaceView(model: model, operations: operations, theme: theme)
         }
     }
 }

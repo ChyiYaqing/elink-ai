@@ -61,19 +61,35 @@ final class DeviceClient {
         get(path: "v1/preview.png", completion: completion)
     }
 
-    static func setMode(_ mode: String, completion: @escaping (Error?) -> Void) {
-        send(path: "v1/display/mode", method: "POST", object: ["mode": mode], completion: completion)
+    @discardableResult
+    static func setMode(_ mode: String, session: URLSession = .shared,
+                        completion: @escaping (Error?) -> Void) -> CancellableOperation {
+        send(path: "v1/display/mode", method: "POST", object: ["mode": mode], session: session, completion: completion)
     }
 
-    static func refresh(_ kind: String, completion: @escaping (Error?) -> Void) {
-        send(path: "v1/display/refresh", method: "POST", object: ["kind": kind], completion: completion)
+    @discardableResult
+    static func refresh(_ kind: String, session: URLSession = .shared,
+                        completion: @escaping (Error?) -> Void) -> CancellableOperation {
+        send(path: "v1/display/refresh", method: "POST", object: ["kind": kind], session: session, completion: completion)
     }
 
-    static func setBridge(_ url: String, completion: @escaping (Error?) -> Void) {
-        send(path: "v1/config/bridge", method: "PUT", object: ["bridge_url": url], completion: completion)
+    @discardableResult
+    static func setBridge(_ url: String, session: URLSession = .shared,
+                        completion: @escaping (Error?) -> Void) -> CancellableOperation {
+        send(path: "v1/config/bridge", method: "PUT", object: ["bridge_url": url], session: session, completion: completion)
     }
 
-    static func verify(_ candidate: String, completion: @escaping (Bool) -> Void) {
+    @discardableResult
+    static func verify(_ candidate: String, session: URLSession = .shared,
+                       completion: @escaping (Bool) -> Void) -> CancellableOperation {
+        let op = CancellableOperation()
+        verify(candidate, session: session, op: op, completion: completion)
+        return op
+    }
+
+    private static func verify(_ candidate: String, session: URLSession, op: CancellableOperation,
+                               completion: @escaping (Bool) -> Void) {
+        guard !op.isCancelled else { return }
         guard let base = candidateURL(candidate) else {
             Log.device("verify failed: invalid address \(candidate)", level: .warning)
             completion(false)
@@ -83,44 +99,62 @@ final class DeviceClient {
         var request = URLRequest(url: url); request.timeoutInterval = 1.5
         let startedAt = Date()
         Log.device("request -> GET \(url.absoluteString) purpose=verify")
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        let task = session.dataTask(with: request) { data, response, error in
+            guard !op.isCancelled else { return }
             let valid = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
                 .map { $0["device_type"] as? String == "elink-agent" } ?? false
             Log.device(responseLog(
                 method: "GET", url: url, response: response, data: data,
                 error: error, startedAt: startedAt, suffix: " valid=\(valid)"
             ), level: valid ? responseLevel(response: response, error: error) : .warning)
-            DispatchQueue.main.async { completion(valid) }
-        }.resume()
+            DispatchQueue.main.async { if !op.isCancelled { completion(valid) } }
+        }
+        op.addCleanup { [weak task] in task?.cancel() }
+        task.resume()
     }
 
-    static func autoPair(progress: @escaping (String) -> Void,
-                         completion: @escaping (String?) -> Void) {
-        guard isEnabled else { completion(nil); return }
+    @discardableResult
+    static func autoPair(session: URLSession = .shared, writeHostOnSuccess: Bool = false,
+                         progress: @escaping (String) -> Void,
+                         completion: @escaping (String?) -> Void) -> CancellableOperation {
+        let op = CancellableOperation()
+        let initialHost = host
+        func finish(_ found: String?) {
+            guard !op.isCancelled else { return }
+            guard isEnabled else { completion(nil); return }
+            if writeHostOnSuccess, let found {
+                guard host == initialHost else { completion(nil); return }
+                host = found
+            }
+            completion(found)
+        }
         var candidates = [String]()
         if !lastSeenIP.isEmpty { candidates.append("\(lastSeenIP):8766") }
         let configured = normalizedHost(host)
         if !configured.isEmpty, !candidates.contains(configured) { candidates.append(configured) }
         func next() {
+            guard !op.isCancelled else { return }
             guard isEnabled else { completion(nil); return }
             guard !candidates.isEmpty else {
                 Log.user("device auto-pair scanning local subnet")
-                scanSubnet(progress: progress, completion: completion)
+                scanSubnet(local: localIPv4(), session: session, op: op, progress: progress, completion: finish)
                 return
             }
             let candidate = candidates.removeFirst()
             progress(tr("验证 \(candidate)…", "Verifying \(candidate)…"))
-            verify(candidate) { ok in
+            verify(candidate, session: session, op: op) { ok in
                 guard isEnabled else { completion(nil); return }
-                if ok { host = candidate; completion(candidate) } else { next() }
+                if ok { finish(candidate) } else { next() }
             }
         }
         next()
+        return op
     }
 
-    private static func scanSubnet(progress: @escaping (String) -> Void,
-                                   completion: @escaping (String?) -> Void) {
-        guard let local = localIPv4(), let dot = local.lastIndex(of: ".") else {
+    static func scanSubnet(local: String?, session: URLSession, op: CancellableOperation,
+                           progress: @escaping (String) -> Void, completion: @escaping (String?) -> Void) {
+        guard !op.isCancelled else { return }
+        guard let local, let dot = local.lastIndex(of: ".") else {
             Log.warning("auto-pair failed: local IPv4 unavailable", category: "device")
             completion(nil)
             return
@@ -131,23 +165,27 @@ final class DeviceClient {
         var found: String?
         DispatchQueue.global(qos: .utility).async {
             for number in 1...254 {
-                limit.wait(); group.enter()
+                guard !op.isCancelled else { break }
+                limit.wait()
+                guard !op.isCancelled, lock.holding({ found == nil }) else { limit.signal(); break }
+                group.enter()
                 let candidate = "\(prefix).\(number):8766"
                 if candidate == "\(local):8766" { limit.signal(); group.leave(); continue }
                 guard let url = URL(string: "http://\(candidate)/v1/device") else {
                     limit.signal(); group.leave(); continue
                 }
                 var request = URLRequest(url: url); request.timeoutInterval = 0.8
-                URLSession.shared.dataTask(with: request) { data, _, _ in
+                let task = session.dataTask(with: request) { data, _, _ in
                     let valid = data.flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
                         .map { $0["device_type"] as? String == "elink-agent" } ?? false
                     if valid { lock.holding { if found == nil { found = candidate } } }
                     limit.signal(); group.leave()
-                }.resume()
+                }
+                op.addCleanup { [weak task] in task?.cancel() }
+                task.resume()
             }
             group.notify(queue: .main) {
-                guard isEnabled else { completion(nil); return }
-                if let found { host = found }
+                guard !op.isCancelled else { return }
                 Log.device(
                     found.map { "auto-pair scan found \($0)" }
                         ?? "auto-pair scan completed: no device found",
@@ -170,7 +208,7 @@ final class DeviceClient {
         }
         guard shouldHeal else { return }
 
-        autoPair(progress: { _ in }) { found in
+        autoPair(writeHostOnSuccess: true, progress: { _ in }) { found in
             guard found != nil else { finishHealing(); return }
             fetchInfo { result in
                 guard case let .success(info) = result,
@@ -253,11 +291,11 @@ final class DeviceClient {
     }
 
     private static func send(path: String, method: String, object: [String: Any],
-                             completion: @escaping (Error?) -> Void) {
+                             session: URLSession, completion: @escaping (Error?) -> Void) -> CancellableOperation {
         guard let base = baseURL else {
             Log.warning("request \(method) \(path) failed: device address is not configured", category: "device")
             completion(BridgeError.message(tr("未设置设备地址", "Device address not set")))
-            return
+            return .noop
         }
         let url = base.appendingPathComponent(path)
         var request = URLRequest(url: url)
@@ -266,7 +304,9 @@ final class DeviceClient {
         request.httpBody = try? JSONSerialization.data(withJSONObject: object)
         let startedAt = Date()
         Log.device("request -> \(method) \(url.absoluteString) body_bytes=\(request.httpBody?.count ?? 0)")
-        URLSession.shared.dataTask(with: request) { data, response, error in
+        let op = CancellableOperation()
+        let task = session.dataTask(with: request) { data, response, error in
+            guard !op.isCancelled else { return }
             var result = error
             if result == nil, let response = response as? HTTPURLResponse,
                !(200...299).contains(response.statusCode) {
@@ -276,8 +316,11 @@ final class DeviceClient {
                 method: method, url: url, response: response, data: data,
                 error: result, startedAt: startedAt
             ), level: responseLevel(response: response, error: result))
-            DispatchQueue.main.async { completion(result) }
-        }.resume()
+            DispatchQueue.main.async { if !op.isCancelled { completion(result) } }
+        }
+        op.addCleanup { [weak task] in task?.cancel() }
+        task.resume()
+        return op
     }
 
     private static func responseLog(method: String, url: URL, response: URLResponse?,

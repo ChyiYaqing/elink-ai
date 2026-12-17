@@ -30,11 +30,6 @@ struct CloudAccountView: View {
                 ProgressView().controlSize(.small)
                     .accessibilityLabel(tr("处理中", "Working"))
                     .frame(maxWidth: .infinity)
-            } else if let error = cloud.errorMessage {
-                Label(error, systemImage: "exclamationmark.circle")
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.statusCritical)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .disabled(cloud.busy)

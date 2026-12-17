@@ -26,12 +26,15 @@ extension SettingsSection {
 struct SettingsView: View {
     @ObservedObject var windowModel: SettingsWindowModel
     @ObservedObject var model: PanelModel
+    @ObservedObject var operations: AsyncOperationStore
     @ObservedObject var updater: UpdateChecker
     @ObservedObject var cluster: ClusterManager
     @ObservedObject private var cloud: CloudAccount
     @ObservedObject var mesh: MeshMonitor
     @Environment(\.colorScheme) private var scheme
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
+    @State private var launchError: String?
+    @State private var logError: String?
     @State private var lighthouseDraft: String
     @State private var claudeTokenInput = ""
     @State private var showRemoveClaudeTokenConfirmation = false
@@ -44,10 +47,11 @@ struct SettingsView: View {
     @State private var vpsEditLabel = ""
     @State private var vpsEditKey = ""
 
-    init(model: PanelModel, windowModel: SettingsWindowModel, updater: UpdateChecker,
+    init(model: PanelModel, operations: AsyncOperationStore, windowModel: SettingsWindowModel, updater: UpdateChecker,
          cluster: ClusterManager, mesh: MeshMonitor, initialExpandedNodeID: String? = nil) {
         self.windowModel = windowModel
         self.model = model
+        self.operations = operations
         self.updater = updater
         self.cluster = cluster
         self.cloud = cluster.cloud
@@ -62,17 +66,6 @@ struct SettingsView: View {
             sidebar(theme)
             Divider()
             VStack(spacing: 0) {
-                if let message = model.settingsMessage {
-                    Text(message)
-                        .font(.callout)
-                        .foregroundStyle(theme.textPrimary)
-                        .textSelection(.enabled)
-                        .lineLimit(4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(10)
-                        .sectionCard(theme)
-                        .padding([.horizontal, .top], 16)
-                }
                 ScrollViewReader { proxy in
                     ScrollView(.vertical) {
                         VStack(alignment: .leading, spacing: 12) {
@@ -138,6 +131,7 @@ struct SettingsView: View {
             languageSettings(theme)
             themeSettings(theme)
             launchSettings(theme)
+            if let launchError { Text(launchError).foregroundStyle(theme.statusWarning) }
             behaviorSettings(theme)
             globalHotKeySettings(theme)
         case .accounts:
@@ -245,12 +239,13 @@ struct SettingsView: View {
                 set: { enabled in
                     do {
                         try LaunchAtLogin.setEnabled(enabled)
+                        launchError = nil
                         model.launchAtLogin = enabled
                         Log.user("launch at login \(enabled ? "enabled" : "disabled")")
                     } catch {
                         Log.warning("set launch at login failed: \(error.localizedDescription)", category: "user")
-                        model.settingsMessage = tr("设置开机自启动失败：\(error.localizedDescription)",
-                                                   "Failed to set launch at login: \(error.localizedDescription)")
+                        launchError = tr("设置开机自启动失败：\(error.localizedDescription)",
+                                         "Failed to set launch at login: \(error.localizedDescription)")
                     }
                 }
             ))
@@ -379,6 +374,7 @@ struct SettingsView: View {
                     clusterNodeRow(node, theme: theme)
                 }
             }
+            AsyncStatusBanner(operations: operations, scope: .cloudSync, theme: theme)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -604,8 +600,10 @@ struct SettingsView: View {
                            icon: "doc.on.doc", theme: theme) {
                     NSPasteboard.general.clearContents()
                     NSPasteboard.general.setString("claude setup-token", forType: .string)
-                    model.settingsMessage = tr("已复制：claude setup-token",
-                                               "Copied: claude setup-token")
+                    if operations.phase(for: .claudeTokenValidation) == .idle {
+                        operations.succeed(.claudeTokenValidation, message: tr("已复制：claude setup-token",
+                                                                               "Copied: claude setup-token"))
+                    }
                 }
                 if model.canRemoveClaudeCredential {
                     DestructiveButton(title: invalid
@@ -619,6 +617,7 @@ struct SettingsView: View {
                     .disabled(model.claudeCredentialValidating)
                 }
             }
+            AsyncStatusBanner(operations: operations, scope: .claudeTokenValidation, theme: theme)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -664,8 +663,9 @@ struct SettingsView: View {
 
     private func saveClaudeToken() {
         guard !model.claudeCredentialValidating else { return }
-        model.onSaveClaudeToken?(claudeTokenInput) { saved in
-            if saved { claudeTokenInput = "" }
+        let token = claudeTokenInput
+        model.onSaveClaudeToken?(token) { [input = $claudeTokenInput] saved in
+            if saved, input.wrappedValue == token { input.wrappedValue = "" }
         }
     }
 
@@ -731,7 +731,9 @@ struct SettingsView: View {
                         model.onOpenDeviceStatus?()
                     }
                 }
-                .disabled(model.busy)
+                .disabled(operations.isDeviceBusy)
+                AsyncStatusBanner(operations: operations, scope: .deviceAutoPair, theme: theme)
+                AsyncStatusBanner(operations: operations, scope: .deviceAction, theme: theme)
             }
             Divider()
             HStack {
@@ -745,6 +747,7 @@ struct SettingsView: View {
                     model.onCopyBridgeAddress?()
                 }
             }
+            AsyncStatusBanner(operations: operations, scope: .bridgeAddress, theme: theme)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -813,7 +816,7 @@ struct SettingsView: View {
                         ) {
                             vpsEditLabel = server.label
                             vpsEditKey = ""
-                            vpsEditingVeid = server.veid
+                            Self.changeVPSEdit(to: server.veid, editing: $vpsEditingVeid, operations: operations)
                         }
                         .disabled(model.vpsSaving)
                         RowIconButton(
@@ -854,6 +857,7 @@ struct SettingsView: View {
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
             }
+            AsyncStatusBanner(operations: operations, scope: .vpsValidation, theme: theme)
         }
         .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -903,11 +907,19 @@ struct SettingsView: View {
                            theme: theme) { saveVPSEdit(server.veid) }
                     .disabled(model.vpsSaving)
                 PillButton(title: tr("取消", "Cancel"), icon: "xmark", theme: theme) {
-                    vpsEditingVeid = nil
+                    Self.changeVPSEdit(to: nil, editing: $vpsEditingVeid, operations: operations)
                 }
                 .disabled(model.vpsSaving)
             }
         }
+    }
+
+    static func changeVPSEdit(to veid: String?, editing: Binding<String?>, operations: AsyncOperationStore) {
+        guard editing.wrappedValue != veid, !operations.isRunning(.vpsValidation) else { return }
+        if case .failed = operations.phase(for: .vpsValidation) {
+            operations.dismiss(.vpsValidation)
+        }
+        editing.wrappedValue = veid
     }
 
     /// 只改名不碰网络；换了 key 就和添加一样，先向 KiwiVM 验证再落盘。
@@ -918,22 +930,28 @@ struct SettingsView: View {
             vpsEditingVeid = nil
             return
         }
-        model.onSaveVPS?(veid, vpsEditLabel, vpsEditKey) { saved in
-            if saved {
-                vpsEditKey = ""
-                vpsEditingVeid = nil
-            }
+        Self.saveVPSKey(model: model, veid: veid, editing: $vpsEditingVeid, label: $vpsEditLabel, input: $vpsEditKey)
+    }
+
+    static func saveVPSKey(model: PanelModel, veid: String, editing: Binding<String?>,
+                           label: Binding<String>, input: Binding<String>) {
+        let name = label.wrappedValue
+        let key = input.wrappedValue
+        model.onSaveVPS?(veid, name, key) { saved in
+            guard saved, editing.wrappedValue == veid, label.wrappedValue == name, input.wrappedValue == key else { return }
+            input.wrappedValue = ""
+            editing.wrappedValue = nil
         }
     }
 
     private func saveVPS() {
         guard !model.vpsSaving else { return }
-        model.onSaveVPS?(vpsVeidInput, vpsLabelInput, vpsKeyInput) { saved in
-            if saved {
-                vpsVeidInput = ""
-                vpsLabelInput = ""
-                vpsKeyInput = ""
-            }
+        let draft = (vpsVeidInput, vpsLabelInput, vpsKeyInput)
+        model.onSaveVPS?(draft.0, draft.1, draft.2) { [id = $vpsVeidInput, label = $vpsLabelInput, key = $vpsKeyInput] saved in
+            guard saved, (id.wrappedValue, label.wrappedValue, key.wrappedValue) == draft else { return }
+            id.wrappedValue = ""
+            label.wrappedValue = ""
+            key.wrappedValue = ""
         }
     }
 
@@ -990,22 +1008,24 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 8) {
             settingsHeader(theme, icon: "doc.text.fill", color: theme.textTertiary,
                            title: tr("日志", "Logs"), subtitle: tr("查看桥接应用运行日志", "View the bridge app's runtime logs"))
+            if let logError { Text(logError).foregroundStyle(theme.statusWarning) }
             Text(AppInfo.logPath)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
             WideButton(title: tr("在控制台中打开", "Open in Console"), icon: "doc.text", theme: theme) {
+                logError = nil
                 let url = Log.fileURL()
                 Log.flush()
                 if let console = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Console") {
                     NSWorkspace.shared.open([url], withApplicationAt: console, configuration: .init()) { _, error in
                         if let error {
-                            DispatchQueue.main.async { model.settingsMessage = error.localizedDescription }
+                            DispatchQueue.main.async { logError = error.localizedDescription }
                         }
                     }
                 } else {
-                    model.settingsMessage = tr("无法使用 Console 打开日志文件：\(url.path)",
-                                               "Could not open the log file with Console: \(url.path)")
+                    logError = tr("无法使用 Console 打开日志文件：\(url.path)",
+                                  "Could not open the log file with Console: \(url.path)")
                 }
             }
         }
@@ -1042,35 +1062,21 @@ struct SettingsView: View {
             }
             .disabled(updater.isChecking || updater.isInstalling)
 
-            HStack(alignment: .firstTextBaseline, spacing: 5) {
-                if updater.isChecking {
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.7)
-                        .frame(width: 10, height: 10)
-                } else {
-                    Image(systemName: updateStatusIcon)
-                        .font(.system(size: 8, weight: .semibold))
-                }
-                Text(updateStatusText)
-                    .font(.system(size: 9, weight: .semibold))
-                    .lineLimit(2)
-                Spacer(minLength: 0)
+            AsyncStatusBanner(operations: operations, scope: .appUpdate, theme: theme)
+            if operations.phase(for: .appUpdate) == .idle {
+                updateStatus(theme).font(.system(size: 9, weight: .semibold))
             }
-            .foregroundStyle(updateStatusColor(theme))
 
-            if updater.state == .updateAvailable {
+            if case .relaunchFailed = updater.installState {
+                WideButton(title: updateInstallTitle, icon: "arrow.clockwise", theme: theme) {
+                    updater.relaunchInstalledUpdate()
+                }
+            } else if updater.state == .updateAvailable {
                 if updater.canInstallAvailableUpdate {
                     WideButton(title: updateInstallTitle, icon: "arrow.triangle.2.circlepath", theme: theme) {
                         updater.installAvailableUpdate()
                     }
-                    .disabled(updater.isInstalling)
-                }
-                if case let .failed(message) = updater.installState {
-                    Text(message)
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(theme.statusWarning)
-                        .fixedSize(horizontal: false, vertical: true)
+                    .disabled(updater.isChecking || updater.isInstalling)
                 }
                 // 不能自动安装、或自动安装失败时，保留手动下载入口。
                 if !updater.canInstallAvailableUpdate || updateInstallFailed {
@@ -1141,13 +1147,21 @@ struct SettingsView: View {
         }
     }
 
-    private var updateStatusText: String {
-        if updater.isChecking { return tr("正在检查 GitHub Releases…", "Checking GitHub Releases…") }
+    @ViewBuilder
+    private func updateStatus(_ theme: PanelTheme) -> some View {
         switch updater.state {
-        case .idle: return tr("尚未检查更新", "Not checked yet")
-        case .upToDate: return tr("已是最新版", "Up to date")
-        case .updateAvailable: return tr("发现新版本 v\(updater.latestVersion ?? "")", "New version v\(updater.latestVersion ?? "") available")
-        case let .failed(message): return tr("检查失败：\(message)", "Check failed: \(message)")
+        case .idle:
+            Label(tr("尚未检查更新", "Not checked yet"), systemImage: "clock.fill")
+                .foregroundStyle(theme.textTertiary)
+        case .upToDate:
+            Label(tr("已是最新版", "Up to date"), systemImage: "checkmark.circle.fill")
+                .foregroundStyle(theme.statusHealthy)
+        case .updateAvailable:
+            let version = updater.latestVersion ?? ""
+            Label(tr("发现新版本 v\(version)", "New version v\(version) available"), systemImage: "arrow.down.circle.fill")
+                .foregroundStyle(theme.statusHealthy)
+        case .failed:
+            EmptyView()
         }
     }
 
@@ -1161,26 +1175,10 @@ struct SettingsView: View {
         case .downloading: return tr("正在下载…", "Downloading…")
         case .verifying: return tr("正在校验…", "Verifying…")
         case .installing: return tr("正在安装…", "Installing…")
+        case .relaunchFailed: return tr("重新启动 Elink AI", "Relaunch Elink AI")
         case .idle, .failed:
             return tr("更新到 v\(updater.latestVersion ?? "最新版") 并重启",
                       "Update to v\(updater.latestVersion ?? "latest") and Relaunch")
-        }
-    }
-
-    private var updateStatusIcon: String {
-        switch updater.state {
-        case .idle: return "clock.fill"
-        case .upToDate: return "checkmark.circle.fill"
-        case .updateAvailable: return "arrow.down.circle.fill"
-        case .failed: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    private func updateStatusColor(_ theme: PanelTheme) -> Color {
-        switch updater.state {
-        case .upToDate, .updateAvailable: return theme.statusHealthy
-        case .failed: return theme.statusWarning
-        case .idle: return theme.textTertiary
         }
     }
 

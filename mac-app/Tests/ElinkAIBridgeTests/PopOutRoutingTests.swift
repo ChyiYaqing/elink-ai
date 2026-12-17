@@ -254,7 +254,7 @@ final class PopOutRoutingTests: XCTestCase {
     func testDeviceStripShowsReportedErrorAndPrioritizesActionError() throws {
         let runtime = makeWindowRuntime(defaults: defaults)
         runtime.model.deviceConnectionEnabled = true
-        let view = CompactPopoverView(model: runtime.model, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
+        let view = CompactPopoverView(model: runtime.model, operations: runtime.operations, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
         func height() -> CGFloat {
             NSHostingController(rootView: view.deviceStrip(PanelTheme(.light)))
                 .sizeThatFits(in: NSSize(width: 400, height: 300)).height
@@ -265,10 +265,14 @@ final class PopOutRoutingTests: XCTestCase {
         runtime.applyDeviceInfo(.success(info))
         let reported = height()
         XCTAssertGreaterThan(reported, normal)
-        runtime.model.deviceActionError = "HTTP 500"
+        runtime.operations.fail(.deviceAction, message: "HTTP 500")
         let action = height()
         XCTAssertGreaterThan(action, normal)
-        XCTAssertLessThan(action, reported)
+        runtime.model.deviceReportedError = nil
+        XCTAssertEqual(height(), action)
+        runtime.model.deviceReportedError = "Render failed\nDisplay busy"
+        runtime.operations.dismiss(.deviceAction)
+        XCTAssertEqual(height(), reported)
     }
 
     @MainActor
@@ -293,7 +297,7 @@ final class PopOutRoutingTests: XCTestCase {
                 let width: CGFloat = gemini ? 600 : 440
                 for enabled in [false, true] {
                     model.deviceConnectionEnabled = enabled
-                    let view = CompactPopoverView(model: model, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: kiwi)
+                    let view = CompactPopoverView(model: model, operations: runtime.operations, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: kiwi)
                     let host = NSHostingView(rootView: view)
                     let size = host.fittingSize
                     XCTAssertEqual(size.width, width)

@@ -69,6 +69,7 @@ enum UpdateInstallState: Equatable {
     case verifying
     case installing
     case failed(String)
+    case relaunchFailed(String)
 }
 
 final class UpdateChecker: ObservableObject {
@@ -91,23 +92,33 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var automaticallyChecks: Bool
     @Published private(set) var includesPrereleases: Bool
     @Published private(set) var installState: UpdateInstallState = .idle
+    @Published private(set) var downloadProgress: Double?
+    private var installOperation: CancellableOperation?
+    private var canCancelDownload = false
+    private(set) var downloadDirectory: URL?
 
     let currentVersion: String
 
     private let session: URLSession
     private let defaults: UserDefaults
     private let bundle: Bundle
+    private let relaunch: (URL) throws -> Void
+    private let githubCLI: () -> URL?
     private var lastAttemptAt: Date?
     private var availableRelease: GitHubRelease?
 
     init(currentVersion: String = AppInfo.version,
          session: URLSession = .shared,
          defaults: UserDefaults = .standard,
-         bundle: Bundle = .main) {
+         bundle: Bundle = .main,
+         githubCLI: @escaping () -> URL? = UpdateChecker.githubCLIURL,
+         relaunch: @escaping (URL) throws -> Void = UpdateInstaller.relaunch) {
         self.currentVersion = currentVersion
         self.session = session
         self.defaults = defaults
         self.bundle = bundle
+        self.githubCLI = githubCLI
+        self.relaunch = relaunch
         self.automaticallyChecks = defaults.object(forKey: DefaultsKey.automaticallyChecks) == nil
             ? true
             : defaults.bool(forKey: DefaultsKey.automaticallyChecks)
@@ -180,7 +191,7 @@ final class UpdateChecker: ObservableObject {
     var isInstalling: Bool {
         switch installState {
         case .downloading, .verifying, .installing: return true
-        case .idle, .failed: return false
+        case .idle, .failed, .relaunchFailed: return false
         }
     }
 
@@ -192,8 +203,27 @@ final class UpdateChecker: ObservableObject {
     }
 
     /// 下载 → 验签 → 解压取出 App 并校验 → 原地替换 → 退出并重新打开。
-    func installAvailableUpdate() {
-        guard let release = availableRelease, !isInstalling else { return }
+    @discardableResult
+    func installAvailableUpdate() -> CancellableOperation {
+        guard let release = availableRelease, !isChecking, !isInstalling else { return .noop }
+        let op = CancellableOperation()
+        installOperation = op
+        canCancelDownload = true
+        op.addCleanup { [weak self, weak op] in
+            let reset = {
+                guard let self, let op, self.installOperation === op, self.canCancelDownload else { return }
+                self.canCancelDownload = false
+                self.installOperation = nil
+                if let directory = self.downloadDirectory {
+                    try? FileManager.default.removeItem(at: directory)
+                    self.downloadDirectory = nil
+                }
+                self.downloadProgress = nil
+                self.installState = .idle
+            }
+            if Thread.isMainThread { reset() } else { DispatchQueue.main.async(execute: reset) }
+        }
+        downloadProgress = 0
         Log.user("install application update v\(release.version)")
         installState = .downloading
         let bundleURL = bundle.bundleURL
@@ -201,22 +231,44 @@ final class UpdateChecker: ObservableObject {
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self else { return }
             do {
-                try self.install(release, bundleURL: bundleURL, info: info)
+                try self.install(release, bundleURL: bundleURL, info: info, op: op)
                 Log.info("update v\(release.version) installed, relaunching")
                 DispatchQueue.main.async {
-                    do { try UpdateInstaller.relaunch(bundleURL) } catch {
-                        Log.warning("relaunch after update failed", category: "update")
-                        self.installState = .failed(error.localizedDescription)
-                    }
+                    self.installOperation = nil
+                    self.relaunchInstalledUpdate()
                 }
             } catch {
-                Log.warning("update install failed: \(error.localizedDescription)", category: "update")
-                DispatchQueue.main.async { self.installState = .failed(error.localizedDescription) }
+                DispatchQueue.main.async {
+                    guard self.installOperation === op else { return }
+                    Log.warning("update install failed: \(error.localizedDescription)", category: "update")
+                    self.canCancelDownload = false
+                    self.installOperation = nil
+                    self.downloadDirectory = nil
+                    self.downloadProgress = nil
+                    self.installState = .failed(error.localizedDescription)
+                }
             }
+        }
+        return op
+    }
+
+    func relaunchInstalledUpdate() {
+        do {
+            try relaunch(bundle.bundleURL)
+        } catch {
+            Log.warning("relaunch after update failed", category: "update")
+            installState = .relaunchFailed(error.localizedDescription)
         }
     }
 
-    private func install(_ release: GitHubRelease, bundleURL: URL, info: [String: Any]) throws {
+    func cancelInstall() {
+        guard canCancelDownload else { return }
+        installOperation?.cancel()
+    }
+
+    private func install(_ release: GitHubRelease, bundleURL: URL, info: [String: Any],
+                         op: CancellableOperation) throws {
+        guard !op.isCancelled else { throw CancellationError() }
         let key = info[UpdateInstaller.publicKeyInfoKey] as? String ?? ""
         guard !key.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { throw UpdateInstallError.keyMissing }
         guard let assets = release.installAssets else { throw UpdateInstallError.notInstallable }
@@ -228,11 +280,25 @@ final class UpdateChecker: ObservableObject {
 
         let staging = try UpdateInstaller.stagingDirectory(for: bundleURL)
         defer { try? FileManager.default.removeItem(at: staging) }
+        try DispatchQueue.main.sync {
+            guard !op.isCancelled else { throw CancellationError() }
+            self.downloadDirectory = staging
+        }
         let archive = staging.appendingPathComponent(assets.archiveName)
         let signature = staging.appendingPathComponent(assets.archiveName + ".sig")
-        try download(release, assets: assets, archive: archive, signature: signature)
+        try download(release, assets: assets, archive: archive, signature: signature, op: op)
 
-        DispatchQueue.main.async { self.installState = .verifying }
+        // 取消与进入验签在主队列串行，避免取消后仍替换应用。
+        try DispatchQueue.main.sync {
+            guard !op.isCancelled else { throw CancellationError() }
+            if self.downloadProgress != nil { self.downloadProgress = 1 }
+            guard !op.isCancelled else { throw CancellationError() }
+            // @Published 在赋值前通知订阅者，切到验签时释放下载句柄不能再取消安装。
+            self.canCancelDownload = false
+            self.downloadDirectory = nil
+            self.downloadProgress = nil
+            self.installState = .verifying
+        }
         try UpdateInstaller.verifySignature(of: archive, signature: UpdateInstaller.readSignature(signature), publicKey: key)
         let app = try UpdateInstaller.extractApp(fromArchive: archive, into: staging)
         try UpdateInstaller.validate(app, expectedVersion: release.version,
@@ -244,12 +310,23 @@ final class UpdateChecker: ObservableObject {
 
     /// 公开仓库直接匿名下载；私有仓库匿名请求会 404，退回用户已登录的 gh。
     private func download(_ release: GitHubRelease, assets: GitHubRelease.InstallAssets,
-                          archive: URL, signature: URL) throws {
+                          archive: URL, signature: URL, op: CancellableOperation) throws {
         do {
-            try fetch(assets.signature, to: signature)
-            try fetch(assets.archive, to: archive)
+            try fetch(assets.signature, to: signature, op: op)
+            try fetch(assets.archive, to: archive, op: op) { [weak self] value in
+                DispatchQueue.main.async {
+                    guard let self, self.installOperation === op, !op.isCancelled,
+                          let current = self.downloadProgress else { return }
+                    if let value, value <= current || value >= 1 { return }
+                    self.downloadProgress = value
+                }
+            }
         } catch {
-            guard let executable = Self.githubCLIURL() else { throw error }
+            guard !op.isCancelled, let executable = githubCLI() else { throw error }
+            DispatchQueue.main.async {
+                guard self.installOperation === op, !op.isCancelled else { return }
+                self.downloadProgress = nil
+            }
             let outcome = try Self.runCLI(executable, arguments: [
                 "release", "download", release.tagName,
                 "--repo", "ChyiYaqing/elink-ai",
@@ -257,7 +334,7 @@ final class UpdateChecker: ObservableObject {
                 "--pattern", assets.archiveName + ".sig",
                 "--dir", archive.deletingLastPathComponent().path,
                 "--clobber",
-            ], timeout: 600)
+            ], timeout: Self.downloadTimeout, op: op)
             guard !outcome.timedOut, outcome.status == 0 else {
                 let detail = outcome.timedOut
                     ? tr("命令超时", "command timed out")
@@ -267,38 +344,62 @@ final class UpdateChecker: ObservableObject {
         }
     }
 
-    private func fetch(_ url: URL, to destination: URL) throws {
-        var result: Result<Void, Error> = .failure(UpdateInstallError.download(url.lastPathComponent))
-        let done = DispatchSemaphore(value: 0)
+    private func fetch(_ url: URL, to destination: URL, op: CancellableOperation,
+                       progress: @escaping (Double?) -> Void = { _ in }) throws {
+        guard !op.isCancelled else { throw CancellationError() }
         var request = URLRequest(url: url)
         request.setValue("Elink-AI/\(currentVersion)", forHTTPHeaderField: "User-Agent")
-        let task = session.downloadTask(with: request) { location, response, error in
-            defer { done.signal() }
-            if let error {
-                result = .failure(UpdateInstallError.download(error.localizedDescription))
-                return
-            }
-            let status = (response as? HTTPURLResponse)?.statusCode ?? 0
-            guard status == 200, let location else {
+        let delegate = DownloadDelegate(destination: destination, progress: progress)
+        let task = session.downloadTask(with: request)
+        task.delegate = delegate
+        op.addCleanup { [weak task] in task?.cancel() }
+        task.resume()
+        if delegate.done.wait(timeout: .now() + Self.downloadTimeout) == .timedOut {
+            task.cancel()
+            delegate.done.wait()
+            throw UpdateInstallError.download(tr("下载超时", "download timed out"))
+        }
+        try delegate.result.get()
+    }
+
+    private final class DownloadDelegate: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+        let done = DispatchSemaphore(value: 0)
+        let destination: URL
+        let progress: (Double?) -> Void
+        // URLSession 串行调用代理，下载线程只在 done 之后读取结果。
+        var result: Result<Void, Error> = .failure(UpdateInstallError.download(""))
+
+        init(destination: URL, progress: @escaping (Double?) -> Void) {
+            self.destination = destination
+            self.progress = progress
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                        didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                        totalBytesExpectedToWrite total: Int64) {
+            guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { return }
+            progress(total > 0 ? Double(totalBytesWritten) / Double(total) : nil)
+        }
+
+        func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                        didFinishDownloadingTo location: URL) {
+            let status = (downloadTask.response as? HTTPURLResponse)?.statusCode ?? 0
+            guard status == 200 else {
                 result = .failure(UpdateInstallError.download("HTTP \(status)"))
                 return
             }
-            // 临时文件在回调返回后即被删除，必须在这里移走。
             result = Result { try FileManager.default.moveItem(at: location, to: destination) }
         }
-        task.resume()
-        // 空闲超时挡不住持续慢速传输，这里限定总时长；取消后等回调结束，避免与 result 竞争。
-        if done.wait(timeout: .now() + Self.downloadTimeout) == .timedOut {
-            task.cancel()
-            done.wait()
-            throw UpdateInstallError.download(tr("下载超时", "download timed out"))
+
+        func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+            if let error { result = .failure(UpdateInstallError.download(error.localizedDescription)) }
+            done.signal()
         }
-        try result.get()
     }
 
     private func finish(_ result: Result<GitHubRelease?, Error>) {
         isChecking = false
-        if !isInstalling { installState = .idle }
+        if case .failed = installState { installState = .idle }
         switch result {
         case let .success(release):
             let checkedAt = Date()
@@ -326,7 +427,7 @@ final class UpdateChecker: ObservableObject {
     // Fall back to the user's existing `gh auth login` session without copying
     // or persisting their GitHub token inside Elink AI.
     private func checkWithGitHubCLI(fallback: Result<GitHubRelease?, Error>) {
-        guard let executable = Self.githubCLIURL() else {
+        guard let executable = githubCLI() else {
             DispatchQueue.main.async {
                 if case let .failure(error) = fallback,
                    case .http(404) = error as? CheckError {
@@ -398,7 +499,8 @@ final class UpdateChecker: ObservableObject {
     /// 兜底：SIGKILL 不可被忽略或阻塞，子进程必死、两个管道必然 EOF，两处读取
     /// 因此必然返回，那条后台线程也一定会被释放。
     nonisolated static func runCLI(_ executable: URL, arguments: [String],
-                                   timeout: TimeInterval) throws -> CLIOutcome {
+                                   timeout: TimeInterval, op: CancellableOperation? = nil) throws -> CLIOutcome {
+        guard op?.isCancelled != true else { throw CancellationError() }
         let process = Process()
         let output = Pipe()
         let errors = Pipe()
@@ -412,9 +514,13 @@ final class UpdateChecker: ObservableObject {
         let pid = process.processIdentifier
         let lock = NSLock()
         var reaped = false
+        func killIfRunning() {
+            lock.holding { if !reaped { kill(pid, SIGKILL) } }
+        }
+        op?.addCleanup(killIfRunning)
         let killer = DispatchSource.makeTimerSource(queue: cliReaper)
         killer.schedule(deadline: .now() + timeout)
-        killer.setEventHandler { lock.holding { if !reaped { kill(pid, SIGKILL) } } }
+        killer.setEventHandler(handler: killIfRunning)
         killer.resume()
 
         var errorData = Data()
@@ -429,6 +535,7 @@ final class UpdateChecker: ObservableObject {
         process.waitUntilExit()
         lock.holding { reaped = true }
         killer.cancel()
+        if op?.isCancelled == true { throw CancellationError() }
 
         return CLIOutcome(stdout: outputData, stderr: errorData,
                           status: process.terminationStatus,

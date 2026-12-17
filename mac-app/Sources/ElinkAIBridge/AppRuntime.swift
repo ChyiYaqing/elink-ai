@@ -27,8 +27,7 @@ final class AppRuntime {
     private var accountChanges: AnyCancellable?
     private var kiwiConfigurationChanges: AnyCancellable?
     private var accountGeneration = 0
-    private var deviceActionGeneration = 0
-    private var autoPairGeneration = 0
+    private var feedbackChanges = Set<AnyCancellable>()
     private var usageRefreshGeneration = 0
     private var sessionPollGeneration = 0
     private var actionInFlight = false
@@ -39,7 +38,14 @@ final class AppRuntime {
         var removeClaudeToken: () throws -> Void = { try ElinkClaudeTokenStore.shared.remove() }
         var deviceConnectionEnabled = { DeviceClient.isEnabled }
         var setDeviceConnectionEnabled: (Bool) -> Void = { DeviceClient.isEnabled = $0 }
-        var autoPair = DeviceClient.autoPair
+        var saveClaudeToken: (String) throws -> Void = { try ElinkClaudeTokenStore.shared.save($0) }
+        typealias ClaudeValidation = Result<ProviderUsage, UsageFetcher.ClaudeTokenValidationError>
+        var validateClaudeToken: (String, @escaping (ClaudeValidation) -> Void) -> CancellableOperation = {
+            UsageFetcher.validateClaudeToken($0, completion: $1)
+        }
+        var autoPair: (@escaping (String) -> Void, @escaping (String?) -> Void) -> CancellableOperation = {
+            DeviceClient.autoPair(progress: $0, completion: $1)
+        }
         var reloadDevice: (AppRuntime) -> Void = { runtime in
             runtime.reloadInfo()
             runtime.reloadPreview()
@@ -49,8 +55,10 @@ final class AppRuntime {
             NSPasteboard.general.clearContents()
             NSPasteboard.general.setString(value, forType: .string)
         }
-        var setBridge = DeviceClient.setBridge
-        var setMode = DeviceClient.setMode
+        typealias DeviceAction = (String, @escaping (Error?) -> Void) -> CancellableOperation
+        var setBridge: DeviceAction = { DeviceClient.setBridge($0, completion: $1) }
+        var setMode: DeviceAction = { DeviceClient.setMode($0, completion: $1) }
+        var refreshDevice: DeviceAction = { DeviceClient.refresh($0, completion: $1) }
         var reloadSnapshot: (AppRuntime) -> Void = { $0.reloadSnapshot() }
         var pollSessions: (AgentSessionMonitor, @escaping ([AgentSession]) -> Void) -> Void = {
             $0.poll(completion: $1)
@@ -85,6 +93,7 @@ final class AppRuntime {
             model.deviceBadge = tr("已关闭", "Off")
         }
         bindActions()
+        observeFeedback()
         // 首次添加 VPS 时，reconfigure 异步写入凭据，内部的 start 可能仍读到空列表。
         kiwiConfigurationChanges = kiwi.$configured.removeDuplicates().dropFirst().sink { [weak self] configured in
             guard let self, configured, !self.activeSurfaces.isEmpty else { return }
@@ -154,17 +163,13 @@ final class AppRuntime {
     }
 
     private func resetDeviceAction() {
-        deviceActionGeneration += 1
-        if actionInFlight { model.busy = false }
-        actionInFlight = false
-        model.deviceActionError = nil
         model.deviceReportedError = nil
         operations.reset(.deviceAction)
     }
 
-    private func syncDeviceHost(previousHost: String? = nil) {
+    private func syncDeviceHost(previousHost: String? = nil, preserveDraft: Bool = false) {
         let host = DeviceClient.host
-        if let previous = previousHost ?? syncedDeviceHost, previous != host {
+        if (syncedDeviceHost ?? host) != host || (previousHost ?? host) != host {
             resetDeviceAction()
             if model.deviceConnectionEnabled {
                 model.deviceSummary = tr("正在连接设备…", "Connecting device…")
@@ -172,8 +177,19 @@ final class AppRuntime {
                 model.deviceHealthy = false
             }
         }
+        if !preserveDraft || syncedDeviceHost == nil || model.deviceHost == syncedDeviceHost {
+            model.deviceHost = host
+        }
         syncedDeviceHost = host
-        model.deviceHost = host
+    }
+
+    private func syncDeviceHostIfNeeded() {
+        if DeviceClient.host != syncedDeviceHost { syncDeviceHost(preserveDraft: true) }
+    }
+
+    private func prepareDeviceAction() -> Bool {
+        syncDeviceHostIfNeeded()
+        return model.deviceConnectionEnabled && !operations.isDeviceBusy
     }
 
     private func refreshPresentation() {
@@ -182,12 +198,9 @@ final class AppRuntime {
         if !model.deviceConnectionEnabled { model.deviceReportedError = nil }
         if activeSurfaces.count == 1 {
             let settingsOpen = isSettingsWindowOpen()
-            if !settingsOpen || syncedDeviceHost == nil || model.deviceHost == syncedDeviceHost {
-                syncDeviceHost()
-            }
+            syncDeviceHost(preserveDraft: settingsOpen)
             if !settingsOpen {
                 model.lighthouseURL = MeshMonitor.lighthouse
-                model.settingsMessage = nil
             }
         }
         model.bridgeAddress = "http://\(hooks.localIPv4() ?? "127.0.0.1"):\(port)/v1/status"
@@ -198,21 +211,77 @@ final class AppRuntime {
         } catch {
             model.claudeCredentialState = error as? ElinkClaudeTokenStoreError == .invalidToken
                 ? .invalid : .unavailable
-            if activeSurfaces.count == 1 {
-                model.settingsMessage = tr("读取 Elink Claude token 失败：\(error.localizedDescription)",
-                                           "Could not read Elink's Claude token: \(error.localizedDescription)")
+            if activeSurfaces.count == 1, operations.phase(for: .claudeTokenValidation) == .idle {
+                operations.fail(.claudeTokenValidation, message: tr(
+                    "读取 Elink Claude token 失败：\(error.localizedDescription)",
+                    "Could not read Elink's Claude token: \(error.localizedDescription)"))
             }
         }
     }
 
-    private func setSettingsPhase(_ phase: AsyncOperationPhase, for scope: AsyncOperationScope) {
-        operations.set(phase, for: scope)
-        switch phase {
-        case let .running(message, _, _), let .succeeded(message), let .failed(message, _):
-            model.settingsMessage = message
-        case .idle:
-            model.settingsMessage = nil
-        }
+    private func observeFeedback() {
+        cluster.cloud.$syncing.combineLatest(cluster.cloud.$syncErrorMessage, cluster.cloud.$accountErrorMessage)
+            .removeDuplicates(by: ==)
+            .sink { [weak self] syncing, syncError, accountError in
+                guard let self else { return }
+                if syncing {
+                    self.operations.start(.cloudSync, message: tr("云同步中…", "Syncing…"))
+                } else if let error = accountError ?? syncError {
+                    let cloud = self.cluster.cloud
+                    if cloud.signedIn && accountError == nil {
+                        self.operations.fail(.cloudSync, message: error) { [weak cloud] in
+                            Task { await cloud?.syncNow() }
+                        }
+                    } else {
+                        self.operations.set(.failed(message: error), for: .cloudSync)
+                    }
+                } else if self.operations.isRunning(.cloudSync), self.cluster.cloud.signedIn {
+                    self.operations.succeed(.cloudSync, message: tr("云同步完成", "Sync complete"))
+                } else {
+                    self.operations.reset(.cloudSync)
+                }
+            }.store(in: &feedbackChanges)
+
+        updater.$isChecking.filter { $0 }.sink { [weak self] _ in
+            self?.operations.start(.appUpdate, message: tr("正在检查更新…", "Checking for updates…"))
+        }.store(in: &feedbackChanges)
+        updater.$state.sink { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .idle: break
+            case .upToDate:
+                self.operations.succeed(.appUpdate, message: tr("已是最新版", "Up to date"))
+            case .updateAvailable:
+                let version = self.updater.latestVersion ?? ""
+                self.operations.succeed(.appUpdate, message: tr("发现新版本 v\(version)", "New version v\(version) available"))
+            case let .failed(error):
+                self.operations.fail(.appUpdate, message: error) { [weak self] in self?.updater.check() }
+            }
+        }.store(in: &feedbackChanges)
+        func downloading() -> String { tr("正在下载更新…", "Downloading update…") }
+        updater.$installState.removeDuplicates().dropFirst().sink { [weak self] state in
+            guard let self else { return }
+            switch state {
+            case .idle:
+                if !self.updater.isChecking { self.operations.reset(.appUpdate) }
+            case .downloading:
+                let op = CancellableOperation()
+                op.addCleanup { [weak self] in self?.updater.cancelInstall() }
+                self.operations.start(.appUpdate, message: downloading(), progress: self.updater.downloadProgress, handle: op)
+            case .verifying:
+                self.operations.start(.appUpdate, message: tr("正在校验更新…", "Verifying update…"))
+            case .installing:
+                self.operations.start(.appUpdate, message: tr("正在安装更新…", "Installing update…"))
+            case let .failed(error):
+                self.operations.fail(.appUpdate, message: error) { [weak self] in self?.updater.installAvailableUpdate() }
+            case let .relaunchFailed(error):
+                self.operations.fail(.appUpdate, message: error) { [weak self] in self?.updater.relaunchInstalledUpdate() }
+            }
+        }.store(in: &feedbackChanges)
+        updater.$downloadProgress.removeDuplicates().sink { [weak self] value in
+            guard let self, self.updater.installState == .downloading else { return }
+            self.operations.updateProgress(.appUpdate, message: downloading(), progress: value)
+        }.store(in: &feedbackChanges)
     }
 
     private func bindActions() {
@@ -223,20 +292,23 @@ final class AppRuntime {
             self?.mesh.reconfigure(lighthouseURL: MeshMonitor.lighthouseURL(from: text))
         }
         model.onSetMode = { [weak self] mode in
-            guard let self, self.model.deviceConnectionEnabled, !self.actionInFlight else { return }
+            guard let self, self.prepareDeviceAction() else { return }
             Log.user("change device display mode to \(mode)")
             let previousMode = self.model.mode
             self.model.mode = mode
-            self.performAction(tr("正在切换页面…", "Switching page…"), revertMode: previousMode) {
+            self.performAction(tr("正在切换页面…", "Switching page…"), revertMode: previousMode,
+                               retry: { [weak self] in self?.model.onSetMode?(mode) }) {
                 self.hooks.setMode(mode, $0)
             }
         }
         model.onDeviceRefresh = { [weak self] kind in
+            guard let self else { return }
             Log.user("refresh device display kind=\(kind)")
-            self?.performAction(kind == "smart"
+            self.performAction(kind == "smart"
                 ? tr("正在请求智能刷新…", "Requesting smart refresh…")
-                : tr("正在请求完整刷新…", "Requesting full refresh…")) {
-                DeviceClient.refresh(kind, completion: $0)
+                : tr("正在请求完整刷新…", "Requesting full refresh…"),
+                retry: { [weak self] in self?.model.onDeviceRefresh?(kind) }) {
+                self.hooks.refreshDevice(kind, $0)
             }
         }
         model.onRefreshAll = { [weak self] in
@@ -249,111 +321,95 @@ final class AppRuntime {
             guard let self else { return }
             self.hooks.setDeviceConnectionEnabled(enabled)
             self.model.deviceConnectionEnabled = enabled
-            self.model.settingsMessage = enabled
-                ? tr("屏幕连接已开启", "Screen Connection on")
-                : tr("屏幕连接已关闭", "Screen Connection off")
             Log.user("device connection \(enabled ? "enabled" : "disabled")")
             if enabled {
                 self.model.deviceSummary = tr("正在连接设备…", "Connecting device…")
                 self.model.deviceBadge = tr("连接中", "Connecting")
                 self.reload()
             } else {
-                self.autoPairGeneration += 1
                 self.model.previewImage = nil
                 self.resetDeviceAction()
                 self.model.deviceSummary = tr("屏幕连接已关闭", "Screen Connection off")
                 self.model.deviceBadge = tr("已关闭", "Off")
                 self.model.deviceHealthy = false
-                self.model.busy = false
                 self.operations.reset(.deviceAutoPair)
             }
         }
         model.onSaveHost = { [weak self] host in
+            guard let self else { return }
+            self.operations.cancel(.deviceAutoPair)
+            self.operations.cancel(.deviceAction)
             let previousHost = DeviceClient.host
             DeviceClient.host = DeviceClient.normalizedHost(host)
             Log.user("save device address \(DeviceClient.host)")
-            self?.syncDeviceHost(previousHost: previousHost)
-            self?.model.settingsMessage = tr("地址已保存", "Address saved")
-            self?.reload()
+            self.syncDeviceHost(previousHost: previousHost)
+            self.operations.succeed(.deviceAction, message: tr("地址已保存", "Address saved"))
+            self.reload()
         }
         model.onAutoPair = { [weak self] in
-            guard let self, self.model.deviceConnectionEnabled, !self.model.busy else { return }
-            self.autoPairGeneration += 1
-            let generation = self.autoPairGeneration
+            guard let self, self.prepareDeviceAction() else { return }
             let previousHost = DeviceClient.host
             Log.user("start device auto-pair")
-            self.model.busy = true
-            self.setSettingsPhase(.running(message: tr("正在查找屏幕…", "Searching for screen…")),
-                                  for: .deviceAutoPair)
-            self.hooks.autoPair({ [weak self] text in
-                guard let self, self.autoPairGeneration == generation else { return }
-                self.setSettingsPhase(.running(message: text), for: .deviceAutoPair)
+            let op = CancellableOperation()
+            self.operations.start(.deviceAutoPair, message: tr("正在查找屏幕…", "Searching for screen…"),
+                                  handle: op, retry: { [weak self] in self?.model.onAutoPair?() })
+            let request = self.hooks.autoPair({ [weak self] text in
+                guard let self, self.operations.isCurrent(op, for: .deviceAutoPair) else { return }
+                self.operations.updateProgress(.deviceAutoPair, message: text)
             }) { [weak self] found in
-                guard let self, self.autoPairGeneration == generation else { return }
-                self.autoPairGeneration += 1
-                self.model.busy = false
-                guard self.model.deviceConnectionEnabled else { return }
-                self.syncDeviceHost(previousHost: previousHost)
-                Log.user(
-                    found.map { "device auto-pair succeeded: \($0)" }
-                        ?? "device auto-pair failed: no device found",
-                    level: found == nil ? .warning : .info
-                )
-                let message = found.map { tr("配对成功：\($0)", "Paired: \($0)") }
-                    ?? tr("未找到屏幕，请确认树莓派与本机在同一局域网",
-                          "No screen found. Make sure the Raspberry Pi and this host are on the same LAN")
-                self.setSettingsPhase(found == nil ? .failed(message: message) : .succeeded(message: message),
-                                      for: .deviceAutoPair)
+                guard let self, self.operations.isCurrent(op, for: .deviceAutoPair) else { return }
+                guard self.model.deviceConnectionEnabled, DeviceClient.host == previousHost else {
+                    self.operations.cancel(.deviceAutoPair)
+                    return
+                }
+                if let found {
+                    DeviceClient.host = found
+                    self.syncDeviceHost(previousHost: previousHost)
+                    Log.user("device auto-pair succeeded: \(found)")
+                    self.operations.succeed(.deviceAutoPair, message: tr("配对成功：\(found)", "Paired: \(found)"))
+                } else {
+                    Log.user("device auto-pair failed: no device found", level: .warning)
+                    self.operations.fail(.deviceAutoPair, message: tr(
+                        "未找到屏幕，请确认树莓派与本机在同一局域网",
+                        "No screen found. Make sure the Raspberry Pi and this host are on the same LAN"))
+                }
                 self.reload()
             }
+            op.addCleanup(request.cancel)
         }
         model.onCopyBridgeAddress = { [weak self] in
             guard let self else { return }
             guard let ip = self.hooks.localIPv4() else {
                 self.model.bridgeAddress = "http://127.0.0.1:\(self.port)/v1/status"
-                self.model.settingsMessage = tr("未找到局域网地址，请连接局域网后重试",
-                                                "No LAN IPv4 address found; connect to your LAN and try again")
+                self.operations.fail(.bridgeAddress, message: tr(
+                    "未找到局域网地址，请连接局域网后重试", "No LAN IPv4 address found; connect to your LAN and try again"))
                 return
             }
             let base = "http://\(ip):\(self.port)"
             self.model.bridgeAddress = "\(base)/v1/status"
             self.hooks.copyToPasteboard(base)
-            self.model.settingsMessage = tr("已复制桥接地址：\(base)", "Copied bridge address: \(base)")
+            self.operations.succeed(.bridgeAddress, message: tr("已复制桥接地址：\(base)", "Copied bridge address: \(base)"))
         }
         model.onPointHere = { [weak self] in
-            guard let self, self.model.deviceConnectionEnabled, !self.actionInFlight else { return }
-            self.deviceActionGeneration += 1
-            let generation = self.deviceActionGeneration
+            guard let self, self.prepareDeviceAction() else { return }
             Log.user("set this host as device bridge")
+            let retry: () -> Void = { [weak self] in self?.model.onPointHere?() }
             guard let ip = self.hooks.localIPv4() else {
                 Log.warning("set bridge failed: local IPv4 unavailable", category: "user")
-                let message = tr("无法取得本机局域网地址", "Cannot get this host's LAN address")
-                self.setSettingsPhase(.failed(message: message), for: .deviceAction)
+                self.operations.fail(.deviceAction, message: tr("无法取得本机局域网地址", "Cannot get this host's LAN address"),
+                                     retry: self.deviceRetry(retry))
                 return
             }
             let url = "http://\(ip):\(self.port)"
-            self.operations.set(.running(message: tr("正在设置桥接…", "Setting bridge…")), for: .deviceAction)
-            self.hooks.setBridge(url) { [weak self] error in
-                guard let self, self.deviceActionGeneration == generation else { return }
-                Log.user(
-                    error.map { "set bridge failed: \($0.localizedDescription)" }
-                        ?? "bridge set to \(url)",
-                    level: error == nil ? .info : .warning
-                )
-                let message = error.map {
-                    tr("设置失败：\($0.localizedDescription)", "Setup failed: \($0.localizedDescription)")
-                } ?? tr("桥接已设置，设备将从 \(url)/v1/status 拉取数据",
-                        "Bridge set. The device will pull data from \(url)/v1/status")
-                self.setSettingsPhase(error == nil ? .succeeded(message: message) : .failed(message: message),
-                                      for: .deviceAction)
+            let success = tr("桥接已设置，设备将从 \(url)/v1/status 拉取数据",
+                             "Bridge set. The device will pull data from \(url)/v1/status")
+            self.performAction(tr("正在设置桥接…", "Setting bridge…"), success: success, retry: retry) {
+                self.hooks.setBridge(url, $0)
             }
         }
         model.onSetAgentSessionsEnabled = { [weak self] enabled in
             guard let self else { return }
             AgentSessionMonitor.isEnabled = enabled
-            self.model.settingsMessage = enabled
-                ? tr("Agent 会话显示已开启", "Agent sessions display on")
-                : tr("Agent 会话显示已关闭", "Agent sessions display off")
             Log.user("agent sessions \(enabled ? "enabled" : "disabled")")
             self.reloadAgentSessions()
         }
@@ -362,73 +418,79 @@ final class AppRuntime {
         }
         model.onSaveClaudeToken = { [weak self] value, completion in
             guard let self else { completion(false); return }
+            self.operations.reset(.claudeTokenValidation)
             guard let token = ElinkClaudeTokenStore.normalizedToken(value) else {
-                self.setSettingsPhase(.failed(message: tr("Claude token 格式无效", "Invalid Claude token")),
-                                      for: .claudeTokenValidation)
+                self.operations.fail(.claudeTokenValidation, message: tr("Claude token 格式无效", "Invalid Claude token"))
                 completion(false)
                 return
             }
+            let op = CancellableOperation()
+            op.addCleanup { [weak self] in self?.model.claudeCredentialValidating = false }
             self.model.claudeCredentialValidating = true
             let message = tr("正在向 Claude 验证 token…", "Validating token with Claude…")
-            self.setSettingsPhase(.running(message: message), for: .claudeTokenValidation)
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                let validation = UsageFetcher.validateClaudeToken(token)
-                DispatchQueue.main.async {
-                    guard let self else { completion(false); return }
-                    self.model.claudeCredentialValidating = false
-                    switch validation {
-                    case let .success(usage):
-                        do {
-                            try ElinkClaudeTokenStore.shared.save(token)
-                            self.model.claudeCredentialState = .configured
-                            let message = tr("Claude 长期 token 已验证并保存到 Elink Keychain",
-                                             "Claude long-lived token validated and saved to the Elink Keychain")
-                            self.setSettingsPhase(.succeeded(message: message), for: .claudeTokenValidation)
-                            Log.user("save validated Elink Claude credential")
-                            self.usage.acceptValidatedClaudeUsage(usage)
-                            self.reload()
-                            completion(true)
-                        } catch {
-                            let message = tr("保存 Claude token 失败：\(error.localizedDescription)",
-                                             "Could not save Claude token: \(error.localizedDescription)")
-                            self.setSettingsPhase(.failed(message: message), for: .claudeTokenValidation)
-                            Log.warning("save Elink Claude credential failed: \(error.localizedDescription)",
-                                        category: "user")
-                            completion(false)
-                        }
-                    case let .failure(error):
-                        self.setSettingsPhase(.failed(message: error.localizedDescription),
-                                              for: .claudeTokenValidation)
-                        Log.warning("validate Elink Claude credential failed: \(error.localizedDescription)",
+            self.operations.start(.claudeTokenValidation, message: message, handle: op) { [weak self] in
+                self?.model.onSaveClaudeToken?(token, completion)
+            }
+            let request = self.hooks.validateClaudeToken(token) { [weak self] validation in
+                guard let self, self.operations.isCurrent(op, for: .claudeTokenValidation) else { return }
+                self.model.claudeCredentialValidating = false
+                switch validation {
+                case let .success(usage):
+                    do {
+                        try self.hooks.saveClaudeToken(token)
+                        self.model.claudeCredentialState = .configured
+                        let message = tr("Claude 长期 token 已验证并保存到 Elink Keychain",
+                                         "Claude long-lived token validated and saved to the Elink Keychain")
+                        self.operations.succeed(.claudeTokenValidation, message: message)
+                        Log.user("save validated Elink Claude credential")
+                        self.usage.acceptValidatedClaudeUsage(usage)
+                        self.reload()
+                        completion(true)
+                    } catch {
+                        let message = tr("保存 Claude token 失败：\(error.localizedDescription)",
+                                         "Could not save Claude token: \(error.localizedDescription)")
+                        self.operations.fail(.claudeTokenValidation, message: message)
+                        Log.warning("save Elink Claude credential failed: \(error.localizedDescription)",
                                     category: "user")
                         completion(false)
                     }
+                case let .failure(error):
+                    self.operations.fail(.claudeTokenValidation, message: error.localizedDescription)
+                    Log.warning("validate Elink Claude credential failed: \(error.localizedDescription)",
+                                category: "user")
+                    completion(false)
                 }
             }
+            op.addCleanup(request.cancel)
         }
         model.onRemoveClaudeToken = { [weak self] in
             guard let self else { return false }
+            self.operations.reset(.claudeTokenValidation)
             do {
                 try self.hooks.removeClaudeToken()
                 self.model.claudeCredentialState = .automatic
-                self.operations.reset(.claudeTokenValidation)
-                self.model.settingsMessage = tr("已移除 Elink token，恢复自动发现 Claude 凭据",
-                                                "Elink token removed; using automatic Claude credential discovery")
+                self.operations.succeed(.claudeTokenValidation, message: tr(
+                    "已移除 Elink token，恢复自动发现 Claude 凭据",
+                    "Elink token removed; using automatic Claude credential discovery"))
                 Log.user("remove Elink Claude credential")
                 self.refreshUsage()
                 return true
             } catch {
-                self.model.settingsMessage = tr("移除 Claude token 失败：\(error.localizedDescription)",
-                                                "Could not remove Claude token: \(error.localizedDescription)")
+                self.operations.fail(.claudeTokenValidation, message: tr(
+                    "移除 Claude token 失败：\(error.localizedDescription)",
+                    "Could not remove Claude token: \(error.localizedDescription)"))
                 Log.warning("remove Elink Claude credential failed: \(error.localizedDescription)",
                             category: "user")
                 return false
             }
         }
         model.onOpenDeviceStatus = { [weak self] in
+            guard let self else { return }
+            self.syncDeviceHostIfNeeded()
+            guard !self.operations.isDeviceBusy else { return }
             guard let base = DeviceClient.baseURL else {
                 Log.warning("open device status failed: device address is not configured", category: "user")
-                self?.model.settingsMessage = tr("请先设置屏幕地址", "Set the screen address first")
+                self.operations.set(.failed(message: tr("请先设置屏幕地址", "Set the screen address first")), for: .deviceAction)
                 return
             }
             Log.user("open device status page \(base.appendingPathComponent("v1/device").absoluteString)")
@@ -447,15 +509,15 @@ final class AppRuntime {
     /// 先向 KiwiVM 验证再落盘，避免保存不可用的凭据。
     private func saveVPSCredential(veid: String, label: String, apiKey: String,
                                    completion: @escaping (Bool) -> Void) {
+        operations.reset(.vpsValidation)
+        model.vpsSaving = false
         guard let veid = KiwiVMCredentialStore.normalizedVeid(veid) else {
-            setSettingsPhase(.failed(message: KiwiVMCredentialError.invalidVeid.localizedDescription),
-                             for: .vpsValidation)
+            operations.fail(.vpsValidation, message: KiwiVMCredentialError.invalidVeid.localizedDescription)
             completion(false)
             return
         }
         guard let key = KiwiVMCredentialStore.normalizedApiKey(apiKey) else {
-            setSettingsPhase(.failed(message: KiwiVMCredentialError.invalidApiKey.localizedDescription),
-                             for: .vpsValidation)
+            operations.fail(.vpsValidation, message: KiwiVMCredentialError.invalidApiKey.localizedDescription)
             completion(false)
             return
         }
@@ -464,11 +526,15 @@ final class AppRuntime {
             label: KiwiVMCredentialStore.normalizedLabel(label, veid: veid),
             apiKey: key
         )
+        let op = CancellableOperation()
+        op.addCleanup { [weak self] in self?.model.vpsSaving = false }
         model.vpsSaving = true
-        setSettingsPhase(.running(message: tr("正在向 KiwiVM 验证…", "Validating with KiwiVM…")),
-                         for: .vpsValidation)
-        kiwi.probe(credential: credential) { [weak self] result in
-            guard let self else { completion(false); return }
+        operations.start(.vpsValidation, message: tr("正在向 KiwiVM 验证…", "Validating with KiwiVM…"),
+                         handle: op) { [weak self] in
+            self?.model.onSaveVPS?(veid, label, key, completion)
+        }
+        let request = kiwi.probe(credential: credential) { [weak self] result in
+            guard let self, self.operations.isCurrent(op, for: .vpsValidation) else { return }
             self.model.vpsSaving = false
             switch result {
             case .success:
@@ -477,22 +543,23 @@ final class AppRuntime {
                     self.model.vpsServers = self.vpsStore.servers()
                     self.reconfigureKiwi()
                     let message = tr("\(credential.label) 已验证并保存", "\(credential.label) validated and saved")
-                    self.setSettingsPhase(.succeeded(message: message), for: .vpsValidation)
+                    self.operations.succeed(.vpsValidation, message: message)
                     Log.user("save kiwivm credential veid=\(veid)")
                     completion(true)
                 } catch {
-                    self.setSettingsPhase(.failed(message: error.localizedDescription), for: .vpsValidation)
+                    self.operations.fail(.vpsValidation, message: error.localizedDescription)
                     Log.warning("save kiwivm credential veid=\(veid) failed: \(error.localizedDescription)",
                                 category: "kiwivm")
                     completion(false)
                 }
             case let .failure(error):
-                self.setSettingsPhase(.failed(message: Self.vpsProbeMessage(error)), for: .vpsValidation)
+                self.operations.fail(.vpsValidation, message: Self.vpsProbeMessage(error))
                 Log.warning("validate kiwivm credential veid=\(veid) failed: \(error)",
                             category: "kiwivm")
                 completion(false)
             }
         }
+        op.addCleanup(request.cancel)
     }
 
     private func reconfigureKiwi() {
@@ -519,10 +586,14 @@ final class AppRuntime {
             let label = try vpsStore.rename(veid: veid, to: label)
             model.vpsServers = vpsStore.servers()
             kiwi.relabel(veid: veid, to: label)
-            model.settingsMessage = tr("已改名为 \(label)", "Renamed to \(label)")
+            if !operations.isRunning(.vpsValidation) {
+                operations.succeed(.vpsValidation, message: tr("已改名为 \(label)", "Renamed to \(label)"))
+            }
             Log.user("rename kiwivm credential veid=\(veid)")
         } catch {
-            model.settingsMessage = error.localizedDescription
+            if !operations.isRunning(.vpsValidation) {
+                operations.set(.failed(message: error.localizedDescription), for: .vpsValidation)
+            }
             Log.warning("rename kiwivm credential veid=\(veid) failed: \(error.localizedDescription)",
                         category: "kiwivm")
         }
@@ -533,11 +604,15 @@ final class AppRuntime {
             try vpsStore.remove(veid: veid)
             model.vpsServers = vpsStore.servers()
             reconfigureKiwi()
-            model.settingsMessage = tr("已移除该服务器的 API key",
-                                       "The server's API key has been removed")
+            if !operations.isRunning(.vpsValidation) {
+                operations.succeed(.vpsValidation, message: tr(
+                    "已移除该服务器的 API key", "The server's API key has been removed"))
+            }
             Log.user("remove kiwivm credential veid=\(veid)")
         } catch {
-            model.settingsMessage = error.localizedDescription
+            if !operations.isRunning(.vpsValidation) {
+                operations.set(.failed(message: error.localizedDescription), for: .vpsValidation)
+            }
             Log.warning("remove kiwivm credential veid=\(veid) failed: \(error.localizedDescription)",
                         category: "kiwivm")
         }
@@ -550,6 +625,7 @@ final class AppRuntime {
     }
 
     private func reload() {
+        syncDeviceHostIfNeeded()
         hooks.reloadSnapshot(self)
         reloadAgentSessions()
         model.natObservation = link.observation
@@ -562,19 +638,27 @@ final class AppRuntime {
         usageRefreshGeneration += 1
         let generation = usageRefreshGeneration
         model.refreshingUsage = true
-        operations.set(.running(message: tr("正在刷新用量…", "Refreshing usage…")), for: .usageRefresh)
+        operations.start(.usageRefresh, message: tr("正在刷新用量…", "Refreshing usage…")) { [weak self] in
+            self?.model.onRefreshAll?()
+        }
         usage.refresh(force: true) { [weak self] in
             guard let self, self.usageRefreshGeneration == generation else { return }
             self.model.refreshingUsage = false
-            self.operations.set(self.usageRefreshResult(), for: .usageRefresh)
+            guard self.operations.isRunning(.usageRefresh) else { return }
+            if self.usage.accountsInvalid {
+                let message = tr("请修正 accounts.json 配置并重启 Elink AI",
+                                 "Fix accounts.json and restart Elink AI")
+                self.operations.set(.failed(message: message), for: .usageRefresh)
+            } else if let error = self.usageRefreshError() {
+                self.operations.fail(.usageRefresh, message: error)
+            } else {
+                self.operations.succeed(.usageRefresh, message: tr("用量刷新完成", "Usage refresh complete"))
+            }
             self.reload()
         }
     }
 
-    private func usageRefreshResult() -> AsyncOperationPhase {
-        if usage.accountsInvalid {
-            return .failed(message: tr("accounts.json 配置无效", "Invalid accounts.json"))
-        }
+    private func usageRefreshError() -> String? {
         func results(for provider: String, automatic: @autoclosure () -> ProviderUsage)
             -> [(usage: ProviderUsage, explicit: Bool)] {
             if let accounts = usage.accounts(for: provider) {
@@ -605,10 +689,10 @@ final class AppRuntime {
             let preferred = request ?? explicit.first(where: observed) ?? explicit.first
                 ?? failures.first(where: observed) ?? failures.first
             if let error = preferred?.error {
-                return .failed(message: error)
+                return error
             }
         }
-        return .succeeded(message: tr("用量刷新完成", "Usage refresh complete"))
+        return nil
     }
 
     private func syncSessionPreference() -> Bool {
@@ -735,36 +819,44 @@ final class AppRuntime {
         }
     }
 
-    private func performAction(_ progress: String, revertMode: String? = nil,
-                               action: (@escaping (Error?) -> Void) -> Void) {
-        guard model.deviceConnectionEnabled, !actionInFlight else { return }
-        deviceActionGeneration += 1
-        let generation = deviceActionGeneration
+    private func deviceRetry(_ retry: @escaping () -> Void) -> () -> Void {
+        let targetHost = DeviceClient.host
+        return { [weak self] in
+            guard let self else { return }
+            guard DeviceClient.host == targetHost else {
+                self.resetDeviceAction()
+                return
+            }
+            retry()
+        }
+    }
+
+    private func performAction(_ progress: String, revertMode: String? = nil, success: String? = nil,
+                               retry: @escaping () -> Void,
+                               action: (@escaping (Error?) -> Void) -> CancellableOperation) {
+        guard prepareDeviceAction() else { return }
+        let op = CancellableOperation()
         actionInFlight = true
-        model.busy = true
-        model.deviceActionError = nil
-        model.deviceSummary = progress
-        operations.set(.running(message: progress), for: .deviceAction)
-        action { [weak self] error in
-            guard let self, self.deviceActionGeneration == generation else { return }
+        op.addCleanup { [weak self] in
+            self?.actionInFlight = false
+            if let revertMode { self?.model.mode = revertMode }
+        }
+        operations.start(.deviceAction, message: progress, handle: op, retry: deviceRetry(retry))
+        let request = action { [weak self] error in
+            guard let self, self.operations.isCurrent(op, for: .deviceAction) else { return }
             self.actionInFlight = false
-            self.model.busy = false
-            guard self.model.deviceConnectionEnabled else { return }
             if let error {
                 Log.warning("device action failed: \(error.localizedDescription)", category: "user")
                 if let revertMode { self.model.mode = revertMode }
-                self.model.deviceSummary = tr("操作失败 · \(error.localizedDescription)",
-                                              "Action failed · \(error.localizedDescription)")
-                self.model.deviceActionError = self.model.deviceSummary
-                self.operations.set(.failed(message: self.model.deviceSummary), for: .deviceAction)
+                self.operations.fail(.deviceAction, message: tr("操作失败 · \(error.localizedDescription)",
+                                                               "Action failed · \(error.localizedDescription)"))
             } else {
-                self.model.deviceActionError = nil
-                self.model.deviceSummary = tr("请求已发送，等待设备完成送屏…",
-                                              "Request sent, waiting for the device to finish updating the screen…")
-                self.operations.set(.succeeded(message: self.model.deviceSummary), for: .deviceAction)
+                self.operations.succeed(.deviceAction, message: success ?? tr(
+                    "请求已发送，等待设备完成送屏…", "Request sent, waiting for the device to finish updating the screen…"))
                 self.reload()
             }
         }
+        op.addCleanup(request.cancel)
     }
 
     static func updatedText(_ fetchedAt: Date?) -> String {

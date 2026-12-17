@@ -30,7 +30,7 @@ final class UsagePanelViewTests: XCTestCase {
         let model = PanelModel()
         model.panelMaxHeight = 320
         let view = CompactPopoverView(
-            model: model,
+            model: model, operations: AsyncOperationStore(),
             cluster: cluster,
             mesh: MeshMonitor(store: store, lighthouseURL: nil),
             kiwi: KiwiVMMonitor(credentials: [])

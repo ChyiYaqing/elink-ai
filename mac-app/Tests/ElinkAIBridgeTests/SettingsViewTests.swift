@@ -18,7 +18,7 @@ final class SettingsViewTests: XCTestCase {
         let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
             nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
         ))
-        return SettingsView(model: model, windowModel: SettingsWindowModel(section: section),
+        return SettingsView(model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: section),
                             updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
                             mesh: MeshMonitor(store: store, lighthouseURL: nil))
     }
@@ -39,7 +39,9 @@ final class SettingsViewTests: XCTestCase {
             for section in SettingsSection.allCases {
                 let view = settings(section)
                 view.model.bridgeAddress = "http://192.168.100.150:8765/v1/status"
-                view.model.settingsMessage = tr("已保存", "Saved")
+                for scope in AsyncOperationScope.allCases {
+                    view.operations.set(.succeeded(message: tr("已保存", "Saved")), for: scope)
+                }
                 for size in [SettingsWindowController.defaultSize, SettingsWindowController.minimumSize] {
                     let host = render(view, size: size)
                     let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
@@ -119,6 +121,53 @@ final class SettingsViewTests: XCTestCase {
             let placeholders = controls.compactMap { ($0 as? NSTextField)?.placeholderString }
             XCTAssertEqual(placeholders.contains("例如 192.168.1.50:8766"), enabled)
         }
+    }
+
+    @MainActor
+    func testAbandoningVPSEditDropsOnlyFailedRetry() {
+        let ops = AsyncOperationStore()
+        var editing: String?
+        let binding = Binding(get: { editing }, set: { editing = $0 })
+        var retries = 0
+        for next: String? in [nil, "456"] {
+            editing = "123"
+            ops.fail(.vpsValidation, message: "Invalid key") { retries += 1 }
+            SettingsView.changeVPSEdit(to: next, editing: binding, operations: ops)
+            XCTAssertEqual(editing, next)
+            XCTAssertEqual(ops.phase(for: .vpsValidation), .idle)
+            ops.retry(.vpsValidation)
+            XCTAssertEqual(retries, 0)
+        }
+
+        ops.fail(.vpsValidation, message: "Invalid key") { retries += 1 }
+        SettingsView.changeVPSEdit(to: "456", editing: binding, operations: ops)
+        ops.retry(.vpsValidation)
+        XCTAssertEqual(retries, 1)
+        let request = CancellableOperation()
+        ops.start(.vpsValidation, message: "Validating", handle: request)
+        SettingsView.changeVPSEdit(to: nil, editing: binding, operations: ops)
+        XCTAssertTrue(ops.isCurrent(request, for: .vpsValidation))
+    }
+
+    @MainActor
+    func testVPSKeyRetryPreservesEditedLabel() throws {
+        let model = PanelModel()
+        var editing: String? = "123"
+        var label = "Original"
+        var key = "0123456789abcdef"
+        var completion: ((Bool) -> Void)?
+        model.onSaveVPS = { _, _, _, finish in completion = finish }
+        SettingsView.saveVPSKey(model: model, veid: "123",
+                                editing: Binding(get: { editing }, set: { editing = $0 }),
+                                label: Binding(get: { label }, set: { label = $0 }),
+                                input: Binding(get: { key }, set: { key = $0 }))
+        let finish = try XCTUnwrap(completion)
+        finish(false)
+        label = "New draft"
+        finish(true)
+        XCTAssertEqual(editing, "123")
+        XCTAssertEqual(label, "New draft")
+        XCTAssertEqual(key, "0123456789abcdef")
     }
 
     @MainActor
@@ -213,7 +262,7 @@ final class SettingsViewTests: XCTestCase {
         ))
         let model = PanelModel()
         let host = render(SettingsView(
-            model: model, windowModel: SettingsWindowModel(section: .accounts),
+            model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .accounts),
             updater: UpdateChecker(), cluster: cluster, mesh: MeshMonitor(store: store, lighthouseURL: nil)
         ))
 
@@ -298,7 +347,7 @@ final class SettingsViewTests: XCTestCase {
             let model = PanelModel()
             model.theme = .washi
             let view = SettingsView(
-                model: model, windowModel: SettingsWindowModel(section: .accounts),
+                model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .accounts),
                 updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
                 mesh: MeshMonitor(store: store, lighthouseURL: nil)
             )
@@ -396,7 +445,7 @@ final class SettingsViewTests: XCTestCase {
         func clusterCardHeight(expandedNodeID: String?) -> CGFloat {
             let model = PanelModel()
             let view = SettingsView(
-                model: model, windowModel: SettingsWindowModel(section: .accounts),
+                model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .accounts),
                 updater: UpdateChecker(), cluster: cluster,
                 mesh: MeshMonitor(store: store, lighthouseURL: nil),
                 initialExpandedNodeID: expandedNodeID

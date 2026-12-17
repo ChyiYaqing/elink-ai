@@ -91,7 +91,7 @@ final class SettingsWindowController: NSObject, NSWindowDelegate {
         window.isReleasedWhenClosed = false
         window.delegate = self
         let host = NSHostingView(rootView: SettingsView(
-            model: runtime.model, windowModel: model, updater: runtime.updater,
+            model: runtime.model, operations: runtime.operations, windowModel: model, updater: runtime.updater,
             cluster: runtime.cluster, mesh: runtime.mesh
         ))
         host.sizingOptions = []

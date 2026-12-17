@@ -3,6 +3,7 @@ import SwiftUI
 
 struct CompactPopoverView: View {
     @ObservedObject var model: PanelModel
+    @ObservedObject var operations: AsyncOperationStore
     @ObservedObject private var cloud: CloudAccount
     @ObservedObject var mesh: MeshMonitor
     @ObservedObject var kiwi: KiwiVMMonitor
@@ -10,9 +11,10 @@ struct CompactPopoverView: View {
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
     var onPopOut: ((WorkspaceDestination?, Bool) -> Void)?
 
-    init(model: PanelModel, cluster: ClusterManager, mesh: MeshMonitor, kiwi: KiwiVMMonitor,
+    init(model: PanelModel, operations: AsyncOperationStore, cluster: ClusterManager, mesh: MeshMonitor, kiwi: KiwiVMMonitor,
          onPopOut: ((WorkspaceDestination?, Bool) -> Void)? = nil) {
         self.model = model
+        self.operations = operations
         self.cloud = cluster.cloud
         self.mesh = mesh
         self.kiwi = kiwi
@@ -44,6 +46,9 @@ struct CompactPopoverView: View {
         let theme = PanelTheme(appearance.scheme ?? scheme, model.theme)
         VStack(spacing: 10) {
             header(theme)
+            if case .failed = operations.phase(for: .usageRefresh) {
+                AsyncStatusBanner(operations: operations, scope: .usageRefresh, theme: theme, compact: true)
+            }
             ScrollView(.vertical, showsIndicators: false) {
                 VStack(spacing: 8) {
                     providers(theme)
@@ -270,7 +275,8 @@ struct CompactPopoverView: View {
     func deviceStrip(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             deviceControls(theme)
-            if let error = model.deviceActionError ?? model.deviceReportedError {
+            AsyncStatusBanner(operations: operations, scope: .deviceAction, theme: theme, compact: true)
+            if operations.phase(for: .deviceAction) == .idle, let error = model.deviceReportedError {
                 Text(error).font(.caption).foregroundStyle(theme.statusWarning).lineLimit(2)
             }
         }
@@ -299,7 +305,7 @@ struct CompactPopoverView: View {
             }
             .fixedSize()
         }
-        .disabled(model.busy)
+        .disabled(operations.isDeviceBusy)
     }
 
     private func footer(_ theme: PanelTheme) -> some View {

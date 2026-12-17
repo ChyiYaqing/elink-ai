@@ -94,18 +94,21 @@ final class KiwiVMMonitor: ObservableObject {
     private let queue = DispatchQueue(label: "ai.elink.kiwivm", qos: .utility)
     private let refreshLock = NSLock()
     private var refreshPending = false
-    private let requestHandler: (URLRequest) -> HTTPResult?
+    private let requestHandler: (URLRequest, CancellableOperation?) -> HTTPResult?
     private var credentials: [VpsCredential]
     private var timer: Timer?
     /// 上一轮出过错时，下一轮不早于这个时刻。故障时反复开面板不该持续去打一个
     /// 已经在拒绝我们的接口。
     private var nextAllowed: Date?
 
-    init(credentials: [VpsCredential],
+    init(credentials: [VpsCredential], session: URLSession = .shared,
          requestHandler: ((URLRequest) -> HTTPResult?)? = nil) {
         self.credentials = credentials
         self.configured = !credentials.isEmpty
-        self.requestHandler = requestHandler ?? Self.performRequest
+        self.requestHandler = { request, op in
+            if let requestHandler { return requestHandler(request) }
+            return Self.performRequest(request, session: session, op: op)
+        }
     }
 
     deinit { timer?.invalidate() }
@@ -214,26 +217,34 @@ final class KiwiVMMonitor: ObservableObject {
 
     /// 设置页保存前的那一次真实调用：验证通过才写 Keychain，而且这份快照直接上屏，
     /// 用户不必为看到第一行数字再等一个轮询周期，也不必多花一次调用。
+    @discardableResult
     func probe(credential: VpsCredential,
-               completion: @escaping (Result<VpsSnapshot, VpsFetchError>) -> Void) {
+               completion: @escaping (Result<VpsSnapshot, VpsFetchError>) -> Void) -> CancellableOperation {
+        let op = CancellableOperation()
         queue.async { [weak self] in
-            guard let self else { return }
-            let result = self.fetch(credential: credential, now: Date())
-            if case let .success(snapshot) = result {
-                self.publish(snapshot: snapshot, error: nil, at: Date())
+            guard let self, !op.isCancelled else { return }
+            let result = self.fetch(credential: credential, now: Date(), op: op)
+            guard !op.isCancelled else { return }
+            DispatchQueue.main.async {
+                guard !op.isCancelled else { return }
+                if case let .success(snapshot) = result {
+                    self.publish(snapshot: snapshot, error: nil, at: Date())
+                }
+                completion(result)
             }
-            DispatchQueue.main.async { completion(result) }
         }
+        return op
     }
 
-    private func fetch(credential: VpsCredential, now: Date) -> Result<VpsSnapshot, VpsFetchError> {
+    private func fetch(credential: VpsCredential, now: Date,
+                       op: CancellableOperation? = nil) -> Result<VpsSnapshot, VpsFetchError> {
         guard let url = Self.liveServiceInfoURL(veid: credential.veid, apiKey: credential.apiKey) else {
             return .failure(.rejected)
         }
         var request = URLRequest(url: url)
         // 接口自称单次最长 15 秒，留五秒余量。
         request.timeoutInterval = 20
-        return Self.parse(requestHandler(request), credential: credential, now: now)
+        return Self.parse(requestHandler(request, op), credential: credential, now: now)
     }
 
     private func publish(snapshot: VpsSnapshot?, veid: String? = nil,
@@ -275,15 +286,17 @@ final class KiwiVMMonitor: ObservableObject {
         return components?.url
     }
 
-    private static func performRequest(_ request: URLRequest) -> HTTPResult? {
+    private static func performRequest(_ request: URLRequest, session: URLSession, op: CancellableOperation?) -> HTTPResult? {
         let semaphore = DispatchSemaphore(value: 0)
         var result: HTTPResult?
-        URLSession.shared.dataTask(with: request) { data, response, _ in
+        let task = session.dataTask(with: request) { data, response, _ in
             if let data, let response = response as? HTTPURLResponse {
                 result = HTTPResult(data: data, status: response.statusCode)
             }
             semaphore.signal()
-        }.resume()
+        }
+        op?.addCleanup { [weak task] in task?.cancel() }
+        task.resume()
         semaphore.wait()
         return result
     }
