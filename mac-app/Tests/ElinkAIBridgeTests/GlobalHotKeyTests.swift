@@ -121,7 +121,9 @@ final class GlobalHotKeyTests: XCTestCase {
             installMainMenu: { _, _ in },
             globalHotKeyHooks: .init(register: { binding, callback in
                 registered.append(binding)
-                if binding == HotKeyBinding.presets[2] { return .failure(.registrationFailed(-9878)) }
+                if binding == HotKeyBinding.presets[2] {
+                    return .failure(.registrationFailed(OSStatus(eventHotKeyExistsErr)))
+                }
                 trigger = callback
                 return .success(NSObject())
             }, unregister: { _ in
@@ -159,7 +161,8 @@ final class GlobalHotKeyTests: XCTestCase {
         XCTAssertEqual(registered.count, 2)
         settings.selectGlobalHotKeyBinding(HotKeyBinding.presets[2])
         XCTAssertNil(settings.globalHotKeyConflict)
-        XCTAssertTrue(settings.globalHotKeyError?.contains("-9878") == true)
+        XCTAssertEqual(settings.globalHotKeyError, tr("该快捷键已被其他应用占用，请尝试其他组合。",
+                                                       "This shortcut is already in use by another app. Try another combination."))
         XCTAssertNil(runtime.model.globalHotKeyDisplay)
         settings.selectGlobalHotKeyBinding(.defaultMainWindow)
         XCTAssertNil(settings.globalHotKeyError)

@@ -19,6 +19,7 @@ final class PanelModel: ObservableObject {
     @Published var updatedText = tr("用量更新中…", "Updating usage…")
     @Published var previewImage: NSImage?
     @Published var deviceSummary = tr("正在连接设备…", "Connecting to device…")
+    @Published var deviceActionError: String?
     @Published var deviceBadge = tr("连接中", "Connecting")
     @Published var deviceHealthy = false
     @Published var mode = "dashboard"
@@ -58,7 +59,7 @@ final class PanelModel: ObservableObject {
     @Published var panelMaxHeight: CGFloat = 700
     @Published var globalHotKeyDisplay: String?
 
-    var onPopOut: ((WorkspaceDestination, Bool) -> Void)?
+    var onPopOut: ((WorkspaceDestination?, Bool) -> Void)?
     var onQuitApp: (() -> Void)?
     var onSetMode: ((String) -> Void)?
     var onDeviceRefresh: ((String) -> Void)?
@@ -378,7 +379,7 @@ struct UsagePanelView: View {
             VStack(spacing: 8) {
                 Picker("", selection: Binding(
                     get: { model.mode },
-                    set: { model.mode = $0; model.onSetMode?($0) }
+                    set: { model.onSetMode?($0) }
                 )) {
                     Text(tr("总览", "Overview")).tag("dashboard")
                     Text("Claude").tag("claude")

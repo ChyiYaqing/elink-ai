@@ -370,7 +370,8 @@ final class MainWorkspaceTests: XCTestCase {
         model.onSetMode = { mode = $0 }
         view.setMode("codex")
         XCTAssertEqual(mode, "codex")
-        XCTAssertEqual(model.mode, "codex")
+        XCTAssertEqual(model.mode, "dashboard")
+        model.mode = "codex"
         let enabled = render(view, size: size, "enabled screen")
         let picker = try XCTUnwrap(enabled.descendants.compactMap { $0 as? NSSegmentedControl }.first)
         XCTAssertEqual(picker.segmentCount, 4)

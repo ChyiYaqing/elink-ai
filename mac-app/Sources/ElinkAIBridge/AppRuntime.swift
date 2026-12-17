@@ -206,9 +206,13 @@ final class AppRuntime {
             self?.mesh.reconfigure(lighthouseURL: MeshMonitor.lighthouseURL(from: text))
         }
         model.onSetMode = { [weak self] mode in
-            guard let self else { return }
+            guard let self, self.model.deviceConnectionEnabled, !self.actionInFlight else { return }
             Log.user("change device display mode to \(mode)")
-            self.performAction(tr("正在切换页面…", "Switching page…")) { self.hooks.setMode(mode, $0) }
+            let previousMode = self.model.mode
+            self.model.mode = mode
+            self.performAction(tr("正在切换页面…", "Switching page…"), revertMode: previousMode) {
+                self.hooks.setMode(mode, $0)
+            }
         }
         model.onDeviceRefresh = { [weak self] kind in
             Log.user("refresh device display kind=\(kind)")
@@ -239,6 +243,7 @@ final class AppRuntime {
             } else {
                 self.autoPairGeneration += 1
                 self.model.previewImage = nil
+                self.model.deviceActionError = nil
                 self.model.deviceSummary = tr("屏幕连接已关闭", "Screen Connection off")
                 self.model.deviceBadge = tr("已关闭", "Off")
                 self.model.deviceHealthy = false
@@ -711,13 +716,14 @@ final class AppRuntime {
         }
     }
 
-    private func performAction(_ progress: String,
+    private func performAction(_ progress: String, revertMode: String? = nil,
                                action: (@escaping (Error?) -> Void) -> Void) {
         guard model.deviceConnectionEnabled, !actionInFlight else { return }
         deviceActionGeneration += 1
         let generation = deviceActionGeneration
         actionInFlight = true
         model.busy = true
+        model.deviceActionError = nil
         model.deviceSummary = progress
         operations.set(.running(message: progress), for: .deviceAction)
         action { [weak self] error in
@@ -727,10 +733,13 @@ final class AppRuntime {
             guard self.model.deviceConnectionEnabled else { return }
             if let error {
                 Log.warning("device action failed: \(error.localizedDescription)", category: "user")
+                if let revertMode { self.model.mode = revertMode }
                 self.model.deviceSummary = tr("操作失败 · \(error.localizedDescription)",
                                               "Action failed · \(error.localizedDescription)")
+                self.model.deviceActionError = self.model.deviceSummary
                 self.operations.set(.failed(message: self.model.deviceSummary), for: .deviceAction)
             } else {
+                self.model.deviceActionError = nil
                 self.model.deviceSummary = tr("请求已发送，等待设备完成送屏…",
                                               "Request sent, waiting for the device to finish updating the screen…")
                 self.operations.set(.succeeded(message: self.model.deviceSummary), for: .deviceAction)

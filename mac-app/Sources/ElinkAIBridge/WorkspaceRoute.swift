@@ -11,6 +11,7 @@ struct WorkspaceDestination: Equatable, Hashable {
     var section: WorkspaceSection = .overview
     var provider: String? = nil
     var sessionID: String? = nil
+    var showAllSessions = false
 }
 
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {

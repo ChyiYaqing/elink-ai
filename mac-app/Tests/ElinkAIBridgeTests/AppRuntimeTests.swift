@@ -630,6 +630,37 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testFailedModeChangeRestoresConfirmedModeAndRetryClearsError() throws {
+        var finish: ((Error?) -> Void)?
+        let runtime = try makeRuntime {
+            $0.deviceConnectionEnabled = { true }
+            $0.setMode = { _, completion in finish = completion }
+        }
+        let model = runtime.model
+        model.mode = "claude"
+        model.onSetMode?("codex")
+        XCTAssertEqual(model.mode, "codex")
+        model.onSetMode?("gemini")
+        XCTAssertEqual(model.mode, "codex")
+        try XCTUnwrap(finish)(BridgeError.message("offline"))
+        XCTAssertEqual(model.mode, "claude")
+        XCTAssertTrue(model.deviceSummary.contains("offline"))
+        XCTAssertEqual(model.deviceActionError, model.deviceSummary)
+
+        model.onSetMode?("gemini")
+        XCTAssertNil(model.deviceActionError)
+        try XCTUnwrap(finish)(nil)
+        XCTAssertNil(model.deviceActionError)
+        XCTAssertEqual(model.mode, "gemini")
+        model.onSetMode?("claude")
+        try XCTUnwrap(finish)(BridgeError.message("offline"))
+        model.onSetDeviceConnectionEnabled?(false)
+        XCTAssertNil(model.deviceActionError)
+        model.onSetMode?("codex")
+        XCTAssertEqual(model.mode, "gemini")
+    }
+
+    @MainActor
     func testSupersededBridgeResponseCannotOverwriteDeviceAction() throws {
         var bridges: [(Error?) -> Void] = []
         var finishMode: ((Error?) -> Void)?

@@ -173,7 +173,10 @@ private final class CarbonHotKey {
             return noErr
         }, 1, &type, Unmanaged.passUnretained(self).toOpaque(), &handler)
         guard status == noErr else { return status }
-        return RegisterEventHotKey(binding.keyCode, binding.modifiers, identifier, target, 0, &hotKey)
+        let registration = RegisterEventHotKey(binding.keyCode, binding.modifiers, identifier, target,
+                                               OptionBits(kEventHotKeyExclusive), &hotKey)
+        if registration != noErr { unregister() }
+        return registration
     }
 
     func unregister() {

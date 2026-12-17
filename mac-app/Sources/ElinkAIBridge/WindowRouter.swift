@@ -1,4 +1,5 @@
 import AppKit
+import Carbon.HIToolbox
 import Combine
 import SwiftUI
 
@@ -117,6 +118,9 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         switch hotKeyManager.lastError {
         case .invalidBinding:
             model.globalHotKeyError = tr("快捷键无效", "Invalid shortcut")
+        case .registrationFailed(OSStatus(eventHotKeyExistsErr)):
+            model.globalHotKeyError = tr("该快捷键已被其他应用占用，请尝试其他组合。",
+                                         "This shortcut is already in use by another app. Try another combination.")
         case let .registrationFailed(status):
             model.globalHotKeyError = tr("无法注册快捷键（\(status)），请尝试其他组合。",
                                          "Couldn’t register shortcut (\(status)). Try another combination.")
@@ -290,7 +294,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         lastFocusedMainWindowID.flatMap { mainWindows[$0] } ?? mainWindows.values.first
     }
 
-    func popOut(to destination: WorkspaceDestination = WorkspaceDestination(),
+    func popOut(to destination: WorkspaceDestination? = nil,
                 createNew: Bool = false) -> MainWindowController {
         openMainWindow(destination: destination, createNew: createNew)
     }

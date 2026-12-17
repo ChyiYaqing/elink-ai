@@ -8,10 +8,10 @@ struct CompactPopoverView: View {
     @ObservedObject var kiwi: KiwiVMMonitor
     @Environment(\.colorScheme) private var scheme
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
-    var onPopOut: ((WorkspaceDestination, Bool) -> Void)?
+    var onPopOut: ((WorkspaceDestination?, Bool) -> Void)?
 
     init(model: PanelModel, cluster: ClusterManager, mesh: MeshMonitor, kiwi: KiwiVMMonitor,
-         onPopOut: ((WorkspaceDestination, Bool) -> Void)? = nil) {
+         onPopOut: ((WorkspaceDestination?, Bool) -> Void)? = nil) {
         self.model = model
         self.cloud = cluster.cloud
         self.mesh = mesh
@@ -27,12 +27,16 @@ struct CompactPopoverView: View {
         guard limit > 0 else { return [] }
         let live = roots.flatMap { [$0] + $0.children }.filter(\.isLive)
         let candidates = live.isEmpty ? roots : live
-        return Array(candidates.sorted { $0.lastModified > $1.lastModified }.prefix(limit))
+        return Array(candidates.sorted {
+            let lhs = $0.effectiveActivity, rhs = $1.effectiveActivity
+            return lhs == rhs ? $0.lastModified > $1.lastModified : lhs > rhs
+        }.prefix(limit))
     }
 
     private func open(_ section: WorkspaceSection, provider: String? = nil, sessionID: String? = nil,
-                      createNew: Bool = shouldCreateNewWindow()) {
-        let destination = WorkspaceDestination(section: section, provider: provider, sessionID: sessionID)
+                      showAllSessions: Bool = false, createNew: Bool = shouldCreateNewWindow()) {
+        let destination = WorkspaceDestination(section: section, provider: provider, sessionID: sessionID,
+                                               showAllSessions: showAllSessions)
         (onPopOut ?? model.onPopOut)?(destination, createNew)
     }
 
@@ -83,7 +87,9 @@ struct CompactPopoverView: View {
                     model.onOpenSettings?(.accounts)
                 }
             }
-            Button { open(.overview) } label: {
+            Button {
+                (onPopOut ?? model.onPopOut)?(nil, Self.shouldCreateNewWindow())
+            } label: {
                 Label(title, systemImage: "macwindow")
                     .font(.system(size: 11, weight: .semibold, design: .rounded))
                     .foregroundStyle(theme.accentForeground)
@@ -130,11 +136,13 @@ struct CompactPopoverView: View {
                 StateBadge(text: tr("\(live) 在线", "\(live) live"),
                            color: live > 0 ? theme.statusHealthy : theme.textTertiary)
                 Spacer()
-                Button(tr("全部 →", "All →")) { open(.sessions) }
+                Button(tr("全部 →", "All →")) { open(.sessions, showAllSessions: true) }
                     .foregroundStyle(theme.controlAccent)
             }
             ForEach(sessions) { session in
-                Button { open(.sessions, sessionID: session.id) } label: {
+                Button {
+                    open(.sessions, sessionID: session.id, showAllSessions: !session.isLive)
+                } label: {
                     HStack(spacing: 6) {
                         Circle().fill(session.isLive ? theme.statusHealthy : theme.textTertiary)
                             .frame(width: 6, height: 6)
@@ -157,15 +165,42 @@ struct CompactPopoverView: View {
         .glassCard(theme)
     }
 
+    static func meshHealth(configured: Bool, icmpAvailable: Bool, lighthouseReachable: Bool,
+                           hosts: [MeshHostView]) -> (value: String, healthy: Bool) {
+        guard configured else { return (tr("未配置", "Not set"), false) }
+        guard icmpAvailable else { return (tr("不可测", "No ICMP"), false) }
+        guard !hosts.isEmpty else {
+            return (lighthouseReachable ? tr("暂无节点", "No hosts") : tr("等待读取", "Pending"), false)
+        }
+        let reachable = hosts.filter { $0.state == .online }.count
+        return ("\(reachable)/\(hosts.count)", lighthouseReachable && reachable == hosts.count)
+    }
+
+    static func vpsHealth(servers: [VpsSnapshot], failures: [String: VpsFetchError], updatedAt: Date?,
+                          now: Date = Date()) -> (value: String, healthy: Bool, tooltip: String) {
+        guard let updatedAt, !servers.isEmpty || !failures.isEmpty else {
+            return (tr("更新中", "Updating"), false, tr("正在读取服务器状态", "Loading server status"))
+        }
+        guard !servers.isEmpty else {
+            return (tr("读取失败", "Failed"), false, tr("服务器状态读取失败", "Failed to read server status"))
+        }
+        let running = servers.filter(\.isRunning).count
+        let value = "\(running)/\(servers.count)"
+        let tooltip = VpsCard.subtitle(total: servers.count, running: running, updatedAt: updatedAt, now: now)
+        if KiwiVMMonitor.isStale(updatedAt, maxAge: 600, now: now) {
+            return ("\(value) · \(tr("旧", "stale"))", false, tooltip)
+        }
+        return (value, running > 0 && running == servers.count && failures.isEmpty, tooltip)
+    }
+
     private func healthStrip(_ theme: PanelTheme) -> some View {
-        let reachable = mesh.hosts.filter { $0.state == .online }.count
+        let nebula = Self.meshHealth(configured: mesh.configured, icmpAvailable: mesh.icmpAvailable,
+                                     lighthouseReachable: mesh.lighthouseReachable, hosts: mesh.hosts)
         return HStack(spacing: 6) {
-            healthPill("Nebula", mesh.configured ? "\(reachable)/\(mesh.hosts.count)" : tr("未配置", "Not set"),
-                       mesh.lighthouseReachable && reachable == mesh.hosts.count, .mesh, theme)
+            healthPill("Nebula", nebula.value, nebula.healthy, .mesh, theme)
             if kiwi.configured {
-                let running = kiwi.servers.filter(\.isRunning).count
-                healthPill("KiwiVM", "\(running)/\(kiwi.servers.count)",
-                           running > 0 && running == kiwi.servers.count && kiwi.failures.isEmpty, .vps, theme)
+                let vps = Self.vpsHealth(servers: kiwi.servers, failures: kiwi.failures, updatedAt: kiwi.updatedAt)
+                healthPill("KiwiVM", vps.value, vps.healthy, .vps, theme, tooltip: vps.tooltip)
             }
             if model.deviceConnectionEnabled {
                 healthPill(tr("电子纸", "E-Paper"), model.deviceBadge, model.deviceHealthy, .screen, theme)
@@ -176,7 +211,7 @@ struct CompactPopoverView: View {
     }
 
     private func healthPill(_ title: String, _ value: String, _ healthy: Bool,
-                            _ section: WorkspaceSection, _ theme: PanelTheme) -> some View {
+                            _ section: WorkspaceSection, _ theme: PanelTheme, tooltip: String? = nil) -> some View {
         Button { open(section) } label: {
             HStack(spacing: 4) {
                 Text(title)
@@ -188,14 +223,25 @@ struct CompactPopoverView: View {
             .background(theme.glassBackground, in: Capsule())
         }
         .buttonStyle(.plain)
-        .help("\(AppMenu.title(for: section)) · \(value)")
+        .help(tooltip ?? "\(AppMenu.title(for: section)) · \(value)")
     }
 
     private func deviceStrip(_ theme: PanelTheme) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            deviceControls(theme)
+            if let error = model.deviceActionError {
+                Text(error).font(.caption).foregroundStyle(theme.statusWarning).lineLimit(2)
+            }
+        }
+        .padding(8)
+        .glassCard(theme)
+    }
+
+    private func deviceControls(_ theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
             Picker(tr("显示模式", "Display Mode"), selection: Binding(
                 get: { model.mode },
-                set: { model.mode = $0; model.onSetMode?($0) }
+                set: { model.onSetMode?($0) }
             )) {
                 Text(tr("总览", "Overview")).tag("dashboard")
                 Text("Claude").tag("claude")
@@ -213,8 +259,6 @@ struct CompactPopoverView: View {
             .fixedSize()
         }
         .disabled(model.busy)
-        .padding(8)
-        .glassCard(theme)
     }
 
     private func footer(_ theme: PanelTheme) -> some View {

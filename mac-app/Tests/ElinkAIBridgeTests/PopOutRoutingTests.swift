@@ -54,6 +54,23 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
+    func testPlainPopOutPreservesActiveSectionUnlessCreatingWindow() {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
+            applyActivationPolicy: { _ in }, activateApp: {}, presentMainWindow: { _ in }
+        ))
+        let first = router.popOut(to: .init(section: .receipt))
+        let reused = router.popOut(to: nil, createNew: false)
+        XCTAssertTrue(reused === first)
+        XCTAssertEqual(reused.model.destination.section, .receipt)
+        let second = router.popOut(to: nil, createNew: true)
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertEqual(second.model.destination.section, .overview)
+        second.window?.close()
+        first.window?.close()
+    }
+
+    @MainActor
     func testPopOutRoutesAndIndependentWindows() throws {
         let runtime = makeWindowRuntime(defaults: defaults)
         var quits = 0
@@ -107,7 +124,87 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertTrue(CompactPopoverView.compactSessions(from: roots, limit: -1).isEmpty)
         parent.children.removeFirst()
         let inactive = [parent, session("latest", 400), session("older", 0), session("other", 101)]
-        XCTAssertEqual(CompactPopoverView.compactSessions(from: inactive).map(\.id), ["latest", "other", "parent"])
+        XCTAssertEqual(CompactPopoverView.compactSessions(from: inactive).map(\.id), ["latest", "parent", "other"])
+    }
+
+    func testCompactSessionsSortByActivityThenModificationTime() {
+        var idle = session("idle", 300, live: true)
+        idle.lastActivity = Date(timeIntervalSince1970: 100)
+        let roots = [session("tie", 100, live: true), idle, session("active", 200, live: true)]
+        XCTAssertEqual(CompactPopoverView.compactSessions(from: roots).map(\.id), ["active", "idle", "tie"])
+    }
+
+    @MainActor
+    func testSessionDestinationsClearIncompatibleLiveFilterOnReusedView() throws {
+        let model = PanelModel()
+        model.agentSessionsEnabled = true
+        var root = session("root", 1, live: true)
+        root.children = [session("finished", 2), session("live", 3, live: true)]
+        model.agentSessions = [root, session("old", 4)]
+        let window = MainWindowModel(destination: .init(section: .sessions))
+        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: PanelTheme(.light))
+        let host = NSHostingView(rootView: view)
+        host.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
+        host.layoutSubtreeIfNeeded()
+        let picker = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }.first)
+        let destinations: [WorkspaceDestination] = [
+            .init(section: .sessions, sessionID: "live"),
+            .init(section: .sessions, sessionID: "finished"),
+            .init(section: .sessions, sessionID: "old", showAllSessions: true),
+            .init(section: .sessions, showAllSessions: true),
+            .init(section: .sessions, showAllSessions: true),
+        ]
+        for destination in destinations {
+            picker.selectedSegment = 1
+            picker.sendAction(picker.action, to: picker.target)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(picker.selectedSegment, 1)
+            window.navigate(to: destination)
+            host.layoutSubtreeIfNeeded()
+            XCTAssertEqual(picker.selectedSegment, destination.sessionID == "live" ? 1 : 0)
+        }
+    }
+
+    func testVpsHealthDistinguishesStalePendingAndFailedReadings() throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let response = KiwiVMMonitor.HTTPResult(data: Data(#"{"plan":"test","ve_status":"running"}"#.utf8), status: 200)
+        let server = try KiwiVMMonitor.parse(response, credential: .init(veid: "1", label: "", apiKey: ""), now: now).get()
+        let fresh = CompactPopoverView.vpsHealth(servers: [server], failures: [:], updatedAt: now, now: now)
+        XCTAssertTrue(fresh.healthy)
+        XCTAssertEqual(fresh.value, "1/1")
+        let old = now.addingTimeInterval(-3600)
+        let stale = CompactPopoverView.vpsHealth(servers: [server], failures: [:], updatedAt: old, now: now)
+        XCTAssertFalse(stale.healthy)
+        XCTAssertEqual(stale.value, "1/1 · " + tr("旧", "stale"))
+        XCTAssertEqual(stale.tooltip, VpsCard.subtitle(total: 1, running: 1, updatedAt: old, now: now))
+        let pending = CompactPopoverView.vpsHealth(servers: [server], failures: [:], updatedAt: nil, now: now)
+        XCTAssertFalse(pending.healthy)
+        XCTAssertEqual(pending.value, tr("更新中", "Updating"))
+        let failed = CompactPopoverView.vpsHealth(servers: [], failures: ["1": .unreachable], updatedAt: now, now: now)
+        XCTAssertFalse(failed.healthy)
+        XCTAssertEqual(failed.value, tr("读取失败", "Failed"))
+    }
+
+    func testMeshHealthRequiresConfigurationICMPAndHosts() {
+        let host = MeshHostView(name: "test", overlay: "10.0.0.1", state: .online)
+        let unset = CompactPopoverView.meshHealth(configured: false, icmpAvailable: true,
+                                                  lighthouseReachable: true, hosts: [])
+        XCTAssertFalse(unset.healthy)
+        XCTAssertEqual(unset.value, tr("未配置", "Not set"))
+        let unavailable = CompactPopoverView.meshHealth(configured: true, icmpAvailable: false,
+                                                        lighthouseReachable: true, hosts: [host])
+        XCTAssertFalse(unavailable.healthy)
+        XCTAssertEqual(unavailable.value, tr("不可测", "No ICMP"))
+        for reachable in [true, false] {
+            let empty = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
+                                                      lighthouseReachable: reachable, hosts: [])
+            XCTAssertFalse(empty.healthy)
+            XCTAssertEqual(empty.value, reachable ? tr("暂无节点", "No hosts") : tr("等待读取", "Pending"))
+            let populated = CompactPopoverView.meshHealth(configured: true, icmpAvailable: true,
+                                                          lighthouseReachable: reachable, hosts: [host])
+            XCTAssertEqual(populated.healthy, reachable)
+            XCTAssertEqual(populated.value, "1/1")
+        }
     }
 
     @MainActor
