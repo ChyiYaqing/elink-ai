@@ -9,6 +9,12 @@ final class SettingsWindowModel: ObservableObject {
     @Published var scrollRequestID = 0
     @Published var windowCloseBehavior: WindowCloseBehavior = .keepRunningInMenuBar
     @Published var dockVisibilityPolicy: DockVisibilityPolicy = .whileWindowsOpen
+    @Published var globalHotKeyEnabled = true
+    @Published var globalHotKeyBinding = HotKeyBinding.defaultMainWindow
+    @Published var globalHotKeyError: String?
+    @Published var globalHotKeyConflict: String?
+    var onSelectGlobalHotKeyEnabled: ((Bool) -> Void)?
+    var onSelectGlobalHotKeyBinding: ((HotKeyBinding) -> Void)?
     var onSelectWindowCloseBehavior: ((WindowCloseBehavior) -> Void)?
     var onSelectDockVisibilityPolicy: ((DockVisibilityPolicy) -> Void)?
 
@@ -22,6 +28,16 @@ final class SettingsWindowModel: ObservableObject {
             scrollAnchor = anchor
             scrollRequestID += 1
         }
+    }
+
+    func selectGlobalHotKeyEnabled(_ enabled: Bool) {
+        globalHotKeyEnabled = enabled
+        onSelectGlobalHotKeyEnabled?(enabled)
+    }
+
+    func selectGlobalHotKeyBinding(_ binding: HotKeyBinding) {
+        globalHotKeyBinding = binding
+        onSelectGlobalHotKeyBinding?(binding)
     }
 
     func selectWindowCloseBehavior(_ behavior: WindowCloseBehavior) {

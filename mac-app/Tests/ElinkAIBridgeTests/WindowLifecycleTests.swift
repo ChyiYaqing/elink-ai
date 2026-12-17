@@ -2,13 +2,15 @@ import AppKit
 import XCTest
 @testable import ElinkAIBridge
 
-func makeWindowRuntime(defaults: UserDefaults, session: URLSession = .shared) -> AppRuntime {
+func makeWindowRuntime(defaults: UserDefaults, session: URLSession = .shared,
+                       kiwiStop: @escaping (KiwiVMMonitor) -> Void = { $0.stop() }) -> AppRuntime {
     let store = UsageStore(path: ":memory:")
     let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
         nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
     ))
     let usage = UsageFetcher(accounts: QuotaConfiguration(invalid: true), requestHandler: { _ in nil })
     var runtimeHooks = AppRuntime.Hooks()
+    runtimeHooks.kiwiStop = kiwiStop
     runtimeHooks.readClaudeToken = { nil }
     runtimeHooks.deviceConnectionEnabled = { false }
     runtimeHooks.localIPv4 = { "192.0.2.1" }
@@ -58,6 +60,7 @@ final class WindowLifecycleTests: XCTestCase {
                 self.menuTitles.append(AppMenu.makeMainMenu(target: router).items[1].title)
             },
             terminateApp: { self.terminations += 1 },
+            globalHotKeyHooks: .init(register: { _, _ in .success(NSObject()) }, unregister: { _ in }),
             presentMainWindow: { window in
                 XCTAssertFalse(window.isVisible)
                 XCTAssertEqual(window.frameAutosaveName, "")

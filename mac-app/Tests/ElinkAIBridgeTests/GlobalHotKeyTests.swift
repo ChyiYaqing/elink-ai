@@ -1,0 +1,173 @@
+import AppKit
+import Carbon.HIToolbox
+import XCTest
+@testable import ElinkAIBridge
+
+final class GlobalHotKeyTests: XCTestCase {
+    private var defaults: UserDefaults!
+
+    override func setUpWithError() throws {
+        try super.setUpWithError()
+        let suite = UUID().uuidString
+        let preferences = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defaults = preferences
+        addTeardownBlock { preferences.removePersistentDomain(forName: suite) }
+    }
+
+    func testDefaultRoundTripAndCorruptPreferences() throws {
+        XCTAssertTrue(GlobalHotKeySettings.isEnabled(in: defaults))
+        XCTAssertEqual(GlobalHotKeySettings.binding(in: defaults), .defaultMainWindow)
+        XCTAssertEqual(HotKeyBinding.defaultMainWindow.displayString, "⌥⌘E")
+        GlobalHotKeySettings.setEnabled(false, in: defaults)
+        GlobalHotKeySettings.setBinding(HotKeyBinding.presets[1], in: defaults)
+        XCTAssertFalse(GlobalHotKeySettings.isEnabled(in: defaults))
+        XCTAssertEqual(GlobalHotKeySettings.binding(in: defaults), HotKeyBinding.presets[1])
+        defaults.set(Data("invalid".utf8), forKey: GlobalHotKeySettings.bindingKey)
+        XCTAssertEqual(GlobalHotKeySettings.binding(in: defaults), .defaultMainWindow)
+        let invalid = HotKeyBinding(keyCode: UInt32(kVK_ANSI_E), modifiers: UInt32(shiftKey))
+        defaults.set(try JSONEncoder().encode(invalid), forKey: GlobalHotKeySettings.bindingKey)
+        XCTAssertEqual(GlobalHotKeySettings.binding(in: defaults), .defaultMainWindow)
+        XCTAssertFalse(GlobalHotKeySettings.isEnabled(in: defaults))
+    }
+
+    func testBindingsAndConflicts() {
+        let menu = AppMenu.makeMainMenu(target: nil)
+        XCTAssertEqual(HotKeyBinding.presets.map(\.displayString), ["⌥⌘E", "⌃⌥E", "⇧⌘E", "⌥⌘Space"])
+        for binding in HotKeyBinding.presets {
+            XCTAssertTrue(binding.isValid)
+            XCTAssertNil(binding.conflictDescription(against: menu))
+        }
+        var binding = HotKeyBinding.defaultMainWindow
+        XCTAssertEqual(binding.cocoaModifiers, [.option, .command])
+        XCTAssertEqual(binding.keyEquivalent, "e")
+        binding.modifiers = UInt32(controlKey | optionKey | shiftKey | cmdKey)
+        XCTAssertEqual(binding.displayString, "⌃⌥⇧⌘E")
+        for modifiers in [0, shiftKey, cmdKey | alphaLock] {
+            binding.modifiers = UInt32(modifiers)
+            XCTAssertFalse(binding.isValid)
+        }
+        binding.modifiers = UInt32(cmdKey)
+        binding.keyCode = .max
+        XCTAssertFalse(binding.isValid)
+        for code in [kVK_ANSI_Comma, kVK_ANSI_N, kVK_ANSI_1] {
+            binding.keyCode = UInt32(code)
+            XCTAssertTrue(binding.isValid)
+            XCTAssertNil(binding.conflictDescription(against: nil))
+            XCTAssertNotNil(binding.conflictDescription(against: menu))
+        }
+        for code in [kVK_ANSI_Q, kVK_ANSI_W, kVK_ANSI_H, kVK_ANSI_M, kVK_Tab, kVK_Space] {
+            binding.keyCode = UInt32(code)
+            XCTAssertNotNil(binding.conflictDescription(against: nil))
+        }
+    }
+
+    func testManagerReplacesTokenAndReleasesItOnDisableAndDeinit() {
+        var events: [String] = []
+        var trigger: (() -> Void)?
+        var manager: GlobalHotKeyManager? = GlobalHotKeyManager(hooks: .init(
+            register: { binding, callback in
+                events.append(binding.displayString)
+                trigger = callback
+                return .success(NSObject())
+            }, unregister: { _ in
+                trigger = nil
+                events.append("remove")
+            }
+        ))
+        manager?.apply(enabled: true, binding: .defaultMainWindow) { events.append("open") }
+        XCTAssertEqual(manager?.isRegistered, true)
+        trigger?()
+        manager?.apply(enabled: true, binding: HotKeyBinding.presets[1]) { events.append("focus") }
+        trigger?()
+        manager?.apply(enabled: false, binding: .defaultMainWindow) {}
+        XCTAssertEqual(manager?.isRegistered, false)
+        XCTAssertNil(trigger)
+        manager?.apply(enabled: true, binding: .defaultMainWindow) {}
+        manager?.unregister()
+        manager?.unregister()
+        manager?.apply(enabled: true, binding: .defaultMainWindow) {}
+        manager = nil
+        XCTAssertNil(trigger)
+        XCTAssertEqual(events, ["⌥⌘E", "open", "remove", "⌃⌥E", "focus", "remove",
+                                "⌥⌘E", "remove", "⌥⌘E", "remove"])
+    }
+
+    func testManagerRejectsInvalidBindingAndReportsRegistrationFailure() {
+        var attempts = 0
+        let manager = GlobalHotKeyManager(hooks: .init(register: { _, _ in
+            attempts += 1
+            return .failure(.registrationFailed(-9878))
+        }, unregister: { _ in XCTFail("没有已注册的快捷键") }))
+        manager.apply(enabled: true, binding: .init(keyCode: 0, modifiers: 0)) {}
+        XCTAssertEqual(manager.lastError, .invalidBinding)
+        XCTAssertEqual(attempts, 0)
+        manager.apply(enabled: true, binding: .defaultMainWindow) {}
+        XCTAssertEqual(manager.lastError, .registrationFailed(-9878))
+        XCTAssertEqual(attempts, 1)
+        XCTAssertFalse(manager.isRegistered)
+        manager.apply(enabled: false, binding: .defaultMainWindow) {}
+        XCTAssertNil(manager.lastError)
+    }
+
+    @MainActor
+    func testRouterStartupTriggerSettingsAndTermination() throws {
+        var trigger: (() -> Void)?
+        var registered: [HotKeyBinding] = []
+        var removals = 0
+        var presentations = 0
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
+            applyActivationPolicy: { _ in }, activateApp: { XCTFail("不应激活应用") },
+            installMainMenu: { _, _ in },
+            globalHotKeyHooks: .init(register: { binding, callback in
+                registered.append(binding)
+                if binding == HotKeyBinding.presets[2] { return .failure(.registrationFailed(-9878)) }
+                trigger = callback
+                return .success(NSObject())
+            }, unregister: { _ in
+                trigger = nil
+                removals += 1
+            }),
+            presentMainWindow: { window in
+                XCTAssertFalse(window.isVisible)
+                presentations += 1
+            }
+        ))
+        XCTAssertTrue(registered.isEmpty)
+        router.installMenuAndInitialPolicy(into: .shared)
+        let settings = router.settingsWindow.model
+        XCTAssertEqual(registered, [.defaultMainWindow])
+        XCTAssertTrue(settings.globalHotKeyEnabled)
+        XCTAssertEqual(runtime.model.globalHotKeyDisplay, "⌥⌘E")
+        trigger?()
+        let first = try XCTUnwrap(router.mainWindows.values.first)
+        first.model.selectSection(.mesh)
+        trigger?()
+        XCTAssertEqual(presentations, 2)
+        XCTAssertEqual(router.mainWindows.count, 1)
+        XCTAssertEqual(first.model.destination.section, .mesh)
+        settings.selectGlobalHotKeyBinding(HotKeyBinding.presets[1])
+        XCTAssertEqual(GlobalHotKeySettings.binding(in: defaults), HotKeyBinding.presets[1])
+        XCTAssertEqual(runtime.model.globalHotKeyDisplay, "⌃⌥E")
+        settings.selectGlobalHotKeyEnabled(false)
+        XCTAssertFalse(GlobalHotKeySettings.isEnabled(in: defaults))
+        XCTAssertNil(runtime.model.globalHotKeyDisplay)
+        XCTAssertNil(trigger)
+        settings.selectGlobalHotKeyBinding(.init(keyCode: UInt32(kVK_ANSI_Q), modifiers: UInt32(cmdKey)))
+        settings.selectGlobalHotKeyEnabled(true)
+        XCTAssertNotNil(settings.globalHotKeyConflict)
+        XCTAssertEqual(registered.count, 2)
+        settings.selectGlobalHotKeyBinding(HotKeyBinding.presets[2])
+        XCTAssertNil(settings.globalHotKeyConflict)
+        XCTAssertTrue(settings.globalHotKeyError?.contains("-9878") == true)
+        XCTAssertNil(runtime.model.globalHotKeyDisplay)
+        settings.selectGlobalHotKeyBinding(.defaultMainWindow)
+        XCTAssertNil(settings.globalHotKeyError)
+        XCTAssertTrue(router.hotKeyManager.isRegistered)
+        router.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+        XCTAssertFalse(router.hotKeyManager.isRegistered)
+        XCTAssertNil(trigger)
+        XCTAssertEqual(removals, 3)
+        first.window?.close()
+    }
+}

@@ -139,12 +139,7 @@ struct SettingsView: View {
             themeSettings(theme)
             launchSettings(theme)
             behaviorSettings(theme)
-            settingsHeader(theme, icon: "keyboard", color: theme.textSecondary,
-                           title: tr("全局快捷键", "Global Shortcuts"),
-                           subtitle: tr("菜单栏弹窗与热键更新后，可在这里自定义全局快捷键。",
-                                        "Global shortcut customization is coming in the Popover and HotKey update."))
-                .padding(12)
-                .glassCard(theme)
+            globalHotKeySettings(theme)
         case .accounts:
             clusterSettings(theme)
             accountSettings(theme)
@@ -162,6 +157,50 @@ struct SettingsView: View {
             logSettings(theme)
             aboutSettings(theme)
         }
+    }
+
+    private func globalHotKeySettings(_ theme: PanelTheme) -> some View {
+        let binding = windowModel.globalHotKeyBinding
+        let choices = HotKeyBinding.presets.contains(binding) ? HotKeyBinding.presets : HotKeyBinding.presets + [binding]
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                settingsHeader(theme, icon: "keyboard", color: theme.controlAccent,
+                               title: tr("全局快捷键", "Global Shortcuts"),
+                               subtitle: tr("使用 Carbon 打开或聚焦主窗口，无需辅助功能权限。",
+                                            "Open or focus the main window via Carbon. No Accessibility permission required."))
+                Toggle(tr("启用全局快捷键", "Enable Global Shortcut"), isOn: Binding(
+                    get: { windowModel.globalHotKeyEnabled }, set: windowModel.selectGlobalHotKeyEnabled
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .tint(theme.statusHealthy)
+                .scaleEffect(0.78)
+            }
+            HStack {
+                Text(tr("打开主窗口", "Open Main Window"))
+                Spacer()
+                Picker(tr("快捷键", "Shortcut"), selection: Binding(
+                    get: { windowModel.globalHotKeyBinding }, set: windowModel.selectGlobalHotKeyBinding
+                )) {
+                    ForEach(choices, id: \.self) { Text($0.displayString).tag($0) }
+                }
+                .labelsHidden()
+                .fixedSize()
+                Button(tr("恢复默认", "Reset Default")) {
+                    windowModel.selectGlobalHotKeyBinding(.defaultMainWindow)
+                }
+                .disabled(binding == .defaultMainWindow)
+            }
+            if let conflict = windowModel.globalHotKeyConflict {
+                StateBadge(text: conflict, color: theme.statusWarning)
+            }
+            if let error = windowModel.globalHotKeyError {
+                Text(error).font(.caption).foregroundStyle(theme.statusCritical)
+            }
+        }
+        .foregroundStyle(theme.textPrimary)
+        .padding(12)
+        .glassCard(theme)
     }
 
     private func behaviorSettings(_ theme: PanelTheme) -> some View {

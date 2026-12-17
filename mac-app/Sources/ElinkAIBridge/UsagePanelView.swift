@@ -56,7 +56,10 @@ final class PanelModel: ObservableObject {
     @Published var language: AppLanguage = AppLanguage.current
     @Published var theme: AppTheme = AppTheme.current
     @Published var panelMaxHeight: CGFloat = 700
+    @Published var globalHotKeyDisplay: String?
 
+    var onPopOut: ((WorkspaceDestination, Bool) -> Void)?
+    var onQuitApp: (() -> Void)?
     var onSetMode: ((String) -> Void)?
     var onDeviceRefresh: ((String) -> Void)?
     var onOpenSettings: ((SettingsSection?) -> Void)?
@@ -807,22 +810,26 @@ struct ProviderCard: View {
     var cost: CostSummary?
     // Code Assist may report a daily quota while Antigravity reports a 5h pool.
     var primaryIsFiveHour = true
+    var compact = false
     let onOpenStats: () -> Void
     @State private var hovering = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
+            HStack(spacing: compact ? 4 : 6) {
                 PixelPetView(art: pet, color: accent)
                     .frame(width: 28, height: 20)
                 Text(name)
                     .font(.system(size: 12, weight: .semibold, design: .rounded))
                     .foregroundStyle(theme.textPrimary)
-                Spacer()
-                Image(systemName: "chart.bar.xaxis")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(theme.textTertiary)
-                    .opacity(hovering ? 1 : 0)
+                    .fixedSize(horizontal: compact, vertical: false)
+                Spacer(minLength: compact ? 0 : nil)
+                if !compact {
+                    Image(systemName: "chart.bar.xaxis")
+                        .font(.system(size: 9, weight: .semibold))
+                        .foregroundStyle(theme.textTertiary)
+                        .opacity(hovering ? 1 : 0)
+                }
                 StateBadge(text: stateText, color: stateColor)
                     .fixedSize(horizontal: true, vertical: false)
             }
@@ -876,9 +883,9 @@ struct ProviderCard: View {
             } else {
                 quotaSection(status, owner: .init(nil))
             }
-            if let cost, !cost.isEmpty {
+            if !compact, let cost, !cost.isEmpty {
                 costSection(cost)
-            } else if status.tokensToday > 0 {
+            } else if !compact, status.tokensToday > 0 {
                 HStack(spacing: 3) {
                     Image(systemName: "number.circle.fill")
                         .font(.system(size: 7))
@@ -887,7 +894,7 @@ struct ProviderCard: View {
                 }
                 .foregroundStyle(theme.textSecondary)
             }
-            if status.tokensToday > 0 {
+            if !compact, status.tokensToday > 0 {
                 ForEach(status.modelUsageToday, id: \.model) { usage in
                     HStack {
                         Text(usage.model)
@@ -903,7 +910,7 @@ struct ProviderCard: View {
                 }
             }
         }
-        .padding(12)
+        .padding(compact ? 9 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .glassCard(theme)
         .scaleEffect(hovering ? 1.015 : 1.0)
@@ -917,9 +924,9 @@ struct ProviderCard: View {
     private func quotaSection(_ status: AgentStatus, owner: UsagePresentation.QuotaOwner) -> some View {
         let primaryLabel = primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary")
         if let percent = status.primary.percent {
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
+            HStack(alignment: compact ? .center : .firstTextBaseline, spacing: 2) {
                 Text("\(Int(percent))")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .font(.system(size: compact ? 28 : 30, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.textPrimary)
                     .contentTransition(.numericText())
                     .fixedSize()
@@ -928,18 +935,18 @@ struct ProviderCard: View {
                     .foregroundStyle(theme.textTertiary)
                     .fixedSize()
                 Spacer(minLength: 3)
-                quotaTitle(primaryLabel, owner: owner)
+                quotaTitle(primaryLabel, owner: owner, primary: true)
             }
             UsageBar(percent: percent, theme: theme)
             resetLine(status.primary.resetMinutes)
         } else {
-            HStack(alignment: .firstTextBaseline, spacing: 2) {
+            HStack(alignment: compact ? .center : .firstTextBaseline, spacing: 2) {
                 Text("—")
-                    .font(.system(size: 30, weight: .bold, design: .rounded))
+                    .font(.system(size: compact ? 28 : 30, weight: .bold, design: .rounded))
                     .foregroundStyle(theme.textTertiary)
                     .fixedSize()
                 Spacer(minLength: 3)
-                quotaTitle(primaryLabel, owner: owner)
+                quotaTitle(primaryLabel, owner: owner, primary: true)
             }
             // 没有活跃窗口时也要占住进度条那一格。两张卡并排，这一段短了
             // 一条进度条的高度，下面的 7 天进度条就会左右错开——一眼看得出来。
@@ -1003,8 +1010,10 @@ struct ProviderCard: View {
         }
     }
 
-    private func quotaTitle(_ title: String, owner: UsagePresentation.QuotaOwner) -> some View {
-        HStack(spacing: 4) {
+    private func quotaTitle(_ title: String, owner: UsagePresentation.QuotaOwner, primary: Bool = false) -> some View {
+        let layout = compact && primary ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 2))
+                                        : AnyLayout(HStackLayout(spacing: 4))
+        return layout {
             Text(title)
                 .font(.system(size: 9, weight: .medium))
                 .foregroundStyle(theme.textSecondary)
@@ -1014,6 +1023,7 @@ struct ProviderCard: View {
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(accent)
                     .lineLimit(1)
+                    .minimumScaleFactor(compact ? 0.88 : 1)
                     .truncationMode(.middle)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)

@@ -11,6 +11,8 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
             Log.flush()
             NSApp.terminate(nil)
         }
+        var globalHotKeyHooks: GlobalHotKeyManager.Hooks = .live
+        var closePopover: (PreviewPopoverController) -> Void = { $0.close() }
         var presentMainWindow: ((NSWindow) -> Void)?
         var presentSettingsWindow: ((NSWindow) -> Void)?
         var isWindowMiniaturized: (NSWindow) -> Bool = { $0.isMiniaturized }
@@ -18,6 +20,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     let runtime: AppRuntime
+    let hotKeyManager: GlobalHotKeyManager
     let popover: PreviewPopoverController
     let settingsWindow: SettingsWindowController
     private(set) var mainWindows: [UUID: MainWindowController] = [:]
@@ -33,13 +36,28 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     init(runtime: AppRuntime, defaults: UserDefaults = .standard, hooks: Hooks = Hooks()) {
         self.runtime = runtime
+        self.hotKeyManager = GlobalHotKeyManager(hooks: hooks.globalHotKeyHooks)
         self.popover = PreviewPopoverController(runtime: runtime)
         self.settingsWindow = SettingsWindowController(runtime: runtime, presentWindow: hooks.presentSettingsWindow)
         self.defaults = defaults
         self.hooks = hooks
         super.init()
         runtime.isSettingsWindowOpen = { [weak self] in self?.settingsWindow.window != nil }
+        runtime.model.onPopOut = { [weak self] destination, createNew in
+            _ = self?.popOut(to: destination, createNew: createNew)
+        }
+        runtime.model.onQuitApp = { [weak self] in self?.quitApplication(nil) }
         runtime.model.onOpenSettings = { [weak self] section in self?.showSettingsWindow(section: section) }
+        settingsWindow.model.onSelectGlobalHotKeyEnabled = { [weak self] enabled in
+            guard let self else { return }
+            GlobalHotKeySettings.setEnabled(enabled, in: self.defaults)
+            self.applyGlobalHotKey()
+        }
+        settingsWindow.model.onSelectGlobalHotKeyBinding = { [weak self] binding in
+            guard let self else { return }
+            GlobalHotKeySettings.setBinding(binding, in: self.defaults)
+            self.applyGlobalHotKey()
+        }
         settingsWindow.model.onSelectWindowCloseBehavior = { [weak self] in self?.setWindowCloseBehavior($0) }
         settingsWindow.model.onSelectDockVisibilityPolicy = { [weak self] in self?.setDockVisibilityPolicy($0) }
         settingsWindow.onVisibilityChange = { [weak self] visible in
@@ -60,16 +78,51 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func installMenuAndInitialPolicy(into app: NSApplication) {
         hooks.installMainMenu(app, self)
+        applyGlobalHotKey()
         languageChanges = runtime.model.$language.removeDuplicates().dropFirst().sink { [weak self, weak app] language in
             guard let self, let app else { return }
             // tr 读取共享偏好，也支持直接通过模型切换语言。
             if AppLanguage.current != language { AppLanguage.current = language }
             self.hooks.installMainMenu(app, self)
+            self.updateHotKeyMessages(conflict: self.hotKeyConflict)
             self.settingsWindow.updateTitle()
             for controller in self.mainWindows.values { controller.updateTitle() }
             self.accountWindow?.title = tr("Elink AI 账户", "Elink AI Account")
         }
         syncActivationPolicy()
+    }
+
+    private var hotKeyConflict: String? {
+        settingsWindow.model.globalHotKeyBinding.conflictDescription(
+            against: NSApp.mainMenu ?? AppMenu.makeMainMenu(target: nil)
+        )
+    }
+
+    private func applyGlobalHotKey() {
+        let model = settingsWindow.model
+        model.globalHotKeyEnabled = GlobalHotKeySettings.isEnabled(in: defaults)
+        model.globalHotKeyBinding = GlobalHotKeySettings.binding(in: defaults)
+        let conflict = hotKeyConflict
+        hotKeyManager.apply(enabled: model.globalHotKeyEnabled && conflict == nil,
+                            binding: model.globalHotKeyBinding) { [weak self] in
+            self?.showMainWindow(nil)
+        }
+        runtime.model.globalHotKeyDisplay = hotKeyManager.isRegistered ? model.globalHotKeyBinding.displayString : nil
+        updateHotKeyMessages(conflict: conflict)
+    }
+
+    private func updateHotKeyMessages(conflict: String?) {
+        let model = settingsWindow.model
+        model.globalHotKeyConflict = conflict
+        switch hotKeyManager.lastError {
+        case .invalidBinding:
+            model.globalHotKeyError = tr("快捷键无效", "Invalid shortcut")
+        case let .registrationFailed(status):
+            model.globalHotKeyError = tr("无法注册快捷键（\(status)），请尝试其他组合。",
+                                         "Couldn’t register shortcut (\(status)). Try another combination.")
+        case nil:
+            model.globalHotKeyError = nil
+        }
     }
 
     static func desiredActivationPolicy(openRegularWindowCount: Int,
@@ -131,16 +184,16 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     func showSettingsWindow(section: SettingsSection?, anchor: SettingsWindowModel.ScrollAnchor? = nil) {
-        popover.close()
         appHidden = false
         runtime.registerSurface(.settings)
         registerRegularWindow(.settings)
         syncBehaviorSettings()
         settingsWindow.show(section: section, anchor: anchor, activate: hooks.activateApp)
+        hooks.closePopover(popover)
     }
 
     func showAccountWindow() {
-        popover.close()
+        hooks.closePopover(popover)
         registerRegularWindow(.cloudAuth)
         if let accountWindow {
             bringAccountWindowToFront(accountWindow)
@@ -211,6 +264,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        hotKeyManager.unregister()
         Log.flush()
     }
 
@@ -236,8 +290,12 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         lastFocusedMainWindowID.flatMap { mainWindows[$0] } ?? mainWindows.values.first
     }
 
+    func popOut(to destination: WorkspaceDestination = WorkspaceDestination(),
+                createNew: Bool = false) -> MainWindowController {
+        openMainWindow(destination: destination, createNew: createNew)
+    }
+
     func openMainWindow(destination: WorkspaceDestination? = nil, createNew: Bool = false) -> MainWindowController {
-        popover.close()
         appHidden = false
         let controller: MainWindowController
         if !createNew, let existing = focusedOrAnyMainWindow() {
@@ -270,6 +328,8 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         setMainWindowVisible(controller, true)
         registerRegularWindow(controller.surfaceID)
         controller.show(activate: hooks.activateApp)
+        // 主窗口接管轮询后再关闭弹窗，避免最后一个界面注销触发停表。
+        hooks.closePopover(popover)
         return controller
     }
 
