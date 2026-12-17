@@ -93,6 +93,8 @@ final class MeshMonitor: ObservableObject {
     private var lighthouseURL: URL?
     private let windowSeconds: TimeInterval
     private let queue = DispatchQueue(label: "ai.elink.mesh-monitor", qos: .utility)
+    private let refreshLock = NSLock()
+    private var refreshPending = false
     private let session: URLSession
     private var timer: Timer?
     private var roster: [MeshRosterHost] = []
@@ -149,8 +151,18 @@ final class MeshMonitor: ObservableObject {
     /// 守卫不能省：探测队列是串行的，一轮全网约四秒（不通的节点各占一次超时），反复
     /// 开关面板会把 sweep 排成队列，变成持续发包。
     func refreshIfStale(maxAge: TimeInterval = 10, now: Date = Date()) {
-        guard lighthouseURL != nil, Self.isStale(updatedAt, maxAge: maxAge, now: now) else { return }
-        queue.async { [weak self] in self?.runOnce() }
+        guard configured, Self.isStale(updatedAt, maxAge: maxAge, now: now) else { return }
+        refreshLock.lock()
+        defer { refreshLock.unlock() }
+        guard !refreshPending else { return }
+        refreshPending = true
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.runOnce()
+            DispatchQueue.main.async {
+                self.refreshLock.withLock { self.refreshPending = false }
+            }
+        }
     }
 
     /// 从未探测过也算旧：那正是最需要补一轮的时候。

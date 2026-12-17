@@ -82,13 +82,14 @@ do {
 }
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
-// 不显示菜单栏的应用同样需要主菜单：面板里每个输入框的 Cmd+C/V 都靠它分发
-EditMenu.install(into: app)
-let menu = MenuBarController(runtime: runtime)
-_ = menu
+let router = WindowRouter(runtime: runtime)
+app.delegate = router
+router.installMenuAndInitialPolicy(into: app)
+let menu = MenuBarController(router: router)
 linkMonitor.start()
 // 没配 lighthouse 就不起探测：没有名册就没有设备清单，空转只会白发包
 if MeshMonitor.lighthouseURL(from: MeshMonitor.lighthouse) != nil { meshMonitor.start() }
 usage.start()
-app.run()
+withExtendedLifetime((router, menu)) {
+    app.run()
+}

@@ -551,6 +551,39 @@ final class MeshTests: XCTestCase {
 
     /// 守卫的意义：反复开关面板不能把 sweep 排成队列。探测队列是串行的，一轮全网
     /// 约四秒，堆几轮就变成持续发包。
+    func testRefreshIfStaleCoalescesSweepsUntilTheRosterReturns() {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        let release = DispatchSemaphore(value: 0)
+        var calls = 0
+        CloudAPIStub.handler = { request in
+            if request.url?.path == "/roster" {
+                calls += 1
+                if calls == 1 { XCTAssertEqual(release.wait(timeout: .now() + 2), .success) }
+            }
+            return (200, "{}")
+        }
+        defer { CloudAPIStub.handler = nil }
+        let monitor = MeshMonitor(store: UsageStore(path: ":memory:"),
+                                  lighthouseURL: URL(string: "https://mesh.test/roster"),
+                                  session: URLSession(configuration: config))
+        func waitForQueue() {
+            let drained = expectation(description: "history request after sweeps")
+            monitor.fetchLighthouseHistory(window: 3600) { _ in drained.fulfill() }
+            wait(for: [drained], timeout: 3)
+        }
+
+        monitor.refreshIfStale()
+        monitor.refreshIfStale()
+        release.signal()
+        waitForQueue()
+        XCTAssertEqual(calls, 1)
+
+        monitor.refreshIfStale(now: Date().addingTimeInterval(11))
+        waitForQueue()
+        XCTAssertEqual(calls, 2)
+    }
+
     func testRefreshSkipsWhenTheDataIsStillFresh() {
         let now = Date(timeIntervalSince1970: 1_700_000_000)
         XCTAssertFalse(MeshMonitor.isStale(now.addingTimeInterval(-3), maxAge: 10, now: now))
