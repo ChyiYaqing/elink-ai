@@ -346,6 +346,7 @@ struct ReceiptView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var range: StatsRange = .day
     @State private var receipt: UsageReceipt?
+    @State private var loadGeneration: UInt64 = 0
     @State private var paperHeight: CGFloat = 520
     @State private var phase: Phase = .printing
     @State private var printTask: Task<Void, Never>?
@@ -400,7 +401,11 @@ struct ReceiptView: View {
         .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { load() }
-        .onDisappear { printTask?.cancel() }
+        .onDisappear {
+            loadGeneration &+= 1
+            printTask?.cancel()
+        }
+        .onChange(of: clusterEnabled) { _ in load() }
         .onChange(of: range) { value in
             Log.user("change receipt range to \(value.rawValue)")
             load()
@@ -497,6 +502,7 @@ struct ReceiptView: View {
                 Spacer()
                 PillButton(title: tr("再出一张", "Print again"), icon: "printer", theme: theme) {
                     Log.user("reprint usage receipt")
+                    resetPrint()
                     startPrint()
                 }
             } else {
@@ -690,6 +696,10 @@ struct ReceiptView: View {
     }
 
     private func load() {
+        loadGeneration &+= 1
+        let generation = loadGeneration
+        resetPrint()
+        receipt = nil
         let range = range
         let store = store
         let now = Date()
@@ -709,8 +719,7 @@ struct ReceiptView: View {
             let result = UsageReceipt.make(range: range, now: now, usage: usage,
                                            modelCategories: categories, sessions: sessions)
             DispatchQueue.main.async {
-                // 读库期间又切了范围：丢掉过期结果
-                guard range == self.range else { return }
+                guard generation == loadGeneration, range == self.range else { return }
                 receipt = result
                 startPrint()
             }
@@ -720,21 +729,24 @@ struct ReceiptView: View {
     /// 出纸时长
     static let printDuration: TimeInterval = 1.4
 
-    /// 走纸：一段连续动画匀速吐出来，末尾放缓停下。
-    ///
-    /// 不再分步一顿一顿地走：停顿在屏幕上读出来就是掉帧，每一步还要把整张小票重算一遍。
-    private func startPrint() {
+    private func resetPrint() {
         printTask?.cancel()
         phase = .printing
-        tear.seed = UInt64.random(in: 1...UInt64.max)
-        tear.drag = .zero
-        tear.fromRight = false
-        tear.resting = false
         shareImage = nil
         sharePNG = nil
         savedURL = nil
         exportFailed = false
         copied = false
+    }
+
+    /// 走纸：一段连续动画匀速吐出来，末尾放缓停下。
+    ///
+    /// 不再分步一顿一顿地走：停顿在屏幕上读出来就是掉帧，每一步还要把整张小票重算一遍。
+    private func startPrint() {
+        tear.seed = UInt64.random(in: 1...UInt64.max)
+        tear.drag = .zero
+        tear.fromRight = false
+        tear.resting = false
         tear.printProgress = 0
         guard !reduceMotion else {
             tear.printProgress = 1

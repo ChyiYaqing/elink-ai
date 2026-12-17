@@ -66,8 +66,8 @@ struct SessionsWorkspaceView: View {
             .glassCard(theme)
             if let selected {
                 SessionDetailView(session: selected, theme: theme, loadInspection: { target, completion in
-                    model.onInspectSession?(target, completion)
-                }, layout: .regular, onBack: {})
+                    model.onInspectSession?(target, windowModel.id, completion)
+                }, layout: .regular, isVisible: windowModel.isVisible, onBack: {})
                 .id(selected.id)
                 .glassCard(theme)
             } else {

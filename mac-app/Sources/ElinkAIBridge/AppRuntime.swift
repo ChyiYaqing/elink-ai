@@ -336,8 +336,8 @@ final class AppRuntime {
             Log.user("agent sessions \(enabled ? "enabled" : "disabled")")
             self.reloadAgentSessions()
         }
-        model.onInspectSession = { [weak self] session, completion in
-            self?.sessionMonitor.inspect(session: session, completion: completion)
+        model.onInspectSession = { [weak self] session, consumer, completion in
+            self?.sessionMonitor.inspect(session: session, consumer: consumer, completion: completion)
         }
         model.onCloseSessionInspection = { [weak self] in
             guard let self, !self.activeSurfaces.contains(where: {

@@ -55,6 +55,16 @@ struct MainWorkspaceView: View {
         .environment(\.colorScheme, appearance.scheme ?? scheme)
     }
 
+    private var accountScopeKey: String {
+        Self.accountScopeKey(identity: cloud.identity, clusterEnabled: cluster.enabled)
+    }
+
+    static func accountScopeKey(identity: CloudIdentity?, clusterEnabled: Bool) -> String {
+        // 退出后仍保留 owner，登录状态也必须参与区分。
+        let owner = identity?.owner
+        return "\(owner?.email ?? "")|\(owner?.keyDigest.base64EncodedString() ?? "")|\(identity?.session != nil)|\(clusterEnabled)"
+    }
+
     private var cloudStatus: String {
         if cloud.needsLogin { return tr("登录已过期", "Sign-in expired") }
         if cloud.syncing { return tr("云同步中…", "Syncing…") }
@@ -139,13 +149,14 @@ struct MainWorkspaceView: View {
                            clusterNodes: cluster.enabled ? cluster.nodes : [], store: cluster.store,
                            layout: .regular, onSelectProvider: { windowModel.destination.provider = $0 },
                            onBack: {})
-                .id(activeProvider)
+                .id("\(activeProvider)|\(accountScopeKey)")
                 .glassCard(theme)
         case .sessions:
             SessionsWorkspaceView(model: model, windowModel: windowModel, theme: theme)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
                         layout: .regular, onBack: {})
+                .id(accountScopeKey)
                 .glassCard(theme)
         case .mesh:
             MeshDetailView(mesh: mesh, panel: model, theme: theme, layout: .regular,

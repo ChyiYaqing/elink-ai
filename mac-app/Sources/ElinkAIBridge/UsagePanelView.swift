@@ -70,7 +70,7 @@ final class PanelModel: ObservableObject {
     var onCopyBridgeAddress: (() -> Void)?
     var onOpenDeviceStatus: (() -> Void)?
     var onSetAgentSessionsEnabled: ((Bool) -> Void)?
-    var onInspectSession: ((AgentSession, @escaping (SessionInspection) -> Void) -> Void)?
+    var onInspectSession: ((AgentSession, AnyHashable, @escaping (SessionInspection) -> Void) -> Void)?
     var onCloseSessionInspection: (() -> Void)?
     var onSaveClaudeToken: ((String, @escaping (Bool) -> Void) -> Void)?
     var onRemoveClaudeToken: (() -> Bool)?
@@ -254,7 +254,7 @@ struct UsagePanelView: View {
                         theme: theme,
                         loadInspection: { target, completion in
                             if let loader = model.onInspectSession {
-                                loader(target, completion)
+                                loader(target, UISurfaceID.popover, completion)
                             } else {
                                 DispatchQueue.global(qos: .userInitiated).async {
                                     let res = SessionScanner.inspectFile(

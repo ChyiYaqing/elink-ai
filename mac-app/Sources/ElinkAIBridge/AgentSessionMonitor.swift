@@ -2088,6 +2088,7 @@ final class AgentSessionMonitor {
     private let inspectionQueue = DispatchQueue(label: "ai.elink.agent-session-inspect", qos: .userInitiated)
     private let inspectLock = NSLock()
     private var inspectGeneration: UInt64 = 0
+    private var consumerGenerations: [AnyHashable: UInt64] = [:]
 
     func poll(completion: @escaping ([AgentSession]) -> Void) {
         queue.async { [weak self] in
@@ -2101,27 +2102,35 @@ final class AgentSessionMonitor {
         }
     }
 
-    func inspect(session: AgentSession, completion: @escaping (SessionInspection) -> Void) {
-        inspectLock.lock()
-        // 多个窗口可能同时请求不同会话，只有整体清理时才取消已排队的读取。
-        let gen = inspectGeneration
-        inspectLock.unlock()
+    func inspect(session: AgentSession, consumer: AnyHashable = "default",
+                 completion: @escaping (SessionInspection) -> Void) {
+        let (clearGen, reqGen) = inspectLock.withLock {
+            consumerGenerations[consumer, default: 0] &+= 1
+            return (inspectGeneration, consumerGenerations[consumer]!)
+        }
+        let isCurrent = { [weak self] in
+            guard let self else { return false }
+            return self.inspectLock.withLock {
+                self.inspectGeneration == clearGen && self.consumerGenerations[consumer] == reqGen
+            }
+        }
         inspectionQueue.async { [weak self] in
-            guard let self else { return }
-            self.inspectLock.lock()
-            let current = self.inspectGeneration
-            self.inspectLock.unlock()
-            guard gen == current else { return }
+            guard let self, isCurrent() else { return }
             let result = self.scanner.inspect(session: session)
-            DispatchQueue.main.async { completion(result) }
+            guard isCurrent() else { return }
+            DispatchQueue.main.async {
+                guard isCurrent() else { return }
+                completion(result)
+            }
         }
     }
 
     func clearInspectionCache() {
-        inspectLock.lock()
-        inspectGeneration &+= 1
-        inspectLock.unlock()
-        inspectionQueue.async { [weak self] in self?.scanner.clearInspectionCache() }
+        inspectLock.withLock {
+            inspectGeneration &+= 1
+            consumerGenerations.removeAll()
+            inspectionQueue.async { [weak self] in self?.scanner.clearInspectionCache() }
+        }
     }
 
     /// 面板关闭时调用，避免重开时用陈旧的 miss 计数闪现过期存活状态。

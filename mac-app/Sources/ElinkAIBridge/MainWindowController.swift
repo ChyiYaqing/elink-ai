@@ -3,11 +3,13 @@ import Combine
 import SwiftUI
 
 final class MainWindowModel: ObservableObject {
+    let id: UUID
     @Published var destination: WorkspaceDestination
     @Published var isVisible = true
     @Published var columnVisibility: NavigationSplitViewVisibility = .all
 
-    init(destination: WorkspaceDestination = WorkspaceDestination()) {
+    init(id: UUID = UUID(), destination: WorkspaceDestination = WorkspaceDestination()) {
+        self.id = id
         self.destination = destination
     }
 
@@ -44,7 +46,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
          presentWindow: ((NSWindow) -> Void)? = nil, onNewWindow: (() -> Void)? = nil) {
         self.id = id
         self.runtime = runtime
-        self.model = MainWindowModel(destination: destination)
+        self.model = MainWindowModel(id: id, destination: destination)
         self.frameAutosaveName = isPrimary && presentWindow == nil ? frameAutosaveName : nil
         self.presentWindow = presentWindow
         self.onNewWindow = onNewWindow

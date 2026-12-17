@@ -67,6 +67,8 @@ final class MainWorkspaceTests: XCTestCase {
         let first = MainWindowController(runtime: runtime, presentWindow: { _ in })
         let second = MainWindowController(runtime: runtime, isPrimary: false, presentWindow: { _ in })
         XCTAssertNotEqual(first.surfaceID, second.surfaceID)
+        XCTAssertEqual(first.model.id, first.id)
+        XCTAssertEqual(second.model.id, second.id)
         first.model.navigate(to: WorkspaceDestination(section: .usage, provider: "gemini"))
         second.model.navigate(to: WorkspaceDestination(section: .sessions, sessionID: "child"))
         first.model.selectSection(.usage)
@@ -122,12 +124,76 @@ final class MainWorkspaceTests: XCTestCase {
         XCTAssertEqual(host.descendants.compactMap { $0 as? NSSegmentedControl }.first?.isEnabled, false)
     }
 
+    @MainActor
+    func testAccountScopeChangesOnLogoutAccountSwitchAndClusterToggle() {
+        let first = CloudSession(email: "first@example.com", token: "one", secret: .generate(timezone: "UTC"))
+        let second = CloudSession(email: "second@example.com", token: "two", secret: .generate(timezone: "UTC"))
+        let reset = CloudSession(email: first.email, token: "three", secret: .generate(timezone: "UTC"))
+        let identity = CloudIdentity.active(first)
+        let key = MainWorkspaceView.accountScopeKey(identity: identity, clusterEnabled: true)
+        XCTAssertNotEqual(key, MainWorkspaceView.accountScopeKey(identity: .signedOut(identity.owner), clusterEnabled: true))
+        XCTAssertNotEqual(key, MainWorkspaceView.accountScopeKey(identity: .active(second), clusterEnabled: true))
+        XCTAssertNotEqual(key, MainWorkspaceView.accountScopeKey(identity: .active(reset), clusterEnabled: true))
+        XCTAssertNotEqual(key, MainWorkspaceView.accountScopeKey(identity: identity, clusterEnabled: false))
+    }
+
+    @MainActor
+    func testLatestSessionInspectionWins() {
+        let monitor = AgentSessionMonitor()
+        let window = UUID()
+        let latest = expectation(description: "latest session loaded")
+        monitor.inspect(session: session("/nonexistent/one"), consumer: window) { _ in
+            XCTFail("Superseded inspection delivered")
+        }
+        monitor.inspect(session: session("/nonexistent/two"), consumer: window) { _ in latest.fulfill() }
+        wait(for: [latest], timeout: 3)
+    }
+
+    @MainActor
+    func testClearedInspectionCannotDeliverAfterRetry() {
+        let monitor = AgentSessionMonitor()
+        let target = session("/nonexistent/finished", live: false)
+        let retried = expectation(description: "inspection retried after clear")
+        monitor.inspect(session: target) { _ in XCTFail("Cleared inspection delivered") }
+        monitor.clearInspectionCache()
+        monitor.inspect(session: target) { _ in retried.fulfill() }
+        wait(for: [retried], timeout: 3)
+    }
+
+    @MainActor
+    func testSessionInspectionResumesWhenWindowBecomesVisible() {
+        let model = PanelModel()
+        let window = MainWindowModel(destination: WorkspaceDestination(section: .sessions))
+        window.isVisible = false
+        model.agentSessions = [session("finished", live: false)]
+        var requests = 0
+        model.onInspectSession = { _, consumer, completion in
+            XCTAssertEqual(consumer, AnyHashable(window.id))
+            requests += 1
+            // 模拟窗口隐藏时清理缓存，首次请求没有回调。
+            if requests > 1 { completion(SessionInspection(metrics: SessionMetrics(), steps: [])) }
+        }
+        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: theme)
+        let host = render(view, size: NSSize(width: 588, height: 500), "hidden sessions")
+        func setVisible(_ visible: Bool) {
+            window.isVisible = visible
+            host.layoutSubtreeIfNeeded()
+        }
+        XCTAssertEqual(requests, 0)
+        setVisible(true)
+        XCTAssertEqual(requests, 1)
+        setVisible(false)
+        XCTAssertEqual(requests, 1)
+        setVisible(true)
+        XCTAssertEqual(requests, 2)
+    }
+
     func testConcurrentSessionInspectionsBothComplete() {
         let monitor = AgentSessionMonitor()
         let completions = expectation(description: "both session details loaded")
         completions.expectedFulfillmentCount = 2
         for id in ["one", "two"] {
-            monitor.inspect(session: session("/nonexistent/\(id)")) { _ in completions.fulfill() }
+            monitor.inspect(session: session("/nonexistent/\(id)"), consumer: UUID()) { _ in completions.fulfill() }
         }
         wait(for: [completions], timeout: 3)
     }
