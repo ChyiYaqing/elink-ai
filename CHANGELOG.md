@@ -6,6 +6,38 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc1
+
+### Added
+
+- New default **Graphite** macOS desktop theme with restrained light and dark
+  surfaces, crisp 1px hairlines, and high-contrast selection and control
+  accents.
+
+### Changed
+
+- Unified the macOS app into a single Main Workspace window with embedded
+  Settings: opening **Settings** or pressing `⌘,` now switches to the
+  Settings section inside the main window using a top 5-tab bar and inset
+  grouped forms, instead of popping up a separate Settings window.
+- Redesigned the menu bar popover into a compact 372pt vertical overview with
+  horizontal quota bars, tabular figures, inline live sessions, e-paper quick
+  controls, and a streamlined footer (**Open Main Window**, **Settings**,
+  **Quit**).
+- Refined **Washi** and **Violet** themes, sidebar navigation, overview cards,
+  and shared controls to remove loud gradient sidebar blocks, idle badges,
+  repeated clock icons, and stretched empty card space.
+
+### Fixed
+
+- Separated unattributed anonymous quota from local login emails in both the
+  compact popover and overview cards, and preserved cached freshness age,
+  extra-usage or credit-only snapshots, exhausted 5h or model limits, and
+  duplicate-name account disambiguation across multi-account views.
+- Refreshed external settings state (bridge LAN address, launch-at-login, and
+  Claude credential state) when entering embedded Settings from an already-open
+  main window without overwriting unsaved drafts.
+
 ## 0.2.0
 
 ### Added
