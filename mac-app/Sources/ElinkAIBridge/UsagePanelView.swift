@@ -260,8 +260,14 @@ enum UsagePresentation {
                 ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
                 : account.label
             heading = account.displayName
-            headingSuffix = accounts.filter { $0.displayName == account.displayName }.count > 1
-                ? account.id.suffix(6).uppercased() : nil
+            let peers = accounts.filter { $0.displayName == account.displayName }
+            if peers.count > 1 {
+                let suffix = account.id.suffix(6).uppercased()
+                let collision = peers.contains { $0.id != account.id && $0.id.suffix(6).uppercased() == suffix }
+                headingSuffix = collision ? account.id : suffix
+            } else {
+                headingSuffix = nil
+            }
             tagsWindows = account.email == nil && account.unidentified != true
             identityCaption = account.unidentified == true
                 ? tr("账号未识别", "Account unknown") : nil

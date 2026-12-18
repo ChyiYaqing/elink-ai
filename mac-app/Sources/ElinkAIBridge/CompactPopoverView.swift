@@ -145,7 +145,8 @@ struct CompactPopoverView: View {
                             .truncationMode(accounts.first?.unidentified == true ? .tail : .middle).help(heading)
                     }
                 }
-                metric(name == "Gemini" ? tr("主额度", "Primary") : "5h", primary.primary, theme)
+                let primaryLabel = name == "Gemini" ? tr("主额度", "Primary") : "5h"
+                metric(primaryLabel, primary.primary, theme)
                 metric("7d", primary.weekly, theme)
                 ForEach(primary.scopedLimits, id: \.id) { limit in
                     metric(limit.title, limit.window, theme, scoped: true)
@@ -163,7 +164,7 @@ struct CompactPopoverView: View {
                         Text(UsageFormat.credits(balance)).font(.system(size: 12, weight: .semibold))
                     }
                 }
-                providerSummary(primary, accounts, theme)
+                providerSummary(primary, accounts, theme, primaryLabel: primaryLabel)
                 if let note = identity.loginNote {
                     Text(verbatim: note).foregroundStyle(theme.textTertiary).help(note)
                 }
@@ -195,38 +196,72 @@ struct CompactPopoverView: View {
             .monospacedDigit().frame(width: 38, alignment: .trailing)
     }
 
-    static func summary(_ primary: AgentStatus, accounts: [QuotaAccount], now: Date = Date())
+    static func summary(_ primary: AgentStatus, accounts: [QuotaAccount], now: Date = Date(), primaryLabel: String = "5h")
         -> (text: String, warning: Bool, tooltip: String) {
+        func notice(_ status: AgentStatus) -> UsagePresentation.Notice? {
+            if let notice = UsagePresentation.notice(status, now: now) { return notice }
+            guard status.primary.percent == nil, status.weekly.percent == nil, status.error != nil else { return nil }
+            return .init(kind: .failure, text: UsagePresentation.missingPrimaryText(status))
+        }
+
+        func cachedAge(_ status: AgentStatus) -> String? {
+            guard status.usageCached else { return nil }
+            return UsagePresentation.freshnessText(status, now: now) ?? tr("缓存", "Cached")
+        }
+
         let extra = accounts.dropFirst()
-        let missing = primary.primary.percent == nil && primary.weekly.percent == nil
-        let notice = UsagePresentation.notice(primary, now: now)?.text
-            ?? (missing && primary.error != nil ? UsagePresentation.missingPrimaryText(primary) : nil)
-        let failed = extra.contains { $0.usage.error != nil }
+        let primaryNotice = notice(primary)
+        var kinds = Set<UsagePresentation.NoticeKind>()
+        var fullWindows: [String] = []
+        var details: [String] = []
+        for account in extra {
+            let status = account.status
+            let alert = notice(status)
+            if let alert { kinds.insert(alert.kind) }
+            var windows: [String] = []
+            if let percent = status.primary.percent, percent >= 100 {
+                windows.append("\(primaryLabel) \(Int(percent))%")
+            }
+            for limit in status.scopedLimits {
+                if let percent = limit.window.percent, percent >= 100 {
+                    windows.append("\(limit.title) \(Int(percent))%")
+                }
+            }
+            fullWindows += windows
+            let weekly = status.weekly.percent.map { "7d \(Int($0))%" }
+            let fields = [accountLabel(account, among: accounts), weekly] + windows + [cachedAge(status), alert?.text]
+            details.append(fields.compactMap { $0 }.joined(separator: " · "))
+        }
+        let oldestCache = extra.filter { $0.usage.isCached }.min {
+            ($0.usage.fetchedAt ?? .distantPast) < ($1.usage.fetchedAt ?? .distantPast)
+        }
         let extraHighWeekly = extra.compactMap { $0.usage.weekly.percent }.max()
         var peak: String?
         if let high = extraHighWeekly, UsageLevel.level(usedPercent: high) != .healthy {
             peak = tr("最高 7d \(Int(high))%", "peak 7d \(Int(high))%")
         }
-        let warning = primary.usageCached || notice != nil || failed || peak != nil
+        let warning = primary.usageCached || primaryNotice != nil || oldestCache != nil
+            || !kinds.isEmpty || !fullWindows.isEmpty || peak != nil
         let count = tr("另有 \(extra.count) 个账号", extra.count == 1 ? "1 more account" : "\(extra.count) more accounts")
         let summary = [
-            primary.usageCached ? UsagePresentation.freshnessText(primary, now: now) ?? tr("缓存", "Cached") : nil,
+            cachedAge(primary),
             extra.isEmpty ? nil : count,
+            primary.usageCached ? nil : oldestCache.flatMap { cachedAge($0.status) },
+            fullWindows.count > 1 ? tr("有窗口已满", "Window full") : fullWindows.first,
             peak,
-            notice ?? (failed ? tr("更新失败", "Update failed") : nil),
+            primaryNotice?.text,
+            kinds.contains(.limit) ? tr("已达到用量上限", "Usage limit reached") : nil,
+            kinds.contains(.failure) ? tr("更新失败", "Update failed") : nil,
+            kinds.contains(.cachedRateLimit) ? tr("用量更新受限", "Usage updates limited") : nil,
             !warning && !primary.quota.hasWindows ? UsagePresentation.missingPrimaryText(primary) : nil
         ].compactMap { $0 }.joined(separator: " · ")
-        let details = extra.map { account in
-            let weekly = account.usage.weekly.percent.map { "7d \(Int($0))%" }
-            return [accountLabel(account, among: accounts), weekly, account.usage.error]
-                .compactMap { $0 }.joined(separator: " · ")
-        }
         return (summary, warning, ([summary] + details).joined(separator: "\n"))
     }
 
     @ViewBuilder
-    private func providerSummary(_ primary: AgentStatus, _ accounts: [QuotaAccount], _ theme: PanelTheme) -> some View {
-        let summary = Self.summary(primary, accounts: accounts)
+    private func providerSummary(_ primary: AgentStatus, _ accounts: [QuotaAccount], _ theme: PanelTheme,
+                                 primaryLabel: String) -> some View {
+        let summary = Self.summary(primary, accounts: accounts, primaryLabel: primaryLabel)
         if !summary.text.isEmpty {
             Text(summary.text).lineLimit(1)
                 .foregroundStyle(summary.warning ? theme.statusWarning : theme.textTertiary)

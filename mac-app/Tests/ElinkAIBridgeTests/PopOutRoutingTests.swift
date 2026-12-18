@@ -306,7 +306,72 @@ final class PopOutRoutingTests: XCTestCase {
         other.usage.error = "HTTP 500"
         let mixed = CompactPopoverView.summary(first.status, accounts: [first, other, second])
         XCTAssertTrue(mixed.text.contains("7d 100%"))
-        XCTAssertTrue(mixed.tooltip.contains("Other · 7d 51% · HTTP 500"))
+        XCTAssertTrue(mixed.text.contains(tr("更新失败", "Update failed")))
+        XCTAssertTrue(mixed.tooltip.contains("Other · 7d 51% · " + tr("更新失败", "Update failed") + " · HTTP 500"))
+    }
+
+    @MainActor
+    func testSecondaryCachedPeakShowsAgeInSummaryAndAccountDetail() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
+        let cached = ProviderUsage(weekly: .init(percent: 95), fetchedAt: now.addingTimeInterval(-7200), isCached: true)
+        let second = QuotaAccount(id: "b", label: "Work", usage: cached)
+        let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
+        let age = tr("缓存 · 2小时前", "Cached · 2h ago")
+        XCTAssertTrue(summary.warning)
+        XCTAssertTrue(summary.text.contains(age))
+        XCTAssertTrue(summary.text.contains("7d 95%"))
+        XCTAssertEqual(summary.tooltip.components(separatedBy: "\n").last, "Work · 7d 95% · " + age)
+    }
+
+    @MainActor
+    func testSecondaryRateLimitShowsExceededQuotaAndReset() throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
+        let usage = ProviderUsage(weekly: .init(percent: 100, resetMinutes: 30), error: "HTTP 429")
+        let second = QuotaAccount(id: "b", label: "Work", usage: usage)
+        let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
+        let notice = try XCTUnwrap(UsagePresentation.notice(second.status, now: now))
+        XCTAssertTrue(summary.warning)
+        XCTAssertTrue(summary.text.contains(tr("已达到用量上限", "Usage limit reached")))
+        XCTAssertTrue(summary.tooltip.contains("Work · 7d 100% · " + notice.text))
+        XCTAssertFalse(summary.tooltip.contains(tr("更新失败", "Update failed")))
+        XCTAssertFalse(summary.tooltip.contains("HTTP 429"))
+    }
+
+    @MainActor
+    func testSecondaryCachedRateLimitSuppressesNoticeOnlyWhileFresh() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
+        for minutes in [5, 20] {
+            let usage = ProviderUsage(weekly: .init(percent: 30), error: "HTTP 429",
+                                      fetchedAt: now.addingTimeInterval(-Double(minutes * 60)), isCached: true)
+            let second = QuotaAccount(id: "b", label: "Work", usage: usage)
+            let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
+            XCTAssertTrue(summary.warning)
+            XCTAssertTrue(summary.text.contains(tr("缓存", "Cached")))
+            XCTAssertEqual(summary.text.contains(tr("用量更新受限", "Usage updates limited")), minutes == 20)
+            XCTAssertFalse(summary.tooltip.contains(tr("更新失败", "Update failed")))
+            XCTAssertFalse(summary.tooltip.contains("HTTP 429"))
+        }
+    }
+
+    @MainActor
+    func testSecondaryExhaustedWindowsWarnDespiteLowWeeklyUsage() {
+        let usage = ProviderUsage(primary: .init(percent: 10), weekly: .init(percent: 20))
+        let first = QuotaAccount(id: "a", label: "Primary", usage: usage)
+        for window in ["5h", "Opus"] {
+            var second = QuotaAccount(id: "b", label: "Work", usage: usage)
+            if window == "5h" {
+                second.usage.primary.percent = 100
+            } else {
+                second.usage.scopedLimits = [ScopedLimit(id: "opus", title: window, window: .init(percent: 100))]
+            }
+            let summary = CompactPopoverView.summary(first.status, accounts: [first, second])
+            XCTAssertTrue(summary.warning)
+            XCTAssertTrue(summary.text.contains("\(window) 100%"))
+            XCTAssertTrue(summary.tooltip.contains("Work · 7d 20% · \(window) 100%"))
+        }
     }
 
     @MainActor
@@ -318,6 +383,20 @@ final class PopOutRoutingTests: XCTestCase {
         let summary = CompactPopoverView.summary(first.status, accounts: accounts)
         XCTAssertEqual(identity.heading, "Work · ABC123")
         XCTAssertEqual(summary.tooltip.split(separator: "\n").last, "Work · DEF456")
+    }
+
+    @MainActor
+    func testDuplicateQuotaNamesWithMatchingSuffixUseFullIDs() {
+        let work = QuotaAccount(id: "work-claude", label: "Claude", usage: ProviderUsage())
+        let home = QuotaAccount(id: "home-claude", label: "Claude", usage: ProviderUsage())
+        for (first, second) in [(work, home), (home, work)] {
+            let accounts = [first, second]
+            XCTAssertEqual(UsagePresentation.QuotaOwner(first, among: accounts).headingSuffix, first.id)
+            let identity = CompactPopoverView.quotaIdentity(AgentStatus(accounts: accounts), localEmail: nil)
+            let summary = CompactPopoverView.summary(first.status, accounts: accounts)
+            XCTAssertEqual(identity.heading, "Claude · \(first.id)")
+            XCTAssertEqual(summary.tooltip.components(separatedBy: "\n").last, "Claude · \(second.id)")
+        }
     }
 
     @MainActor
