@@ -16,22 +16,22 @@ struct VpsCard: View {
                 // 紧凑头部：与 Nebula、电子纸两张卡保持同一套样式，折叠时三张同高。
                 HStack(spacing: 6) {
                     Image(systemName: "server.rack")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.textSecondary)
                     Text(tr("服务器", "Servers"))
-                        .font(.system(size: 12, weight: .semibold, design: .rounded))
+                        .font(.system(size: 14, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
                     Spacer()
                     StateBadge(text: "\(runningCount)/\(monitor.servers.count)",
                                color: healthy ? theme.statusHealthy : theme.statusWarning)
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.textTertiary)
                 }
                 .padding(.horizontal, 12)
                 .padding(.top, 12)
                 .frame(maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
+                .rowHighlight(theme)
             }
             .buttonStyle(.plain)
             .accessibilityLabel(tr("服务器", "Servers"))
@@ -40,11 +40,11 @@ struct VpsCard: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(Self.subtitle(total: monitor.servers.count, running: runningCount,
                                    updatedAt: monitor.updatedAt))
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
                 if monitor.servers.isEmpty {
                     Text(tr("正在读取 KiwiVM…", "Reading from KiwiVM…"))
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.textTertiary)
                 }
             }
@@ -61,6 +61,7 @@ struct VpsCard: View {
             .padding(.bottom, 12)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
+        .monospacedDigit()
         .glassCard(theme)
     }
 
@@ -83,14 +84,14 @@ struct VpsCard: View {
                            color: Self.stateColor(server.state, theme: theme))
                 Spacer(minLength: 0)
                 Text(server.location)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
             }
 
             if let notice = Self.notice(for: server, failure: monitor.failures[server.veid]) {
                 Text(notice)
-                    .font(.system(size: 8, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.statusWarning)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -111,16 +112,16 @@ struct VpsCard: View {
         VStack(alignment: .leading, spacing: 3) {
             HStack(spacing: 3) {
                 Text(label)
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
                 Spacer(minLength: 0)
                 Text(pair.map { "\(Int($0.usedPercent.rounded()))%" } ?? "—")
-                    .font(.system(size: 8, weight: .semibold, design: .monospaced))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textTertiary)
             }
             UsageBar(percent: pair?.usedPercent ?? 0, theme: theme)
             Text(pair.map { VpsFormat.pair($0) } ?? tr("无读数", "no reading"))
-                .font(.system(size: 8, design: .monospaced))
+                .font(.system(size: 11))
                 .foregroundStyle(theme.textTertiary)
                 .lineLimit(1)
         }

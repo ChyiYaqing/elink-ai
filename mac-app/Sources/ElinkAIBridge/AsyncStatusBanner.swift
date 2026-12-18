@@ -44,11 +44,11 @@ struct AsyncStatusBanner: View {
                         dismiss
                     }
                 }
-                .font(compact ? .caption : .callout)
+                .font(.system(size: compact ? 11 : 13))
+                .monospacedDigit()
                 .controlSize(.small)
                 .foregroundStyle(theme.textPrimary)
-                .padding(compact ? 6 : 10)
-                .sectionCard(theme)
+                .padding(.vertical, compact ? 5 : 7)
                 .transition(.opacity)
             }
         }

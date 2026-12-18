@@ -159,10 +159,10 @@ struct SessionSummaryRow: View {
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 4) {
                 Text(session.nickname ?? (session.title.isEmpty ? session.kind.rawValue : session.title))
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.textPrimary)
                 Text("\(session.kind.rawValue) · \(AgentSessionsCard.tagText(session))")
-                    .font(.caption).foregroundStyle(theme.textSecondary)
+                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary)
             }
             .lineLimit(1)
             .truncationMode(.middle)

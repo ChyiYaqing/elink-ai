@@ -48,30 +48,34 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertEqual(router.openRegularWindows, [main.surfaceID])
         XCTAssertEqual(stops, 0)
         XCTAssertTrue(runtime.uiPollTimer === timer)
+
+        runtime.registerSurface(.popover)
+        runtime.model.onOpenSettings?(.accounts)
+        XCTAssertEqual(events, ["regular", "show", "close", "show", "close"])
+        XCTAssertEqual(main.model.destination, .init(section: .settings, settingsSection: .accounts))
+        XCTAssertEqual(runtime.activeSurfaces, [main.surfaceID])
+        XCTAssertTrue(runtime.uiPollTimer === timer)
+        XCTAssertEqual(stops, 0)
         main.window?.close()
         XCTAssertEqual(stops, 1)
         XCTAssertFalse(timer.isValid)
     }
 
     @MainActor
-    func testPlainPopOutPreservesActiveSectionUnlessCreatingWindow() {
+    func testPlainPopOutPreservesActiveSection() {
         let runtime = makeWindowRuntime(defaults: defaults)
         let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
             applyActivationPolicy: { _ in }, activateApp: {}, presentMainWindow: { _ in }
         ))
         let first = router.popOut(to: .init(section: .receipt))
-        let reused = router.popOut(to: nil, createNew: false)
+        let reused = router.popOut()
         XCTAssertTrue(reused === first)
         XCTAssertEqual(reused.model.destination.section, .receipt)
-        let second = router.popOut(to: nil, createNew: true)
-        XCTAssertNotEqual(first.id, second.id)
-        XCTAssertEqual(second.model.destination.section, .overview)
-        second.window?.close()
         first.window?.close()
     }
 
     @MainActor
-    func testPopOutRoutesAndIndependentWindows() throws {
+    func testPopOutRoutesReuseMainWindow() throws {
         let runtime = makeWindowRuntime(defaults: defaults)
         var quits = 0
         let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
@@ -84,28 +88,19 @@ final class PopOutRoutingTests: XCTestCase {
             .init(section: .usage, provider: "codex"), .init(section: .usage, provider: "gemini"),
             .init(section: .sessions, sessionID: "live-child"), .init(section: .receipt),
             .init(section: .mesh), .init(section: .vps), .init(section: .screen),
+            .init(section: .settings, settingsSection: .device),
         ]
         let popOut = try XCTUnwrap(runtime.model.onPopOut)
         for destination in destinations {
-            popOut(destination, false)
+            popOut(destination)
             XCTAssertEqual(first.model.destination, destination)
-            XCTAssertEqual(router.mainWindows.count, 1)
+            XCTAssertTrue(router.mainWindow === first)
         }
-        let second = router.popOut(to: .init(section: .receipt), createNew: true)
-        XCTAssertNotEqual(first.id, second.id)
-        XCTAssertEqual(first.model.destination, destinations.last)
-        XCTAssertEqual(second.model.destination, .init(section: .receipt))
-        XCTAssertEqual(runtime.activeSurfaces, [first.surfaceID, second.surfaceID])
-        second.window?.close()
+        XCTAssertEqual(router.settingsModel.section, .device)
+        XCTAssertEqual(runtime.activeSurfaces, [first.surfaceID])
         first.window?.close()
         runtime.model.onQuitApp?()
         XCTAssertEqual(quits, 1)
-    }
-
-    func testOptionOpensANewWindow() {
-        XCTAssertFalse(CompactPopoverView.shouldCreateNewWindow(modifierFlags: []))
-        XCTAssertFalse(CompactPopoverView.shouldCreateNewWindow(modifierFlags: [.command, .shift]))
-        XCTAssertTrue(CompactPopoverView.shouldCreateNewWindow(modifierFlags: [.option, .command]))
     }
 
     private func session(_ id: String, _ time: TimeInterval, live: Bool = false) -> AgentSession {
@@ -276,6 +271,27 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
+    func testAdditionalAccountsAndErrorsShareOneSummaryLine() {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let model = runtime.model
+        let view = CompactPopoverView(model: model, operations: runtime.operations, cluster: runtime.cluster,
+                                      mesh: runtime.mesh, kiwi: runtime.kiwi)
+        func height(_ accounts: [QuotaAccount]) -> CGFloat {
+            model.claude.accounts = accounts
+            return NSHostingController(rootView: view.providers(PanelTheme(.light)))
+                .sizeThatFits(in: NSSize(width: 372, height: 700)).height
+        }
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 75)))
+        let second = QuotaAccount(id: "b", label: "Work", usage: ProviderUsage(primary: .init(percent: 20)))
+        let failed = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(error: String(repeating: "Error ", count: 60)))
+        let single = height([first])
+        let two = height([first, second])
+        XCTAssertGreaterThan(two, single)
+        XCTAssertLessThan(two - single, 26)
+        XCTAssertEqual(height([first, second, failed]), two, accuracy: 1)
+    }
+
+    @MainActor
     func testOffscreenWidthsAndDeviceControls() throws {
         let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
         defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
@@ -286,7 +302,13 @@ final class PopOutRoutingTests: XCTestCase {
         model.agentSessions = [session("Process usage history", Date().timeIntervalSince1970, live: true)]
         model.claude.needsInput = true
         model.claude.primary.percent = 100
+        model.claude.weekly = UsageWindow(percent: 99, resetMinutes: 10_020)
+        model.claude.scopedLimits = [ScopedLimit(id: "opus", title: "Claude/GPT 7d", window: model.claude.weekly)]
         model.codex = model.claude
+        model.claude.accounts = [
+            QuotaAccount(id: "primary", label: "a.long.account.name@example.com", usage: model.claude.quota),
+            QuotaAccount(id: "other", label: "Other", usage: ProviderUsage(error: "HTTP 500"))
+        ]
         for language in [AppLanguage.chinese, .english] {
             AppLanguage.current = language
             model.language = language
@@ -294,7 +316,7 @@ final class PopOutRoutingTests: XCTestCase {
             model.deviceBadge = tr("连接中", "Connecting")
             for gemini in [false, true] {
                 model.gemini = gemini ? model.claude : AgentStatus()
-                let width: CGFloat = gemini ? 600 : 440
+                let width: CGFloat = 372
                 for enabled in [false, true] {
                     model.deviceConnectionEnabled = enabled
                     let view = CompactPopoverView(model: model, operations: runtime.operations, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: kiwi)
@@ -309,10 +331,10 @@ final class PopOutRoutingTests: XCTestCase {
                     let document = try XCTUnwrap(scroll.documentView)
                     XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width)
                     let row = NSHostingController(rootView: view.providers(PanelTheme(.light)))
-                    let available = scroll.contentSize.width - 6
+                    let available = scroll.contentSize.width
                     let required = row.sizeThatFits(in: NSSize(width: available, height: 700))
                     XCTAssertLessThanOrEqual(required.width, available)
-                    // 最长英文状态和三位百分比不应把卡片标题挤成两行。
+                    // 长账号、状态与三位百分比不应让紧凑行换行。
                     let wide = row.sizeThatFits(in: NSSize(width: 900, height: 700))
                     XCTAssertEqual(required.height, wide.height, accuracy: 1)
                     let pickers = host.descendants.compactMap { $0 as? NSSegmentedControl }

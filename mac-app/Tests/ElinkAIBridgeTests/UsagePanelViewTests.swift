@@ -16,6 +16,17 @@ final class UsagePanelViewTests: XCTestCase {
     }
 
     @MainActor
+    func testProviderStatusOnlyAppearsForLiveStates() {
+        func height(_ status: AgentStatus) -> CGFloat {
+            NSHostingView(rootView: LiveProviderStatus(status: status, theme: PanelTheme(.light))).fittingSize.height
+        }
+        XCTAssertEqual(height(AgentStatus()), 0)
+        XCTAssertEqual(height(AgentStatus(state: "idle")), 0)
+        XCTAssertGreaterThan(height(AgentStatus(state: "working")), 0)
+        XCTAssertGreaterThan(height(AgentStatus(needsInput: true)), 0)
+    }
+
+    @MainActor
     func testDashboardHeightIsCappedAndMainContentScrolls() {
         let path = NSTemporaryDirectory() + "elink-panel-\(UUID().uuidString).db"
         defer { try? FileManager.default.removeItem(atPath: path) }

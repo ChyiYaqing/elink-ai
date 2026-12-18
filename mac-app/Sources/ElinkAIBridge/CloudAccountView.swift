@@ -40,7 +40,7 @@ struct CloudAccountView: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack {
                 Label(cloud.email ?? "", systemImage: "lock.icloud.fill")
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -97,17 +97,17 @@ struct CloudAccountView: View {
                 .background(RoundedRectangle(cornerRadius: 7).fill(theme.statusInfo.opacity(0.12)))
             VStack(alignment: .leading, spacing: 2) {
                 Text(device.name)
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Text(last == nil ? tr("最近活动 \(time)", "Last seen \(time)") : tr("同步于 \(time)", "Synced \(time)"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.textSecondary)
             }
             Spacer()
             if local {
-                StateBadge(text: tr("本机", "This Mac"), color: theme.statusHealthy)
+                Text(tr("本机", "This Mac")).font(.system(size: 11)).foregroundStyle(theme.textSecondary)
             } else {
                 Button(tr("移除", "Remove")) { pending = .remove(device) }
                     .buttonStyle(.borderless)

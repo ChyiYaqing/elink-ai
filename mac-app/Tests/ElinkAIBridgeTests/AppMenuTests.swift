@@ -69,7 +69,6 @@ final class AppMenuTests: XCTestCase {
         let custom: [(String, NSEvent.ModifierFlags, Selector)] = [
             (",", .command, #selector(AppMenuActions.openSettings(_:))),
             ("q", .command, #selector(AppMenuActions.quitApplication(_:))),
-            ("n", .command, #selector(AppMenuActions.newMainWindow(_:))),
             ("r", .command, #selector(AppMenuActions.refreshUsage(_:))),
             ("r", [.shift, .command], #selector(AppMenuActions.openReceipt(_:))),
             ("0", .command, #selector(AppMenuActions.showMainWindow(_:))),
@@ -93,8 +92,10 @@ final class AppMenuTests: XCTestCase {
             XCTAssertEqual(item.action, action)
             XCTAssertNil(item.target)
         }
-        XCTAssertEqual(WorkspaceSection.allCases.count, 7)
-        for (index, section) in WorkspaceSection.allCases.enumerated() {
+        XCTAssertFalse(items.contains { ["n", "8"].contains($0.keyEquivalent) && $0.keyEquivalentModifierMask == .command })
+        XCTAssertEqual(WorkspaceSection.workspaceCases, [.overview, .usage, .sessions, .receipt, .mesh, .vps, .screen])
+        XCTAssertEqual(WorkspaceSection.allCases, WorkspaceSection.workspaceCases + [.settings])
+        for (index, section) in WorkspaceSection.workspaceCases.enumerated() {
             let item = try binding(String(index + 1))
             XCTAssertEqual(item.action, #selector(AppMenuActions.selectWorkspaceSection(_:)))
             XCTAssertEqual(item.representedObject as? String, section.rawValue)
@@ -107,13 +108,13 @@ final class AppMenuTests: XCTestCase {
         let chinese = AppMenu.makeMainMenu(target: nil)
         XCTAssertEqual(chinese.items.map(\.title), ["Elink AI", "文件", "编辑", "视图", "窗口", "帮助"])
         XCTAssertEqual(chinese.items.compactMap { $0.submenu?.items.first?.title },
-                       ["关于 Elink AI", "新建主窗口", "撤销", "总览", "最小化", "打开日志文件"])
+                       ["关于 Elink AI", "打开对账单", "撤销", "总览", "最小化", "打开日志文件"])
         XCTAssertEqual(AppMenu.makeStatusItemContextMenu(target: nil).items.map(\.title),
                        ["打开主窗口", "设置…", "立即刷新用量", "", "退出 Elink AI"])
         AppLanguage.current = .english
         let english = AppMenu.makeMainMenu(target: nil)
         XCTAssertEqual(english.items.compactMap { $0.submenu?.items.first?.title },
-                       ["About Elink AI", "New Main Window", "Undo", "Overview", "Minimize", "Open Log File"])
+                       ["About Elink AI", "Open Receipt", "Undo", "Overview", "Minimize", "Open Log File"])
     }
 
     func testStatusMenuRoutesToTarget() {

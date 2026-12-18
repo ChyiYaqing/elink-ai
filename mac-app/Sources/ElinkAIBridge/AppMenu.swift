@@ -4,7 +4,6 @@ import AppKit
     func checkForUpdates(_ sender: Any?)
     func openSettings(_ sender: Any?)
     func quitApplication(_ sender: Any?)
-    func newMainWindow(_ sender: Any?)
     func openReceipt(_ sender: Any?)
     func refreshUsage(_ sender: Any?)
     func selectWorkspaceSection(_ sender: NSMenuItem?)
@@ -41,7 +40,6 @@ enum AppMenu {
         app.addCommand(tr("退出 Elink AI", "Quit Elink AI"), #selector(AppMenuActions.quitApplication(_:)), target, key: "q")
 
         let file = NSMenu(title: tr("文件", "File"))
-        file.addCommand(tr("新建主窗口", "New Main Window"), #selector(AppMenuActions.newMainWindow(_:)), target, key: "n")
         file.addCommand(tr("打开对账单", "Open Receipt"), #selector(AppMenuActions.openReceipt(_:)), target,
                         key: "r", modifiers: [.shift, .command])
         file.addCommand(tr("刷新用量", "Refresh Usage"), #selector(AppMenuActions.refreshUsage(_:)), target, key: "r")
@@ -49,7 +47,7 @@ enum AppMenu {
         file.addCommand(tr("关闭窗口", "Close Window"), #selector(NSWindow.performClose(_:)), key: "w")
 
         let view = NSMenu(title: tr("视图", "View"))
-        for (index, section) in WorkspaceSection.allCases.enumerated() {
+        for (index, section) in WorkspaceSection.workspaceCases.enumerated() {
             let item = view.addCommand(title(for: section), #selector(AppMenuActions.selectWorkspaceSection(_:)),
                                        target, key: String(index + 1))
             item.representedObject = section.rawValue
@@ -99,6 +97,7 @@ enum AppMenu {
         case .mesh: return tr("Nebula 网络", "Nebula Overlay")
         case .vps: return tr("服务器", "Servers")
         case .screen: return tr("电子纸屏幕", "E-Paper Screen")
+        case .settings: return tr("设置", "Settings")
         }
     }
 }

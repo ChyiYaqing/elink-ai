@@ -17,7 +17,7 @@ struct OverviewWorkspaceView: View {
 
     var body: some View {
         GeometryReader { geo in
-            dashboard(columns: model.showGeminiCard && geo.size.width >= 620 ? 3 : 2)
+            dashboard(columns: model.showGeminiCard && geo.size.width >= 748 ? 3 : 2)
         }
     }
 
@@ -57,13 +57,15 @@ struct OverviewWorkspaceView: View {
                     .frame(maxWidth: .infinity)
                 }
             }
-            .padding(4)
+            .padding(20)
+            .font(.system(size: 12))
+            .monospacedDigit()
         }
     }
 
     private var sessions: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Button { select(.sessions) } label: { heading(.sessions) }
+            Button { select(.sessions) } label: { heading(.sessions).rowHighlight(theme) }
             if !model.agentSessionsEnabled {
                 Text(tr("会话监控已关闭", "Session monitoring is off"))
                 PillButton(title: tr("前往设置", "Open Settings"), icon: "gearshape", theme: theme) {
@@ -72,11 +74,11 @@ struct OverviewWorkspaceView: View {
             } else if model.agentSessions.isEmpty {
                 Text(tr("暂无最近会话", "No recent sessions"))
             } else {
-                Text(AgentSessionsCard.subtitle(sessions: model.agentSessions)).font(.caption)
+                Text(AgentSessionsCard.subtitle(sessions: model.agentSessions)).font(.system(size: 12))
                 ForEach(model.agentSessions.prefix(6)) { session in
-                    Divider()
+                    PanelDivider(theme: theme)
                     Button { select(.sessions, sessionID: session.id) } label: {
-                        SessionSummaryRow(session: session, theme: theme)
+                        SessionSummaryRow(session: session, theme: theme).rowHighlight(theme)
                     }
                 }
             }
@@ -96,11 +98,11 @@ struct OverviewWorkspaceView: View {
                     ScreenPreview(image: model.previewImage, theme: theme)
                         .frame(height: 144)
                 }
-                Text(subtitle).font(.caption).foregroundStyle(theme.textSecondary)
+                Text(subtitle).font(.system(size: 12)).foregroundStyle(theme.textSecondary)
             }
             .padding(16)
+            .rowHighlight(theme, radius: 10)
             .glassCard(theme)
-            .contentShape(Rectangle())
         }
         .buttonStyle(WorkspaceButtonStyle())
     }
@@ -108,9 +110,9 @@ struct OverviewWorkspaceView: View {
     private func heading(_ section: WorkspaceSection) -> some View {
         HStack {
             Label(AppMenu.title(for: section), systemImage: section.symbol)
-                .font(.headline).foregroundStyle(theme.textPrimary)
+                .font(.system(size: 14, weight: .semibold)).foregroundStyle(theme.textPrimary)
             Spacer()
-            Image(systemName: "chevron.right").font(.caption).foregroundStyle(theme.textTertiary)
+            Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(theme.textTertiary)
         }
         .contentShape(Rectangle())
     }

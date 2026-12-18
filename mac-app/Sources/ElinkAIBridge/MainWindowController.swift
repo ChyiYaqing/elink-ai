@@ -31,26 +31,31 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     var surfaceID: UISurfaceID { .mainWindow(id) }
     let model: MainWindowModel
     private(set) var window: NSWindow?
-    var onBecomeKey: ((UUID) -> Void)?
     var onVisibilityChange: ((UUID, Bool) -> Void)?
     var onClose: ((UUID) -> Void)?
 
     private let runtime: AppRuntime
     private let frameAutosaveName: String?
     private let presentWindow: ((NSWindow) -> Void)?
-    private let onNewWindow: (() -> Void)?
+    private let settingsModel: SettingsWindowModel
+    private var settingsChanges: AnyCancellable?
     private var titleChanges: AnyCancellable?
 
     init(id: UUID = UUID(), runtime: AppRuntime, destination: WorkspaceDestination = WorkspaceDestination(),
-         isPrimary: Bool = true, frameAutosaveName: String? = "ElinkAIMainWindow",
-         presentWindow: ((NSWindow) -> Void)? = nil, onNewWindow: (() -> Void)? = nil) {
+         settingsModel: SettingsWindowModel, frameAutosaveName: String? = "ElinkAIMainWindow",
+         presentWindow: ((NSWindow) -> Void)? = nil) {
         self.id = id
         self.runtime = runtime
         self.model = MainWindowModel(id: id, destination: destination)
-        self.frameAutosaveName = isPrimary && presentWindow == nil ? frameAutosaveName : nil
+        self.frameAutosaveName = presentWindow == nil ? frameAutosaveName : nil
         self.presentWindow = presentWindow
-        self.onNewWindow = onNewWindow
+        self.settingsModel = settingsModel
         super.init()
+        settingsChanges = settingsModel.$section.dropFirst().sink { [weak self] section in
+            guard let self, self.model.destination.section == .settings,
+                  self.model.destination.settingsSection != section else { return }
+            self.model.destination.settingsSection = section
+        }
         titleChanges = model.$destination.map(\.section).removeDuplicates().sink { [weak self] section in
             self?.updateTitle(section)
         }
@@ -82,7 +87,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
         let host = NSHostingView(rootView: MainWorkspaceView(
             model: runtime.model, operations: runtime.operations, windowModel: model, cluster: runtime.cluster,
-            mesh: runtime.mesh, kiwi: runtime.kiwi, onNewWindow: onNewWindow
+            mesh: runtime.mesh, kiwi: runtime.kiwi, settingsModel: settingsModel, updater: runtime.updater
         ))
         host.sizingOptions = []
         window.contentView = host
@@ -91,11 +96,6 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         window.center()
         if let frameAutosaveName { window.setFrameAutosaveName(frameAutosaveName) }
         return window
-    }
-
-    func windowDidBecomeKey(_ notification: Notification) {
-        guard let target = notification.object as? NSWindow, target === window else { return }
-        onBecomeKey?(id)
     }
 
     func windowDidMiniaturize(_ notification: Notification) {
