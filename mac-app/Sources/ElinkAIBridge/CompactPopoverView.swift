@@ -270,7 +270,9 @@ struct CompactPopoverView: View {
     }
 
     static func sessionTitle(_ session: AgentSession) -> String {
-        session.nickname ?? (session.title.isEmpty ? session.kind.rawValue : session.title)
+        if let nickname = session.nickname { return nickname }
+        if let path = session.projectDirectory { return (path as NSString).lastPathComponent }
+        return session.title.isEmpty ? session.agentName : session.title
     }
 
     private func sessionStrip(_ sessions: [AgentSession], _ theme: PanelTheme) -> some View {

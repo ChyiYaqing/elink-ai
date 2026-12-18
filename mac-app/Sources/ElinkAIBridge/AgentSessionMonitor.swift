@@ -131,6 +131,23 @@ struct AgentSession: Identifiable {
     var tokensPerSecond: Double?
     // 实时监控轻量摘要（上下文占用、缓存命中率、会话等价成本）
     var metrics: SessionMetrics = SessionMetrics()
+    var projectDirectory: String?
+    var isAntigravity = false
+    var agentName: String { isAntigravity ? "Antigravity" : kind.rawValue }
+
+    static func localDirectory(_ value: String?) -> String? {
+        guard let value, value.hasPrefix("/"), !value.hasPrefix("//"),
+              value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
+        return value
+    }
+
+    mutating func resolveDirectory(from snapshots: [ProcessDiscovery.Snapshot]) {
+        guard projectDirectory == nil else { return }
+        let matches = snapshots.filter { $0.kind == kind && $0.transcriptPath == id }
+        let paths = Set(matches.compactMap { Self.localDirectory($0.cwd) })
+        if paths.count == 1 { projectDirectory = paths.first }
+    }
+
     // 混合判定：busy = 进程存活且正在对话；存活但安静视为空闲而非完成
     var isBusy: Bool { isLive && Date().timeIntervalSince(lastActivity ?? lastModified) < 30 }
     var anyLive: Bool { isLive || children.contains { $0.isLive } }
@@ -152,7 +169,7 @@ final class ProcessDiscovery {
     struct Snapshot {
         let kind: AgentKind
         let transcriptPath: String?
-        let cwd: String?
+        var cwd: String?
         var antigravity = false
         /// Gemini CLI 的会话身份：一个终端一个会话。它默认会派生一个共用
         /// 终端的 node 子进程，按 pid 算会把同一次启动算成两个。
@@ -166,6 +183,10 @@ final class ProcessDiscovery {
 
     func liveTranscripts() -> [Snapshot] {
         guard let psOut = run("/bin/ps", ["-Ao", "pid=,ppid=,tty=,command="], timeout: Self.psTimeout) else { return [] }
+        return snapshots(psOut: psOut, loadChunks: lsofChunks)
+    }
+
+    func snapshots(psOut: String, loadChunks: ([String]) -> [String: String]) -> [Snapshot] {
         var candidates: [(pid: String, tty: String, kind: AgentKind, antigravity: Bool)] = []
         for line in psOut.split(whereSeparator: \.isNewline) {
             let parts = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -179,10 +200,21 @@ final class ProcessDiscovery {
             else if isAntigravity(command) { candidates.append((pid, tty, .gemini, true)) }
             else if Self.isGemini(command) { candidates.append((pid, tty, .gemini, false)) }
         }
-        let chunks = lsofChunks(pids: candidates.map(\.pid))
+        let chunks = loadChunks(candidates.map(\.pid))
         var out: [Snapshot] = []
         var claimed = Set<String>()
         var geminiByTTY: [String: Snapshot] = [:]
+        // 判活可按文件名择一，目录归属必须在择一和去重前排除交叉持有。
+        var directories: [String: Set<String>] = [:]
+        var ambiguous = Set<String>()
+        func record(_ paths: [String], _ cwd: String?) {
+            let files = Set(paths)
+            if files.count > 1 {
+                ambiguous.formUnion(files)
+            } else if let path = files.first, let cwd {
+                directories[path, default: []].insert(cwd)
+            }
+        }
         for (pid, tty, kind, antigravity) in candidates {
             guard let lsof = chunks[pid] else { continue }
             let cwd = workingDirectory(from: lsof)
@@ -191,27 +223,39 @@ final class ProcessDiscovery {
             if kind == .claude, let cwd, cwd.contains("/.claude/worktrees/agent-") { continue }
             switch kind {
             case .claude:
-                let path = bestClaudeTranscript(in: lsof, cwd: cwd)
+                let files = paths(in: lsof, containing: "/.claude/projects/")
+                record(files, cwd)
+                let path = bestClaudeTranscript(in: files, cwd: cwd)
                 guard path != nil || cwd != nil else { continue }
                 // claim key：sessionID ?? tty —— 一个终端对应一个会话
                 guard claimed.insert("claude:\(path ?? tty)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
             case .codex:
-                guard let path = bestCodexTranscript(in: lsof),
-                      claimed.insert("codex:\(path)").inserted else { continue }
+                let files = paths(in: lsof, containing: "/.codex/sessions/")
+                record(files, cwd)
+                guard let path = newestTranscript(in: files) else { continue }
+                guard claimed.insert("codex:\(path)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
             case .gemini where antigravity:
                 guard claimed.insert("agy:\(tty)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: nil, cwd: cwd, antigravity: true))
             case .gemini:
-                let path = bestGeminiTranscript(in: lsof)
+                let files = geminiTranscripts(in: lsof)
+                record(files, cwd)
+                let path = newestTranscript(in: files)
                 guard path != nil || cwd != nil else { continue }
                 // 同一终端的启动器和子进程合并成一个，有打开的会话文件的优先
                 if geminiByTTY[tty]?.transcriptPath != nil { continue }
                 geminiByTTY[tty] = Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty)
             }
         }
-        return out + geminiByTTY.keys.sorted().compactMap { geminiByTTY[$0] }
+        out += geminiByTTY.keys.sorted().compactMap { geminiByTTY[$0] }
+        for i in out.indices {
+            if let path = out[i].transcriptPath, ambiguous.contains(path) || directories[path]?.count != 1 {
+                out[i].cwd = nil
+            }
+        }
+        return out
     }
 
     /// 所有 pid 一次 lsof；-Fn 输出按 `p<pid>` 标记切分。
@@ -288,8 +332,7 @@ final class ProcessDiscovery {
         }
     }
 
-    private func bestClaudeTranscript(in lsof: String, cwd: String?) -> String? {
-        let all = paths(in: lsof, containing: "/.claude/projects/")
+    private func bestClaudeTranscript(in all: [String], cwd: String?) -> String? {
         // 一个 claude 进程可能打开多个项目 transcript；优先取编码后
         // 项目目录与进程 cwd 匹配的那个
         if all.count > 1, let cwd {
@@ -299,24 +342,21 @@ final class ProcessDiscovery {
         return all.first
     }
 
-    private func bestCodexTranscript(in lsof: String) -> String? {
+    private func newestTranscript(in files: [String]) -> String? {
         // rollout 文件名内嵌时间戳，名称最大即最新
-        paths(in: lsof, containing: "/.codex/sessions/").max {
+        files.max {
             URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
                 < URL(fileURLWithPath: $1).deletingPathExtension().lastPathComponent
         }
     }
 
-    private func bestGeminiTranscript(in lsof: String) -> String? {
+    private func geminiTranscripts(in lsof: String) -> [String] {
         lsof.split(whereSeparator: \.isNewline).compactMap { line -> String? in
             guard line.first == "n" else { return nil }
             let v = String(line.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
             guard v.contains("/.gemini/tmp/"), v.contains("/chats/session-"),
                   v.hasSuffix(".json") || v.hasSuffix(".jsonl") else { return nil }
             return v
-        }.max {
-            URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
-                < URL(fileURLWithPath: $1).deletingPathExtension().lastPathComponent
         }
     }
 
@@ -385,14 +425,15 @@ final class SessionScanner {
     /// 内容不变就可以原样复用。只在所属监视器的串行队列上访问。
     private typealias TailInfo = (snippet: String, model: String, prompt: String,
                                   transcript: [TranscriptEntry], activity: Date?, rate: Double?,
-                                  metrics: SessionMetrics)
+                                  metrics: SessionMetrics, directory: String?)
     private var tailCache: [String: (size: Int, mtime: Date, pricing: [String: ModelPricing], info: TailInfo)] = [:]
     /// Gemini 会话文件的解析结果，同样按大小、mtime 与定价表复用。Gemini CLI 的 `.json`
     /// 会话是整份对话，长会话可达数 MB，不能每轮 poll 都整份重读。
     private typealias GeminiInfo = (title: String, sessionID: String, model: String,
                                     snippet: String, activity: Date?, rate: Double?,
-                                    metrics: SessionMetrics, transcript: [TranscriptEntry])
-    private var geminiCache: [String: (size: Int, mtime: Date, pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
+                                    metrics: SessionMetrics, transcript: [TranscriptEntry], directory: String?)
+    private var geminiCache: [String: (size: Int, mtime: Date, workspaceModified: Date?,
+                                       pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
     /// Antigravity 纯文本回复没有独立结束时间戳：在步骤落盘于文件末尾时记下
     /// 其 `mtime`，后续用户继续对话追加 `USER_INPUT` 后仍能保留已测样本。
     /// 由 `stateLock` 保护，供后台轮询队列与独立的详情解析队列安全共享。
@@ -451,7 +492,7 @@ final class SessionScanner {
         }.sorted { $0.mtime > $1.mtime }
         // cwd 回退：Gemini CLI 的项目目录名是新版 ~/.gemini/projects.json 里登记的
         // 短名，未登记时是 cwd 的 sha256；该目录下有 N 个进程，则最新 N 个会话判活。
-        // Antigravity 没有可用的工作目录，有 N 个 agy 进程就判最新 N 个 transcript。
+        // Antigravity 的进程与会话不能一一对应，有 N 个 agy 进程就判最新 N 个 transcript。
         var liveByDir: [String: Int] = [:]
         if !cwdCounts.isEmpty {
             let names = geminiProjectNames()
@@ -487,7 +528,7 @@ final class SessionScanner {
                 isLive: isLive,
                 lastActivity: info.activity ?? mtime,
                 tokensPerSecond: info.rate,
-                metrics: info.metrics
+                metrics: info.metrics, projectDirectory: info.directory, isAntigravity: antigravity
             ))
         }
         return out
@@ -665,10 +706,12 @@ final class SessionScanner {
         let path = file.path
         touched.insert(path)
         let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
-        if let hit = geminiCache[path], hit.size == size, hit.mtime == mtime,
+        let database = antigravity ? AntigravityWorkspace.database(for: file) : nil
+        let modified = try? database?.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        if let hit = geminiCache[path], hit.size == size, hit.mtime == mtime, hit.workspaceModified == modified,
            hit.pricing == pricing { return hit.info }
         let info = geminiInfo(of: file, mtime: mtime, antigravity: antigravity, pricing: pricing)
-        geminiCache[path] = (size, mtime, pricing, info)
+        geminiCache[path] = (size, mtime, modified, pricing, info)
         return info
     }
 
@@ -683,7 +726,7 @@ final class SessionScanner {
                 .deletingLastPathComponent().lastPathComponent
             : file.deletingPathExtension().lastPathComponent
         guard let data = try? Data(contentsOf: file) else {
-            return (projectName, sessionID, "", "", nil, nil, SessionMetrics(), [])
+            return (projectName, sessionID, "", "", nil, nil, SessionMetrics(), [], nil)
         }
         // 读取后核对文件版本（新建 URL 绕过 Foundation 的 resourceValues 缓存），
         // 避免 stat 之后、读取之前落盘导致旧 mtime 被误缓存为新回复的结束时间
@@ -713,9 +756,10 @@ final class SessionScanner {
             }
         }
         if let sid = meta["sessionId"] as? String, !sid.isEmpty { sessionID = sid }
-        if let dirs = meta["directories"] as? [String], let first = dirs.first, !first.isEmpty {
-            projectName = URL(fileURLWithPath: first).lastPathComponent
-        }
+        let dirs = meta["directories"] as? [String] ?? []
+        let directory = antigravity ? AntigravityWorkspace.directory(for: file)
+            : AgentSession.localDirectory(dirs.count == 1 ? dirs.first : nil)
+        if let directory { projectName = (directory as NSString).lastPathComponent }
         var model = ""
         var lastActivity: Date?
         var snippet = ""
@@ -728,7 +772,8 @@ final class SessionScanner {
                 lastActivity = StatusService.timestamp(ts)
             }
             // content 可能是字符串，也可能是 [{"text": ...}] 分段
-            if snippet.isEmpty, let text = Self.geminiDisplayText(msg) {
+            let conversation = !antigravity || ["USER_INPUT", "PLANNER_RESPONSE"].contains(msg["type"] as? String ?? "")
+            if snippet.isEmpty, conversation, let text = Self.geminiDisplayText(msg) {
                 snippet = String(text.prefix(120))
             }
             if !model.isEmpty && lastActivity != nil && !snippet.isEmpty { break }
@@ -769,7 +814,7 @@ final class SessionScanner {
                                             currentModelOverride: activeParsed.steps.last(where: { !$0.model.isEmpty })?.model,
                                             hasCurrentContextOverride: !antigravity)
         return (projectName, sessionID, model, snippet, lastActivity, rate, metrics,
-                geminiTranscript(messages, antigravity: antigravity))
+                geminiTranscript(messages, antigravity: antigravity), directory)
     }
 
     /// 展开区条目：Gemini CLI 的 `user` / `gemini`（含 `toolCalls`）与 Antigravity 的
@@ -778,6 +823,7 @@ final class SessionScanner {
     private func geminiTranscript(_ messages: [[String: Any]], antigravity: Bool) -> [TranscriptEntry] {
         var rows: [TranscriptEntry] = []
         for msg in messages {
+            if msg["source"] as? String == "SYSTEM" { continue }
             let type = msg["type"] as? String
             // 注入标签已由 geminiSnippetText 剔除，`<div>` 等开头的正文照常保留，只限长度
             let text = Self.geminiDisplayText(msg)
@@ -945,6 +991,7 @@ final class SessionScanner {
                 let info = cachedTailInfo(of: f, kind: .claude, mtime: mtime, pricing: pricing)
                 var sess = AgentSession(id: f.path, kind: .claude, title: projName,
                                         snippet: info.snippet, model: info.model, lastModified: mtime)
+                sess.projectDirectory = info.directory
                 sess.prompt = info.prompt
                 sess.transcript = info.transcript
                 sess.lastActivity = info.activity
@@ -974,6 +1021,7 @@ final class SessionScanner {
             sess.tokensPerSecond = info.rate
             sess.metrics = info.metrics
             sess.isLive = live.contains(f.path)
+            sess.projectDirectory = meta.directory
             sess.threadID = meta.id
             sess.parentID = meta.parentID
             sess.nickname = meta.nickname
@@ -996,6 +1044,7 @@ final class SessionScanner {
                                    snippet: info.snippet, model: info.model, lastModified: mtime)
             // 这里没有昵称 —— 用它接到的任务做标签
             kid.nickname = info.prompt.isEmpty ? "subagent" : String(info.prompt.prefix(40))
+            kid.projectDirectory = info.directory
             kid.transcript = info.transcript
             // 子代理共享父进程 —— 存活继承父会话，忙碌看写入
             kid.isLive = parentLive
@@ -1007,18 +1056,19 @@ final class SessionScanner {
         return kids.sorted { $0.lastModified > $1.lastModified }
     }
 
-    private func codexMeta(of file: URL) -> (title: String, id: String, parentID: String?, nickname: String?) {
-        guard let fh = try? FileHandle(forReadingFrom: file) else { return ("Codex", file.path, nil, nil) }
+    private func codexMeta(of file: URL) -> (title: String, id: String, parentID: String?, nickname: String?, directory: String?) {
+        guard let fh = try? FileHandle(forReadingFrom: file) else { return ("Codex", file.path, nil, nil, nil) }
         defer { try? fh.close() }
         let head = fh.readData(ofLength: 262_144)
         guard let line = String(data: head, encoding: .utf8)?.split(separator: "\n").first,
               let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
-              let payload = obj["payload"] as? [String: Any] else { return ("Codex", file.path, nil, nil) }
-        let title = ((payload["cwd"] as? String).map { ($0 as NSString).lastPathComponent }) ?? "Codex"
+              let payload = obj["payload"] as? [String: Any] else { return ("Codex", file.path, nil, nil, nil) }
+        let directory = AgentSession.localDirectory(payload["cwd"] as? String)
+        let title = directory.map { ($0 as NSString).lastPathComponent } ?? "Codex"
         let id = (payload["id"] as? String) ?? file.path
         let parentID = payload["parent_thread_id"] as? String
         let nickname = (((payload["source"] as? [String: Any])?["subagent"] as? [String: Any])?["thread_spawn"] as? [String: Any])?["agent_nickname"] as? String
-        return (title, id, parentID, nickname)
+        return (title, id, parentID, nickname, directory)
     }
 
     private static let isoParser: ISO8601DateFormatter = {
@@ -1051,8 +1101,9 @@ final class SessionScanner {
                   pricing: [String: ModelPricing] = Pricing.builtIn)
         -> (snippet: String, model: String, prompt: String,
             transcript: [TranscriptEntry], activity: Date?, rate: Double?,
-            metrics: SessionMetrics) {
-        let empty = ("", "", "", [TranscriptEntry](), Date?.none, Double?.none, SessionMetrics())
+            metrics: SessionMetrics, directory: String?) {
+        var directory: String?
+        let empty = ("", "", "", [TranscriptEntry](), Date?.none, Double?.none, SessionMetrics(), String?.none)
         guard let fh = try? FileHandle(forReadingFrom: file) else { return empty }
         defer { try? fh.close() }
         let size = (try? fh.seekToEnd()) ?? 0
@@ -1072,6 +1123,9 @@ final class SessionScanner {
             if snippet.isEmpty || prompt.isEmpty || activity == nil
                 || transcript.count < Self.maxTranscriptEntries,
                let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {
+                if kind == .claude, directory == nil {
+                    directory = AgentSession.localDirectory(obj["cwd"] as? String)
+                }
                 if snippet.isEmpty, let s = extractText(obj) { snippet = s }
                 if prompt.isEmpty, let p = extractUserPrompt(obj) { prompt = p }
                 if transcript.count < Self.maxTranscriptEntries {
@@ -1118,7 +1172,7 @@ final class SessionScanner {
                                             hasUnpricedModels: !parsed.unpriced.isEmpty)
         }
         metrics.isPartialWindow = isPartial
-        return (snippet, model, prompt, transcript, activity, outputRate(lines), metrics)
+        return (snippet, model, prompt, transcript, activity, outputRate(lines), metrics, directory)
     }
 
     // MARK: - 会话指标与按需步骤明细
@@ -2106,12 +2160,14 @@ final class AgentSessionMonitor {
     func poll(completion: @escaping ([AgentSession]) -> Void) {
         queue.async { [weak self] in
             guard let self else { return }
-            let tracked = self.tracker.update(snapshots: self.discovery.liveTranscripts())
-            let sessions = self.scanner.scan(live: tracked.live,
+            let snapshots = self.discovery.liveTranscripts()
+            let tracked = self.tracker.update(snapshots: snapshots)
+            var sessions = self.scanner.scan(live: tracked.live,
                                              claudeCwdCounts: tracked.claudeCwdCounts,
                                              geminiCwdCounts: tracked.geminiCwdCounts,
                                              antigravityLive: tracked.antigravityCount)
-            DispatchQueue.main.async { completion(sessions) }
+            for index in sessions.indices { sessions[index].resolveDirectory(from: snapshots) }
+            DispatchQueue.main.async { [sessions] in completion(sessions) }
         }
     }
 

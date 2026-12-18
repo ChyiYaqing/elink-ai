@@ -58,6 +58,28 @@ final class MainWorkspaceTests: XCTestCase {
         XCTAssertNil(SessionDetailView.fallbackSnippetLabel(for: session("empty")))
     }
 
+    @MainActor
+    func testSessionProjectRowFitsNarrowSidebar() throws {
+        var live = AgentSession(id: "test", kind: .gemini, title: "Antigravity",
+                                snippet: "检查项目测试结果并整理发布说明", model: "gemini-3.1-pro-high",
+                                lastModified: Date(), isLive: true, tokensPerSecond: 109,
+                                projectDirectory: "/Users/example/long-parent/another-directory/elink-ai",
+                                isAntigravity: true)
+        XCTAssertEqual(CompactPopoverView.sessionTitle(live), "elink-ai")
+        for scheme in [ColorScheme.light, .dark] {
+            let palette = PanelTheme(scheme, .graphite)
+            let row = SessionSummaryRow(session: live, theme: palette)
+                .padding(8).rowHighlight(palette, selected: true)
+                .background(palette.backgroundGradient).frame(width: 218).fixedSize(horizontal: false, vertical: true)
+                .environment(\.colorScheme, scheme)
+            let host = NSHostingView(rootView: row)
+            XCTAssertEqual(host.fittingSize.width, 218, accuracy: 1)
+            XCTAssertLessThan(host.fittingSize.height, 105)
+        }
+        live.nickname = "Reviewer"
+        XCTAssertEqual(CompactPopoverView.sessionTitle(live), "Reviewer")
+    }
+
     func testSessionPreviewUsesFirstDistinctNonemptyText() {
         var live = session("live", snippet: " Answer\n")
         live.prompt = "\n Question "

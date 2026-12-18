@@ -131,7 +131,7 @@ struct SessionDetailView: View {
                 .fixedSize()
             }
             HStack(spacing: 6) {
-                Text(session.kind.rawValue)
+                Text(session.agentName)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(accent)
                 if !session.model.isEmpty {
@@ -370,7 +370,7 @@ struct SessionDetailView: View {
             ForEach(session.transcript) { entry in
                 switch entry.role {
                 case .user: userMessage(entry.text)
-                case .assistant: message(entry.text, label: session.kind.rawValue, color: accent)
+                case .assistant: message(entry.text, label: session.agentName, color: accent)
                 case .tool: toolRow(entry)
                 }
             }
