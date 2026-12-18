@@ -204,10 +204,16 @@ final class ProcessDiscovery {
         var out: [Snapshot] = []
         var claimed = Set<String>()
         var geminiByTTY: [String: Snapshot] = [:]
-        // 同一文件可能被多个进程持有。先检查所有 cwd，再按终端或路径去重判活。
+        // 判活可按文件名择一，目录归属必须在择一和去重前排除交叉持有。
         var directories: [String: Set<String>] = [:]
-        func record(_ path: String?, _ cwd: String?) {
-            if let path, let cwd { directories[path, default: []].insert(cwd) }
+        var ambiguous = Set<String>()
+        func record(_ paths: [String], _ cwd: String?) {
+            let files = Set(paths)
+            if files.count > 1 {
+                ambiguous.formUnion(files)
+            } else if let path = files.first, let cwd {
+                directories[path, default: []].insert(cwd)
+            }
         }
         for (pid, tty, kind, antigravity) in candidates {
             guard let lsof = chunks[pid] else { continue }
@@ -217,24 +223,27 @@ final class ProcessDiscovery {
             if kind == .claude, let cwd, cwd.contains("/.claude/worktrees/agent-") { continue }
             switch kind {
             case .claude:
-                let path = bestClaudeTranscript(in: lsof, cwd: cwd)
+                let files = paths(in: lsof, containing: "/.claude/projects/")
+                record(files, cwd)
+                let path = bestClaudeTranscript(in: files, cwd: cwd)
                 guard path != nil || cwd != nil else { continue }
-                record(path, cwd)
                 // claim key：sessionID ?? tty —— 一个终端对应一个会话
                 guard claimed.insert("claude:\(path ?? tty)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
             case .codex:
-                guard let path = bestCodexTranscript(in: lsof) else { continue }
-                record(path, cwd)
+                let files = paths(in: lsof, containing: "/.codex/sessions/")
+                record(files, cwd)
+                guard let path = newestTranscript(in: files) else { continue }
                 guard claimed.insert("codex:\(path)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
             case .gemini where antigravity:
                 guard claimed.insert("agy:\(tty)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: nil, cwd: cwd, antigravity: true))
             case .gemini:
-                let path = bestGeminiTranscript(in: lsof)
+                let files = geminiTranscripts(in: lsof)
+                record(files, cwd)
+                let path = newestTranscript(in: files)
                 guard path != nil || cwd != nil else { continue }
-                record(path, cwd)
                 // 同一终端的启动器和子进程合并成一个，有打开的会话文件的优先
                 if geminiByTTY[tty]?.transcriptPath != nil { continue }
                 geminiByTTY[tty] = Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty)
@@ -242,7 +251,7 @@ final class ProcessDiscovery {
         }
         out += geminiByTTY.keys.sorted().compactMap { geminiByTTY[$0] }
         for i in out.indices {
-            if let path = out[i].transcriptPath, let paths = directories[path], paths.count > 1 {
+            if let path = out[i].transcriptPath, ambiguous.contains(path) || directories[path]?.count != 1 {
                 out[i].cwd = nil
             }
         }
@@ -323,8 +332,7 @@ final class ProcessDiscovery {
         }
     }
 
-    private func bestClaudeTranscript(in lsof: String, cwd: String?) -> String? {
-        let all = paths(in: lsof, containing: "/.claude/projects/")
+    private func bestClaudeTranscript(in all: [String], cwd: String?) -> String? {
         // 一个 claude 进程可能打开多个项目 transcript；优先取编码后
         // 项目目录与进程 cwd 匹配的那个
         if all.count > 1, let cwd {
@@ -334,24 +342,21 @@ final class ProcessDiscovery {
         return all.first
     }
 
-    private func bestCodexTranscript(in lsof: String) -> String? {
+    private func newestTranscript(in files: [String]) -> String? {
         // rollout 文件名内嵌时间戳，名称最大即最新
-        paths(in: lsof, containing: "/.codex/sessions/").max {
+        files.max {
             URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
                 < URL(fileURLWithPath: $1).deletingPathExtension().lastPathComponent
         }
     }
 
-    private func bestGeminiTranscript(in lsof: String) -> String? {
+    private func geminiTranscripts(in lsof: String) -> [String] {
         lsof.split(whereSeparator: \.isNewline).compactMap { line -> String? in
             guard line.first == "n" else { return nil }
             let v = String(line.dropFirst()).trimmingCharacters(in: .whitespacesAndNewlines)
             guard v.contains("/.gemini/tmp/"), v.contains("/chats/session-"),
                   v.hasSuffix(".json") || v.hasSuffix(".jsonl") else { return nil }
             return v
-        }.max {
-            URL(fileURLWithPath: $0).deletingPathExtension().lastPathComponent
-                < URL(fileURLWithPath: $1).deletingPathExtension().lastPathComponent
         }
     }
 

@@ -564,6 +564,25 @@ final class AgentSessionMonitorTests: XCTestCase {
         }
     }
 
+    func testOverlappingOpenFilesDoNotAssociateProcessDirectories() {
+        for (kind, path, command) in [(AgentKind.claude, "/.claude/projects/a/", "claude"),
+                                      (.codex, "/.codex/sessions/", "codex"),
+                                      (.gemini, "/.gemini/tmp/a/chats/", "gemini")] {
+            let a = path + "session-a.jsonl", b = path + "session-b.jsonl"
+            let ps = "1 0 tty1 \(command)\n2 0 tty2 \(command)"
+            let snapshots = ProcessDiscovery().snapshots(psOut: ps) { _ in
+                ["1": "fcwd\nn/one\nn\(b)\nn\(a)", "2": "fcwd\nn/two\nn\(a)"]
+            }
+            var tracker = LivenessTracker()
+            XCTAssertEqual(tracker.update(snapshots: snapshots).live, [a, b])
+            for id in [a, b] {
+                var session = AgentSession(id: id, kind: kind, title: "", snippet: "", model: "", lastModified: Date())
+                session.resolveDirectory(from: snapshots)
+                XCTAssertNil(session.projectDirectory, command)
+            }
+        }
+    }
+
     func testProjectDirectoryRequiresUnambiguousTranscriptMatch() {
         var session = AgentSession(id: "/log", kind: .claude, title: "old", snippet: "", model: "", lastModified: Date())
         let a = ProcessDiscovery.Snapshot(kind: .claude, transcriptPath: "/log", cwd: "/one")
