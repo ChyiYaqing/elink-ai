@@ -141,8 +141,7 @@ struct SessionsWorkspaceView: View {
         return Button { select(session) } label: {
             SessionSummaryRow(session: session, theme: theme)
                 .padding(8)
-                .background(RoundedRectangle(cornerRadius: 8)
-                    .fill(selected ? theme.controlAccent.opacity(0.18) : Color.clear))
+                .rowHighlight(theme, selected: selected)
         }
         .buttonStyle(WorkspaceButtonStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -153,16 +152,32 @@ struct SessionSummaryRow: View {
     let session: AgentSession
     let theme: PanelTheme
 
+    static func previewText(for session: AgentSession) -> String {
+        let title = CompactPopoverView.sessionTitle(session).trimmingCharacters(in: .whitespacesAndNewlines)
+        for text in [session.prompt, session.snippet] {
+            let preview = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !preview.isEmpty && preview != title { return preview }
+        }
+        return ""
+    }
+
     var body: some View {
+        let preview = Self.previewText(for: session)
         HStack(alignment: .firstTextBaseline, spacing: 8) {
             Circle().fill(session.isBusy ? theme.statusInfo : session.isLive ? theme.statusHealthy : theme.textTertiary)
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 4) {
-                Text(session.nickname ?? (session.title.isEmpty ? session.kind.rawValue : session.title))
+                Text(CompactPopoverView.sessionTitle(session))
                     .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.textPrimary)
                 Text("\(session.kind.rawValue) · \(AgentSessionsCard.tagText(session))")
                     .font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary)
+                if !preview.isEmpty {
+                    Text(preview)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textTertiary)
+                        .truncationMode(.tail)
+                }
             }
             .lineLimit(1)
             .truncationMode(.middle)
