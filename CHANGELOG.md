@@ -6,6 +6,21 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc2
+
+### Changed
+
+- The macOS Sessions sidebar now previews the latest prompt or summary.
+  Compact metrics leave more room for the conversation and token steps.
+
+### Fixed
+
+- Restored live conversations in the macOS Sessions workspace. Switch between
+  the live transcript and the full list of token steps. You can select and copy
+  message text and see tool calls alongside replies.
+- Active conversations follow new output. Idle conversations keep your reading
+  position when context usage appears. Summaries no longer appear as replies.
+
 ## 0.2.1-rc1
 
 ### Added
