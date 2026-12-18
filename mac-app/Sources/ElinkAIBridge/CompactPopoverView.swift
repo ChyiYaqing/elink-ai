@@ -9,20 +9,16 @@ struct CompactPopoverView: View {
     @ObservedObject var kiwi: KiwiVMMonitor
     @Environment(\.colorScheme) private var scheme
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
-    var onPopOut: ((WorkspaceDestination?, Bool) -> Void)?
+    var onPopOut: ((WorkspaceDestination?) -> Void)?
 
     init(model: PanelModel, operations: AsyncOperationStore, cluster: ClusterManager, mesh: MeshMonitor, kiwi: KiwiVMMonitor,
-         onPopOut: ((WorkspaceDestination?, Bool) -> Void)? = nil) {
+         onPopOut: ((WorkspaceDestination?) -> Void)? = nil) {
         self.model = model
         self.operations = operations
         self.cloud = cluster.cloud
         self.mesh = mesh
         self.kiwi = kiwi
         self.onPopOut = onPopOut
-    }
-
-    static func shouldCreateNewWindow(modifierFlags: NSEvent.ModifierFlags = NSEvent.modifierFlags) -> Bool {
-        modifierFlags.contains(.option)
     }
 
     static func compactSessions(from roots: [AgentSession], limit: Int = 3) -> [AgentSession] {
@@ -36,100 +32,241 @@ struct CompactPopoverView: View {
     }
 
     private func open(_ section: WorkspaceSection, provider: String? = nil, sessionID: String? = nil,
-                      showAllSessions: Bool = false, createNew: Bool = shouldCreateNewWindow()) {
+                      showAllSessions: Bool = false) {
         let destination = WorkspaceDestination(section: section, provider: provider, sessionID: sessionID,
                                                showAllSessions: showAllSessions)
-        (onPopOut ?? model.onPopOut)?(destination, createNew)
+        (onPopOut ?? model.onPopOut)?(destination)
     }
 
     var body: some View {
         let theme = PanelTheme(appearance.scheme ?? scheme, model.theme)
-        VStack(spacing: 10) {
+        VStack(spacing: 0) {
             header(theme)
+            if cloud.needsLogin {
+                HStack {
+                    Text(tr("登录已过期", "Sign-in expired")).foregroundStyle(theme.statusWarning)
+                    Spacer()
+                    PillButton(title: tr("重新登录", "Sign In"), icon: "person", theme: theme) {
+                        model.onOpenSettings?(.accounts)
+                    }
+                }
+                .padding(.horizontal, 14).padding(.bottom, 8)
+            }
             if case .failed = operations.phase(for: .usageRefresh) {
                 AsyncStatusBanner(operations: operations, scope: .usageRefresh, theme: theme, compact: true)
+                    .padding(.horizontal, 14)
             }
+            PanelDivider(theme: theme)
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(spacing: 8) {
+                VStack(spacing: 0) {
                     providers(theme)
                     if model.agentSessionsEnabled {
                         let sessions = Self.compactSessions(from: model.agentSessions)
-                        if !sessions.isEmpty { sessionStrip(sessions, theme) }
+                        if !sessions.isEmpty {
+                            PanelDivider(theme: theme)
+                            sessionStrip(sessions, theme)
+                        }
                     }
+                    PanelDivider(theme: theme)
                     healthStrip(theme)
                     if model.deviceConnectionEnabled { deviceStrip(theme) }
                 }
-                .padding(3)
             }
+            PanelDivider(theme: theme)
             footer(theme)
         }
+        .font(.system(size: 11))
+        .monospacedDigit()
         .foregroundStyle(theme.textPrimary)
-        .padding(12)
-        .frame(width: model.showGeminiCard ? 600 : 440)
+        .frame(width: 372)
         .frame(maxHeight: model.panelMaxHeight)
         .background(theme.backgroundGradient)
         .environment(\.colorScheme, appearance.scheme ?? scheme)
     }
 
     private func header(_ theme: PanelTheme) -> some View {
-        let title = tr("打开主窗口", "Open Main Window")
-        return HStack(spacing: 6) {
-            Group {
-                if let logo = AppLogo.image {
-                    Image(nsImage: logo).resizable().aspectRatio(contentMode: .fit)
-                } else {
-                    RoundedRectangle(cornerRadius: 8).fill(theme.accentGradient)
-                }
+        HStack(spacing: 8) {
+            if let logo = AppLogo.image {
+                Image(nsImage: logo).resizable().frame(width: 22, height: 22)
             }
-            .frame(width: 28, height: 28)
-            VStack(alignment: .leading, spacing: 1) {
-                Text("Elink AI").font(.system(size: 15, weight: .bold, design: .rounded))
-                Text(model.updatedText).font(.system(size: 9)).foregroundStyle(theme.textTertiary)
-            }
+            Text("Elink AI").font(.system(size: 14, weight: .semibold))
+            Text(model.updatedText).foregroundStyle(theme.textTertiary).lineLimit(1)
             Spacer(minLength: 0)
-            if cloud.needsLogin {
-                PillButton(title: tr("重新登录", "Sign In"), icon: "person.crop.circle", theme: theme) {
-                    model.onOpenSettings?(.accounts)
-                }
-            }
-            Button {
-                (onPopOut ?? model.onPopOut)?(nil, Self.shouldCreateNewWindow())
-            } label: {
-                Label(title, systemImage: "macwindow")
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.accentForeground)
-                    .padding(.horizontal, 10)
-                    .frame(height: 28)
-                    .background(theme.accentGradient, in: Capsule())
-            }
-            .buttonStyle(.plain)
-            .fixedSize()
-            .help(model.globalHotKeyDisplay.map { "\(title)  \($0)" } ?? title)
-            iconButton("plus.rectangle.on.rectangle", tr("拆出到新窗口", "Pop Out to New Window"), theme) {
-                open(.overview, createNew: true)
-            }
             iconButton("arrow.clockwise", tr("刷新", "Refresh"), theme) { model.onRefreshAll?() }
                 .disabled(model.refreshingUsage)
         }
+        .padding(.horizontal, 14).padding(.vertical, 10)
     }
 
     func providers(_ theme: PanelTheme) -> some View {
-        HStack(alignment: .top, spacing: 8) {
-            ProviderCard(name: "Claude", pet: PixelPet.claude, accent: PanelTheme.claudeColor(dark: theme.dark),
-                         status: model.claude, theme: theme, localAccount: model.localAccounts.claude.map {
-                             (tr("本机 Claude Code 配置", "Local Claude Code profile"), $0)
-                         }, compact: true) { open(.usage, provider: "claude") }
-            ProviderCard(name: "Codex", pet: PixelPet.codex, accent: PanelTheme.codexColor(dark: theme.dark),
-                         status: model.codex, theme: theme, compact: true) { open(.usage, provider: "codex") }
+        VStack(spacing: 0) {
+            providerRow("Claude", PixelPet.claude, PanelTheme.claudeColor(dark: theme.dark),
+                        model.claude, theme, localEmail: model.localAccounts.claude)
+            PanelDivider(theme: theme).padding(.horizontal, 14)
+            providerRow("Codex", PixelPet.codex, PanelTheme.codexColor(dark: theme.dark), model.codex, theme)
             if model.showGeminiCard {
-                ProviderCard(name: "Gemini", pet: PixelPet.gemini,
-                             accent: PanelTheme.geminiColor(dark: theme.dark), status: model.gemini,
-                             theme: theme, localAccount: model.localAccounts.antigravity.map {
-                                 (tr("本机 Antigravity 登录", "Local Antigravity login"), $0)
-                             }, primaryIsFiveHour: false, compact: true) { open(.usage, provider: "gemini") }
+                PanelDivider(theme: theme).padding(.horizontal, 14)
+                providerRow("Gemini", PixelPet.gemini, PanelTheme.geminiColor(dark: theme.dark),
+                            model.gemini, theme, localEmail: model.localAccounts.antigravity)
             }
         }
-        .fixedSize(horizontal: false, vertical: true)
+        .font(.system(size: 11))
+        .monospacedDigit()
+        .lineLimit(1)
+    }
+
+    private static func accountLabel(_ account: QuotaAccount, among accounts: [QuotaAccount]) -> String {
+        let owner = UsagePresentation.QuotaOwner(account, among: accounts)
+        return [owner.identityCaption, owner.heading, owner.headingSuffix].compactMap { $0 }.joined(separator: " · ")
+    }
+
+    static func quotaIdentity(_ status: AgentStatus, localEmail: String?) -> (heading: String?, loginNote: String?) {
+        if let accounts = status.accounts, let account = accounts.first {
+            return (accountLabel(account, among: accounts), nil)
+        }
+        let heading = status.quota.hasWindows ? tr("额度归属未确认", "Quota owner unknown") : nil
+        return (heading, localEmail.map { tr("本机登录：\($0)", "Local login: \($0)") })
+    }
+
+    private func providerRow(_ name: String, _ pet: [String], _ accent: Color, _ status: AgentStatus,
+                             _ theme: PanelTheme, localEmail: String? = nil) -> some View {
+        let accounts = status.accounts ?? []
+        let primary = accounts.first?.status ?? status
+        let identity = Self.quotaIdentity(status, localEmail: localEmail)
+        return Button { open(.usage, provider: name.lowercased()) } label: {
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    PixelPetView(art: pet, color: accent).frame(width: 20, height: 14)
+                    Text(name).font(.system(size: 13, weight: .semibold)).fixedSize()
+                    LiveProviderStatus(status: status, theme: theme).fixedSize()
+                    Spacer(minLength: 0)
+                    if let heading = identity.heading {
+                        Text(verbatim: heading).foregroundStyle(theme.textTertiary)
+                            .truncationMode(accounts.first?.unidentified == true ? .tail : .middle).help(heading)
+                    }
+                }
+                let primaryLabel = name == "Gemini" ? tr("主额度", "Primary") : "5h"
+                metric(primaryLabel, primary.primary, theme)
+                metric("7d", primary.weekly, theme)
+                ForEach(primary.scopedLimits, id: \.id) { limit in
+                    metric(limit.title, limit.window, theme, scoped: true)
+                }
+                if let extra = primary.extraUsage {
+                    HStack(spacing: 7) {
+                        metricBar(tr("额外用量", "Extra"), percent: extra.percent, theme)
+                    }
+                    .help(UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit))
+                }
+                if let balance = primary.creditBalance {
+                    HStack {
+                        Text(tr("积分余额", "Credits")).foregroundStyle(theme.textSecondary)
+                        Spacer()
+                        Text(UsageFormat.credits(balance)).font(.system(size: 12, weight: .semibold))
+                    }
+                }
+                providerSummary(primary, accounts, theme, primaryLabel: primaryLabel)
+                if let note = identity.loginNote {
+                    Text(verbatim: note).foregroundStyle(theme.textTertiary).help(note)
+                }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .rowHighlight(theme, radius: 0)
+        }
+        .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func metric(_ label: String, _ window: UsageWindow, _ theme: PanelTheme, scoped: Bool = false) -> some View {
+        if let percent = window.percent {
+            HStack(spacing: 7) {
+                metricBar(label, percent: percent, theme, scoped: scoped)
+                Text(window.resetMinutes.map(MenuBarController.formatMinutes) ?? "—")
+                    .foregroundStyle(theme.textTertiary).frame(width: 54, alignment: .trailing)
+                    .help(UsagePresentation.quotaResetText(window.resetMinutes))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func metricBar(_ label: String, percent: Double, _ theme: PanelTheme, scoped: Bool = false) -> some View {
+        Text(label).foregroundStyle(theme.textSecondary)
+            .frame(width: scoped ? 92 : 46, alignment: .leading).help(label)
+        UsageBar(percent: percent, theme: theme)
+        Text("\(Int(percent))%").font(.system(size: 12, weight: .semibold))
+            .monospacedDigit().frame(width: 38, alignment: .trailing)
+    }
+
+    static func summary(_ primary: AgentStatus, accounts: [QuotaAccount], now: Date = Date(), primaryLabel: String = "5h")
+        -> (text: String, warning: Bool, tooltip: String) {
+        func notice(_ status: AgentStatus) -> UsagePresentation.Notice? {
+            if let notice = UsagePresentation.notice(status, now: now) { return notice }
+            guard status.primary.percent == nil, status.weekly.percent == nil, status.error != nil else { return nil }
+            return .init(kind: .failure, text: UsagePresentation.missingPrimaryText(status))
+        }
+
+        func cachedAge(_ status: AgentStatus) -> String? {
+            guard status.usageCached else { return nil }
+            return UsagePresentation.freshnessText(status, now: now) ?? tr("缓存", "Cached")
+        }
+
+        let extra = accounts.dropFirst()
+        let primaryNotice = notice(primary)
+        var kinds = Set<UsagePresentation.NoticeKind>()
+        var fullWindows: [String] = []
+        var details: [String] = []
+        for account in extra {
+            let status = account.status
+            let alert = notice(status)
+            if let alert { kinds.insert(alert.kind) }
+            var windows: [String] = []
+            if let percent = status.primary.percent, percent >= 100 {
+                windows.append("\(primaryLabel) \(Int(percent))%")
+            }
+            for limit in status.scopedLimits {
+                if let percent = limit.window.percent, percent >= 100 {
+                    windows.append("\(limit.title) \(Int(percent))%")
+                }
+            }
+            fullWindows += windows
+            let weekly = status.weekly.percent.map { "7d \(Int($0))%" }
+            let fields = [accountLabel(account, among: accounts), weekly] + windows + [cachedAge(status), alert?.text]
+            details.append(fields.compactMap { $0 }.joined(separator: " · "))
+        }
+        let oldestCache = extra.filter { $0.usage.isCached }.min {
+            ($0.usage.fetchedAt ?? .distantPast) < ($1.usage.fetchedAt ?? .distantPast)
+        }
+        let extraHighWeekly = extra.compactMap { $0.usage.weekly.percent }.max()
+        var peak: String?
+        if let high = extraHighWeekly, UsageLevel.level(usedPercent: high) != .healthy {
+            peak = tr("最高 7d \(Int(high))%", "peak 7d \(Int(high))%")
+        }
+        let warning = primary.usageCached || primaryNotice != nil || oldestCache != nil
+            || !kinds.isEmpty || !fullWindows.isEmpty || peak != nil
+        let count = tr("另有 \(extra.count) 个账号", extra.count == 1 ? "1 more account" : "\(extra.count) more accounts")
+        let summary = [
+            cachedAge(primary),
+            extra.isEmpty ? nil : count,
+            primary.usageCached ? nil : oldestCache.flatMap { cachedAge($0.status) },
+            fullWindows.count > 1 ? tr("有窗口已满", "Window full") : fullWindows.first,
+            peak,
+            primaryNotice?.text,
+            kinds.contains(.limit) ? tr("已达到用量上限", "Usage limit reached") : nil,
+            kinds.contains(.failure) ? tr("更新失败", "Update failed") : nil,
+            kinds.contains(.cachedRateLimit) ? tr("用量更新受限", "Usage updates limited") : nil,
+            !warning && !primary.quota.hasWindows ? UsagePresentation.missingPrimaryText(primary) : nil
+        ].compactMap { $0 }.joined(separator: " · ")
+        return (summary, warning, ([summary] + details).joined(separator: "\n"))
+    }
+
+    @ViewBuilder
+    private func providerSummary(_ primary: AgentStatus, _ accounts: [QuotaAccount], _ theme: PanelTheme,
+                                 primaryLabel: String) -> some View {
+        let summary = Self.summary(primary, accounts: accounts, primaryLabel: primaryLabel)
+        if !summary.text.isEmpty {
+            Text(summary.text).lineLimit(1)
+                .foregroundStyle(summary.warning ? theme.statusWarning : theme.textTertiary)
+                .help(summary.tooltip)
+        }
     }
 
     static func sessionTitle(_ session: AgentSession) -> String {
@@ -141,11 +278,12 @@ struct CompactPopoverView: View {
         return VStack(spacing: 4) {
             HStack {
                 Text(tr("Agent 会话", "Agent Sessions"))
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                StateBadge(text: tr("\(live) 在线", "\(live) live"),
-                           color: live > 0 ? theme.statusHealthy : theme.textTertiary)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(theme.textSecondary)
+                Text(tr("\(live) 在线", "\(live) live"))
+                    .foregroundStyle(live > 0 ? theme.statusHealthy : theme.textTertiary)
                 Spacer()
-                Button(tr("全部 →", "All →")) { open(.sessions, showAllSessions: true) }
+                Button(tr("全部", "All")) { open(.sessions, showAllSessions: true) }
                     .foregroundStyle(theme.controlAccent)
             }
             ForEach(sessions) { session in
@@ -154,24 +292,23 @@ struct CompactPopoverView: View {
                 } label: {
                     HStack(spacing: 6) {
                         Circle().fill(session.isLive ? theme.statusHealthy : theme.textTertiary)
-                            .frame(width: 6, height: 6)
-                        Text(Self.sessionTitle(session))
+                            .frame(width: 5, height: 5)
+                        Text(Self.sessionTitle(session)).font(.system(size: 12, weight: .medium))
                         Spacer()
-                        Text(session.model).foregroundStyle(theme.textSecondary).truncationMode(.middle)
+                        Text(session.model).foregroundStyle(theme.textTertiary).truncationMode(.middle)
                         Text(AgentSessionsCard.relativeTime(session.effectiveActivity))
                             .foregroundStyle(theme.textTertiary).monospacedDigit().fixedSize()
                     }
                     .lineLimit(1)
-                    .frame(height: 20)
-                    .contentShape(Rectangle())
+                    .padding(.vertical, 5)
+                    .rowHighlight(theme)
                 }
             }
         }
         .buttonStyle(.plain)
         .font(.system(size: 11, weight: .medium))
-        .padding(.horizontal, 12)
+        .padding(.horizontal, 14)
         .padding(.vertical, 8)
-        .glassCard(theme)
     }
 
     static func meshHealth(configured: Bool, icmpAvailable: Bool, lighthouseReachable: Bool,
@@ -242,31 +379,30 @@ struct CompactPopoverView: View {
                                      lighthouseReachable: mesh.lighthouseReachable, hosts: mesh.hosts,
                                      updatedAt: mesh.updatedAt)
         return HStack(spacing: 6) {
-            healthPill("Nebula", nebula.value, nebula.healthy, .mesh, theme, tooltip: nebula.tooltip)
+            healthItem("Nebula", nebula.value, nebula.healthy, .mesh, theme, tooltip: nebula.tooltip)
             if kiwi.configured {
                 let vps = Self.vpsHealth(configuredVeids: Set(model.vpsServers.map(\.veid)),
                                          servers: kiwi.servers, failures: kiwi.failures, updatedAt: kiwi.updatedAt)
-                healthPill("KiwiVM", vps.value, vps.healthy, .vps, theme, tooltip: vps.tooltip)
+                healthItem("KiwiVM", vps.value, vps.healthy, .vps, theme, tooltip: vps.tooltip)
             }
             if model.deviceConnectionEnabled {
-                healthPill(tr("电子纸", "E-Paper"), model.deviceBadge, model.deviceHealthy, .screen, theme)
+                healthItem(tr("电子纸", "E-Paper"), model.deviceBadge, model.deviceHealthy, .screen, theme)
             }
         }
-        .padding(6)
-        .glassCard(theme)
+        .padding(.horizontal, 10).padding(.vertical, 6)
     }
 
-    private func healthPill(_ title: String, _ value: String, _ healthy: Bool,
+    private func healthItem(_ title: String, _ value: String, _ healthy: Bool,
                             _ section: WorkspaceSection, _ theme: PanelTheme, tooltip: String? = nil) -> some View {
         Button { open(section) } label: {
             HStack(spacing: 4) {
-                Text(title)
+                Text(title).fixedSize()
                 Text(value).monospacedDigit().foregroundStyle(healthy ? theme.statusHealthy : theme.statusWarning)
             }
-            .font(.system(size: 10, weight: .semibold, design: .rounded))
+            .font(.system(size: 11))
             .lineLimit(1)
             .frame(maxWidth: .infinity, minHeight: 24)
-            .background(theme.glassBackground, in: Capsule())
+            .rowHighlight(theme)
         }
         .buttonStyle(.plain)
         .help(tooltip ?? "\(AppMenu.title(for: section)) · \(value)")
@@ -277,11 +413,10 @@ struct CompactPopoverView: View {
             deviceControls(theme)
             AsyncStatusBanner(operations: operations, scope: .deviceAction, theme: theme, compact: true)
             if operations.phase(for: .deviceAction) == .idle, let error = model.deviceReportedError {
-                Text(error).font(.caption).foregroundStyle(theme.statusWarning).lineLimit(2)
+                Text(error).font(.system(size: 11)).foregroundStyle(theme.statusWarning).lineLimit(2)
             }
         }
-        .padding(8)
-        .glassCard(theme)
+        .padding(.horizontal, 14).padding(.bottom, 9)
     }
 
     private func deviceControls(_ theme: PanelTheme) -> some View {
@@ -298,9 +433,9 @@ struct CompactPopoverView: View {
             .labelsHidden()
             .pickerStyle(.segmented)
             .controlSize(.small)
-            .tint(theme.controlAccent)
+            .tint(theme.segmentedTint)
             .frame(maxWidth: .infinity)
-            PillButton(title: tr("智能刷新", "Smart Refresh"), icon: "wand.and.stars", theme: theme) {
+            iconButton("arrow.clockwise", tr("智能刷新", "Smart Refresh"), theme) {
                 model.onDeviceRefresh?("smart")
             }
             .fixedSize()
@@ -308,18 +443,30 @@ struct CompactPopoverView: View {
         .disabled(operations.isDeviceBusy)
     }
 
+    static func mainWindowButtonTint(_ theme: PanelTheme) -> Color { theme.segmentedTint }
+
     private func footer(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            PillButton(title: tr("对账单", "Receipt"), icon: "printer", theme: theme) { open(.receipt) }
+        let title = tr("打开主窗口", "Open Main Window")
+        return HStack(spacing: 6) {
+            Button { (onPopOut ?? model.onPopOut)?(nil) } label: {
+                Label(title, systemImage: "macwindow")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .background(Self.mainWindowButtonTint(theme), in: RoundedRectangle(cornerRadius: 7))
+            }
+            .buttonStyle(WorkspaceButtonStyle())
+            .help(model.globalHotKeyDisplay.map { "\(title)  \($0)" } ?? title)
             Spacer()
-            iconButton("gearshape.fill", tr("设置", "Settings") + "  ⌘,", theme) { model.onOpenSettings?(nil) }
+            iconButton("gearshape", tr("设置", "Settings") + "  ⌘,", theme) { model.onOpenSettings?(nil) }
             iconButton("power", tr("退出 Elink AI", "Quit Elink AI"), theme) { model.onQuitApp?() }
         }
+        .padding(.horizontal, 14).padding(.vertical, 9)
     }
 
     private func iconButton(_ icon: String, _ title: String, _ theme: PanelTheme,
                             action: @escaping () -> Void) -> some View {
-        CircleIconButton(icon: icon, theme: theme, action: action)
+        CircleIconButton(icon: icon, theme: theme, size: 26, action: action)
             .accessibilityLabel(title)
             .help(title)
     }

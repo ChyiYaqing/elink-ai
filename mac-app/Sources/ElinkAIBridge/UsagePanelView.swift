@@ -50,7 +50,7 @@ final class PanelModel: ObservableObject {
     @Published var panelMaxHeight: CGFloat = 700
     @Published var globalHotKeyDisplay: String?
 
-    var onPopOut: ((WorkspaceDestination?, Bool) -> Void)?
+    var onPopOut: ((WorkspaceDestination?) -> Void)?
     var onQuitApp: (() -> Void)?
     var onSetMode: ((String) -> Void)?
     var onDeviceRefresh: ((String) -> Void)?
@@ -202,23 +202,20 @@ enum UsagePanelView {
 struct CircleIconButton: View {
     let icon: String
     let theme: PanelTheme
+    var size: CGFloat = 28
     let action: () -> Void
     @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(hovering ? theme.accentForeground : theme.textSecondary)
-                .frame(width: 28, height: 28)
-                .background(
-                    Circle().fill(hovering ? AnyShapeStyle(theme.accentGradient)
-                                           : AnyShapeStyle(theme.glassBackground))
-                )
-                .overlay(Circle().stroke(theme.glassBorder, lineWidth: 1))
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(hovering ? theme.textPrimary : theme.textSecondary)
+                .frame(width: size, height: size)
+                .background(hovering ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 7))
+                .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: hovering)
+        .buttonStyle(WorkspaceButtonStyle())
         .onHover { hovering = $0 }
     }
 }
@@ -240,6 +237,7 @@ enum UsagePresentation {
     struct QuotaOwner: Equatable {
         let visibleName: String
         let heading: String
+        let headingSuffix: String?
         let identityCaption: String?
         let fullName: String
         /// Emails and device names already appear in the heading. Repeating
@@ -250,6 +248,7 @@ enum UsagePresentation {
             guard let account else {
                 visibleName = tr("账号未标识", "Account unknown")
                 heading = visibleName
+                headingSuffix = nil
                 identityCaption = nil
                 fullName = visibleName
                 tagsWindows = true
@@ -261,6 +260,14 @@ enum UsagePresentation {
                 ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
                 : account.label
             heading = account.displayName
+            let peers = accounts.filter { $0.displayName == account.displayName }
+            if peers.count > 1 {
+                let suffix = account.id.suffix(6).uppercased()
+                let collision = peers.contains { $0.id != account.id && $0.id.suffix(6).uppercased() == suffix }
+                headingSuffix = collision ? account.id : suffix
+            } else {
+                headingSuffix = nil
+            }
             tagsWindows = account.email == nil && account.unidentified != true
             identityCaption = account.unidentified == true
                 ? tr("账号未识别", "Account unknown") : nil
@@ -339,6 +346,24 @@ enum UsagePresentation {
     }
 }
 
+struct LiveProviderStatus: View {
+    let status: AgentStatus
+    let theme: PanelTheme
+
+    var body: some View {
+        if status.needsInput || status.state == "working" {
+            HStack(spacing: 4) {
+                Circle().fill(status.needsInput ? theme.statusWarning : theme.statusHealthy)
+                    .frame(width: 5, height: 5)
+                Text(status.needsInput ? tr("等输入", "Needs Input") : tr("运行中", "Working"))
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+            }
+        }
+    }
+}
+
 struct ProviderCard: View {
     let name: String
     let pet: [String]
@@ -349,230 +374,157 @@ struct ProviderCard: View {
     var cost: CostSummary?
     // Code Assist may report a daily quota while Antigravity reports a 5h pool.
     var primaryIsFiveHour = true
-    var compact = false
     let onOpenStats: () -> Void
     @State private var hovering = false
 
+    var anonymousQuotaHeading: String? {
+        guard localAccount != nil, status.quota.hasWindows || status.error != nil else { return nil }
+        return tr("额度归属未确认", "Quota owner unknown")
+    }
+
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: compact ? 4 : 6) {
-                PixelPetView(art: pet, color: accent)
-                    .frame(width: 28, height: 20)
-                Text(name)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                    .fixedSize(horizontal: compact, vertical: false)
-                Spacer(minLength: compact ? 0 : nil)
-                if !compact {
-                    Image(systemName: "chart.bar.xaxis")
-                        .font(.system(size: 9, weight: .semibold))
+        Button(action: onOpenStats) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    PixelPetView(art: pet, color: accent).frame(width: 24, height: 17)
+                    Text(name).font(.system(size: 14, weight: .semibold)).fixedSize()
+                    Spacer(minLength: 0)
+                    LiveProviderStatus(status: status, theme: theme)
+                    Image(systemName: "chevron.right")
                         .foregroundStyle(theme.textTertiary)
                         .opacity(hovering ? 1 : 0)
                 }
-                StateBadge(text: stateText, color: stateColor)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            if let localAccount {
-                Divider().opacity(0.45)
-                HStack(spacing: 4) {
-                    Image(systemName: "person.crop.circle")
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(verbatim: localAccount.email)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Text(localAccount.caption)
-                            .font(.system(size: 8, weight: .medium))
-                            .foregroundStyle(theme.textSecondary)
-                    }
+                if let localAccount, status.accounts?.contains(where: { $0.email == localAccount.email }) != true {
+                    accountHeading(localAccount.email, caption: localAccount.caption)
                 }
-                .font(.system(size: 11, weight: .semibold, design: .rounded))
-                .foregroundStyle(accent)
-                .help(localAccount.email)
-            }
-            if let accounts = status.accounts, !accounts.isEmpty {
-                ForEach(accounts) { account in
-                    let owner = UsagePresentation.QuotaOwner(account, among: accounts)
-                    Divider().opacity(0.45)
-                    HStack(spacing: 4) {
-                        Image(systemName: account.unidentified == true ? "desktopcomputer" : "person.crop.circle")
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text(owner.heading)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            if let caption = owner.identityCaption {
-                                Text(localAccount == nil ? caption : tr("额度归属未确认", "Quota owner unknown"))
-                                    .font(.system(size: 8, weight: .medium))
-                                    .foregroundStyle(theme.textSecondary)
-                                    .fixedSize(horizontal: false, vertical: true)
+                if let accounts = status.accounts, !accounts.isEmpty {
+                    ForEach(accounts) { account in
+                        let owner = UsagePresentation.QuotaOwner(account, among: accounts)
+                        if account.id != accounts.first?.id { PanelDivider(theme: theme) }
+                        HStack {
+                            accountHeading(owner.heading, caption: account.unidentified == true && localAccount != nil
+                                           ? tr("额度归属未确认", "Quota owner unknown") : owner.identityCaption)
+                            if let suffix = owner.headingSuffix {
+                                Text(suffix).foregroundStyle(theme.textSecondary)
                             }
                         }
-                        Spacer(minLength: 2)
-                        if accounts.filter({ $0.displayName == account.displayName }).count > 1 {
-                            Text(account.id.suffix(6).uppercased())
-                                .font(.system(size: 9, design: .monospaced))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                        }
+                        .help(owner.fullName)
+                        quotaSection(account.status, owner: owner, isPrimaryAccount: account.id == accounts.first?.id)
                     }
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
-                    .foregroundStyle(accent)
-                    .help(owner.fullName)
-                    quotaSection(account.status, owner: owner)
+                } else {
+                    if let anonymousQuotaHeading {
+                        PanelDivider(theme: theme)
+                        accountHeading(anonymousQuotaHeading, caption: nil)
+                    }
+                    quotaSection(status, owner: .init(nil))
                 }
-            } else {
-                quotaSection(status, owner: .init(nil))
-            }
-            if !compact, let cost, !cost.isEmpty {
-                costSection(cost)
-            } else if !compact, status.tokensToday > 0 {
-                HStack(spacing: 3) {
-                    Image(systemName: "number.circle.fill")
-                        .font(.system(size: 7))
+                if let cost, !cost.isEmpty {
+                    costSection(cost)
+                } else if status.tokensToday > 0 {
                     Text(tr("今日 \(UsageFormat.tokens(status.tokensToday)) tokens", "Today \(UsageFormat.tokens(status.tokensToday)) tokens"))
-                        .font(.system(size: 9, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
                 }
-                .foregroundStyle(theme.textSecondary)
-            }
-            if !compact, status.tokensToday > 0 {
-                ForEach(status.modelUsageToday, id: \.model) { usage in
-                    HStack {
-                        Text(usage.model)
-                            .font(.system(size: 8, weight: .medium))
-                            .foregroundStyle(theme.textTertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                        Spacer()
-                        Text(UsageFormat.tokens(usage.tokens))
-                            .font(.system(size: 8, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(theme.textTertiary)
+                if status.tokensToday > 0 {
+                    ForEach(status.modelUsageToday, id: \.model) { usage in
+                        HStack {
+                            Text(usage.model).lineLimit(1).truncationMode(.middle)
+                            Spacer()
+                            Text(UsageFormat.tokens(usage.tokens))
+                        }
+                        .foregroundStyle(theme.textTertiary)
                     }
                 }
             }
+            .font(.system(size: 11))
+            .monospacedDigit()
+            .foregroundStyle(theme.textPrimary)
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .background(hovering ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .glassCard(theme)
+            .contentShape(Rectangle())
         }
-        .padding(compact ? 9 : 12)
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .glassCard(theme)
-        .scaleEffect(hovering ? 1.015 : 1.0)
-        .animation(.easeOut(duration: 0.15), value: hovering)
+        .buttonStyle(.plain)
         .onHover { hovering = $0 }
-        .contentShape(RoundedRectangle(cornerRadius: 14))
-        .onTapGesture(perform: onOpenStats)
+    }
+
+    private func accountHeading(_ title: String, caption: String?) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(verbatim: title).fontWeight(.medium).foregroundStyle(theme.textSecondary)
+                .lineLimit(1).truncationMode(.middle)
+            if let caption { Text(caption).foregroundStyle(theme.textTertiary) }
+        }
+        .help(title)
     }
 
     @ViewBuilder
-    private func quotaSection(_ status: AgentStatus, owner: UsagePresentation.QuotaOwner) -> some View {
+    private func quotaSection(_ status: AgentStatus, owner: UsagePresentation.QuotaOwner,
+                              isPrimaryAccount: Bool = true) -> some View {
         let primaryLabel = primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary")
-        if let percent = status.primary.percent {
-            HStack(alignment: compact ? .center : .firstTextBaseline, spacing: 2) {
-                Text("\(Int(percent))")
-                    .font(.system(size: compact ? 28 : 30, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
+        if status.primary.percent != nil || (isPrimaryAccount && status.weekly.percent != nil) {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text(status.primary.percent.map { String(Int($0)) } ?? "—")
+                    .font(.system(size: 26, weight: .semibold))
+                    .monospacedDigit()
                     .contentTransition(.numericText())
-                    .fixedSize()
-                Text("%")
-                    .font(.system(size: 15, weight: .medium, design: .rounded))
-                    .foregroundStyle(theme.textTertiary)
-                    .fixedSize()
-                Spacer(minLength: 3)
-                quotaTitle(primaryLabel, owner: owner, primary: true)
-            }
-            UsageBar(percent: percent, theme: theme)
-            resetLine(status.primary.resetMinutes)
-        } else {
-            HStack(alignment: compact ? .center : .firstTextBaseline, spacing: 2) {
-                Text("—")
-                    .font(.system(size: compact ? 28 : 30, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.textTertiary)
-                    .fixedSize()
-                Spacer(minLength: 3)
-                quotaTitle(primaryLabel, owner: owner, primary: true)
-            }
-            // 没有活跃窗口时也要占住进度条那一格。两张卡并排，这一段短了
-            // 一条进度条的高度，下面的 7 天进度条就会左右错开——一眼看得出来。
-            UsageBar(percent: 0, theme: theme).hidden()
-            footnote(UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: primaryIsFiveHour))
-        }
-        if let weekly = status.weekly.percent {
-            HStack {
-                quotaTitle(tr("7 天", "7d"), owner: owner)
-                Spacer(minLength: 3)
-                Text("\(Int(weekly))%")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(theme.textPrimary)
-                    .contentTransition(.numericText())
-            }
-            UsageBar(percent: weekly, theme: theme)
-            resetLine(status.weekly.resetMinutes)
-        }
-        // 模型作用域的周限额挂在总周额度下面：它们是套在里面的子限额，
-        // 「总量还宽裕但 Opus 已经打满」必须能一眼看出来。
-        ForEach(status.scopedLimits, id: \.id) { limit in
-            if let percent = limit.window.percent {
-                HStack {
-                    quotaTitle(limit.title, owner: owner)
-                    Spacer(minLength: 3)
-                    Text("\(Int(percent))%")
-                        .font(.system(size: 9, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                        .contentTransition(.numericText())
+                if status.primary.percent != nil {
+                    Text("%").font(.system(size: 14)).foregroundStyle(theme.textSecondary)
                 }
-                UsageBar(percent: percent, theme: theme)
-                resetLine(limit.window.resetMinutes)
+                Spacer(minLength: 3)
+                quotaTitle(primaryLabel, owner: owner, primary: true)
             }
+            // 保持并排卡片的周额度基线一致。
+            UsageBar(percent: status.primary.percent ?? 0, theme: theme)
+                .opacity(status.primary.percent == nil ? 0 : 1)
+            footnote(status.primary.percent == nil
+                     ? UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: primaryIsFiveHour)
+                     : UsagePresentation.quotaResetText(status.primary.resetMinutes))
+        } else if !status.quota.hasWindows || (status.weekly.percent == nil && status.error != nil) {
+            let message = UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: primaryIsFiveHour)
+            Text(message).foregroundStyle(status.error == nil ? theme.textTertiary : theme.statusWarning)
+                .lineLimit(2).help(message)
+        }
+        secondaryWindow(tr("7 天", "7d"), status.weekly, owner: owner)
+        ForEach(status.scopedLimits, id: \.id) { limit in
+            secondaryWindow(limit.title, limit.window, owner: owner)
         }
         if status.extraUsage != nil || status.creditBalance != nil {
             extraUsageSection(status.extraUsage, balance: status.creditBalance, owner: owner)
         }
         if let notice = UsagePresentation.notice(status) {
-            HStack(spacing: 3) {
-                Image(systemName: notice.kind == .limit
-                      ? "hourglass"
-                      : "exclamationmark.triangle.fill")
-                    .font(.system(size: 7))
-                Text(notice.text)
-                    .font(.system(size: 8, weight: .semibold))
-                    .lineLimit(2)
-            }
-            .foregroundStyle(notice.kind == .failure
-                             ? theme.statusWarning
-                             : theme.textSecondary)
-            .help(status.error ?? notice.text)
+            Text(notice.text).foregroundStyle(theme.statusWarning).lineLimit(2)
+                .help(status.error ?? notice.text)
         }
-        if let freshness = UsagePresentation.freshnessText(status) {
-            HStack(spacing: 3) {
-                Image(systemName: status.usageCached ? "archivebox.fill" : "clock.fill")
-                    .font(.system(size: 7))
-                Text(freshness)
-                    .font(.system(size: 8, weight: .medium))
+        if let freshness = UsagePresentation.freshnessText(status) { footnote(freshness) }
+    }
+
+    @ViewBuilder
+    private func secondaryWindow(_ title: String, _ window: UsageWindow, owner: UsagePresentation.QuotaOwner) -> some View {
+        if let percent = window.percent {
+            HStack {
+                quotaTitle(title, owner: owner)
+                Spacer(minLength: 3)
+                Text("\(Int(percent))%")
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
             }
-            .foregroundStyle(status.usageCached ? theme.statusWarning : theme.textTertiary)
+            UsageBar(percent: percent, theme: theme)
+            footnote(UsagePresentation.quotaResetText(window.resetMinutes))
         }
     }
 
+    private func footnote(_ text: String) -> some View {
+        Text(text).monospacedDigit().foregroundStyle(theme.textTertiary).lineLimit(2).help(text)
+    }
+
     private func quotaTitle(_ title: String, owner: UsagePresentation.QuotaOwner, primary: Bool = false) -> some View {
-        let layout = compact && primary ? AnyLayout(VStackLayout(alignment: .trailing, spacing: 2))
-                                        : AnyLayout(HStackLayout(spacing: 4))
-        return layout {
-            Text(title)
-                .font(.system(size: 9, weight: .medium))
-                .foregroundStyle(theme.textSecondary)
-                .lineLimit(1)
-            if owner.tagsWindows {
-                Text(owner.visibleName)
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(accent)
-                    .lineLimit(1)
-                    .minimumScaleFactor(compact ? 0.88 : 1)
-                    .truncationMode(.middle)
-                    .padding(.horizontal, 4)
-                    .padding(.vertical, 1)
-                    .background(accent.opacity(0.10), in: Capsule())
-                    .layoutPriority(1)
-            }
-        }
-        .help("\(title) · \(owner.fullName)")
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel(Text("\(title) · \(owner.fullName)"))
+        Text(title)
+            .font(.system(size: primary ? 11 : 12))
+            .foregroundStyle(theme.textSecondary)
+            .lineLimit(1)
+            .help("\(title) · \(owner.fullName)")
+            .accessibilityLabel(Text("\(title) · \(owner.fullName)"))
     }
 
     /// 额外用量：订阅额度之外按量计费的池子，以及账号上还剩多少积分。
@@ -582,19 +534,19 @@ struct ProviderCard: View {
     private func extraUsageSection(_ extra: ExtraUsage?, balance: Double?,
                                    owner: UsagePresentation.QuotaOwner) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Divider().opacity(0.3)
+            PanelDivider(theme: theme)
             if let extra {
                 HStack {
                     quotaTitle(tr("额外用量", "Extra usage"), owner: owner)
                     Spacer(minLength: 3)
                     Text(tr("已用 \(Int(extra.percent))%", "\(Int(extra.percent))% used"))
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 12, weight: .semibold)).monospacedDigit()
                         .foregroundStyle(theme.textSecondary)
                 }
                 UsageBar(percent: extra.percent, theme: theme)
                 let pair = UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit)
                 Text(tr("本月：\(pair)", "This month: \(pair)"))
-                    .font(.system(size: 8, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
             }
             if let balance {
@@ -602,7 +554,7 @@ struct ProviderCard: View {
                     quotaTitle(tr("积分余额", "Credit balance"), owner: owner)
                     Spacer(minLength: 3)
                     Text(UsageFormat.credits(balance))
-                        .font(.system(size: 8, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.textTertiary)
                 }
             }
@@ -613,18 +565,18 @@ struct ProviderCard: View {
     /// 并不按 token 收费，措辞必须守住这个口径。
     private func costSection(_ cost: CostSummary) -> some View {
         VStack(alignment: .leading, spacing: 3) {
-            Divider().opacity(0.3)
+            PanelDivider(theme: theme)
             HStack(spacing: 3) {
                 Text(tr("成本", "Cost"))
-                    .font(.system(size: 9, weight: .semibold, design: .rounded))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textPrimary)
                 Text(tr("API 等价", "API-equivalent"))
-                    .font(.system(size: 7, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
                 Spacer()
                 if cost.hasUnpriced {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .font(.system(size: 7))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.statusWarning)
                         .help(tr("有模型没有定价，未计入金额", "Some models have no pricing and are not counted"))
                 }
@@ -637,47 +589,12 @@ struct ProviderCard: View {
     private func costLine(_ label: String, cost: Double, tokens: Int) -> some View {
         HStack(spacing: 3) {
             Text("\(label):")
-                .font(.system(size: 8, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
             Text("\(UsageStats.costText(cost)) · \(UsageFormat.tokens(tokens)) tokens")
-                .font(.system(size: 8, weight: .semibold))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textSecondary)
             Spacer(minLength: 0)
-        }
-    }
-
-    private func resetLine(_ minutes: Int?) -> some View {
-        footnote(UsagePresentation.quotaResetText(minutes))
-    }
-
-    /// 进度条底下那行小字。重置时间和「没有活跃窗口」都走这里：它们是同一类信息，
-    /// 也必须是同一个高度，否则两张卡的 7 天区块对不齐。
-    private func footnote(_ text: String) -> some View {
-        HStack(spacing: 3) {
-            Image(systemName: "clock.fill").font(.system(size: 7))
-            Text(text)
-                .font(.system(size: 8, weight: .medium))
-                .lineLimit(2)
-        }
-        .foregroundStyle(theme.textTertiary)
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private var stateText: String {
-        if status.needsInput { return tr("等输入", "Needs Input") }
-        switch status.state {
-        case "working": return tr("运行中", "Working")
-        case "idle": return tr("空闲", "Idle")
-        default: return tr("离线", "Offline")
-        }
-    }
-
-    private var stateColor: Color {
-        if status.needsInput { return theme.statusWarning }
-        switch status.state {
-        case "working": return theme.statusHealthy
-        case "idle": return theme.textTertiary
-        default: return theme.textTertiary.opacity(0.6)
         }
     }
 }
@@ -685,21 +602,17 @@ struct ProviderCard: View {
 struct UsageBar: View {
     let percent: Double
     let theme: PanelTheme
-    @State private var animated = false
 
     var body: some View {
         GeometryReader { geo in
             ZStack(alignment: .leading) {
-                RoundedRectangle(cornerRadius: 3).fill(theme.progressTrack)
-                RoundedRectangle(cornerRadius: 3)
-                    .fill(theme.progressGradient(usedPercent: percent))
-                    .frame(width: animated ? geo.size.width * min(100, max(0, percent)) / 100 : 0)
+                Capsule().fill(theme.progressTrack)
+                Capsule().fill(theme.progressGradient(usedPercent: percent))
+                    .frame(width: geo.size.width * min(100, max(0, percent)) / 100)
+                    .animation(.easeOut(duration: 0.2), value: percent)
             }
         }
         .frame(height: 5)
-        .onAppear {
-            withAnimation(.spring(response: 0.8, dampingFraction: 0.7).delay(0.2)) { animated = true }
-        }
     }
 }
 
@@ -708,14 +621,13 @@ struct StateBadge: View {
     let color: Color
 
     var body: some View {
-        HStack(spacing: 4) {
-            Circle().fill(color).frame(width: 6, height: 6)
-            Text(text).font(.system(size: 8, weight: .semibold))
-        }
-        .foregroundStyle(color)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 2)
-        .background(Capsule().fill(color.opacity(0.15)))
+        Text(text)
+            .font(.system(size: 11, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(color.opacity(0.10), in: Capsule())
     }
 }
 
@@ -724,26 +636,18 @@ struct PillButton: View {
     let icon: String
     let theme: PanelTheme
     let action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 4) {
-                Image(systemName: icon).font(.system(size: 9, weight: .semibold))
-                Text(title).font(.system(size: 10, weight: .semibold, design: .rounded))
+                Image(systemName: icon)
+                Text(title)
             }
-            .foregroundStyle(hovering ? theme.accentForeground : theme.textSecondary)
             .padding(.horizontal, 10)
             .padding(.vertical, 5)
-            .background(
-                Capsule().fill(hovering ? AnyShapeStyle(theme.accentGradient)
-                                        : AnyShapeStyle(theme.glassBackground))
-            )
-            .overlay(Capsule().stroke(theme.glassBorder, lineWidth: 1))
+            .controlSurface(theme)
         }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .onHover { hovering = $0 }
+        .buttonStyle(WorkspaceButtonStyle())
     }
 }
 
@@ -752,54 +656,88 @@ struct WideButton: View {
     let icon: String
     let theme: PanelTheme
     let action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
-                Image(systemName: icon).font(.system(size: 10, weight: .semibold))
-                Text(title).font(.system(size: 11, weight: .semibold, design: .rounded))
+                Image(systemName: icon)
+                Text(title)
             }
-            .foregroundStyle(hovering ? theme.accentForeground : theme.textSecondary)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 7)
-            .background(
-                Capsule().fill(hovering ? AnyShapeStyle(theme.accentGradient)
-                                        : AnyShapeStyle(theme.glassBackground))
-            )
-            .overlay(Capsule().stroke(theme.glassBorder, lineWidth: 1))
+            .controlSurface(theme)
         }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .onHover { hovering = $0 }
+        .buttonStyle(WorkspaceButtonStyle())
     }
 }
 
-private struct GlassCard: ViewModifier {
+struct PanelDivider: View {
     let theme: PanelTheme
+    @Environment(\.pixelLength) private var pixel
 
-    func body(content: Content) -> some View {
-        content
-            .background(RoundedRectangle(cornerRadius: 14).fill(theme.cardGradient))
-            .overlay(RoundedRectangle(cornerRadius: 14).stroke(theme.glassBorder, lineWidth: 1))
+    var body: some View {
+        Rectangle().fill(theme.glassBorder).frame(height: pixel)
     }
 }
 
-/// 卡片里的区块。比 `glassCard` 收一号：圆角 8、底色更淡。
-///
-/// 一张页面只该有一层 14pt 的卡——它是「这是一页」的边界。页内再用同样的卡片，
-/// 层级就说不清了。
-private struct SectionCard: ViewModifier {
+private struct BorderedSurface<Fill: ShapeStyle>: ViewModifier {
     let theme: PanelTheme
+    let radius: CGFloat
+    let fill: Fill
+    @Environment(\.pixelLength) private var pixel
+
+    func body(content: Content) -> some View {
+        let shape = RoundedRectangle(cornerRadius: radius)
+        content.background(fill, in: shape)
+            .overlay(shape.strokeBorder(theme.glassBorder, lineWidth: pixel).allowsHitTesting(false))
+    }
+}
+
+private struct ControlSurface: ViewModifier {
+    let theme: PanelTheme
+    let foreground: Color
+    @State private var hovering = false
+
+    func body(content: Content) -> some View {
+        content.font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(foreground)
+            .modifier(BorderedSurface(theme: theme, radius: 7,
+                                      fill: hovering ? theme.controlHoverFill : theme.glassBackground))
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
+    }
+}
+
+private struct RowHighlight: ViewModifier {
+    let theme: PanelTheme
+    let selected: Bool
+    let radius: CGFloat
+    @State private var hovering = false
 
     func body(content: Content) -> some View {
         content
-            .background(RoundedRectangle(cornerRadius: 8).fill(theme.glassBackground))
-            .overlay(RoundedRectangle(cornerRadius: 8).stroke(theme.glassBorder, lineWidth: 1))
+            .background(selected ? theme.selectionFill : hovering ? theme.controlHoverFill : .clear,
+                        in: RoundedRectangle(cornerRadius: radius))
+            .contentShape(Rectangle())
+            .onHover { hovering = $0 }
     }
 }
 
 extension View {
-    func glassCard(_ theme: PanelTheme) -> some View { modifier(GlassCard(theme: theme)) }
-    func sectionCard(_ theme: PanelTheme) -> some View { modifier(SectionCard(theme: theme)) }
+    func glassCard(_ theme: PanelTheme) -> some View {
+        modifier(BorderedSurface(theme: theme, radius: 10, fill: theme.cardGradient))
+    }
+
+    func sectionCard(_ theme: PanelTheme) -> some View {
+        modifier(BorderedSurface(theme: theme, radius: 8, fill: theme.glassBackground))
+    }
+
+    func controlSurface(_ theme: PanelTheme, foreground: Color? = nil) -> some View {
+        modifier(ControlSurface(theme: theme, foreground: foreground ?? theme.textPrimary))
+    }
+
+    func rowHighlight(_ theme: PanelTheme, selected: Bool = false, radius: CGFloat = 7) -> some View {
+        modifier(RowHighlight(theme: theme, selected: selected, radius: radius))
+    }
 }

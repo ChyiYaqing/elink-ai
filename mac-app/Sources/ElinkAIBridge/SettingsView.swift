@@ -62,28 +62,26 @@ struct SettingsView: View {
 
     var body: some View {
         let theme = PanelTheme(appearance.scheme ?? scheme, model.theme)
-        HStack(spacing: 0) {
-            sidebar(theme)
-            Divider()
-            VStack(spacing: 0) {
-                ScrollViewReader { proxy in
-                    ScrollView(.vertical) {
-                        VStack(alignment: .leading, spacing: 12) {
-                            Text(windowModel.section.title)
-                                .font(.system(size: 20, weight: .bold, design: .rounded))
-                                .foregroundStyle(theme.textPrimary)
-                            cards(theme)
-                        }
-                        .frame(idealWidth: 500, maxWidth: 540, alignment: .leading)
-                        .padding(16)
-                        .frame(maxWidth: .infinity)
+        VStack(spacing: 0) {
+            tabs(theme)
+            PanelDivider(theme: theme)
+            ScrollViewReader { proxy in
+                ScrollView(.vertical) {
+                    VStack(alignment: .leading, spacing: 18) {
+                        groups(theme)
                     }
-                    .id(windowModel.section)
-                    .onAppear { scrollToPendingAnchor(using: proxy) }
-                    .onChange(of: windowModel.scrollRequestID) { _ in scrollToPendingAnchor(using: proxy) }
+                    .frame(maxWidth: 640, alignment: .leading)
+                    .padding(20)
+                    .frame(maxWidth: .infinity)
                 }
+                .id(windowModel.section)
+                .onAppear { scrollToPendingAnchor(using: proxy) }
+                .onChange(of: windowModel.scrollRequestID) { _ in scrollToPendingAnchor(using: proxy) }
             }
         }
+        .font(.system(size: 13))
+        .monospacedDigit()
+        .foregroundStyle(theme.textPrimary)
         .background(theme.backgroundGradient)
         .environment(\.colorScheme, appearance.scheme ?? scheme)
         .onChange(of: model.lighthouseURL) { lighthouseDraft = $0 }
@@ -95,61 +93,97 @@ struct SettingsView: View {
         DispatchQueue.main.async { proxy.scrollTo(anchor, anchor: .top) }
     }
 
-    private func sidebar(_ theme: PanelTheme) -> some View {
-        VStack(spacing: 4) {
-            ForEach(SettingsSection.allCases) { section in
+    func tabs(_ theme: PanelTheme) -> some View {
+        let sections = SettingsSection.allCases
+        return ViewThatFits(in: .horizontal) {
+            tabRow(sections, theme)
+            VStack(spacing: 4) {
+                tabRow(Array(sections.prefix(3)), theme)
+                tabRow(Array(sections.dropFirst(3)), theme)
+            }
+        }
+        .frame(maxWidth: .infinity)
+        .padding(.horizontal, 20).padding(.vertical, 10)
+    }
+
+    private func tabRow(_ sections: [SettingsSection], _ theme: PanelTheme) -> some View {
+        HStack(spacing: 3) {
+            ForEach(sections) { section in
                 let selected = section == windowModel.section
-                Button {
-                    windowModel.section = section
-                } label: {
-                    HStack(spacing: 7) {
-                        Image(systemName: section.icon).frame(width: 17)
-                        Text(section.title).lineLimit(1)
+                Button { windowModel.section = section } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: section.icon)
+                        Text(section.title)
                     }
                     .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? theme.accentForeground : theme.textPrimary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(9)
-                    .background(RoundedRectangle(cornerRadius: 8).fill(theme.accentGradient).opacity(selected ? 1 : 0))
-                    .contentShape(Rectangle())
+                    .lineLimit(1).fixedSize()
+                    .foregroundStyle(selected ? theme.selectionForeground : theme.textSecondary)
+                    .padding(.horizontal, 9).frame(height: 28)
+                    .rowHighlight(theme, selected: selected)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(WorkspaceButtonStyle())
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
-            Spacer()
         }
-        .padding(.vertical, 16)
-        .padding(.horizontal, 8)
-        .frame(width: 184)
-        .background(theme.glassBackground)
+    }
+
+    private func formGroup<Rows: View>(_ title: String, _ theme: PanelTheme,
+                                       @ViewBuilder rows: () -> Rows) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            Text(title)
+                .font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+                .accessibilityAddTraits(.isHeader)
+            VStack(alignment: .leading, spacing: 12) {
+                rows()
+            }
+            .padding(14)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .glassCard(theme)
+        }
     }
 
     @ViewBuilder
-    private func cards(_ theme: PanelTheme) -> some View {
+    private func groups(_ theme: PanelTheme) -> some View {
         switch windowModel.section {
         case .general:
-            languageSettings(theme)
-            themeSettings(theme)
-            launchSettings(theme)
-            if let launchError { Text(launchError).foregroundStyle(theme.statusWarning) }
-            behaviorSettings(theme)
-            globalHotKeySettings(theme)
+            formGroup(tr("外观与语言", "Appearance & Language"), theme) {
+                languageSettings(theme)
+                Divider()
+                themeSettings(theme)
+            }
+            formGroup(tr("窗口与快捷键", "Windows & Shortcuts"), theme) {
+                launchSettings(theme)
+                if let launchError { Text(launchError).foregroundStyle(theme.statusWarning) }
+                Divider()
+                behaviorSettings(theme)
+                Divider()
+                globalHotKeySettings(theme)
+            }
         case .accounts:
-            clusterSettings(theme)
-            accountSettings(theme)
-            claudeCredentialSettings(theme)
+            formGroup(tr("Elink 云同步与设备管理", "Elink Cloud Sync & Devices"), theme) { clusterSettings(theme) }
+            formGroup(tr("用量账号", "Usage accounts"), theme) { accountSettings(theme) }
+            formGroup(tr("Claude 认证", "Claude Authentication"), theme) { claudeCredentialSettings(theme) }
         case .device:
-            deviceSettings(theme)
+            formGroup(tr("屏幕连接", "Screen Connection"), theme) { deviceSettings(theme) }
         case .network:
-            lighthouseSettings(theme)
-            vpsSettings(theme)
+            formGroup(tr("Nebula Lighthouse 与出口 NAT", "Nebula Lighthouse & Egress NAT"), theme) {
+                lighthouseSettings(theme)
+            }
+            formGroup(tr("KiwiVM 服务器", "KiwiVM Servers"), theme) { vpsSettings(theme) }
         case .advanced:
-            updateSettings(theme)
+            formGroup(tr("软件更新", "Software Update"), theme) { updateSettings(theme) }
                 .id(SettingsWindowModel.ScrollAnchor.updates)
-            agentSessionsSettings(theme)
-            systemSettings(theme)
-            logSettings(theme)
-            aboutSettings(theme)
+            formGroup(tr("会话与系统", "Sessions & System"), theme) {
+                agentSessionsSettings(theme)
+                Divider()
+                systemSettings(theme)
+            }
+            formGroup(tr("日志与关于", "Logs & About"), theme) {
+                logSettings(theme)
+                Divider()
+                aboutSettings(theme)
+            }
         }
     }
 
@@ -158,8 +192,7 @@ struct SettingsView: View {
         let choices = HotKeyBinding.presets.contains(binding) ? HotKeyBinding.presets : HotKeyBinding.presets + [binding]
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
-                settingsHeader(theme, icon: "keyboard", color: theme.controlAccent,
-                               title: tr("全局快捷键", "Global Shortcuts"),
+                settingsHeader(theme, title: tr("全局快捷键", "Global Shortcuts"),
                                subtitle: tr("使用 Carbon 打开或聚焦主窗口，无需辅助功能权限。",
                                             "Open or focus the main window via Carbon. No Accessibility permission required."))
                 Toggle(tr("启用全局快捷键", "Enable Global Shortcut"), isOn: Binding(
@@ -168,8 +201,9 @@ struct SettingsView: View {
                 .labelsHidden()
                 .toggleStyle(.switch)
                 .tint(theme.statusHealthy)
-                .scaleEffect(0.78)
+                .controlSize(.small)
             }
+            Divider()
             HStack {
                 Text(tr("打开主窗口", "Open Main Window"))
                 Spacer()
@@ -189,12 +223,10 @@ struct SettingsView: View {
                 StateBadge(text: conflict, color: theme.statusWarning)
             }
             if let error = windowModel.globalHotKeyError {
-                Text(error).font(.caption).foregroundStyle(theme.statusCritical)
+                Text(error).font(.system(size: 11)).foregroundStyle(theme.statusCritical)
             }
         }
         .foregroundStyle(theme.textPrimary)
-        .padding(12)
-        .glassCard(theme)
     }
 
     private func behaviorSettings(_ theme: PanelTheme) -> some View {
@@ -211,6 +243,7 @@ struct SettingsView: View {
                 }
                 .labelsHidden()
             }
+            Divider()
             HStack {
                 Text(tr("Dock 图标", "Dock icon"))
                 Spacer()
@@ -225,14 +258,11 @@ struct SettingsView: View {
             }
         }
         .foregroundStyle(theme.textPrimary)
-        .padding(12)
-        .glassCard(theme)
     }
 
     private func launchSettings(_ theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
-            settingsHeader(theme, icon: "power", color: theme.statusHealthy,
-                           title: tr("开机自启动", "Launch at Login"),
+            settingsHeader(theme, title: tr("开机自启动", "Launch at Login"),
                            subtitle: tr("登录 macOS 时自动启动 Elink AI", "Launch Elink AI automatically when you log in to macOS"))
             Toggle("", isOn: Binding(
                 get: { model.launchAtLogin },
@@ -251,20 +281,15 @@ struct SettingsView: View {
             ))
             .toggleStyle(.switch)
             .tint(theme.statusHealthy)
-            .scaleEffect(0.78)
+            .controlSize(.small)
             .labelsHidden()
             .accessibilityLabel(tr("开机自启动", "Launch at Login"))
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     private func languageSettings(_ theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
-            settingsHeader(theme, icon: "globe",
-                           color: PanelTheme.codexColor(dark: theme.dark),
-                           title: tr("语言", "Language"),
+            settingsHeader(theme, title: tr("语言", "Language"),
                            subtitle: tr("界面显示语言", "Interface display language"))
             Picker(tr("语言", "Language"), selection: Binding(
                 get: { model.language },
@@ -279,19 +304,15 @@ struct SettingsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .tint(theme.controlAccent)
+            .tint(theme.segmentedTint)
             .frame(width: 206, alignment: .trailing)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     private func themeSettings(_ theme: PanelTheme) -> some View {
         VStack(spacing: 10) {
             HStack {
-                settingsHeader(theme, icon: "circle.lefthalf.filled", color: theme.statusInfo,
-                               title: tr("外观", "Appearance"), subtitle: tr("自动跟随系统", "Auto follows macOS"))
+                settingsHeader(theme, title: tr("外观", "Appearance"), subtitle: tr("自动跟随系统", "Auto follows macOS"))
                 Picker(tr("外观", "Appearance"), selection: $appearance) {
                     Text(tr("自动", "Auto")).tag(AppTheme.Appearance.auto)
                     Text(tr("浅色", "Light")).tag(AppTheme.Appearance.light)
@@ -299,13 +320,12 @@ struct SettingsView: View {
                 }
                 .labelsHidden()
                 .pickerStyle(.segmented)
-                .tint(theme.controlAccent)
+                .tint(theme.segmentedTint)
                 .frame(width: 206, alignment: .trailing)
             }
+            Divider()
             HStack {
-                settingsHeader(theme, icon: "paintpalette.fill",
-                               color: PanelTheme.claudeColor(dark: theme.dark),
-                               title: tr("主题", "Theme"),
+                settingsHeader(theme, title: tr("主题", "Theme"),
                                subtitle: tr("面板配色", "Panel color scheme"))
                 Picker(tr("主题", "Theme"), selection: Binding(
                     get: { model.theme },
@@ -321,13 +341,10 @@ struct SettingsView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .tint(theme.controlAccent)
+                .tint(theme.segmentedTint)
                 .frame(width: 206, alignment: .trailing)
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     private var cloudSubtitle: String {
@@ -346,29 +363,25 @@ struct SettingsView: View {
 
     private func clusterSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            settingsHeader(theme, icon: "icloud.fill",
-                           color: cloud.needsLogin ? theme.statusWarning : theme.statusInfo,
-                           title: tr("Elink 云同步与设备管理", "Elink Cloud Sync & Devices"),
-                           subtitle: cloudSubtitle)
+            HStack {
+                settingsHeader(theme, subtitle: cloudSubtitle)
+                if !cloud.signedIn {
+                    PillButton(title: cloud.needsLogin ? tr("重新登录", "Sign In Again") : tr("登录或注册", "Sign In or Register"),
+                               icon: "icloud", theme: theme) {
+                        model.onOpenCloudAccount?()
+                    }
+                    .fixedSize()
+                }
+            }
             if cloud.signedIn {
                 CloudAccountView(cloud: cloud, nodes: cluster.nodes, theme: theme)
                     .task { await cloud.refreshDevices() }
-            } else {
-                Button {
-                    model.onOpenCloudAccount?()
-                } label: {
-                    Text(cloud.needsLogin ? tr("重新登录", "Sign In Again") : tr("登录或注册", "Sign In or Register"))
-                        .frame(maxWidth: .infinity)
-                }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.large)
-                .tint(theme.controlAccent)
             }
             if cluster.enabled && cloud.email == nil {
                 Divider()
                 Text(tr("登录后停止直连，当前集群的用量历史会同步到该账号。",
                         "Signing in ends direct sync and adds this cluster’s usage history to your account."))
-                    .font(.system(size: 10, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
                 ForEach(cluster.nodes) { node in
                     clusterNodeRow(node, theme: theme)
@@ -376,9 +389,6 @@ struct SettingsView: View {
             }
             AsyncStatusBanner(operations: operations, scope: .cloudSync, theme: theme)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     private func clusterNodeRow(_ node: ClusterNodeRecord, theme: PanelTheme) -> some View {
@@ -412,7 +422,7 @@ struct SettingsView: View {
                                 .foregroundStyle(theme.textTertiary)
                                 .frame(width: 54, alignment: .leading)
                             Text(row.value)
-                                .font(.system(size: 8, weight: .semibold, design: .rounded))
+                                .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(theme.textSecondary)
                                 .textSelection(.enabled)
                                 .lineLimit(1)
@@ -424,37 +434,26 @@ struct SettingsView: View {
                 .padding(.leading, 34)
             }
         }
-        .padding(8)
-        .background(
-            RoundedRectangle(cornerRadius: 9)
-                .fill(theme.glassBackground.opacity(theme.dark ? 0.72 : 0.58))
-        )
+        .padding(.vertical, 4)
     }
 
     private func clusterNodeSummary(_ node: ClusterNodeRecord, local: Bool, online: Bool,
                                     expanded: Bool, theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
             Image(systemName: local ? "laptopcomputer" : "desktopcomputer")
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(online ? theme.statusInfo : theme.textTertiary)
                 .frame(width: 26, height: 26)
-                .background(
-                    RoundedRectangle(cornerRadius: 7)
-                        .fill((online ? theme.statusInfo : theme.textTertiary).opacity(theme.dark ? 0.16 : 0.08))
-                )
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 5) {
                     Text(node.name)
-                        .font(.system(size: 10, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                     if local {
                         Text(tr("本机", "This Host"))
-                            .font(.system(size: 7, weight: .bold, design: .rounded))
+                            .font(.system(size: 11, weight: .bold))
                             .foregroundStyle(theme.textSecondary)
-                            .padding(.horizontal, 4)
-                            .padding(.vertical, 1)
-                            .background(Capsule().fill(theme.glassBackground))
                     }
                 }
                 Text(local
@@ -467,12 +466,11 @@ struct SettingsView: View {
                     .foregroundStyle(theme.textTertiary)
             }
             Spacer(minLength: 6)
-            StateBadge(
-                text: online ? tr("在线", "Online") : tr("离线", "Offline"),
-                color: online ? theme.statusHealthy : theme.textTertiary
-            )
+            Text(online ? tr("在线", "Online") : tr("离线", "Offline"))
+                .font(.system(size: 11))
+                .foregroundStyle(online ? theme.statusHealthy : theme.textTertiary)
             Image(systemName: "chevron.down")
-                .font(.system(size: 7, weight: .bold))
+                .font(.system(size: 11, weight: .bold))
                 .foregroundStyle(theme.textTertiary)
                 .rotationEffect(.degrees(expanded ? 0 : -90))
         }
@@ -520,14 +518,10 @@ struct SettingsView: View {
 
     private func accountSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            settingsHeader(
-                theme, icon: "person.2.fill", color: theme.statusInfo,
-                title: tr("用量账号", "Usage accounts"),
-                subtitle: tr("在此文件中配置本机的多个服务账号，重启应用后生效。",
-                             "Configure multiple local accounts in this file, then restart Elink AI.")
-            )
+            settingsHeader(theme, subtitle: tr("在此文件中配置本机的多个服务账号，重启应用后生效。",
+                                              "Configure multiple local accounts in this file, then restart Elink AI."))
             Text(QuotaConfiguration.url.path)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 11))
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
             PillButton(title: tr("在访达中显示", "Show in Finder"), icon: "folder", theme: theme) {
@@ -539,8 +533,6 @@ struct SettingsView: View {
                 }
             }
         }
-        .padding(12)
-        .glassCard(theme)
     }
 
     private func claudeCredentialSettings(_ theme: PanelTheme) -> some View {
@@ -548,24 +540,18 @@ struct SettingsView: View {
         let invalid = model.claudeCredentialState == .invalid
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                settingsHeader(
-                    theme,
-                    icon: "key.fill",
-                    color: PanelTheme.claudeColor(dark: theme.dark),
-                    title: tr("Claude 认证", "Claude Authentication"),
-                    subtitle: claudeCredentialSubtitle
-                )
-                StateBadge(
-                    text: claudeCredentialBadge,
-                    color: model.claudeCredentialValidating ? theme.statusInfo
+                settingsHeader(theme, subtitle: claudeCredentialSubtitle)
+                Text(claudeCredentialBadge)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(model.claudeCredentialValidating ? theme.statusInfo
                         : configured ? theme.statusHealthy
                         : invalid || model.claudeCredentialState == .unavailable
-                            ? theme.statusWarning : theme.textTertiary
-                )
+                            ? theme.statusWarning : theme.textTertiary)
+                    .fixedSize()
             }
 
-            Text(tr("先运行 `claude setup-token`，再把生成的长期 token 粘贴到这里。Elink 不会将它写入配置或日志。",
-                    "Run `claude setup-token`, then paste the generated long-lived token here. Elink never writes it to settings or logs."))
+            Text(LocalizedStringKey(tr("先运行 `claude setup-token`，再把生成的长期 token 粘贴到这里。Elink 不会将它写入配置或日志。",
+                    "Run `claude setup-token`, then paste the generated long-lived token here. Elink never writes it to settings or logs.")))
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -580,7 +566,7 @@ struct SettingsView: View {
                     text: $claudeTokenInput
                 )
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .onSubmit { saveClaudeToken() }
                 .disabled(model.claudeCredentialValidating)
                 PillButton(
@@ -619,9 +605,6 @@ struct SettingsView: View {
             }
             AsyncStatusBanner(operations: operations, scope: .claudeTokenValidation, theme: theme)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
         .alert(tr("移除 Elink 的 Claude token？", "Remove Elink's Claude token?"),
                isPresented: $showRemoveClaudeTokenConfirmation) {
             Button(tr("取消", "Cancel"), role: .cancel) {}
@@ -688,12 +671,7 @@ struct SettingsView: View {
     private func deviceSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
-                settingsHeader(
-                    theme,
-                    icon: "display",
-                    color: theme.statusInfo,
-                    title: tr("屏幕连接", "Screen Connection"),
-                    subtitle: model.deviceConnectionEnabled
+                settingsHeader(theme, subtitle: model.deviceConnectionEnabled
                         ? tr("树莓派电子纸的地址与配对", "Raspberry Pi e-paper address and pairing")
                         : tr("已关闭 · 本机仅采集与同步用量", "Off · this host only collects and syncs usage")
                 )
@@ -703,7 +681,7 @@ struct SettingsView: View {
                 ))
                 .toggleStyle(.switch)
                 .tint(theme.statusHealthy)
-                .scaleEffect(0.78)
+                .controlSize(.small)
                 .labelsHidden()
                 .accessibilityLabel(tr("屏幕连接", "Screen Connection"))
                 .accessibilityHint(model.deviceConnectionEnabled
@@ -712,6 +690,7 @@ struct SettingsView: View {
             }
 
             if model.deviceConnectionEnabled {
+                Divider()
                 HStack(spacing: 8) {
                     TextField(tr("例如 192.168.1.50:8766", "e.g. 192.168.1.50:8766"), text: $model.deviceHost)
                         .textFieldStyle(.roundedBorder)
@@ -749,20 +728,15 @@ struct SettingsView: View {
             }
             AsyncStatusBanner(operations: operations, scope: .bridgeAddress, theme: theme)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     private func lighthouseSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            settingsHeader(theme, icon: "network", color: theme.statusInfo,
-                           title: tr("Nebula Lighthouse 与出口 NAT", "Nebula Lighthouse & Egress NAT"),
-                           subtitle: tr("设备清单由运行 elink-tui --headless 的 Lighthouse 提供，留空可关闭。",
+            settingsHeader(theme, subtitle: tr("设备清单由运行 elink-tui --headless 的 Lighthouse 提供，留空可关闭。",
                                         "A Lighthouse running elink-tui --headless provides the roster. Leave blank to disable it."))
             if let nat = UsagePanelView.clusterNatDetail(model.natObservation, unavailable: model.natUnavailable) {
                 Text(tr("出口 NAT：\(nat)", "Egress NAT: \(nat)"))
-                    .font(.system(size: 11, design: .monospaced))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
             }
@@ -770,12 +744,11 @@ struct SettingsView: View {
                 TextField(tr("Lighthouse 地址，例如 192.168.100.200:8767",
                              "Lighthouse address, e.g. 192.168.100.200:8767"), text: $lighthouseDraft)
                     .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
                     .onSubmit(saveLighthouse)
                 PillButton(title: tr("保存", "Save"), icon: "checkmark", theme: theme, action: saveLighthouse)
             }
         }
-        .padding(12)
-        .glassCard(theme)
     }
 
     func saveLighthouse() {
@@ -786,9 +759,7 @@ struct SettingsView: View {
 
     private func vpsSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            settingsHeader(theme, icon: "server.rack", color: theme.statusInfo,
-                           title: tr("KiwiVM 服务器", "KiwiVM Servers"),
-                           subtitle: Self.vpsSettingsSubtitle(count: model.vpsServers.count))
+            settingsHeader(theme, subtitle: Self.vpsSettingsSubtitle(count: model.vpsServers.count))
             Text(tr("在 KiwiVM 面板的 API 页面开启 API 并复制 VM ID 与 API key。Elink 只读取状态，不会执行开关机。",
                     "Enable the API on KiwiVM's API page, then copy the VM ID and API key. Elink only reads status; it never starts or stops a VPS."))
                 .font(.system(size: 11, weight: .medium))
@@ -796,16 +767,17 @@ struct SettingsView: View {
                 .fixedSize(horizontal: false, vertical: true)
 
             ForEach(model.vpsServers, id: \.veid) { server in
+                Divider()
                 if vpsEditingVeid == server.veid {
                     vpsEditor(server, theme)
                 } else {
                     HStack(spacing: 8) {
                         Text(server.label)
-                            .font(.system(size: 10, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.textPrimary)
                             .lineLimit(1)
                         Text(server.veid)
-                            .font(.system(size: 9, design: .monospaced))
+                            .font(.system(size: 11, design: .monospaced))
                             .foregroundStyle(theme.textTertiary)
                         Spacer(minLength: 0)
                         RowIconButton(
@@ -830,17 +802,19 @@ struct SettingsView: View {
                 }
             }
 
+            Divider()
             if model.vpsServers.count < KiwiVMCredentialStore.maxServers {
                 HStack(spacing: 6) {
                     TextField(tr("VM ID", "VM ID"), text: $vpsVeidInput)
                         .frame(width: 76)
                     TextField(tr("名称", "Name"), text: $vpsLabelInput)
+                        .font(.system(size: 13))
                         .frame(width: 96)
                     SecureField(tr("API key", "API key"), text: $vpsKeyInput)
                         .onSubmit { saveVPS() }
                 }
                 .textFieldStyle(.roundedBorder)
-                .font(.system(size: 10, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .disabled(model.vpsSaving)
 
                 PillButton(title: model.vpsSaving
@@ -859,9 +833,6 @@ struct SettingsView: View {
             }
             AsyncStatusBanner(operations: operations, scope: .vpsValidation, theme: theme)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
         .alert(tr("移除这台服务器？", "Remove this server?"),
                isPresented: Binding(get: { vpsPendingRemoval != nil },
                                     set: { if !$0 { vpsPendingRemoval = nil } })) {
@@ -888,17 +859,18 @@ struct SettingsView: View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 6) {
                 Text(server.veid)
-                    .font(.system(size: 9, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                     .frame(width: 76, alignment: .leading)
                 TextField(tr("名称", "Name"), text: $vpsEditLabel)
+                    .font(.system(size: 13))
                     .frame(width: 96)
                 SecureField(tr("新 API key（留空不换）", "New API key (blank keeps it)"),
                             text: $vpsEditKey)
                     .onSubmit { saveVPSEdit(server.veid) }
             }
             .textFieldStyle(.roundedBorder)
-            .font(.system(size: 10, design: .monospaced))
+            .font(.system(size: 11, design: .monospaced))
             .disabled(model.vpsSaving)
 
             HStack(spacing: 6) {
@@ -957,9 +929,7 @@ struct SettingsView: View {
 
     private func agentSessionsSettings(_ theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
-            settingsHeader(theme, icon: "terminal.fill",
-                           color: theme.textSecondary,
-                           title: tr("Agent 会话", "Agent Sessions"),
+            settingsHeader(theme, title: tr("Agent 会话", "Agent Sessions"),
                            subtitle: tr("在面板显示运行中的 Claude Code / Codex 会话",
                                         "Show running Claude Code / Codex sessions in the panel"))
             Toggle("", isOn: Binding(
@@ -968,13 +938,10 @@ struct SettingsView: View {
             ))
             .toggleStyle(.switch)
             .tint(theme.statusHealthy)
-            .scaleEffect(0.78)
+            .controlSize(.small)
             .labelsHidden()
             .accessibilityLabel(tr("Agent 会话", "Agent Sessions"))
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     var systemStatusRows: [(label: String, value: String)] {
@@ -988,7 +955,7 @@ struct SettingsView: View {
     private func systemSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             Label(tr("系统与权限", "System & Permissions"), systemImage: "checkmark.shield")
-                .font(.headline)
+                .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(theme.textPrimary)
             ForEach(systemStatusRows, id: \.label) { row in
                 HStack {
@@ -996,21 +963,18 @@ struct SettingsView: View {
                     Spacer()
                     Text(row.value).textSelection(.enabled)
                 }
-                .font(.callout)
+                .font(.system(size: 13))
                 .foregroundStyle(theme.textSecondary)
             }
         }
-        .padding(12)
-        .glassCard(theme)
     }
 
     private func logSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            settingsHeader(theme, icon: "doc.text.fill", color: theme.textTertiary,
-                           title: tr("日志", "Logs"), subtitle: tr("查看桥接应用运行日志", "View the bridge app's runtime logs"))
+            settingsHeader(theme, title: tr("日志", "Logs"), subtitle: tr("查看桥接应用运行日志", "View the bridge app's runtime logs"))
             if let logError { Text(logError).foregroundStyle(theme.statusWarning) }
             Text(AppInfo.logPath)
-                .font(.system(size: 11, design: .monospaced))
+                .font(.system(size: 11))
                 .foregroundStyle(theme.textSecondary)
                 .textSelection(.enabled)
             WideButton(title: tr("在控制台中打开", "Open in Console"), icon: "doc.text", theme: theme) {
@@ -1029,15 +993,11 @@ struct SettingsView: View {
                 }
             }
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     private func aboutSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            settingsHeader(theme, icon: "info.circle.fill", color: theme.statusCritical,
-                           title: tr("关于", "About"), subtitle: tr("版本 \(AppInfo.version)", "Version \(AppInfo.version)"))
+            settingsHeader(theme, title: tr("关于", "About"), subtitle: tr("版本 \(AppInfo.version)", "Version \(AppInfo.version)"))
             WideButton(title: tr("在 GitHub 查看", "View on GitHub"), icon: "link", theme: theme) {
                 Log.user("open project page on GitHub")
                 NSWorkspace.shared.open(AppInfo.repoURL)
@@ -1046,16 +1006,11 @@ struct SettingsView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     private func updateSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 9) {
-            settingsHeader(theme, icon: "arrow.down.circle.fill", color: theme.statusHealthy,
-                           title: tr("软件更新", "Software Update"),
-                           subtitle: tr("当前版本 \(updater.currentVersion)", "Current version \(updater.currentVersion)"))
+            settingsHeader(theme, subtitle: tr("当前版本 \(updater.currentVersion)", "Current version \(updater.currentVersion)"))
             UpdateCheckButton(checking: updater.isChecking, theme: theme) {
                 Log.user("check for application updates")
                 updater.check()
@@ -1064,7 +1019,7 @@ struct SettingsView: View {
 
             AsyncStatusBanner(operations: operations, scope: .appUpdate, theme: theme)
             if operations.phase(for: .appUpdate) == .idle {
-                updateStatus(theme).font(.system(size: 9, weight: .semibold))
+                updateStatus(theme).font(.system(size: 11, weight: .semibold))
             }
 
             if case .relaunchFailed = updater.installState {
@@ -1089,16 +1044,13 @@ struct SettingsView: View {
             }
 
             if let lastCheckedAt = updater.lastCheckedAt {
-                HStack(spacing: 4) {
-                    Image(systemName: "clock.fill").font(.system(size: 8))
-                    Text(tr("上次检查：\(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))",
-                            "Last checked: \(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))"))
-                        .font(.system(size: 11, weight: .medium))
-                }
-                .foregroundStyle(theme.textTertiary)
+                Text(tr("上次检查：\(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))",
+                        "Last checked: \(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.textTertiary)
             }
 
-            Divider().opacity(0.4)
+            Divider()
 
             updateToggle(
                 title: tr("自动检查更新", "Check for updates automatically"),
@@ -1109,6 +1061,7 @@ struct SettingsView: View {
                 ),
                 theme: theme
             )
+            Divider()
             updateToggle(
                 title: tr("包含测试版本", "Include pre-releases"),
                 subtitle: tr("同时检查 GitHub prerelease 版本", "Also check GitHub prerelease versions"),
@@ -1121,9 +1074,6 @@ struct SettingsView: View {
             // 安装期间改偏好不会触发重新检查，失败后会继续推荐已取消订阅的版本。
             .disabled(updater.isInstalling)
         }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
     }
 
     private func updateToggle(title: String, subtitle: String,
@@ -1131,7 +1081,7 @@ struct SettingsView: View {
         HStack(spacing: 8) {
             VStack(alignment: .leading, spacing: 1) {
                 Text(title)
-                    .font(.system(size: 12, weight: .semibold, design: .rounded))
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(theme.textPrimary)
                 Text(subtitle)
                     .font(.system(size: 11, weight: .medium))
@@ -1142,7 +1092,7 @@ struct SettingsView: View {
                 .accessibilityLabel(title)
                 .toggleStyle(.switch)
                 .tint(theme.statusHealthy)
-                .scaleEffect(0.78)
+                .controlSize(.small)
                 .labelsHidden()
         }
     }
@@ -1151,7 +1101,7 @@ struct SettingsView: View {
     private func updateStatus(_ theme: PanelTheme) -> some View {
         switch updater.state {
         case .idle:
-            Label(tr("尚未检查更新", "Not checked yet"), systemImage: "clock.fill")
+            Text(tr("尚未检查更新", "Not checked yet"))
                 .foregroundStyle(theme.textTertiary)
         case .upToDate:
             Label(tr("已是最新版", "Up to date"), systemImage: "checkmark.circle.fill")
@@ -1182,26 +1132,17 @@ struct SettingsView: View {
         }
     }
 
-    private func settingsHeader(_ theme: PanelTheme, icon: String, color: Color,
-                                title: String, subtitle: String) -> some View {
-        HStack(spacing: 8) {
-            ZStack {
-                Circle().fill(color)
-                Image(systemName: icon)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(.white)
+    private func settingsHeader(_ theme: PanelTheme, title: String? = nil, subtitle: String) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            if let title {
+                Text(title).font(.system(size: 13, weight: .medium)).foregroundStyle(theme.textPrimary)
             }
-            .frame(width: 26, height: 26)
-            VStack(alignment: .leading, spacing: 1) {
-                Text(title)
-                    .font(.system(size: 12, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
-                Text(subtitle)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.textTertiary)
-            }
-            Spacer()
+            Text(subtitle)
+                .font(.system(size: 11))
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -1224,12 +1165,10 @@ private struct RowIconButton: View {
         let accent = hoverColor ?? theme.statusCritical
         Button(action: action) {
             Image(systemName: icon)
-                .font(.system(size: 10, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(hovering ? accent : theme.textTertiary)
-                .frame(width: 20, height: 20)
-                .background(
-                    Circle().fill(hovering ? accent.opacity(0.12) : .clear)
-                )
+                .frame(width: 28, height: 28)
+                .background(hovering ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 7))
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
@@ -1246,29 +1185,18 @@ private struct DestructiveButton: View {
     let theme: PanelTheme
     let hint: String
     let action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 5) {
                 Image(systemName: icon)
-                    .font(.system(size: 9, weight: .semibold))
                 Text(title)
-                    .font(.system(size: 10, weight: .semibold, design: .rounded))
             }
-            .foregroundStyle(hovering ? theme.accentForeground : theme.statusCritical)
             .frame(maxWidth: .infinity)
             .padding(.vertical, 7)
-            .background(
-                Capsule().fill(
-                    hovering ? theme.statusCritical : theme.statusCritical.opacity(theme.dark ? 0.13 : 0.07)
-                )
-            )
-            .overlay(Capsule().stroke(theme.statusCritical.opacity(0.42), lineWidth: 1))
+            .controlSurface(theme, foreground: theme.statusCritical)
         }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .onHover { hovering = $0 }
+        .buttonStyle(WorkspaceButtonStyle())
         .accessibilityLabel(title)
         .accessibilityHint(hint)
     }
@@ -1278,42 +1206,21 @@ private struct UpdateCheckButton: View {
     let checking: Bool
     let theme: PanelTheme
     let action: () -> Void
-    @State private var hovering = false
 
     var body: some View {
         Button(action: action) {
             HStack(spacing: 6) {
                 if checking {
-                    ProgressView()
-                        .controlSize(.small)
-                        .scaleEffect(0.7)
-                        .frame(width: 12, height: 12)
-                        .tint(.white)
+                    ProgressView().controlSize(.small)
                 } else {
                     Image(systemName: "arrow.clockwise")
-                        .font(.system(size: 10, weight: .semibold))
                 }
                 Text(checking ? tr("正在检查…", "Checking…") : tr("检查更新", "Check for Updates"))
-                    .font(.system(size: 11, weight: .semibold, design: .rounded))
             }
-            .foregroundStyle(.white)
             .frame(maxWidth: .infinity)
-            .padding(.vertical, 8)
-            .background(
-                Capsule().fill(
-                    LinearGradient(
-                        colors: hovering
-                            ? [theme.statusHealthy.opacity(0.88), theme.statusHealthy]
-                            : [theme.statusHealthy, theme.statusHealthy.opacity(0.82)],
-                        startPoint: .leading,
-                        endPoint: .trailing
-                    )
-                )
-            )
-            .scaleEffect(hovering && !checking ? 1.008 : 1)
+            .padding(.vertical, 7)
+            .controlSurface(theme)
         }
-        .buttonStyle(.plain)
-        .animation(.easeOut(duration: 0.15), value: hovering)
-        .onHover { hovering = $0 }
+        .buttonStyle(WorkspaceButtonStyle())
     }
 }

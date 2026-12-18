@@ -48,30 +48,34 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertEqual(router.openRegularWindows, [main.surfaceID])
         XCTAssertEqual(stops, 0)
         XCTAssertTrue(runtime.uiPollTimer === timer)
+
+        runtime.registerSurface(.popover)
+        runtime.model.onOpenSettings?(.accounts)
+        XCTAssertEqual(events, ["regular", "show", "close", "show", "close"])
+        XCTAssertEqual(main.model.destination, .init(section: .settings, settingsSection: .accounts))
+        XCTAssertEqual(runtime.activeSurfaces, [main.surfaceID])
+        XCTAssertTrue(runtime.uiPollTimer === timer)
+        XCTAssertEqual(stops, 0)
         main.window?.close()
         XCTAssertEqual(stops, 1)
         XCTAssertFalse(timer.isValid)
     }
 
     @MainActor
-    func testPlainPopOutPreservesActiveSectionUnlessCreatingWindow() {
+    func testPlainPopOutPreservesActiveSection() {
         let runtime = makeWindowRuntime(defaults: defaults)
         let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
             applyActivationPolicy: { _ in }, activateApp: {}, presentMainWindow: { _ in }
         ))
         let first = router.popOut(to: .init(section: .receipt))
-        let reused = router.popOut(to: nil, createNew: false)
+        let reused = router.popOut()
         XCTAssertTrue(reused === first)
         XCTAssertEqual(reused.model.destination.section, .receipt)
-        let second = router.popOut(to: nil, createNew: true)
-        XCTAssertNotEqual(first.id, second.id)
-        XCTAssertEqual(second.model.destination.section, .overview)
-        second.window?.close()
         first.window?.close()
     }
 
     @MainActor
-    func testPopOutRoutesAndIndependentWindows() throws {
+    func testPopOutRoutesReuseMainWindow() throws {
         let runtime = makeWindowRuntime(defaults: defaults)
         var quits = 0
         let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: .init(
@@ -84,28 +88,19 @@ final class PopOutRoutingTests: XCTestCase {
             .init(section: .usage, provider: "codex"), .init(section: .usage, provider: "gemini"),
             .init(section: .sessions, sessionID: "live-child"), .init(section: .receipt),
             .init(section: .mesh), .init(section: .vps), .init(section: .screen),
+            .init(section: .settings, settingsSection: .device),
         ]
         let popOut = try XCTUnwrap(runtime.model.onPopOut)
         for destination in destinations {
-            popOut(destination, false)
+            popOut(destination)
             XCTAssertEqual(first.model.destination, destination)
-            XCTAssertEqual(router.mainWindows.count, 1)
+            XCTAssertTrue(router.mainWindow === first)
         }
-        let second = router.popOut(to: .init(section: .receipt), createNew: true)
-        XCTAssertNotEqual(first.id, second.id)
-        XCTAssertEqual(first.model.destination, destinations.last)
-        XCTAssertEqual(second.model.destination, .init(section: .receipt))
-        XCTAssertEqual(runtime.activeSurfaces, [first.surfaceID, second.surfaceID])
-        second.window?.close()
+        XCTAssertEqual(router.settingsModel.section, .device)
+        XCTAssertEqual(runtime.activeSurfaces, [first.surfaceID])
         first.window?.close()
         runtime.model.onQuitApp?()
         XCTAssertEqual(quits, 1)
-    }
-
-    func testOptionOpensANewWindow() {
-        XCTAssertFalse(CompactPopoverView.shouldCreateNewWindow(modifierFlags: []))
-        XCTAssertFalse(CompactPopoverView.shouldCreateNewWindow(modifierFlags: [.command, .shift]))
-        XCTAssertTrue(CompactPopoverView.shouldCreateNewWindow(modifierFlags: [.option, .command]))
     }
 
     private func session(_ id: String, _ time: TimeInterval, live: Bool = false) -> AgentSession {
@@ -276,6 +271,190 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
+    func testQuotaHeadingDistinguishesConfirmedUnknownAndLocalAccounts() {
+        let local = "local@example.com"
+        let usage = ProviderUsage(primary: .init(percent: 20))
+        let verified = QuotaAccount(id: "a", label: "Work", usage: usage, email: "work@example.com")
+        let known = CompactPopoverView.quotaIdentity(AgentStatus(accounts: [verified]), localEmail: local)
+        XCTAssertEqual(known.heading, verified.displayName)
+
+        let unknown = QuotaAccount(id: "b", label: "Mac", usage: usage, unidentified: true)
+        let unconfirmed = CompactPopoverView.quotaIdentity(AgentStatus(accounts: [unknown]), localEmail: local)
+        XCTAssertEqual(unconfirmed.heading, tr("账号未识别 · Mac", "Account unknown · Mac"))
+
+        let anonymous = CompactPopoverView.quotaIdentity(AgentStatus(primary: usage.primary), localEmail: local)
+        XCTAssertEqual(anonymous.heading, tr("额度归属未确认", "Quota owner unknown"))
+        XCTAssertEqual(anonymous.loginNote, tr("本机登录：\(local)", "Local login: \(local)"))
+        XCTAssertNil(CompactPopoverView.quotaIdentity(AgentStatus(accounts: []), localEmail: local).heading)
+    }
+
+    @MainActor
+    func testSecondaryWeeklyUsageWarnsAndIdentifiesPeakAccountInTooltip() {
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
+        let second = QuotaAccount(id: "b", label: "Work", usage: ProviderUsage(weekly: .init(percent: 100)))
+        let summary = CompactPopoverView.summary(first.status, accounts: [first, second])
+        XCTAssertTrue(summary.warning)
+        XCTAssertTrue(summary.text.contains("7d 100%"))
+        XCTAssertTrue(summary.tooltip.contains("Work · 7d 100%"))
+
+        var other = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(weekly: .init(percent: 50)))
+        let healthy = CompactPopoverView.summary(first.status, accounts: [first, other])
+        XCTAssertFalse(healthy.warning)
+        XCTAssertTrue(healthy.tooltip.contains("Other · 7d 50%"))
+        other.usage.weekly.percent = 51
+        XCTAssertTrue(CompactPopoverView.summary(first.status, accounts: [first, other]).warning)
+        other.usage.error = "HTTP 500"
+        let mixed = CompactPopoverView.summary(first.status, accounts: [first, other, second])
+        XCTAssertTrue(mixed.text.contains("7d 100%"))
+        XCTAssertTrue(mixed.text.contains(tr("更新失败", "Update failed")))
+        XCTAssertTrue(mixed.tooltip.contains("Other · 7d 51% · " + tr("更新失败", "Update failed") + " · HTTP 500"))
+    }
+
+    @MainActor
+    func testSecondaryCachedPeakShowsAgeInSummaryAndAccountDetail() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
+        let cached = ProviderUsage(weekly: .init(percent: 95), fetchedAt: now.addingTimeInterval(-7200), isCached: true)
+        let second = QuotaAccount(id: "b", label: "Work", usage: cached)
+        let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
+        let age = tr("缓存 · 2小时前", "Cached · 2h ago")
+        XCTAssertTrue(summary.warning)
+        XCTAssertTrue(summary.text.contains(age))
+        XCTAssertTrue(summary.text.contains("7d 95%"))
+        XCTAssertEqual(summary.tooltip.components(separatedBy: "\n").last, "Work · 7d 95% · " + age)
+    }
+
+    @MainActor
+    func testSecondaryRateLimitShowsExceededQuotaAndReset() throws {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
+        let usage = ProviderUsage(weekly: .init(percent: 100, resetMinutes: 30), error: "HTTP 429")
+        let second = QuotaAccount(id: "b", label: "Work", usage: usage)
+        let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
+        let notice = try XCTUnwrap(UsagePresentation.notice(second.status, now: now))
+        XCTAssertTrue(summary.warning)
+        XCTAssertTrue(summary.text.contains(tr("已达到用量上限", "Usage limit reached")))
+        XCTAssertTrue(summary.tooltip.contains("Work · 7d 100% · " + notice.text))
+        XCTAssertFalse(summary.tooltip.contains(tr("更新失败", "Update failed")))
+        XCTAssertFalse(summary.tooltip.contains("HTTP 429"))
+    }
+
+    @MainActor
+    func testSecondaryCachedRateLimitSuppressesNoticeOnlyWhileFresh() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
+        for minutes in [5, 20] {
+            let usage = ProviderUsage(weekly: .init(percent: 30), error: "HTTP 429",
+                                      fetchedAt: now.addingTimeInterval(-Double(minutes * 60)), isCached: true)
+            let second = QuotaAccount(id: "b", label: "Work", usage: usage)
+            let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
+            XCTAssertTrue(summary.warning)
+            XCTAssertTrue(summary.text.contains(tr("缓存", "Cached")))
+            XCTAssertEqual(summary.text.contains(tr("用量更新受限", "Usage updates limited")), minutes == 20)
+            XCTAssertFalse(summary.tooltip.contains(tr("更新失败", "Update failed")))
+            XCTAssertFalse(summary.tooltip.contains("HTTP 429"))
+        }
+    }
+
+    @MainActor
+    func testSecondaryExhaustedWindowsWarnDespiteLowWeeklyUsage() {
+        let usage = ProviderUsage(primary: .init(percent: 10), weekly: .init(percent: 20))
+        let first = QuotaAccount(id: "a", label: "Primary", usage: usage)
+        for window in ["5h", "Opus"] {
+            var second = QuotaAccount(id: "b", label: "Work", usage: usage)
+            if window == "5h" {
+                second.usage.primary.percent = 100
+            } else {
+                second.usage.scopedLimits = [ScopedLimit(id: "opus", title: window, window: .init(percent: 100))]
+            }
+            let summary = CompactPopoverView.summary(first.status, accounts: [first, second])
+            XCTAssertTrue(summary.warning)
+            XCTAssertTrue(summary.text.contains("\(window) 100%"))
+            XCTAssertTrue(summary.tooltip.contains("Work · 7d 20% · \(window) 100%"))
+        }
+    }
+
+    @MainActor
+    func testDuplicateQuotaNamesUseDistinctSuffixesInHeadingAndTooltip() {
+        let first = QuotaAccount(id: "auto-abc123", label: "Work", usage: ProviderUsage())
+        let second = QuotaAccount(id: "auto-def456", label: "Work", usage: ProviderUsage())
+        let accounts = [first, second]
+        let identity = CompactPopoverView.quotaIdentity(AgentStatus(accounts: accounts), localEmail: nil)
+        let summary = CompactPopoverView.summary(first.status, accounts: accounts)
+        XCTAssertEqual(identity.heading, "Work · ABC123")
+        XCTAssertEqual(summary.tooltip.split(separator: "\n").last, "Work · DEF456")
+    }
+
+    @MainActor
+    func testDuplicateQuotaNamesWithMatchingSuffixUseFullIDs() {
+        let work = QuotaAccount(id: "work-claude", label: "Claude", usage: ProviderUsage())
+        let home = QuotaAccount(id: "home-claude", label: "Claude", usage: ProviderUsage())
+        for (first, second) in [(work, home), (home, work)] {
+            let accounts = [first, second]
+            XCTAssertEqual(UsagePresentation.QuotaOwner(first, among: accounts).headingSuffix, first.id)
+            let identity = CompactPopoverView.quotaIdentity(AgentStatus(accounts: accounts), localEmail: nil)
+            let summary = CompactPopoverView.summary(first.status, accounts: accounts)
+            XCTAssertEqual(identity.heading, "Claude · \(first.id)")
+            XCTAssertEqual(summary.tooltip.components(separatedBy: "\n").last, "Claude · \(second.id)")
+        }
+    }
+
+    @MainActor
+    func testCachedQuotaWarnsWithActualAgeEvenWithoutNotice() throws {
+        let now = Date()
+        for (minutes, error) in [(20, nil), (5, "HTTP 429"), (20, "HTTP 429")] {
+            let status = AgentStatus(primary: .init(percent: 30), error: error,
+                                     usageFetchedAt: now.addingTimeInterval(-Double(minutes * 60)), usageCached: true)
+            if error == nil || minutes < 10 { XCTAssertNil(UsagePresentation.notice(status, now: now)) }
+            let summary = CompactPopoverView.summary(status, accounts: [], now: now)
+            let freshness = try XCTUnwrap(UsagePresentation.freshnessText(status, now: now))
+            XCTAssertTrue(summary.text.hasPrefix(freshness))
+            XCTAssertTrue(summary.warning)
+        }
+    }
+
+    @MainActor
+    func testExtraUsageAndCreditBalanceEachRenderWithoutRegularWindows() {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let view = CompactPopoverView(model: runtime.model, operations: runtime.operations, cluster: runtime.cluster,
+                                      mesh: runtime.mesh, kiwi: runtime.kiwi)
+        func height(_ usage: ProviderUsage) -> CGFloat {
+            // 保留额外账号摘要，避免空状态文本与指标行高度相抵。
+            runtime.model.claude.accounts = [
+                QuotaAccount(id: "a", label: "Primary", usage: usage),
+                QuotaAccount(id: "b", label: "Other", usage: ProviderUsage())
+            ]
+            return NSHostingController(rootView: view.providers(PanelTheme(.light)))
+                .sizeThatFits(in: NSSize(width: 372, height: 700)).height
+        }
+        let empty = height(ProviderUsage())
+        let extra = ExtraUsage(used: 3, limit: 12, percent: 25, unit: "EUR")
+        XCTAssertGreaterThan(height(ProviderUsage(extraUsage: extra)), empty)
+        XCTAssertGreaterThan(height(ProviderUsage(creditBalance: 0)), empty)
+    }
+
+    @MainActor
+    func testAdditionalAccountsAndErrorsShareOneSummaryLine() {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let model = runtime.model
+        let view = CompactPopoverView(model: model, operations: runtime.operations, cluster: runtime.cluster,
+                                      mesh: runtime.mesh, kiwi: runtime.kiwi)
+        func height(_ accounts: [QuotaAccount]) -> CGFloat {
+            model.claude.accounts = accounts
+            return NSHostingController(rootView: view.providers(PanelTheme(.light)))
+                .sizeThatFits(in: NSSize(width: 372, height: 700)).height
+        }
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 75)))
+        let second = QuotaAccount(id: "b", label: "Work", usage: ProviderUsage(primary: .init(percent: 20)))
+        let failed = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(error: String(repeating: "Error ", count: 60)))
+        let single = height([first])
+        let two = height([first, second])
+        XCTAssertGreaterThan(two, single)
+        XCTAssertLessThan(two - single, 26)
+        XCTAssertEqual(height([first, second, failed]), two, accuracy: 1)
+    }
+
+    @MainActor
     func testOffscreenWidthsAndDeviceControls() throws {
         let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
         defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
@@ -286,7 +465,13 @@ final class PopOutRoutingTests: XCTestCase {
         model.agentSessions = [session("Process usage history", Date().timeIntervalSince1970, live: true)]
         model.claude.needsInput = true
         model.claude.primary.percent = 100
+        model.claude.weekly = UsageWindow(percent: 99, resetMinutes: 10_020)
+        model.claude.scopedLimits = [ScopedLimit(id: "opus", title: "Claude/GPT 7d", window: model.claude.weekly)]
         model.codex = model.claude
+        model.claude.accounts = [
+            QuotaAccount(id: "primary", label: "a.long.account.name@example.com", usage: model.claude.quota),
+            QuotaAccount(id: "other", label: "Other", usage: ProviderUsage(error: "HTTP 500"))
+        ]
         for language in [AppLanguage.chinese, .english] {
             AppLanguage.current = language
             model.language = language
@@ -294,7 +479,7 @@ final class PopOutRoutingTests: XCTestCase {
             model.deviceBadge = tr("连接中", "Connecting")
             for gemini in [false, true] {
                 model.gemini = gemini ? model.claude : AgentStatus()
-                let width: CGFloat = gemini ? 600 : 440
+                let width: CGFloat = 372
                 for enabled in [false, true] {
                     model.deviceConnectionEnabled = enabled
                     let view = CompactPopoverView(model: model, operations: runtime.operations, cluster: runtime.cluster, mesh: runtime.mesh, kiwi: kiwi)
@@ -309,10 +494,10 @@ final class PopOutRoutingTests: XCTestCase {
                     let document = try XCTUnwrap(scroll.documentView)
                     XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width)
                     let row = NSHostingController(rootView: view.providers(PanelTheme(.light)))
-                    let available = scroll.contentSize.width - 6
+                    let available = scroll.contentSize.width
                     let required = row.sizeThatFits(in: NSSize(width: available, height: 700))
                     XCTAssertLessThanOrEqual(required.width, available)
-                    // 最长英文状态和三位百分比不应把卡片标题挤成两行。
+                    // 长账号、状态与三位百分比不应让紧凑行换行。
                     let wide = row.sizeThatFits(in: NSSize(width: 900, height: 700))
                     XCTAssertEqual(required.height, wide.height, accuracy: 1)
                     let pickers = host.descendants.compactMap { $0 as? NSSegmentedControl }

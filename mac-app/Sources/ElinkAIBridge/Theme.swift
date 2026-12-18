@@ -63,6 +63,7 @@ enum UsageFormat {
 /// 主题只是新写一个实现并登记进 `AppTheme`，不需要碰任何视图。反过来，这也意味着
 /// 新增一个颜色语义必须在这里补齐所有实现，编译器会替我们守住「某个主题漏了一个色」。
 protocol PanelPaletteSpec {
+    var dark: Bool { get }
     /// 面板底的渐变停靠点，从左上到右下
     var backgroundStops: [Color] { get }
     /// 卡片底的渐变停靠点
@@ -85,10 +86,13 @@ protocol PanelPaletteSpec {
     var accentStops: [Color] { get }
     var accentForeground: Color { get }
 
-    /// 分段控件选中段的填色。它和 `accentStops` 不能共用：那是我们自己画的按钮，
-    /// 前景色由 `accentForeground` 跟着翻转；分段控件是 AppKit 原生控件，
-    /// 选中段的文字固定是白的，所以这个值在明暗两种模式下都必须能承白字。
     var controlAccent: Color { get }
+    /// 原生分段控件的选中文字固定为白色，填色需要足够深。
+    var segmentedTint: Color { get }
+    var sidebarBackground: Color { get }
+    var selectionFill: Color { get }
+    var selectionForeground: Color { get }
+    var controlHoverFill: Color { get }
 
     /// 延迟折线的单序列色。它是数据不是状态，必须和三个状态色分得开。
     var seriesColor: Color { get }
@@ -103,6 +107,61 @@ protocol PanelPaletteSpec {
     var devicePalette: [Color] { get }
     /// Token 分类色，顺序对应 输入 / 输出 / 缓存读取 / 缓存写入 / 推理
     var categoryPalette: [Color] { get }
+}
+
+extension PanelPaletteSpec {
+    var segmentedTint: Color { controlAccent }
+    var selectionFill: Color { controlAccent.opacity(dark ? 0.22 : 0.11) }
+    var selectionForeground: Color { dark ? textPrimary : controlAccent }
+    var controlHoverFill: Color { textPrimary.opacity(dark ? 0.08 : 0.05) }
+}
+
+private func rgb(_ hex: UInt32) -> Color {
+    Color(red: Double(hex >> 16) / 255, green: Double((hex >> 8) & 0xFF) / 255,
+          blue: Double(hex & 0xFF) / 255)
+}
+
+// MARK: - 石墨
+
+struct GraphitePalette: PanelPaletteSpec {
+    let dark: Bool
+
+    var backgroundStops: [Color] {
+        dark ? [rgb(0x13151A), rgb(0x111318)] : [rgb(0xF4F5F7), rgb(0xF1F3F6)]
+    }
+    var cardStops: [Color] { [glassBackground, glassBackground] }
+    var glassBackground: Color { dark ? rgb(0x1B1E25) : .white }
+    var glassBorder: Color { rgb(dark ? 0x2A2F3A : 0xE1E4EA) }
+    var sidebarBackground: Color { rgb(dark ? 0x17191F : 0xF7F8FA) }
+    var textPrimary: Color { rgb(dark ? 0xF2F4F8 : 0x111318) }
+    var textSecondary: Color { rgb(dark ? 0xA6AFC0 : 0x49505E) }
+    var textTertiary: Color { rgb(dark ? 0x7B8497 : 0x6D7586) }
+    var progressTrack: Color { rgb(dark ? 0x282D37 : 0xE6E9EF) }
+
+    var statusHealthy: Color { rgb(dark ? 0x65C69A : 0x176744) }
+    var statusWarning: Color { rgb(dark ? 0xE8B669 : 0x87530D) }
+    var statusCritical: Color { rgb(dark ? 0xF48787 : 0xAC333B) }
+    var statusInfo: Color { rgb(dark ? 0x82ABF0 : 0x335C9D) }
+
+    var controlAccent: Color { rgb(dark ? 0x6B92FF : 0x2B5BD7) }
+    var segmentedTint: Color { dark ? rgb(0x4D78F2) : controlAccent }
+    var accentStops: [Color] { [segmentedTint, segmentedTint] }
+    var accentForeground: Color { .white }
+    var seriesColor: Color { rgb(dark ? 0xA899EB : 0x6650A5) }
+
+    var claudeColor: Color { rgb(dark ? 0xE59C7F : 0xA34F33) }
+    var codexColor: Color { rgb(dark ? 0x61C7BF : 0x116B69) }
+    var geminiColor: Color { rgb(dark ? 0x89A8FF : 0x3459B5) }
+
+    var dataPalette: [Color] {
+        [0xBD6A4B, 0x348983, 0x826DB8, 0x4779C4, 0xBC8B36, 0xB65E82, 0x698F58, 0x777F90].map(rgb)
+    }
+    var devicePalette: [Color] {
+        [0x526BB2, 0x2F8975, 0xB6753C, 0x905FA6, 0x4186A6, 0xB85668].map(rgb)
+    }
+    var categoryPalette: [Color] {
+        [0x507AC2, 0x39947D, 0x8970BD, 0xC08A3E, 0xC26360].map(rgb)
+    }
 }
 
 // MARK: - 和纸墨
@@ -175,6 +234,9 @@ struct WashiPalette: PanelPaletteSpec {
         dark ? Color(red: 0.32, green: 0.30, blue: 0.27) : Washi.sumi
     }
 
+    var sidebarBackground: Color { dark ? rgb(0x211F1B) : Washi.paper }
+    var selectionFill: Color { dark ? Washi.sand.opacity(0.14) : Washi.sumi.opacity(0.09) }
+    var selectionForeground: Color { textPrimary }
     var seriesColor: Color { dark ? Washi.sand : Washi.sumi }
 
     /// 两个 provider 的身份色：柿与青磁。保留暖冷对立，只把饱和度收到能和纸墨共处。
@@ -221,17 +283,11 @@ struct WashiPalette: PanelPaletteSpec {
 
 // MARK: - 紫夜
 
-/// v0.1.20 之前的配色，作为可选项保留。
 struct VioletPalette: PanelPaletteSpec {
     let dark: Bool
 
     var backgroundStops: [Color] {
-        dark ? [Color(red: 0.12, green: 0.08, blue: 0.22),
-                Color(red: 0.18, green: 0.10, blue: 0.28),
-                Color(red: 0.22, green: 0.12, blue: 0.32)]
-             : [Color(red: 0.98, green: 0.96, blue: 1.00),
-                Color(red: 0.96, green: 0.94, blue: 0.99),
-                Color(red: 0.94, green: 0.92, blue: 0.98)]
+        dark ? [rgb(0x151320), rgb(0x12111B)] : [rgb(0xF6F5FA), rgb(0xF1F0F6)]
     }
 
     var cardStops: [Color] {
@@ -263,15 +319,10 @@ struct VioletPalette: PanelPaletteSpec {
         dark ? Color(red: 0.45, green: 0.68, blue: 1.00) : Color(red: 0.32, green: 0.58, blue: 0.96)
     }
 
-    var accentStops: [Color] {
-        [Color(red: 0.98, green: 0.55, blue: 0.45), Color(red: 0.85, green: 0.35, blue: 0.65)]
-    }
+    var sidebarBackground: Color { rgb(dark ? 0x1B1927 : 0xF9F8FC) }
+    var controlAccent: Color { rgb(dark ? 0x7C70F0 : 0x5A4ED6) }
+    var accentStops: [Color] { [controlAccent, controlAccent] }
     var accentForeground: Color { .white }
-
-    /// 这套主题原本就用系统默认的分段控件，两种模式沿用同一个蓝。
-    /// 不能直接取 statusInfo：它的深色取值是为了在深底上显字而提亮过的，
-    /// 拿来做填色反而压不住白字。
-    var controlAccent: Color { Color(red: 0.28, green: 0.52, blue: 0.92) }
 
     var seriesColor: Color {
         dark ? Color(red: 0.60, green: 0.49, blue: 0.91) : Color(red: 0.48, green: 0.32, blue: 0.85)
@@ -318,7 +369,7 @@ struct VioletPalette: PanelPaletteSpec {
 
 // MARK: - 主题选择
 
-/// 面板主题。未显式选择时用「和纸墨」。
+/// 面板主题。未显式选择时用「石墨」。
 enum AppTheme: String, CaseIterable {
     enum Appearance: String {
         case auto, light, dark
@@ -334,15 +385,14 @@ enum AppTheme: String, CaseIterable {
         }
     }
 
-    case washi
-    case violet
+    case graphite, washi, violet
 
     static let defaultsKey = "elink_theme"
 
     static var current: AppTheme {
         get {
             guard let raw = UserDefaults.standard.string(forKey: defaultsKey),
-                  let value = AppTheme(rawValue: raw) else { return .washi }
+                  let value = AppTheme(rawValue: raw) else { return .graphite }
             return value
         }
         set { UserDefaults.standard.set(newValue.rawValue, forKey: defaultsKey) }
@@ -350,6 +400,7 @@ enum AppTheme: String, CaseIterable {
 
     var label: String {
         switch self {
+        case .graphite: return tr("石墨", "Graphite")
         case .washi: return tr("和纸墨", "Washi")
         case .violet: return tr("紫夜", "Violet")
         }
@@ -357,6 +408,7 @@ enum AppTheme: String, CaseIterable {
 
     func palette(dark: Bool) -> PanelPaletteSpec {
         switch self {
+        case .graphite: return GraphitePalette(dark: dark)
         case .washi: return WashiPalette(dark: dark)
         case .violet: return VioletPalette(dark: dark)
         }
@@ -402,6 +454,11 @@ struct PanelTheme {
     var statusInfo: Color { palette.statusInfo }
     var accentForeground: Color { palette.accentForeground }
     var controlAccent: Color { palette.controlAccent }
+    var segmentedTint: Color { palette.segmentedTint }
+    var sidebarBackground: Color { palette.sidebarBackground }
+    var selectionFill: Color { palette.selectionFill }
+    var selectionForeground: Color { palette.selectionForeground }
+    var controlHoverFill: Color { palette.controlHoverFill }
     var seriesColor: Color { palette.seriesColor }
 
     func statusColor(usedPercent: Double) -> Color {

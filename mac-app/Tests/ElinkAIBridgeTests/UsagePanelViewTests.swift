@@ -16,6 +16,17 @@ final class UsagePanelViewTests: XCTestCase {
     }
 
     @MainActor
+    func testProviderStatusOnlyAppearsForLiveStates() {
+        func height(_ status: AgentStatus) -> CGFloat {
+            NSHostingView(rootView: LiveProviderStatus(status: status, theme: PanelTheme(.light))).fittingSize.height
+        }
+        XCTAssertEqual(height(AgentStatus()), 0)
+        XCTAssertEqual(height(AgentStatus(state: "idle")), 0)
+        XCTAssertGreaterThan(height(AgentStatus(state: "working")), 0)
+        XCTAssertGreaterThan(height(AgentStatus(needsInput: true)), 0)
+    }
+
+    @MainActor
     func testDashboardHeightIsCappedAndMainContentScrolls() {
         let path = NSTemporaryDirectory() + "elink-panel-\(UUID().uuidString).db"
         defer { try? FileManager.default.removeItem(atPath: path) }
@@ -96,6 +107,23 @@ final class UsagePanelViewTests: XCTestCase {
             XCTAssertGreaterThanOrEqual(frame.minX, host.bounds.minX)
             XCTAssertLessThanOrEqual(frame.maxX, host.bounds.maxX)
         }
+    }
+
+    @MainActor
+    func testAnonymousQuotaHeadingSeparatesLocalLoginFromUnattributedQuota() {
+        let local = (caption: "Login", email: "local@example.com")
+        func heading(_ status: AgentStatus, loggedIn: Bool = true) -> String? {
+            ProviderCard(name: "Claude", pet: PixelPet.claude, accent: .blue, status: status,
+                         theme: PanelTheme(.light), localAccount: loggedIn ? local : nil) {}.anonymousQuotaHeading
+        }
+        let anonymous = AgentStatus(weekly: .init(percent: 20), accounts: nil)
+        XCTAssertEqual(heading(anonymous), "额度归属未确认")
+        XCTAssertNotEqual(heading(anonymous), local.email)
+        XCTAssertNil(heading(anonymous, loggedIn: false))
+        XCTAssertNil(heading(AgentStatus()))
+        AppLanguage.current = .english
+        XCTAssertEqual(heading(anonymous), "Quota owner unknown")
+        XCTAssertEqual(heading(AgentStatus(error: "HTTP 500", accounts: [])), "Quota owner unknown")
     }
 
     func testQuotaOwnerUsesAliasesAndDisambiguatesDuplicatesWithoutGuessing() {

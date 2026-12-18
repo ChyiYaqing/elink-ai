@@ -3,6 +3,7 @@ import XCTest
 @testable import ElinkAIBridge
 
 final class AppRuntimeTests: XCTestCase {
+    private let mainSurface = UISurfaceID.mainWindow(UUID())
     private func makeRuntime(kiwiResponse: KiwiVMMonitor.HTTPResult? = nil,
                              kiwi: KiwiVMMonitor? = nil,
                              cloud: CloudIdentity? = nil,
@@ -136,11 +137,11 @@ final class AppRuntimeTests: XCTestCase {
         }
         runtime.registerSurface(.popover)
         XCTAssertEqual(refreshes, 1)
-        runtime.registerSurface(.settings)
+        runtime.registerSurface(mainSurface)
         XCTAssertNil(runtime.kiwi.updatedAt)
         XCTAssertEqual(refreshes, 1)
         runtime.unregisterSurface(.popover)
-        runtime.unregisterSurface(.settings)
+        runtime.unregisterSurface(mainSurface)
         runtime.registerSurface(.popover)
         XCTAssertEqual(refreshes, 2)
         runtime.unregisterSurface(.popover)
@@ -154,12 +155,12 @@ final class AppRuntimeTests: XCTestCase {
         model.deviceHost = "draft.local:9999"
         model.lighthouseURL = "https://draft.invalid"
         runtime.operations.fail(.vpsValidation, message: "editing")
-        runtime.registerSurface(.settings)
+        runtime.registerSurface(mainSurface)
         XCTAssertEqual(model.deviceHost, "draft.local:9999")
         XCTAssertEqual(model.lighthouseURL, "https://draft.invalid")
         XCTAssertEqual(runtime.operations.phase(for: .vpsValidation), .failed(message: "editing"))
         runtime.unregisterSurface(.popover)
-        runtime.unregisterSurface(.settings)
+        runtime.unregisterSurface(mainSurface)
         runtime.registerSurface(.popover)
         XCTAssertEqual(model.deviceHost, DeviceClient.host)
         XCTAssertEqual(model.lighthouseURL, MeshMonitor.lighthouse)
@@ -180,13 +181,13 @@ final class AppRuntimeTests: XCTestCase {
             }
         }
         let model = runtime.model
-        runtime.registerSurface(.settings)
-        defer { runtime.unregisterSurface(.settings) }
+        runtime.registerSurface(mainSurface)
+        defer { runtime.unregisterSurface(mainSurface) }
         runtime.isSettingsWindowOpen = { true }
         func restoreAfterDiscovery(_ host: String) {
-            runtime.unregisterSurface(.settings)
+            runtime.unregisterSurface(mainSurface)
             DeviceClient.host = host
-            runtime.registerSurface(.settings)
+            runtime.registerSurface(mainSurface)
         }
 
         model.lighthouseURL = "https://draft.invalid"
@@ -232,7 +233,7 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(starts, 1)
 
         runtime.registerSurface(.popover)
-        runtime.unregisterSurface(.settings)
+        runtime.unregisterSurface(mainSurface)
         XCTAssertEqual(presentations, 1)
         XCTAssertEqual(reloads, 1)
         runtime.registerSurface(window)
@@ -248,7 +249,7 @@ final class AppRuntimeTests: XCTestCase {
 
         runtime.unregisterSurface(window)
         runtime.unregisterSurface(window)
-        runtime.unregisterSurface(.settings)
+        runtime.unregisterSurface(mainSurface)
         XCTAssertTrue(runtime.activeSurfaces.isEmpty)
         XCTAssertFalse(timer.isValid)
         XCTAssertNil(runtime.uiPollTimer)
@@ -586,8 +587,8 @@ final class AppRuntimeTests: XCTestCase {
             $0.localIPv4 = { ip }
             $0.copyToPasteboard = { copied.append($0) }
         }
-        runtime.registerSurface(.settings)
-        defer { runtime.unregisterSurface(.settings) }
+        runtime.registerSurface(mainSurface)
+        defer { runtime.unregisterSurface(mainSurface) }
         let model = runtime.model
         XCTAssertEqual(model.bridgeAddress, "http://192.168.1.10:8765/v1/status")
 
@@ -674,8 +675,8 @@ final class AppRuntimeTests: XCTestCase {
                 return .noop
             }
         }
-        runtime.registerSurface(.settings)
-        defer { runtime.unregisterSurface(.settings) }
+        runtime.registerSurface(mainSurface)
+        defer { runtime.unregisterSurface(mainSurface) }
         runtime.isSettingsWindowOpen = { true }
         let model = runtime.model
         model.onDeviceRefresh?("smart")
@@ -714,8 +715,8 @@ final class AppRuntimeTests: XCTestCase {
                 return request
             }
         }
-        runtime.registerSurface(.settings)
-        defer { runtime.unregisterSurface(.settings) }
+        runtime.registerSurface(mainSurface)
+        defer { runtime.unregisterSurface(mainSurface) }
         runtime.model.deviceHost = "draft.local"
         DeviceClient.host = "second.local"
         runtime.model.onDeviceRefresh?("smart")
@@ -840,12 +841,12 @@ final class AppRuntimeTests: XCTestCase {
                        .succeeded(message: tr("Test 已验证并保存", "Test validated and saved")))
         let configured = expectation(description: "First VPS credentials applied")
         let subscription = runtime.kiwi.$configured.filter { $0 }.sink { _ in configured.fulfill() }
-        runtime.registerSurface(.settings)
+        runtime.registerSurface(mainSurface)
         XCTAssertFalse(runtime.kiwiConfigurationPending)
         wait(for: [configured], timeout: 2)
         subscription.cancel()
         XCTAssertEqual(starts, 2)
-        runtime.unregisterSurface(.settings)
+        runtime.unregisterSurface(mainSurface)
     }
 
     @MainActor

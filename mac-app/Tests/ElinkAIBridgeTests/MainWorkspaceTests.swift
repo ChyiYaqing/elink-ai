@@ -53,13 +53,41 @@ final class MainWorkspaceTests: XCTestCase {
                 window.selectSection(section)
                 let workspace = MainWorkspaceView(model: runtime.model, operations: runtime.operations, windowModel: window,
                                                   cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi,
+                                                  settingsModel: SettingsWindowModel(), updater: runtime.updater,
                                                   receiptSessionCounter: { _, _ in 0 })
                 for size in sizes {
                     let host = render(workspace, size: size, "\(language) \(section) \(size)")
                     XCTAssertTrue(host.descendants.contains { $0 is NSSplitView }, section.rawValue)
+                    if section == .settings {
+                        let pickers = host.descendants.compactMap { $0 as? NSSegmentedControl }
+                        XCTAssertTrue(pickers.contains { $0.label(forSegment: 0) == AppTheme.graphite.label })
+                    }
                 }
             }
         }
+    }
+
+    @MainActor
+    func testSettingsReplaceOverviewInsideExistingMainWindow() throws {
+        let runtime = try makeRuntime()
+        let router = WindowRouter(runtime: runtime, hooks: .init(
+            applyActivationPolicy: { _ in }, activateApp: {}, presentMainWindow: { _ in }
+        ))
+        let controller = router.openMainWindow()
+        let window = try XCTUnwrap(controller.window)
+        defer { window.close() }
+        let host = try XCTUnwrap(window.contentView as? NSHostingView<MainWorkspaceView>)
+        window.setContentSize(MainWindowController.minimumSize)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertFalse(host.descendants.contains { $0 is NSSecureTextField })
+
+        runtime.model.onOpenSettings?(.accounts)
+        host.layoutSubtreeIfNeeded()
+        XCTAssertTrue(router.mainWindow?.window === window)
+        XCTAssertEqual(router.openRegularWindows, [controller.surfaceID])
+        XCTAssertEqual(controller.model.destination, .init(section: .settings, settingsSection: .accounts))
+        XCTAssertTrue(window.contentView === host)
+        XCTAssertTrue(host.descendants.contains { $0 is NSSecureTextField })
     }
 
     @MainActor
@@ -75,6 +103,7 @@ final class MainWorkspaceTests: XCTestCase {
             let window = MainWindowModel(destination: WorkspaceDestination(section: section))
             let workspace = MainWorkspaceView(model: runtime.model, operations: runtime.operations, windowModel: window,
                                               cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi,
+                                              settingsModel: SettingsWindowModel(), updater: runtime.updater,
                                               receiptSessionCounter: { start, end in
                 XCTAssertLessThanOrEqual(start, end)
                 counted.fulfill()
@@ -113,22 +142,16 @@ final class MainWorkspaceTests: XCTestCase {
     }
 
     @MainActor
-    func testNavigationBelongsToEachWindow() throws {
-        let runtime = try makeRuntime()
-        let first = MainWindowController(runtime: runtime, presentWindow: { _ in })
-        let second = MainWindowController(runtime: runtime, isPrimary: false, presentWindow: { _ in })
-        XCTAssertNotEqual(first.surfaceID, second.surfaceID)
-        XCTAssertEqual(first.model.id, first.id)
-        XCTAssertEqual(second.model.id, second.id)
-        first.model.navigate(to: WorkspaceDestination(section: .usage, provider: "gemini"))
-        second.model.navigate(to: WorkspaceDestination(section: .sessions, sessionID: "child"))
-        first.model.selectSection(.usage)
-        XCTAssertEqual(first.model.destination.provider, "gemini")
-        first.model.selectSection(.mesh)
-        XCTAssertEqual(first.model.destination, WorkspaceDestination(section: .mesh))
-        XCTAssertEqual(second.model.destination, WorkspaceDestination(section: .sessions, sessionID: "child"))
-        second.model.selectSection(.usage)
-        XCTAssertEqual(second.model.destination, WorkspaceDestination(section: .usage, provider: "claude"))
+    func testNavigationClearsUnrelatedDestinationFields() {
+        let window = MainWindowModel(destination: .init(section: .usage, provider: "gemini"))
+        window.selectSection(.usage)
+        XCTAssertEqual(window.destination.provider, "gemini")
+        window.navigate(to: .init(section: .settings, settingsSection: .accounts))
+        XCTAssertEqual(window.destination, .init(section: .settings, settingsSection: .accounts))
+        window.selectSection(.mesh)
+        XCTAssertEqual(window.destination, .init(section: .mesh))
+        window.selectSection(.usage)
+        XCTAssertEqual(window.destination, .init(section: .usage, provider: "claude"))
     }
 
     @MainActor

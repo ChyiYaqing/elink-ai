@@ -32,7 +32,7 @@ final class SettingsViewTests: XCTestCase {
     }
 
     @MainActor
-    func testAllSectionsFitSettingsWindow() throws {
+    func testAllSectionsFitWorkspaceDetail() throws {
         XCTAssertEqual(SettingsSection.allCases.count, 5)
         for language in [AppLanguage.chinese, .english] {
             AppLanguage.current = language
@@ -42,12 +42,20 @@ final class SettingsViewTests: XCTestCase {
                 for scope in AsyncOperationScope.allCases {
                     view.operations.set(.succeeded(message: tr("已保存", "Saved")), for: scope)
                 }
-                for size in [SettingsWindowController.defaultSize, SettingsWindowController.minimumSize] {
+                for size in [NSSize(width: 826, height: 620), NSSize(width: 586, height: 500)] {
+                    let tabs = NSHostingController(rootView: view.tabs(PanelTheme(.light)))
+                    let tabSize = tabs.sizeThatFits(in: size)
+                    XCTAssertLessThanOrEqual(tabSize.width, size.width, section.rawValue)
                     let host = render(view, size: size)
                     let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
                     XCTAssertGreaterThan(scroll.frame.height, 0, section.rawValue)
+                    let viewport = host.convert(scroll.bounds, from: scroll)
+                    XCTAssertEqual(viewport.width, size.width, accuracy: 1, "设置内容应占满详情栏")
+                    XCTAssertGreaterThanOrEqual(tabSize.height, 48)
+                    XCTAssertEqual(size.height - viewport.height, tabSize.height, accuracy: 1, "顶部标签栏应完整显示")
                     XCTAssertGreaterThan(host.fittingSize.height, 0, section.rawValue)
-                    XCTAssertLessThanOrEqual(host.fittingSize.width, 720, section.rawValue)
+                    let document = try XCTUnwrap(scroll.documentView)
+                    XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width, section.rawValue)
                     for control in host.descendants where control is NSControl || control is NSScrollView {
                         let frame = host.convert(control.bounds, from: control)
                         XCTAssertGreaterThanOrEqual(frame.minX, 0, section.rawValue)
@@ -68,7 +76,7 @@ final class SettingsViewTests: XCTestCase {
         model.onSelectGlobalHotKeyBinding = { binding = $0 }
         XCTAssertTrue(model.globalHotKeyEnabled)
         XCTAssertEqual(model.globalHotKeyBinding, .defaultMainWindow)
-        let host = render(view, size: SettingsWindowController.minimumSize)
+        let host = render(view, size: NSSize(width: 586, height: 500))
         XCTAssertEqual(host.descendants.filter { $0 is NSSwitch }.count, 2)
         model.selectGlobalHotKeyEnabled(false)
         model.selectGlobalHotKeyBinding(HotKeyBinding.presets[1])
@@ -216,7 +224,7 @@ final class SettingsViewTests: XCTestCase {
         XCTAssertEqual(SettingsSection.allCases.map(\.title),
                        ["General", "Accounts & Sync", "E-Paper Screen", "Network & Servers", "Advanced & Updates"])
         XCTAssertEqual(view.windowModel.section, .general)
-        XCTAssertEqual(host.descendants.compactMap { ($0 as? NSSegmentedControl)?.segmentCount }.sorted(), [2, 3, 3])
+        XCTAssertEqual(host.descendants.compactMap { ($0 as? NSSegmentedControl)?.segmentCount }.sorted(), [3, 3, 3])
         AppLanguage.current = .auto
         XCTAssertEqual(AppLanguage.resolved, AppLanguage.systemDefault)
     }

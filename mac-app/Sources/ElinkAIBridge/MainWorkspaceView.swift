@@ -9,13 +9,14 @@ struct MainWorkspaceView: View {
     let mesh: MeshMonitor
     let kiwi: KiwiVMMonitor
     var receiptSessionCounter: ((Date, Date) -> Int)? = nil
-    let onNewWindow: (() -> Void)?
+    let settingsModel: SettingsWindowModel
+    let updater: UpdateChecker
     @Environment(\.colorScheme) private var scheme
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
 
     init(model: PanelModel, operations: AsyncOperationStore, windowModel: MainWindowModel, cluster: ClusterManager,
-         mesh: MeshMonitor, kiwi: KiwiVMMonitor, receiptSessionCounter: ((Date, Date) -> Int)? = nil,
-         onNewWindow: (() -> Void)? = nil) {
+         mesh: MeshMonitor, kiwi: KiwiVMMonitor, settingsModel: SettingsWindowModel, updater: UpdateChecker,
+         receiptSessionCounter: ((Date, Date) -> Int)? = nil) {
         self.model = model
         self.operations = operations
         self.windowModel = windowModel
@@ -24,44 +25,60 @@ struct MainWorkspaceView: View {
         self.mesh = mesh
         self.kiwi = kiwi
         self.receiptSessionCounter = receiptSessionCounter
-        self.onNewWindow = onNewWindow
+        self.settingsModel = settingsModel
+        self.updater = updater
     }
 
     var body: some View {
         let theme = PanelTheme(appearance.scheme ?? scheme, model.theme)
         NavigationSplitView(columnVisibility: $windowModel.columnVisibility) {
             VStack(alignment: .leading, spacing: 16) {
+                HStack(spacing: 8) {
+                    if let logo = AppLogo.image {
+                        Image(nsImage: logo).resizable().frame(width: 20, height: 20)
+                    }
+                    Text("Elink AI").font(.system(size: 13, weight: .semibold))
+                }
+                .padding(.horizontal, 10)
                 group(tr("工作区", "Workspace"), [.overview, .usage, .sessions, .receipt], theme)
-                group(tr("基础设施", "Infrastructure"), [.mesh, .vps, .screen], theme)
-                Spacer()
-                Divider()
-                Label(cloudStatus, systemImage: "icloud")
-                    .font(.caption)
-                    .foregroundStyle(theme.textSecondary)
-                PillButton(title: tr("设置…", "Settings…"), icon: "gearshape.fill", theme: theme) {
-                    model.onOpenSettings?(nil)
+                group(tr("设备与网络", "Devices & Network"), [.screen, .mesh, .vps], theme)
+                Spacer(minLength: 0)
+                VStack(alignment: .leading, spacing: 6) {
+                    PanelDivider(theme: theme)
+                    if !cloud.signedIn || cloud.needsLogin || cloud.errorMessage != nil {
+                        Button { model.onOpenSettings?(.accounts) } label: {
+                            cloudLine(theme).rowHighlight(theme)
+                        }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .help(SettingsSection.accounts.title)
+                    } else {
+                        cloudLine(theme)
+                    }
+                    navigationRow(.settings, theme)
                 }
             }
-            .padding(14)
+            .padding(.horizontal, 10).padding(.vertical, 14)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-            .background(theme.cardGradient)
-            .navigationSplitViewColumnWidth(min: 200, ideal: 220, max: 260)
+            .background(theme.sidebarBackground)
+            .navigationSplitViewColumnWidth(min: 192, ideal: 208, max: 240)
         } detail: {
-            VStack(spacing: 14) {
+            VStack(spacing: 0) {
                 bar(theme)
+                PanelDivider(theme: theme)
                 switch operations.phase(for: .usageRefresh) {
                 case .running, .failed:
                     AsyncStatusBanner(operations: operations, scope: .usageRefresh, theme: theme, compact: true)
+                        .padding(.horizontal, 20)
                 default: EmptyView()
                 }
                 content(theme)
+                    .padding([WorkspaceSection.overview, .settings].contains(windowModel.destination.section) ? 0 : 20)
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
             }
-            .padding(16)
             .background(theme.backgroundGradient)
         }
         .foregroundStyle(theme.textPrimary)
-        .tint(theme.controlAccent)
+        .tint(theme.segmentedTint)
         .environment(\.colorScheme, appearance.scheme ?? scheme)
     }
 
@@ -85,34 +102,57 @@ struct MainWorkspaceView: View {
     }
 
     private func group(_ title: String, _ sections: [WorkspaceSection], _ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            Text(title).font(.caption.weight(.semibold)).foregroundStyle(theme.textTertiary)
+        VStack(alignment: .leading, spacing: 2) {
+            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.textTertiary)
                 .padding(.horizontal, 10).padding(.bottom, 4)
-            ForEach(sections) { section in
-                let selected = section == windowModel.destination.section
-                Button {
-                    windowModel.selectSection(section)
-                } label: {
-                    Label(AppMenu.title(for: section), systemImage: section.symbol)
-                        .font(.system(size: 13, weight: selected ? .semibold : .medium, design: .rounded))
-                        .foregroundStyle(selected ? theme.accentForeground : theme.textPrimary)
-                        .padding(.horizontal, 10)
-                        .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-                        .background {
-                            if selected { RoundedRectangle(cornerRadius: 8).fill(theme.accentGradient) }
-                        }
-                        .contentShape(Rectangle())
-                }
-                .buttonStyle(WorkspaceButtonStyle())
-                .accessibilityAddTraits(selected ? .isSelected : [])
-            }
+            ForEach(sections) { section in navigationRow(section, theme) }
         }
+    }
+
+    private func navigationRow(_ section: WorkspaceSection, _ theme: PanelTheme) -> some View {
+        let selected = section == windowModel.destination.section
+        return Button {
+            if section == .settings {
+                model.onOpenSettings?(nil)
+            } else {
+                windowModel.selectSection(section)
+            }
+        } label: {
+            HStack(spacing: 9) {
+                Image(systemName: section.symbol).frame(width: 16)
+                Text(AppMenu.title(for: section))
+            }
+            .font(.system(size: 13, weight: selected ? .semibold : .medium))
+            .foregroundStyle(selected ? theme.selectionForeground : theme.textPrimary)
+            .lineLimit(1)
+            .padding(.horizontal, 10)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(height: 32)
+            .rowHighlight(theme, selected: selected)
+        }
+        .buttonStyle(WorkspaceButtonStyle())
+        .accessibilityAddTraits(selected ? .isSelected : [])
+    }
+
+    private func statusLine(_ text: String, _ color: Color, _ theme: PanelTheme) -> some View {
+        HStack(spacing: 6) {
+            Circle().fill(color).frame(width: 6, height: 6)
+            Text(text).font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary)
+        }
+        .lineLimit(1)
+    }
+
+    private func cloudLine(_ theme: PanelTheme) -> some View {
+        let color = cloud.needsLogin || cloud.errorMessage != nil
+            ? theme.statusWarning : cloud.signedIn ? theme.statusHealthy : theme.textTertiary
+        return statusLine(cloudStatus, color, theme)
+            .padding(.horizontal, 10).padding(.vertical, 6)
     }
 
     private func bar(_ theme: PanelTheme) -> some View {
         HStack(spacing: 10) {
             Text(AppMenu.title(for: windowModel.destination.section))
-                .font(.system(size: 20, weight: .bold, design: .rounded))
+                .font(.system(size: 17, weight: .semibold))
             Spacer(minLength: 0)
             if cloud.needsLogin {
                 PillButton(title: tr("重新登录", "Sign in again"), icon: "person", theme: theme) {
@@ -121,24 +161,16 @@ struct MainWorkspaceView: View {
             }
             if cluster.enabled {
                 let online = cluster.nodes.filter { $0.isOnline() }.count
-                StateBadge(text: tr("\(online)/\(cluster.nodes.count) 台在线", "\(online)/\(cluster.nodes.count) online"),
-                           color: online == cluster.nodes.count ? theme.statusHealthy : theme.statusWarning)
-            } else {
-                StateBadge(text: cloudStatus, color: cloud.needsLogin || cloud.errorMessage != nil
-                           ? theme.statusWarning : cloud.signedIn ? theme.statusHealthy : theme.textSecondary)
+                statusLine(tr("\(online)/\(cluster.nodes.count) 台在线", "\(online)/\(cluster.nodes.count) online"),
+                           online == cluster.nodes.count ? theme.statusHealthy : theme.statusWarning, theme)
             }
-            Button { model.onRefreshAll?() } label: {
-                Label(tr("刷新", "Refresh"), systemImage: "arrow.clockwise")
-            }
-            .disabled(model.refreshingUsage)
-            .help(tr("刷新用量", "Refresh Usage"))
-            Button { onNewWindow?() } label: {
-                Label(tr("新建主窗口", "New Main Window"), systemImage: "plus.rectangle.on.rectangle")
-            }
-            .help(tr("新建主窗口", "New Main Window"))
+            CircleIconButton(icon: "arrow.clockwise", theme: theme) { model.onRefreshAll?() }
+                .disabled(model.refreshingUsage)
+                .accessibilityLabel(tr("刷新", "Refresh"))
+                .help(tr("刷新用量", "Refresh Usage"))
         }
-        .labelStyle(.iconOnly)
         .lineLimit(1)
+        .padding(.horizontal, 20).padding(.vertical, 12)
     }
 
     @ViewBuilder
@@ -177,6 +209,9 @@ struct MainWorkspaceView: View {
         case .vps:
             VpsDetailView(monitor: kiwi, theme: theme, onRename: { model.onRenameVPS?($0, $1) },
                           onOpenSettings: { model.onOpenSettings?(.network) }, layout: .regular, onBack: {})
+        case .settings:
+            SettingsView(model: model, operations: operations, windowModel: settingsModel, updater: updater,
+                         cluster: cluster, mesh: mesh)
         case .screen:
             ScreenWorkspaceView(model: model, operations: operations, theme: theme)
         }
@@ -193,16 +228,18 @@ extension WorkspaceSection {
         case .mesh: return "network"
         case .vps: return "server.rack"
         case .screen: return "display"
+        case .settings: return "gearshape"
         }
     }
 }
 
 struct WorkspaceButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var enabled
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
             .scaleEffect(configuration.isPressed && !reduceMotion ? 0.95 : 1)
-            .opacity(configuration.isPressed ? 0.8 : 1)
+            .opacity(enabled ? (configuration.isPressed ? 0.8 : 1) : 0.5)
     }
 }

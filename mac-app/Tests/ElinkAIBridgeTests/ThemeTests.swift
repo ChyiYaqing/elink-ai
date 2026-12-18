@@ -4,22 +4,22 @@ import XCTest
 @testable import ElinkAIBridge
 
 final class ThemeTests: XCTestCase {
-    override func tearDown() {
+    func testThemeSelectionPersistsAndFallsBackToGraphite() {
+        let previous = UserDefaults.standard.object(forKey: AppTheme.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppTheme.defaultsKey) }
+        XCTAssertEqual(AppTheme.allCases, [.graphite, .washi, .violet])
         UserDefaults.standard.removeObject(forKey: AppTheme.defaultsKey)
-        super.tearDown()
-    }
+        XCTAssertEqual(AppTheme.current, .graphite)
 
-    func testThemeSelectionPersistsAndFallsBackToWashi() {
-        UserDefaults.standard.removeObject(forKey: AppTheme.defaultsKey)
-        XCTAssertEqual(AppTheme.current, .washi, "没选过时用和纸墨")
-
-        AppTheme.current = .violet
-        XCTAssertEqual(AppTheme.current, .violet)
+        for theme in AppTheme.allCases {
+            AppTheme.current = theme
+            XCTAssertEqual(AppTheme.current, theme)
+        }
 
         // 降级安装或手改 plist 都可能留下一个已经不存在的主题名，
         // 这时候要回到默认主题而不是让面板没有颜色
         UserDefaults.standard.set("no-such-theme", forKey: AppTheme.defaultsKey)
-        XCTAssertEqual(AppTheme.current, .washi)
+        XCTAssertEqual(AppTheme.current, .graphite)
     }
 
     /// 新增主题只需实现 PanelPaletteSpec，不改任何视图——代价是没人替我们检查
@@ -48,8 +48,31 @@ final class ThemeTests: XCTestCase {
         }
     }
 
-    /// hover 的填色在两套主题里一深一浅（墨 / 珊瑚），前景色若写死成白色，
-    /// 和纸墨的深色模式就会是浅底浅字。前景必须跟着 accent 一起由主题给出。
+    func testDesktopColorsAndSolidAccents() {
+        for dark in [false, true] {
+            for theme in AppTheme.allCases {
+                let palette = theme.palette(dark: dark)
+                let panel = PanelTheme(dark ? .dark : .light, theme)
+                XCTAssertEqual(panel.sidebarBackground, palette.sidebarBackground)
+                XCTAssertEqual(panel.controlHoverFill, panel.textPrimary.opacity(dark ? 0.08 : 0.05))
+                XCTAssertEqual(panel.selectionForeground, dark || theme == .washi ? panel.textPrimary : panel.controlAccent)
+                XCTAssertNotEqual(panel.selectionFill, panel.sidebarBackground)
+                if theme != .washi {
+                    XCTAssertEqual(panel.selectionFill, panel.controlAccent.opacity(dark ? 0.22 : 0.11))
+                    XCTAssertEqual(palette.accentStops, [panel.segmentedTint, panel.segmentedTint])
+                    XCTAssertEqual(panel.accentForeground, .white)
+                }
+            }
+            let graphite = AppTheme.graphite.palette(dark: dark)
+            XCTAssertEqual(graphite.cardStops, [graphite.glassBackground, graphite.glassBackground])
+            for status in [graphite.statusHealthy, graphite.statusWarning, graphite.statusCritical, graphite.statusInfo] {
+                for background in graphite.backgroundStops + [graphite.glassBackground] {
+                    XCTAssertGreaterThanOrEqual(Self.contrast(status, background), 4.5)
+                }
+            }
+        }
+    }
+
     func testAccentForegroundDiffersFromAccentFill() {
         for theme in AppTheme.allCases {
             for dark in [false, true] {
@@ -64,13 +87,25 @@ final class ThemeTests: XCTestCase {
 
     /// 分段控件的选中段由 AppKit 画，文字固定是白的——我们只能选填色。
     /// 「和纸墨」深色模式一度想直接复用砂色，那会变成浅底白字。
-    func testControlAccentCarriesWhiteText() {
+    func testSegmentedTintCarriesWhiteText() {
         for theme in AppTheme.allCases {
             for dark in [false, true] {
-                let ratio = Self.contrast(theme.palette(dark: dark).controlAccent, .white)
+                let ratio = Self.contrast(theme.palette(dark: dark).segmentedTint, .white)
                 XCTAssertGreaterThanOrEqual(
                     ratio, 3.0,
                     "\(theme.rawValue) dark=\(dark) 分段控件选中段白字对比只有 \(ratio)")
+            }
+        }
+    }
+
+    @MainActor
+    func testCompactMainWindowButtonCarriesWhiteText() {
+        for theme in AppTheme.allCases {
+            for scheme in [ColorScheme.light, .dark] {
+                let panel = PanelTheme(scheme, theme)
+                let tint = CompactPopoverView.mainWindowButtonTint(panel)
+                XCTAssertEqual(tint, panel.segmentedTint)
+                XCTAssertGreaterThanOrEqual(Self.contrast(tint, .white), 3, "\(theme.rawValue) \(scheme)")
             }
         }
     }

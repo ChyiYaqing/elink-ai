@@ -138,6 +138,11 @@ final class AppRuntime {
         refreshPresentation()
         let first = activeSurfaces.count == 1
         if first {
+            let settingsOpen = isSettingsWindowOpen()
+            syncDeviceHost(preserveDraft: settingsOpen)
+            if !settingsOpen {
+                model.lighthouseURL = MeshMonitor.lighthouse
+            }
             updater.checkAutomaticallyIfNeeded()
             startUIPolling()
         }
@@ -192,17 +197,15 @@ final class AppRuntime {
         return model.deviceConnectionEnabled && !operations.isDeviceBusy
     }
 
+    func refreshSettingsPresentation() {
+        refreshPresentation()
+        syncDeviceHost(preserveDraft: true)
+    }
+
     private func refreshPresentation() {
         model.vpsServers = vpsStore.servers()
         model.deviceConnectionEnabled = hooks.deviceConnectionEnabled()
         if !model.deviceConnectionEnabled { model.deviceReportedError = nil }
-        if activeSurfaces.count == 1 {
-            let settingsOpen = isSettingsWindowOpen()
-            syncDeviceHost(preserveDraft: settingsOpen)
-            if !settingsOpen {
-                model.lighthouseURL = MeshMonitor.lighthouse
-            }
-        }
         model.bridgeAddress = "http://\(hooks.localIPv4() ?? "127.0.0.1"):\(port)/v1/status"
         model.launchAtLogin = LaunchAtLogin.isEnabled()
         do {

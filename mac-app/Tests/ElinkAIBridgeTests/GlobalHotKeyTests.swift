@@ -67,7 +67,9 @@ final class GlobalHotKeyTests: XCTestCase {
         binding.modifiers = UInt32(cmdKey)
         binding.keyCode = .max
         XCTAssertFalse(binding.isValid)
-        for code in [kVK_ANSI_Comma, kVK_ANSI_N, kVK_ANSI_1] {
+        binding.keyCode = UInt32(kVK_ANSI_N)
+        XCTAssertNil(binding.conflictDescription(against: menu, translating: fallback))
+        for code in [kVK_ANSI_Comma, kVK_ANSI_1] {
             binding.keyCode = UInt32(code)
             XCTAssertTrue(binding.isValid)
             XCTAssertNil(binding.conflictDescription(against: nil, translating: fallback))
@@ -182,16 +184,16 @@ final class GlobalHotKeyTests: XCTestCase {
         ))
         XCTAssertTrue(registered.isEmpty)
         router.installMenuAndInitialPolicy(into: .shared)
-        let settings = router.settingsWindow.model
+        let settings = router.settingsModel
         XCTAssertEqual(registered, [.defaultMainWindow])
         XCTAssertTrue(settings.globalHotKeyEnabled)
         XCTAssertEqual(runtime.model.globalHotKeyDisplay, HotKeyBinding.defaultMainWindow.displayString)
         trigger?()
-        let first = try XCTUnwrap(router.mainWindows.values.first)
+        let first = try XCTUnwrap(router.mainWindow)
         first.model.selectSection(.mesh)
         trigger?()
         XCTAssertEqual(presentations, 2)
-        XCTAssertEqual(router.mainWindows.count, 1)
+        XCTAssertTrue(router.mainWindow === first)
         XCTAssertEqual(first.model.destination.section, .mesh)
         settings.selectGlobalHotKeyBinding(HotKeyBinding.presets[1])
         XCTAssertEqual(GlobalHotKeySettings.binding(in: defaults), HotKeyBinding.presets[1])
