@@ -16,7 +16,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 ### Fixed
 
 - Restored live conversations in the macOS Sessions workspace. Switch between
-  the live transcript and the full list of token steps. You can select and copy
+  the live transcript and up to 80 recent token steps. You can select and copy
   message text and see tool calls alongside replies.
 - Active conversations follow new output. Idle conversations keep your reading
   position when context usage appears. Summaries no longer appear as replies.
