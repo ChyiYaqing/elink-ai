@@ -2,11 +2,15 @@ import Foundation
 import SQLite3
 
 enum AntigravityWorkspace {
-    static func directory(for transcript: URL) -> String? {
+    static func database(for transcript: URL) -> URL {
         let conversation = transcript.deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent()
-        let file = conversation.deletingLastPathComponent().deletingLastPathComponent()
+        return conversation.deletingLastPathComponent().deletingLastPathComponent()
             .appendingPathComponent("conversations/\(conversation.lastPathComponent).db")
+    }
+
+    static func directory(for transcript: URL) -> String? {
+        let file = database(for: transcript)
         var db: OpaquePointer?
         defer { sqlite3_close(db) }
         // 仅取已落盘的工作区快照，不创建 WAL 或共享内存文件。

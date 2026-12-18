@@ -548,6 +548,22 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(s.snippet, "请解释这段 XML：<hook_context>示例</hook_context>")
     }
 
+    func testConflictingProcessesKeepSessionLiveWithoutChoosingDirectory() {
+        for (kind, path, command) in [(AgentKind.claude, "/.claude/projects/a/log.jsonl", "claude"),
+                                      (.codex, "/.codex/sessions/log.jsonl", "codex"),
+                                      (.gemini, "/.gemini/tmp/a/chats/session-a.json", "gemini")] {
+            let ps = "1 0 tty1 \(command)\n2 0 tty1 \(command)"
+            let snapshots = ProcessDiscovery().snapshots(psOut: ps) { _ in
+                ["1": "fcwd\nn/one\nn\(path)", "2": "fcwd\nn/two\nn\(path)"]
+            }
+            var tracker = LivenessTracker()
+            XCTAssertEqual(tracker.update(snapshots: snapshots).live, [path])
+            var session = AgentSession(id: path, kind: kind, title: "", snippet: "", model: "", lastModified: Date())
+            session.resolveDirectory(from: snapshots)
+            XCTAssertNil(session.projectDirectory, command)
+        }
+    }
+
     func testProjectDirectoryRequiresUnambiguousTranscriptMatch() {
         var session = AgentSession(id: "/log", kind: .claude, title: "old", snippet: "", model: "", lastModified: Date())
         let a = ProcessDiscovery.Snapshot(kind: .claude, transcriptPath: "/log", cwd: "/one")
@@ -572,6 +588,13 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertNil(AntigravityWorkspace.directory(metadata: field(10, field(10, uri) + field(18, Data()))))
         let remote = Data("file://server/share".utf8)
         XCTAssertNil(AntigravityWorkspace.directory(metadata: field(10, field(10, remote) + field(18, remote))))
+        for id in ["abc", "other"] {
+            try write([#"{"type":"USER_INPUT","content":"Hello"}"#],
+                      to: "\(id)/.system_generated/logs/transcript.jsonl", under: antigravityRoot)
+        }
+        let monitor = scanner()
+        func scan() -> [AgentSession] { monitor.scan(live: [], claudeCwdCounts: [:], antigravityLive: 2) }
+        XCTAssertTrue(scan().allSatisfy { $0.projectDirectory == nil })
         let dbFile = try write([], to: "conversations/abc.db", under: antigravityRoot.deletingLastPathComponent())
         var db: OpaquePointer?
         XCTAssertEqual(sqlite3_open(dbFile.path, &db), SQLITE_OK)
@@ -580,11 +603,7 @@ final class AgentSessionMonitorTests: XCTestCase {
         let sql = "CREATE TABLE trajectory_metadata_blob(id TEXT, data BLOB);" +
             "INSERT INTO trajectory_metadata_blob VALUES('main', X'\(hex)')"
         XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
-        for id in ["abc", "other"] {
-            try write([#"{"type":"USER_INPUT","content":"Hello"}"#],
-                      to: "\(id)/.system_generated/logs/transcript.jsonl", under: antigravityRoot)
-        }
-        let sessions = scanner().scan(live: [], claudeCwdCounts: [:], antigravityLive: 2)
+        let sessions = scan()
         let known = try XCTUnwrap(sessions.first { $0.threadID == "abc" })
         XCTAssertEqual(known.projectDirectory, "/Users/me/My Project")
         XCTAssertEqual(known.title, "My Project")
@@ -592,6 +611,8 @@ final class AgentSessionMonitorTests: XCTestCase {
         let other = try XCTUnwrap(sessions.first { $0.threadID == "other" })
         XCTAssertNil(other.projectDirectory)
         XCTAssertEqual(other.title, "Antigravity")
+        try FileManager.default.moveItem(at: dbFile, to: dbFile.appendingPathExtension("old"))
+        XCTAssertTrue(scan().allSatisfy { $0.projectDirectory == nil })
     }
 
     func testAntigravityPreviewSkipsGeneratedRecords() throws {

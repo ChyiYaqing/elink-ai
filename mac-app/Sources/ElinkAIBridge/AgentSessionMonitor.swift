@@ -169,7 +169,7 @@ final class ProcessDiscovery {
     struct Snapshot {
         let kind: AgentKind
         let transcriptPath: String?
-        let cwd: String?
+        var cwd: String?
         var antigravity = false
         /// Gemini CLI 的会话身份：一个终端一个会话。它默认会派生一个共用
         /// 终端的 node 子进程，按 pid 算会把同一次启动算成两个。
@@ -183,6 +183,10 @@ final class ProcessDiscovery {
 
     func liveTranscripts() -> [Snapshot] {
         guard let psOut = run("/bin/ps", ["-Ao", "pid=,ppid=,tty=,command="], timeout: Self.psTimeout) else { return [] }
+        return snapshots(psOut: psOut, loadChunks: lsofChunks)
+    }
+
+    func snapshots(psOut: String, loadChunks: ([String]) -> [String: String]) -> [Snapshot] {
         var candidates: [(pid: String, tty: String, kind: AgentKind, antigravity: Bool)] = []
         for line in psOut.split(whereSeparator: \.isNewline) {
             let parts = line.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -196,10 +200,15 @@ final class ProcessDiscovery {
             else if isAntigravity(command) { candidates.append((pid, tty, .gemini, true)) }
             else if Self.isGemini(command) { candidates.append((pid, tty, .gemini, false)) }
         }
-        let chunks = lsofChunks(pids: candidates.map(\.pid))
+        let chunks = loadChunks(candidates.map(\.pid))
         var out: [Snapshot] = []
         var claimed = Set<String>()
         var geminiByTTY: [String: Snapshot] = [:]
+        // 同一文件可能被多个进程持有。先检查所有 cwd，再按终端或路径去重判活。
+        var directories: [String: Set<String>] = [:]
+        func record(_ path: String?, _ cwd: String?) {
+            if let path, let cwd { directories[path, default: []].insert(cwd) }
+        }
         for (pid, tty, kind, antigravity) in candidates {
             guard let lsof = chunks[pid] else { continue }
             let cwd = workingDirectory(from: lsof)
@@ -210,12 +219,14 @@ final class ProcessDiscovery {
             case .claude:
                 let path = bestClaudeTranscript(in: lsof, cwd: cwd)
                 guard path != nil || cwd != nil else { continue }
+                record(path, cwd)
                 // claim key：sessionID ?? tty —— 一个终端对应一个会话
                 guard claimed.insert("claude:\(path ?? tty)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
             case .codex:
-                guard let path = bestCodexTranscript(in: lsof),
-                      claimed.insert("codex:\(path)").inserted else { continue }
+                guard let path = bestCodexTranscript(in: lsof) else { continue }
+                record(path, cwd)
+                guard claimed.insert("codex:\(path)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
             case .gemini where antigravity:
                 guard claimed.insert("agy:\(tty)").inserted else { continue }
@@ -223,12 +234,19 @@ final class ProcessDiscovery {
             case .gemini:
                 let path = bestGeminiTranscript(in: lsof)
                 guard path != nil || cwd != nil else { continue }
+                record(path, cwd)
                 // 同一终端的启动器和子进程合并成一个，有打开的会话文件的优先
                 if geminiByTTY[tty]?.transcriptPath != nil { continue }
                 geminiByTTY[tty] = Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty)
             }
         }
-        return out + geminiByTTY.keys.sorted().compactMap { geminiByTTY[$0] }
+        out += geminiByTTY.keys.sorted().compactMap { geminiByTTY[$0] }
+        for i in out.indices {
+            if let path = out[i].transcriptPath, let paths = directories[path], paths.count > 1 {
+                out[i].cwd = nil
+            }
+        }
+        return out
     }
 
     /// 所有 pid 一次 lsof；-Fn 输出按 `p<pid>` 标记切分。
@@ -409,7 +427,8 @@ final class SessionScanner {
     private typealias GeminiInfo = (title: String, sessionID: String, model: String,
                                     snippet: String, activity: Date?, rate: Double?,
                                     metrics: SessionMetrics, transcript: [TranscriptEntry], directory: String?)
-    private var geminiCache: [String: (size: Int, mtime: Date, pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
+    private var geminiCache: [String: (size: Int, mtime: Date, workspaceModified: Date?,
+                                       pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
     /// Antigravity 纯文本回复没有独立结束时间戳：在步骤落盘于文件末尾时记下
     /// 其 `mtime`，后续用户继续对话追加 `USER_INPUT` 后仍能保留已测样本。
     /// 由 `stateLock` 保护，供后台轮询队列与独立的详情解析队列安全共享。
@@ -682,10 +701,12 @@ final class SessionScanner {
         let path = file.path
         touched.insert(path)
         let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
-        if let hit = geminiCache[path], hit.size == size, hit.mtime == mtime,
+        let database = antigravity ? AntigravityWorkspace.database(for: file) : nil
+        let modified = try? database?.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate
+        if let hit = geminiCache[path], hit.size == size, hit.mtime == mtime, hit.workspaceModified == modified,
            hit.pricing == pricing { return hit.info }
         let info = geminiInfo(of: file, mtime: mtime, antigravity: antigravity, pricing: pricing)
-        geminiCache[path] = (size, mtime, pricing, info)
+        geminiCache[path] = (size, mtime, modified, pricing, info)
         return info
     }
 
