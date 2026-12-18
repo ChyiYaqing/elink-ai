@@ -115,11 +115,20 @@ struct CompactPopoverView: View {
         .lineLimit(1)
     }
 
+    static func quotaIdentity(_ status: AgentStatus, localEmail: String?) -> (heading: String?, loginNote: String?) {
+        if let account = status.accounts?.first {
+            let owner = UsagePresentation.QuotaOwner(account)
+            return ([owner.identityCaption, owner.heading].compactMap { $0 }.joined(separator: " · "), nil)
+        }
+        let heading = status.quota.hasWindows ? tr("额度归属未确认", "Quota owner unknown") : nil
+        return (heading, localEmail.map { tr("本机登录：\($0)", "Local login: \($0)") })
+    }
+
     private func providerRow(_ name: String, _ pet: [String], _ accent: Color, _ status: AgentStatus,
                              _ theme: PanelTheme, localEmail: String? = nil) -> some View {
         let accounts = status.accounts ?? []
         let primary = accounts.first?.status ?? status
-        let heading = accounts.first?.displayName ?? localEmail
+        let identity = Self.quotaIdentity(status, localEmail: localEmail)
         return Button { open(.usage, provider: name.lowercased()) } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
@@ -127,9 +136,9 @@ struct CompactPopoverView: View {
                     Text(name).font(.system(size: 13, weight: .semibold)).fixedSize()
                     LiveProviderStatus(status: status, theme: theme).fixedSize()
                     Spacer(minLength: 0)
-                    if let heading {
+                    if let heading = identity.heading {
                         Text(verbatim: heading).foregroundStyle(theme.textTertiary)
-                            .truncationMode(.middle).help(heading)
+                            .truncationMode(accounts.first?.unidentified == true ? .tail : .middle).help(heading)
                     }
                 }
                 metric(name == "Gemini" ? tr("主额度", "Primary") : "5h", primary.primary, theme)
@@ -137,7 +146,23 @@ struct CompactPopoverView: View {
                 ForEach(primary.scopedLimits, id: \.id) { limit in
                     metric(limit.title, limit.window, theme, scoped: true)
                 }
+                if let extra = primary.extraUsage {
+                    HStack(spacing: 7) {
+                        metricBar(tr("额外用量", "Extra"), percent: extra.percent, theme)
+                    }
+                    .help(UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit))
+                }
+                if let balance = primary.creditBalance {
+                    HStack {
+                        Text(tr("积分余额", "Credits")).foregroundStyle(theme.textSecondary)
+                        Spacer()
+                        Text(UsageFormat.credits(balance)).font(.system(size: 12, weight: .semibold))
+                    }
+                }
                 providerSummary(primary, accounts, theme)
+                if let note = identity.loginNote {
+                    Text(verbatim: note).foregroundStyle(theme.textTertiary).help(note)
+                }
             }
             .padding(.horizontal, 14).padding(.vertical, 10)
             .rowHighlight(theme, radius: 0)
@@ -149,11 +174,7 @@ struct CompactPopoverView: View {
     private func metric(_ label: String, _ window: UsageWindow, _ theme: PanelTheme, scoped: Bool = false) -> some View {
         if let percent = window.percent {
             HStack(spacing: 7) {
-                Text(label).foregroundStyle(theme.textSecondary)
-                    .frame(width: scoped ? 92 : 42, alignment: .leading).help(label)
-                UsageBar(percent: percent, theme: theme)
-                Text("\(Int(percent))%").font(.system(size: 12, weight: .semibold))
-                    .monospacedDigit().frame(width: 38, alignment: .trailing)
+                metricBar(label, percent: percent, theme, scoped: scoped)
                 Text(window.resetMinutes.map(MenuBarController.formatMinutes) ?? "—")
                     .foregroundStyle(theme.textTertiary).frame(width: 54, alignment: .trailing)
                     .help(UsagePresentation.quotaResetText(window.resetMinutes))
@@ -162,21 +183,37 @@ struct CompactPopoverView: View {
     }
 
     @ViewBuilder
-    private func providerSummary(_ primary: AgentStatus, _ accounts: [QuotaAccount], _ theme: PanelTheme) -> some View {
+    private func metricBar(_ label: String, percent: Double, _ theme: PanelTheme, scoped: Bool = false) -> some View {
+        Text(label).foregroundStyle(theme.textSecondary)
+            .frame(width: scoped ? 92 : 46, alignment: .leading).help(label)
+        UsageBar(percent: percent, theme: theme)
+        Text("\(Int(percent))%").font(.system(size: 12, weight: .semibold))
+            .monospacedDigit().frame(width: 38, alignment: .trailing)
+    }
+
+    static func summary(_ primary: AgentStatus, accounts: [QuotaAccount], now: Date = Date())
+        -> (text: String, warning: Bool) {
         let extra = accounts.dropFirst()
         let missing = primary.primary.percent == nil && primary.weekly.percent == nil
-        let notice = UsagePresentation.notice(primary)?.text
+        let notice = UsagePresentation.notice(primary, now: now)?.text
             ?? (missing && primary.error != nil ? UsagePresentation.missingPrimaryText(primary) : nil)
         let failed = extra.contains { $0.usage.error != nil }
-        let warning = notice != nil || failed
+        let warning = primary.usageCached || notice != nil || failed
         let count = tr("另有 \(extra.count) 个账号", extra.count == 1 ? "1 more account" : "\(extra.count) more accounts")
         let summary = [
+            primary.usageCached ? UsagePresentation.freshnessText(primary, now: now) ?? tr("缓存", "Cached") : nil,
             extra.isEmpty ? nil : count,
             notice ?? (failed ? tr("更新失败", "Update failed") : nil),
             !warning && !primary.quota.hasWindows ? UsagePresentation.missingPrimaryText(primary) : nil
         ].compactMap { $0 }.joined(separator: " · ")
+        return (summary, warning)
+    }
+
+    @ViewBuilder
+    private func providerSummary(_ primary: AgentStatus, _ accounts: [QuotaAccount], _ theme: PanelTheme) -> some View {
+        let (summary, warning) = Self.summary(primary, accounts: accounts)
         if !summary.isEmpty {
-            let details = extra.map { account in
+            let details = accounts.dropFirst().map { account in
                 [account.displayName, account.usage.error].compactMap { $0 }.joined(separator: " · ")
             }
             Text(summary).lineLimit(1)
@@ -359,6 +396,8 @@ struct CompactPopoverView: View {
         .disabled(operations.isDeviceBusy)
     }
 
+    static func mainWindowButtonTint(_ theme: PanelTheme) -> Color { theme.segmentedTint }
+
     private func footer(_ theme: PanelTheme) -> some View {
         let title = tr("打开主窗口", "Open Main Window")
         return HStack(spacing: 6) {
@@ -367,7 +406,7 @@ struct CompactPopoverView: View {
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white)
                     .padding(.horizontal, 10).padding(.vertical, 6)
-                    .background(theme.controlAccent, in: RoundedRectangle(cornerRadius: 7))
+                    .background(Self.mainWindowButtonTint(theme), in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(WorkspaceButtonStyle())
             .help(model.globalHotKeyDisplay.map { "\(title)  \($0)" } ?? title)

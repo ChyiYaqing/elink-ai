@@ -271,6 +271,58 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
+    func testQuotaHeadingDistinguishesConfirmedUnknownAndLocalAccounts() {
+        let local = "local@example.com"
+        let usage = ProviderUsage(primary: .init(percent: 20))
+        let verified = QuotaAccount(id: "a", label: "Work", usage: usage, email: "work@example.com")
+        let known = CompactPopoverView.quotaIdentity(AgentStatus(accounts: [verified]), localEmail: local)
+        XCTAssertEqual(known.heading, verified.displayName)
+
+        let unknown = QuotaAccount(id: "b", label: "Mac", usage: usage, unidentified: true)
+        let unconfirmed = CompactPopoverView.quotaIdentity(AgentStatus(accounts: [unknown]), localEmail: local)
+        XCTAssertEqual(unconfirmed.heading, tr("账号未识别 · Mac", "Account unknown · Mac"))
+
+        let anonymous = CompactPopoverView.quotaIdentity(AgentStatus(primary: usage.primary), localEmail: local)
+        XCTAssertEqual(anonymous.heading, tr("额度归属未确认", "Quota owner unknown"))
+        XCTAssertEqual(anonymous.loginNote, tr("本机登录：\(local)", "Local login: \(local)"))
+        XCTAssertNil(CompactPopoverView.quotaIdentity(AgentStatus(accounts: []), localEmail: local).heading)
+    }
+
+    @MainActor
+    func testCachedQuotaWarnsWithActualAgeEvenWithoutNotice() throws {
+        let now = Date()
+        for (minutes, error) in [(20, nil), (5, "HTTP 429"), (20, "HTTP 429")] {
+            let status = AgentStatus(primary: .init(percent: 30), error: error,
+                                     usageFetchedAt: now.addingTimeInterval(-Double(minutes * 60)), usageCached: true)
+            if error == nil || minutes < 10 { XCTAssertNil(UsagePresentation.notice(status, now: now)) }
+            let summary = CompactPopoverView.summary(status, accounts: [], now: now)
+            let freshness = try XCTUnwrap(UsagePresentation.freshnessText(status, now: now))
+            XCTAssertTrue(summary.text.hasPrefix(freshness))
+            XCTAssertTrue(summary.warning)
+        }
+    }
+
+    @MainActor
+    func testExtraUsageAndCreditBalanceEachRenderWithoutRegularWindows() {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let view = CompactPopoverView(model: runtime.model, operations: runtime.operations, cluster: runtime.cluster,
+                                      mesh: runtime.mesh, kiwi: runtime.kiwi)
+        func height(_ usage: ProviderUsage) -> CGFloat {
+            // 保留额外账号摘要，避免空状态文本与指标行高度相抵。
+            runtime.model.claude.accounts = [
+                QuotaAccount(id: "a", label: "Primary", usage: usage),
+                QuotaAccount(id: "b", label: "Other", usage: ProviderUsage())
+            ]
+            return NSHostingController(rootView: view.providers(PanelTheme(.light)))
+                .sizeThatFits(in: NSSize(width: 372, height: 700)).height
+        }
+        let empty = height(ProviderUsage())
+        let extra = ExtraUsage(used: 3, limit: 12, percent: 25, unit: "EUR")
+        XCTAssertGreaterThan(height(ProviderUsage(extraUsage: extra)), empty)
+        XCTAssertGreaterThan(height(ProviderUsage(creditBalance: 0)), empty)
+    }
+
+    @MainActor
     func testAdditionalAccountsAndErrorsShareOneSummaryLine() {
         let runtime = makeWindowRuntime(defaults: defaults)
         let model = runtime.model

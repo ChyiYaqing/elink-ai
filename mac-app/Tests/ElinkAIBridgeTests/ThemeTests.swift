@@ -98,6 +98,18 @@ final class ThemeTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testCompactMainWindowButtonCarriesWhiteText() {
+        for theme in AppTheme.allCases {
+            for scheme in [ColorScheme.light, .dark] {
+                let panel = PanelTheme(scheme, theme)
+                let tint = CompactPopoverView.mainWindowButtonTint(panel)
+                XCTAssertEqual(tint, panel.segmentedTint)
+                XCTAssertGreaterThanOrEqual(Self.contrast(tint, .white), 3, "\(theme.rawValue) \(scheme)")
+            }
+        }
+    }
+
     private static func contrast(_ a: Color, _ b: Color) -> Double {
         func luminance(_ color: Color) -> Double {
             guard let srgb = NSColor(color).usingColorSpace(.sRGB) else { return 0 }

@@ -178,6 +178,9 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     }
 
     func showSettings(section: SettingsSection?, anchor: SettingsWindowModel.ScrollAnchor? = nil) {
+        if let mainWindow, runtime.activeSurfaces.contains(mainWindow.surfaceID) {
+            runtime.refreshSettingsPresentation()
+        }
         syncBehaviorSettings()
         settingsModel.focus(section: section, anchor: anchor)
         _ = openMainWindow(destination: WorkspaceDestination(section: .settings,

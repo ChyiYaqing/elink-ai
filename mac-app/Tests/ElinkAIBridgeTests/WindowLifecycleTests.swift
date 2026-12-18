@@ -217,6 +217,25 @@ final class WindowLifecycleTests: XCTestCase {
         XCTAssertEqual(mainPresentations.count, 7)
     }
 
+    func testEmbeddedSettingsRefreshExternalStateAndPreserveDrafts() {
+        let router = makeRouter()
+        let controller = router.openMainWindow()
+        defer { controller.window?.close() }
+        let model = router.runtime.model
+        model.bridgeAddress = "http://192.0.2.99:8765/v1/status"
+        model.claudeCredentialState = .configured
+        model.deviceHost = "draft.local:9999"
+        model.lighthouseURL = "https://draft.invalid"
+
+        router.showSettings(section: .device)
+
+        XCTAssertTrue(router.mainWindow === controller)
+        XCTAssertEqual(model.bridgeAddress, "http://192.0.2.1:8765/v1/status")
+        XCTAssertEqual(model.claudeCredentialState, .automatic)
+        XCTAssertEqual(model.deviceHost, "draft.local:9999")
+        XCTAssertEqual(model.lighthouseURL, "https://draft.invalid")
+    }
+
     func testSettingsReplaceSessionDestinationAndProtectDraftsOnlyWhileSelected() {
         let router = makeRouter()
         let destination = WorkspaceDestination(section: .sessions, sessionID: session.id)
