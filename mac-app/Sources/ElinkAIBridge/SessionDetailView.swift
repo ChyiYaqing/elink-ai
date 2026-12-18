@@ -12,6 +12,11 @@ struct SessionDetailView: View {
             ? .transcript : .steps
     }
 
+    static func fallbackSnippetLabel(for session: AgentSession) -> String? {
+        guard !session.snippet.isEmpty, session.snippet != session.prompt else { return nil }
+        return tr("最新摘要", "Latest snippet")
+    }
+
     private static let transcriptBottomAnchor = "transcript-bottom"
     let session: AgentSession
     let theme: PanelTheme
@@ -24,6 +29,7 @@ struct SessionDetailView: View {
     @State private var onlyAnomalies = false
     @State private var tab: DetailTab
     @State private var userSelectedTab = false
+    @State private var initialContextScrollPending = true
 
     init(session: AgentSession, theme: PanelTheme,
          loadInspection: @escaping (AgentSession, @escaping (SessionInspection) -> Void) -> Void,
@@ -310,45 +316,76 @@ struct SessionDetailView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollViewReader { proxy in
-                ScrollView(.vertical) {
-                    VStack(alignment: .leading, spacing: 6) {
-                        if session.transcript.isEmpty {
-                            if !session.prompt.isEmpty { message(session.prompt, isUser: true) }
-                            if !session.snippet.isEmpty { message(session.snippet, isUser: false) }
-                        } else {
-                            ForEach(session.transcript) { entry in
-                                switch entry.role {
-                                case .user: message(entry.text, isUser: true)
-                                case .assistant: message(entry.text, isUser: false)
-                                case .tool: toolRow(entry)
-                                }
+                GeometryReader { viewport in
+                    ScrollView(.vertical) {
+                        VStack(alignment: .leading, spacing: 6) {
+                            transcriptRows
+                            Color.clear.frame(height: 1).id(Self.transcriptBottomAnchor)
+                        }
+                        .onGeometryChange(for: Bool.self) { content in
+                            content.frame(in: .named("transcript")).maxY <= viewport.size.height + 1
+                        } action: { atBottom in
+                            if activeMetrics.contextTokens == nil {
+                                initialContextScrollPending = inspection == nil && atBottom
                             }
                         }
-                        Color.clear.frame(height: 1).id(Self.transcriptBottomAnchor)
                     }
+                    .coordinateSpace(name: "transcript")
                 }
                 .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .onAppear {
-                    DispatchQueue.main.async {
-                        proxy.scrollTo(Self.transcriptBottomAnchor, anchor: .bottom)
-                    }
+                    initialContextScrollPending = inspection == nil && activeMetrics.contextTokens == nil
+                    scrollToBottom(proxy, animated: false)
                 }
                 .onChange(of: AgentSessionsCard.scrollFollowKey(session.transcript)) { _ in
-                    guard session.isBusy else { return }
-                    withAnimation(.easeOut(duration: 0.2)) {
-                        proxy.scrollTo(Self.transcriptBottomAnchor, anchor: .bottom)
-                    }
+                    if session.isBusy { scrollToBottom(proxy, animated: true) }
+                }
+                .onChange(of: activeMetrics.contextTokens != nil) { visible in
+                    guard visible, session.isBusy || initialContextScrollPending else { return }
+                    initialContextScrollPending = false
+                    scrollToBottom(proxy, animated: false)
                 }
             }
             .id(session.id)
         }
     }
 
-    private func message(_ text: String, isUser: Bool) -> some View {
+    private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
+        // 等新增消息和上下文栏完成布局，再按新的可见高度滚动。
+        DispatchQueue.main.async {
+            withAnimation(animated ? .easeOut(duration: 0.2) : nil) {
+                proxy.scrollTo(Self.transcriptBottomAnchor, anchor: .bottom)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var transcriptRows: some View {
+        if session.transcript.isEmpty {
+            if !session.prompt.isEmpty { userMessage(session.prompt) }
+            if let label = Self.fallbackSnippetLabel(for: session) {
+                message(session.snippet, label: label, color: theme.textSecondary)
+            }
+        } else {
+            ForEach(session.transcript) { entry in
+                switch entry.role {
+                case .user: userMessage(entry.text)
+                case .assistant: message(entry.text, label: session.kind.rawValue, color: accent)
+                case .tool: toolRow(entry)
+                }
+            }
+        }
+    }
+
+    private func userMessage(_ text: String) -> some View {
+        message(text, label: tr("你", "You"), color: theme.selectionForeground, isUser: true)
+    }
+
+    private func message(_ text: String, label: String, color: Color, isUser: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            Text(isUser ? tr("你", "You") : session.kind.rawValue)
+            Text(label)
                 .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(isUser ? theme.selectionForeground : accent)
+                .foregroundStyle(color)
             Text(text)
                 .font(.system(size: 13))
                 .foregroundStyle(theme.textPrimary)
@@ -476,6 +513,7 @@ struct SessionDetailView: View {
         let target = session
         loadInspection(target) { result in
             if session.id == target.id {
+                if result.metrics.contextTokens == nil { initialContextScrollPending = false }
                 inspection = result
             }
         }

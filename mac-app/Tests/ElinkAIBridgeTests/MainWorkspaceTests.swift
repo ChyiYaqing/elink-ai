@@ -47,6 +47,17 @@ final class MainWorkspaceTests: XCTestCase {
         XCTAssertEqual(SessionDetailView.defaultTab(for: session("old", live: false, snippet: "Answer")), .transcript)
     }
 
+    func testFallbackSnippetHasNeutralLabelAndSkipsDuplicatePrompt() {
+        var live = session("fallback", snippet: "Latest question")
+        live.prompt = "First question"
+        let label = SessionDetailView.fallbackSnippetLabel(for: live)
+        XCTAssertEqual(label, tr("最新摘要", "Latest snippet"))
+        XCTAssertNotEqual(label, live.kind.rawValue)
+        live.prompt = live.snippet
+        XCTAssertNil(SessionDetailView.fallbackSnippetLabel(for: live))
+        XCTAssertNil(SessionDetailView.fallbackSnippetLabel(for: session("empty")))
+    }
+
     func testSessionPreviewUsesFirstDistinctNonemptyText() {
         var live = session("live", snippet: " Answer\n")
         live.prompt = "\n Question "
@@ -93,6 +104,74 @@ final class MainWorkspaceTests: XCTestCase {
                     XCTAssertLessThanOrEqual(frame.maxX, scroll.contentSize.width + 0.5, label)
                 }
             }
+        }
+    }
+
+    @MainActor
+    func testTranscriptFollowsBusyAppendAndInitialContextBar() throws {
+        try checkTranscriptScroll(scrollUpBeforeInspection: false)
+    }
+
+    @MainActor
+    func testTranscriptPreservesIdleScrollPositionWhenContextBarAppears() throws {
+        try checkTranscriptScroll(scrollUpBeforeInspection: true)
+    }
+
+    @MainActor
+    private func checkTranscriptScroll(scrollUpBeforeInspection: Bool) throws {
+        var live = session("follow")
+        live.transcript = [
+            TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "Output\n", count: 80))
+        ]
+        var complete: ((SessionInspection) -> Void)?
+        func detail() -> SessionDetailView {
+            SessionDetailView(session: live, theme: theme, loadInspection: { _, callback in
+                complete = callback
+            }, layout: .regular, onBack: {})
+        }
+        let host = NSHostingView(rootView: detail())
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: sizes[0]), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTUnwrap(scroll.documentView)
+        func settleLayout(animated: Bool = false) {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(animated ? 0.35 : 0.05))
+            host.layoutSubtreeIfNeeded()
+        }
+        settleLayout()
+        let height = document.bounds.height
+        XCTAssertGreaterThan(height, scroll.contentSize.height)
+        XCTAssertEqual(scroll.documentVisibleRect.maxY, height, accuracy: 1)
+        if !scrollUpBeforeInspection {
+            live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "",
+                                                   text: String(repeating: "More output\n", count: 40)))
+            host.rootView = detail()
+            settleLayout(animated: true)
+            XCTAssertGreaterThan(document.bounds.height, height)
+            XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
+        }
+
+        live.lastActivity = .distantPast
+        host.rootView = detail()
+        settleLayout()
+        if scrollUpBeforeInspection {
+            document.scroll(.zero)
+            settleLayout()
+            XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        }
+        let viewport = scroll.contentSize.height
+        let metrics = SessionMetrics(contextTokens: 42000, contextWindow: 200000)
+        try XCTUnwrap(complete)(SessionInspection(metrics: metrics, steps: []))
+        settleLayout()
+        XCTAssertLessThan(scroll.contentSize.height, viewport)
+        if scrollUpBeforeInspection {
+            XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        } else {
+            XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
         }
     }
 
