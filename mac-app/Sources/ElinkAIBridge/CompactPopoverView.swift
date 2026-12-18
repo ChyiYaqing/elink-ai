@@ -115,10 +115,14 @@ struct CompactPopoverView: View {
         .lineLimit(1)
     }
 
+    private static func accountLabel(_ account: QuotaAccount, among accounts: [QuotaAccount]) -> String {
+        let owner = UsagePresentation.QuotaOwner(account, among: accounts)
+        return [owner.identityCaption, owner.heading, owner.headingSuffix].compactMap { $0 }.joined(separator: " · ")
+    }
+
     static func quotaIdentity(_ status: AgentStatus, localEmail: String?) -> (heading: String?, loginNote: String?) {
-        if let account = status.accounts?.first {
-            let owner = UsagePresentation.QuotaOwner(account)
-            return ([owner.identityCaption, owner.heading].compactMap { $0 }.joined(separator: " · "), nil)
+        if let accounts = status.accounts, let account = accounts.first {
+            return (accountLabel(account, among: accounts), nil)
         }
         let heading = status.quota.hasWindows ? tr("额度归属未确认", "Quota owner unknown") : nil
         return (heading, localEmail.map { tr("本机登录：\($0)", "Local login: \($0)") })
@@ -192,33 +196,41 @@ struct CompactPopoverView: View {
     }
 
     static func summary(_ primary: AgentStatus, accounts: [QuotaAccount], now: Date = Date())
-        -> (text: String, warning: Bool) {
+        -> (text: String, warning: Bool, tooltip: String) {
         let extra = accounts.dropFirst()
         let missing = primary.primary.percent == nil && primary.weekly.percent == nil
         let notice = UsagePresentation.notice(primary, now: now)?.text
             ?? (missing && primary.error != nil ? UsagePresentation.missingPrimaryText(primary) : nil)
         let failed = extra.contains { $0.usage.error != nil }
-        let warning = primary.usageCached || notice != nil || failed
+        let extraHighWeekly = extra.compactMap { $0.usage.weekly.percent }.max()
+        var peak: String?
+        if let high = extraHighWeekly, UsageLevel.level(usedPercent: high) != .healthy {
+            peak = tr("最高 7d \(Int(high))%", "peak 7d \(Int(high))%")
+        }
+        let warning = primary.usageCached || notice != nil || failed || peak != nil
         let count = tr("另有 \(extra.count) 个账号", extra.count == 1 ? "1 more account" : "\(extra.count) more accounts")
         let summary = [
             primary.usageCached ? UsagePresentation.freshnessText(primary, now: now) ?? tr("缓存", "Cached") : nil,
             extra.isEmpty ? nil : count,
+            peak,
             notice ?? (failed ? tr("更新失败", "Update failed") : nil),
             !warning && !primary.quota.hasWindows ? UsagePresentation.missingPrimaryText(primary) : nil
         ].compactMap { $0 }.joined(separator: " · ")
-        return (summary, warning)
+        let details = extra.map { account in
+            let weekly = account.usage.weekly.percent.map { "7d \(Int($0))%" }
+            return [accountLabel(account, among: accounts), weekly, account.usage.error]
+                .compactMap { $0 }.joined(separator: " · ")
+        }
+        return (summary, warning, ([summary] + details).joined(separator: "\n"))
     }
 
     @ViewBuilder
     private func providerSummary(_ primary: AgentStatus, _ accounts: [QuotaAccount], _ theme: PanelTheme) -> some View {
-        let (summary, warning) = Self.summary(primary, accounts: accounts)
-        if !summary.isEmpty {
-            let details = accounts.dropFirst().map { account in
-                [account.displayName, account.usage.error].compactMap { $0 }.joined(separator: " · ")
-            }
-            Text(summary).lineLimit(1)
-                .foregroundStyle(warning ? theme.statusWarning : theme.textTertiary)
-                .help(([summary] + details).joined(separator: "\n"))
+        let summary = Self.summary(primary, accounts: accounts)
+        if !summary.text.isEmpty {
+            Text(summary.text).lineLimit(1)
+                .foregroundStyle(summary.warning ? theme.statusWarning : theme.textTertiary)
+                .help(summary.tooltip)
         }
     }
 

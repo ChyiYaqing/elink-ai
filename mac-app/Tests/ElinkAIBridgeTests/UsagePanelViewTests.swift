@@ -109,6 +109,23 @@ final class UsagePanelViewTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testAnonymousQuotaHeadingSeparatesLocalLoginFromUnattributedQuota() {
+        let local = (caption: "Login", email: "local@example.com")
+        func heading(_ status: AgentStatus, loggedIn: Bool = true) -> String? {
+            ProviderCard(name: "Claude", pet: PixelPet.claude, accent: .blue, status: status,
+                         theme: PanelTheme(.light), localAccount: loggedIn ? local : nil) {}.anonymousQuotaHeading
+        }
+        let anonymous = AgentStatus(weekly: .init(percent: 20), accounts: nil)
+        XCTAssertEqual(heading(anonymous), "额度归属未确认")
+        XCTAssertNotEqual(heading(anonymous), local.email)
+        XCTAssertNil(heading(anonymous, loggedIn: false))
+        XCTAssertNil(heading(AgentStatus()))
+        AppLanguage.current = .english
+        XCTAssertEqual(heading(anonymous), "Quota owner unknown")
+        XCTAssertEqual(heading(AgentStatus(error: "HTTP 500", accounts: [])), "Quota owner unknown")
+    }
+
     func testQuotaOwnerUsesAliasesAndDisambiguatesDuplicatesWithoutGuessing() {
         let work = QuotaAccount(id: "work", label: "Pro", usage: ProviderUsage())
         let personal = QuotaAccount(id: "personal", label: "Pro", usage: ProviderUsage())

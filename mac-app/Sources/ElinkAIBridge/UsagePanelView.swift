@@ -237,6 +237,7 @@ enum UsagePresentation {
     struct QuotaOwner: Equatable {
         let visibleName: String
         let heading: String
+        let headingSuffix: String?
         let identityCaption: String?
         let fullName: String
         /// Emails and device names already appear in the heading. Repeating
@@ -247,6 +248,7 @@ enum UsagePresentation {
             guard let account else {
                 visibleName = tr("账号未标识", "Account unknown")
                 heading = visibleName
+                headingSuffix = nil
                 identityCaption = nil
                 fullName = visibleName
                 tagsWindows = true
@@ -258,6 +260,8 @@ enum UsagePresentation {
                 ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
                 : account.label
             heading = account.displayName
+            headingSuffix = accounts.filter { $0.displayName == account.displayName }.count > 1
+                ? account.id.suffix(6).uppercased() : nil
             tagsWindows = account.email == nil && account.unidentified != true
             identityCaption = account.unidentified == true
                 ? tr("账号未识别", "Account unknown") : nil
@@ -367,6 +371,11 @@ struct ProviderCard: View {
     let onOpenStats: () -> Void
     @State private var hovering = false
 
+    var anonymousQuotaHeading: String? {
+        guard localAccount != nil, status.quota.hasWindows || status.error != nil else { return nil }
+        return tr("额度归属未确认", "Quota owner unknown")
+    }
+
     var body: some View {
         Button(action: onOpenStats) {
             VStack(alignment: .leading, spacing: 8) {
@@ -389,14 +398,18 @@ struct ProviderCard: View {
                         HStack {
                             accountHeading(owner.heading, caption: account.unidentified == true && localAccount != nil
                                            ? tr("额度归属未确认", "Quota owner unknown") : owner.identityCaption)
-                            if accounts.filter({ $0.displayName == account.displayName }).count > 1 {
-                                Text(account.id.suffix(6).uppercased()).foregroundStyle(theme.textSecondary)
+                            if let suffix = owner.headingSuffix {
+                                Text(suffix).foregroundStyle(theme.textSecondary)
                             }
                         }
                         .help(owner.fullName)
                         quotaSection(account.status, owner: owner, isPrimaryAccount: account.id == accounts.first?.id)
                     }
                 } else {
+                    if let anonymousQuotaHeading {
+                        PanelDivider(theme: theme)
+                        accountHeading(anonymousQuotaHeading, caption: nil)
+                    }
                     quotaSection(status, owner: .init(nil))
                 }
                 if let cost, !cost.isEmpty {

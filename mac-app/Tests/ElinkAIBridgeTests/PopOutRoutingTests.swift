@@ -289,6 +289,38 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
+    func testSecondaryWeeklyUsageWarnsAndIdentifiesPeakAccountInTooltip() {
+        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
+        let second = QuotaAccount(id: "b", label: "Work", usage: ProviderUsage(weekly: .init(percent: 100)))
+        let summary = CompactPopoverView.summary(first.status, accounts: [first, second])
+        XCTAssertTrue(summary.warning)
+        XCTAssertTrue(summary.text.contains("7d 100%"))
+        XCTAssertTrue(summary.tooltip.contains("Work · 7d 100%"))
+
+        var other = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(weekly: .init(percent: 50)))
+        let healthy = CompactPopoverView.summary(first.status, accounts: [first, other])
+        XCTAssertFalse(healthy.warning)
+        XCTAssertTrue(healthy.tooltip.contains("Other · 7d 50%"))
+        other.usage.weekly.percent = 51
+        XCTAssertTrue(CompactPopoverView.summary(first.status, accounts: [first, other]).warning)
+        other.usage.error = "HTTP 500"
+        let mixed = CompactPopoverView.summary(first.status, accounts: [first, other, second])
+        XCTAssertTrue(mixed.text.contains("7d 100%"))
+        XCTAssertTrue(mixed.tooltip.contains("Other · 7d 51% · HTTP 500"))
+    }
+
+    @MainActor
+    func testDuplicateQuotaNamesUseDistinctSuffixesInHeadingAndTooltip() {
+        let first = QuotaAccount(id: "auto-abc123", label: "Work", usage: ProviderUsage())
+        let second = QuotaAccount(id: "auto-def456", label: "Work", usage: ProviderUsage())
+        let accounts = [first, second]
+        let identity = CompactPopoverView.quotaIdentity(AgentStatus(accounts: accounts), localEmail: nil)
+        let summary = CompactPopoverView.summary(first.status, accounts: accounts)
+        XCTAssertEqual(identity.heading, "Work · ABC123")
+        XCTAssertEqual(summary.tooltip.split(separator: "\n").last, "Work · DEF456")
+    }
+
+    @MainActor
     func testCachedQuotaWarnsWithActualAgeEvenWithoutNotice() throws {
         let now = Date()
         for (minutes, error) in [(20, nil), (5, "HTTP 429"), (20, "HTTP 429")] {
