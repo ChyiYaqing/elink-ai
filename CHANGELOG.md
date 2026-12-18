@@ -6,6 +6,56 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.0
+
+### Added
+
+- Native macOS desktop window workspace: open one or more independent Main
+  Workspace windows (`Overview`, `Usage`, `Sessions`, `Mesh`, `VPS`,
+  `Screen`, `Receipt`) with wide-screen layouts, a dedicated 5-section
+  Settings window (`General`, `Accounts`, `Network`, `Services`, `Advanced`),
+  and standard macOS menu bar shortcuts (`⌘,`, `⌘N`, `⌘R`, `⌘W`, `⌘Q`).
+- Configurable desktop residency and global shortcut: choose whether closing
+  the last window keeps Elink AI running in the menu bar or quits, configure
+  Dock icon visibility (`Show while windows are open` or `Always`), and use or
+  customize the global hotkey (`⌥⌘E` by default, no Accessibility permission
+  required) to open or focus the main window.
+- Scoped async status banners with live progress, cancellation, and one-click
+  retry recovery for usage refresh, device pairing and screen actions, Claude
+  token and KiwiVM credential validation, cloud sync, and in-app updates
+  (including live download progress and safe cancellation before verification).
+- End-to-end encrypted Elink Cloud Sync and device management on macOS
+  (promoted from `0.1.32-rc1`/`rc2`): sign in or register with a Gmail account
+  in a dedicated two-column window to sync encrypted usage history across Macs
+  and manage signed-in devices.
+
+### Changed
+
+- The menu bar popover is now a compact, glanceable overview with quick
+  e-paper actions; clicking any detail card or **Pop Out** hands off smoothly
+  to the corresponding section in the Main Workspace window.
+- Settings cards and inline editors (including Nebula Lighthouse and KiwiVM
+  servers) moved from the menu bar popover into the dedicated Settings window.
+- **Upgrading from 0.1.31 or earlier?** Signing in to Elink on a Mac stops
+  direct sync and uploads encrypted usage history, including snapshots from
+  the previous cluster. Sign in to the same account on each Mac to keep
+  syncing. The Linux TUI still uses direct sync.
+
+### Fixed
+
+- Merged Gemini quota across devices when reported by the same verified
+  Antigravity account with consistent login identity, and stopped repeating
+  device names that truncated narrow Gemini quota window labels.
+- When a quota snapshot omits the account, the macOS panel shows the local
+  Claude Code profile or Antigravity login separately when available, while
+  keeping email addresses local to that Mac.
+- Automatically refreshed the signed-in device list after a successful cloud
+  sync, added a 60-second countdown before resending registration codes, and
+  avoided redundant downloads when cloud storage reaches its limit.
+- Separated post-install relaunch failures from update download and install
+  errors so retrying relaunches the installed version instead of downloading
+  it again.
+
 ## 0.1.32-rc2
 
 ### Changed
