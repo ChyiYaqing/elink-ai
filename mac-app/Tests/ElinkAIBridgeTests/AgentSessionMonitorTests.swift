@@ -1,3 +1,4 @@
+import SQLite3
 import XCTest
 @testable import ElinkAIBridge
 
@@ -59,7 +60,7 @@ final class AgentSessionMonitorTests: XCTestCase {
         let userTime = Date().addingTimeInterval(-120)
         let assistantTime = Date().addingTimeInterval(-60)
         try write([
-            #"{"type":"user","message":{"content":"帮我修复 bug"},"timestamp":"\#(Self.iso.string(from: userTime))"}"#,
+            #"{"type":"user","cwd":"/Users/me/my-proj","message":{"content":"帮我修复 bug"},"timestamp":"\#(Self.iso.string(from: userTime))"}"#,
             #"{"type":"assistant","message":{"model":"claude-opus-4","content":[{"type":"text","text":"已修复"}]},"timestamp":"\#(Self.iso.string(from: assistantTime))"}"#,
             #"{"type":"system","subtype":"away_summary","timestamp":"\#(Self.iso.string(from: Date()))"}"#,
         ], to: "-Users-me-myproj/sess.jsonl", under: claudeRoot)
@@ -68,7 +69,8 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(sessions.count, 1)
         let s = try XCTUnwrap(sessions.first)
         XCTAssertEqual(s.kind, .claude)
-        XCTAssertEqual(s.title, "myproj")
+        XCTAssertEqual(s.projectDirectory, "/Users/me/my-proj")
+        XCTAssertEqual(CompactPopoverView.sessionTitle(s), "my-proj")
         XCTAssertEqual(s.prompt, "帮我修复 bug")
         XCTAssertEqual(s.snippet, "已修复")
         XCTAssertEqual(s.model, "opus-4")
@@ -267,6 +269,7 @@ final class AgentSessionMonitorTests: XCTestCase {
         let root = try XCTUnwrap(sessions.first)
         XCTAssertEqual(root.threadID, "root-1")
         XCTAssertEqual(root.title, "myproj")
+        XCTAssertEqual(root.projectDirectory, "/Users/me/myproj")
         XCTAssertTrue(root.isLive)
         XCTAssertEqual(root.children.count, 1)
         let child = try XCTUnwrap(root.children.first)
@@ -545,6 +548,63 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(s.snippet, "请解释这段 XML：<hook_context>示例</hook_context>")
     }
 
+    func testProjectDirectoryRequiresUnambiguousTranscriptMatch() {
+        var session = AgentSession(id: "/log", kind: .claude, title: "old", snippet: "", model: "", lastModified: Date())
+        let a = ProcessDiscovery.Snapshot(kind: .claude, transcriptPath: "/log", cwd: "/one")
+        let b = ProcessDiscovery.Snapshot(kind: .claude, transcriptPath: "/log", cwd: "/two")
+        session.resolveDirectory(from: [a, b])
+        XCTAssertNil(session.projectDirectory)
+        session.resolveDirectory(from: [.init(kind: .claude, transcriptPath: nil, cwd: "/other"),
+                                        .init(kind: .claude, transcriptPath: "/log", cwd: "relative")])
+        XCTAssertNil(session.projectDirectory)
+        session.resolveDirectory(from: [a])
+        XCTAssertEqual(session.projectDirectory, "/one")
+        session.resolveDirectory(from: [b])
+        XCTAssertEqual(session.projectDirectory, "/one")
+    }
+
+    func testAntigravityProjectComesFromMatchingWorkspaceOnly() throws {
+        func field(_ tag: UInt8, _ data: Data) -> Data { Data([tag, UInt8(data.count)]) + data }
+        let uri = Data("file:///Users/me/My%20Project".utf8)
+        let workspace = field(10, field(10, uri) + field(18, uri))
+        XCTAssertNil(AntigravityWorkspace.directory(metadata: workspace.dropLast()))
+        XCTAssertNil(AntigravityWorkspace.directory(metadata: workspace + workspace))
+        XCTAssertNil(AntigravityWorkspace.directory(metadata: field(10, field(10, uri) + field(18, Data()))))
+        let remote = Data("file://server/share".utf8)
+        XCTAssertNil(AntigravityWorkspace.directory(metadata: field(10, field(10, remote) + field(18, remote))))
+        let dbFile = try write([], to: "conversations/abc.db", under: antigravityRoot.deletingLastPathComponent())
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(dbFile.path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let hex = workspace.map { String(format: "%02x", $0) }.joined()
+        let sql = "CREATE TABLE trajectory_metadata_blob(id TEXT, data BLOB);" +
+            "INSERT INTO trajectory_metadata_blob VALUES('main', X'\(hex)')"
+        XCTAssertEqual(sqlite3_exec(db, sql, nil, nil, nil), SQLITE_OK)
+        for id in ["abc", "other"] {
+            try write([#"{"type":"USER_INPUT","content":"Hello"}"#],
+                      to: "\(id)/.system_generated/logs/transcript.jsonl", under: antigravityRoot)
+        }
+        let sessions = scanner().scan(live: [], claudeCwdCounts: [:], antigravityLive: 2)
+        let known = try XCTUnwrap(sessions.first { $0.threadID == "abc" })
+        XCTAssertEqual(known.projectDirectory, "/Users/me/My Project")
+        XCTAssertEqual(known.title, "My Project")
+        XCTAssertEqual(known.agentName, "Antigravity")
+        let other = try XCTUnwrap(sessions.first { $0.threadID == "other" })
+        XCTAssertNil(other.projectDirectory)
+        XCTAssertEqual(other.title, "Antigravity")
+    }
+
+    func testAntigravityPreviewSkipsGeneratedRecords() throws {
+        try write([
+            #"{"type":"USER_INPUT","content":"<USER_REQUEST>Review changes</USER_REQUEST>"}"#,
+            #"{"type":"PLANNER_RESPONSE","content":"Done"}"#,
+            #"{"type":"GENERIC","content":"Created At: 2026-12-18"}"#,
+        ], to: "conv/.system_generated/logs/transcript.jsonl", under: antigravityRoot)
+        let session = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
+        XCTAssertEqual(session.snippet, "Done")
+        XCTAssertEqual(SessionSummaryRow.previewText(for: session), "Review changes")
+    }
+
     func testAntigravityTranscriptTitleIDAndActivity() throws {
         let created = Date().addingTimeInterval(-90)
         let ts = ISO8601DateFormatter().string(from: created)
@@ -663,6 +723,7 @@ final class AgentSessionMonitorTests: XCTestCase {
 
         let s = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
         XCTAssertEqual(s.title, "proj")
+        XCTAssertEqual(s.projectDirectory, "/Users/me/proj")
         XCTAssertEqual(s.threadID, "sess-1")
         XCTAssertEqual(s.model, "gemini-3.5-pro")
         XCTAssertEqual(s.snippet, "已修复")

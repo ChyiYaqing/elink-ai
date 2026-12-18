@@ -145,6 +145,17 @@ struct SessionsWorkspaceView: View {
         }
         .buttonStyle(WorkspaceButtonStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])
+        .contextMenu {
+            if let path = session.projectDirectory {
+                Button(tr("在 Finder 中打开", "Open in Finder")) {
+                    NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
+                }
+                Button(tr("复制路径", "Copy Path")) {
+                    NSPasteboard.general.clearContents()
+                    NSPasteboard.general.setString(path, forType: .string)
+                }
+            }
+        }
     }
 }
 
@@ -152,9 +163,18 @@ struct SessionSummaryRow: View {
     let session: AgentSession
     let theme: PanelTheme
 
+    private var modelLabel: String {
+        let model = session.kind == .gemini ? StatusService.normalizedGeminiModel(session.model) : session.model
+        for prefix in ["gemini-", "claude-"] where model.hasPrefix(prefix) {
+            return String(model.dropFirst(prefix.count))
+        }
+        return model
+    }
+
     static func previewText(for session: AgentSession) -> String {
         let title = CompactPopoverView.sessionTitle(session).trimmingCharacters(in: .whitespacesAndNewlines)
-        for text in [session.prompt, session.snippet] {
+        let request = session.transcript.last { $0.role == .user }?.text ?? ""
+        for text in [session.prompt, request, session.snippet] {
             let preview = text.trimmingCharacters(in: .whitespacesAndNewlines)
             if !preview.isEmpty && preview != title { return preview }
         }
@@ -167,11 +187,32 @@ struct SessionSummaryRow: View {
             Circle().fill(session.isBusy ? theme.statusInfo : session.isLive ? theme.statusHealthy : theme.textTertiary)
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 4) {
-                Text(CompactPopoverView.sessionTitle(session))
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(theme.textPrimary)
-                Text("\(session.kind.rawValue) · \(AgentSessionsCard.tagText(session))")
-                    .font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary)
+                HStack(spacing: 6) {
+                    Text(CompactPopoverView.sessionTitle(session))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer(minLength: 0)
+                    Text(AgentSessionsCard.relativeTime(session.effectiveActivity))
+                        .font(.system(size: 11)).monospacedDigit()
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize()
+                }
+                if let path = session.projectDirectory {
+                    Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textSecondary)
+                        .help(Text(verbatim: path))
+                }
+                HStack(spacing: 4) {
+                    Text(session.agentName).layoutPriority(1)
+                    if !session.model.isEmpty {
+                        Text("· " + modelLabel).help(session.model)
+                    }
+                    if let rate = session.tokensPerSecond {
+                        Text(String(format: "· %.0f tok/s", rate)).fixedSize()
+                    }
+                }
+                .font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary)
                 if !preview.isEmpty {
                     Text(preview)
                         .font(.system(size: 11))
@@ -181,7 +222,6 @@ struct SessionSummaryRow: View {
             }
             .lineLimit(1)
             .truncationMode(.middle)
-            Spacer(minLength: 0)
         }
         .contentShape(Rectangle())
     }
