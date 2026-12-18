@@ -14,8 +14,8 @@ final class MainWorkspaceTests: XCTestCase {
         return makeWindowRuntime(defaults: defaults)
     }
 
-    private func session(_ id: String, live: Bool = true) -> AgentSession {
-        AgentSession(id: id, kind: .claude, title: "Project \(id)", snippet: "", model: "Claude",
+    private func session(_ id: String, live: Bool = true, snippet: String = "") -> AgentSession {
+        AgentSession(id: id, kind: .claude, title: "Project \(id)", snippet: snippet, model: "Claude",
                      lastModified: Date(), isLive: live)
     }
 
@@ -34,6 +34,188 @@ final class MainWorkspaceTests: XCTestCase {
             XCTAssertLessThanOrEqual(frame.maxX, size.width + 0.5, label)
         }
         return host
+    }
+
+    func testSessionDetailDefaultTab() {
+        var live = session("live")
+        XCTAssertEqual(SessionDetailView.defaultTab(for: live), .steps)
+        live.prompt = "Question"
+        XCTAssertEqual(SessionDetailView.defaultTab(for: live), .transcript)
+        live.prompt = ""
+        live.transcript = [TranscriptEntry(id: "1", role: .tool, title: "Read", text: "README")]
+        XCTAssertEqual(SessionDetailView.defaultTab(for: live), .transcript)
+        XCTAssertEqual(SessionDetailView.defaultTab(for: session("old", live: false, snippet: "Answer")), .transcript)
+    }
+
+    func testFallbackSnippetHasNeutralLabelAndSkipsDuplicatePrompt() {
+        var live = session("fallback", snippet: "Latest question")
+        live.prompt = "First question"
+        let label = SessionDetailView.fallbackSnippetLabel(for: live)
+        XCTAssertEqual(label, tr("最新摘要", "Latest snippet"))
+        XCTAssertNotEqual(label, live.kind.rawValue)
+        live.prompt = live.snippet
+        XCTAssertNil(SessionDetailView.fallbackSnippetLabel(for: live))
+        XCTAssertNil(SessionDetailView.fallbackSnippetLabel(for: session("empty")))
+    }
+
+    func testSessionPreviewUsesFirstDistinctNonemptyText() {
+        var live = session("live", snippet: " Answer\n")
+        live.prompt = "\n Question "
+        XCTAssertEqual(SessionSummaryRow.previewText(for: live), "Question")
+        live.prompt = " \n"
+        XCTAssertEqual(SessionSummaryRow.previewText(for: live), "Answer")
+        live.prompt = live.title
+        XCTAssertEqual(SessionSummaryRow.previewText(for: live), "Answer")
+        live.nickname = "Answer"
+        live.prompt = ""
+        XCTAssertEqual(SessionSummaryRow.previewText(for: live), "")
+        XCTAssertEqual(SessionSummaryRow.previewText(for: session("one", snippet: " Project one ")), "")
+    }
+
+    @MainActor
+    func testLiveTranscriptFitsBothWindowSizes() throws {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
+        var live = session("transcript")
+        live.metrics = SessionMetrics(contextTokens: 42000, contextWindow: 200000, cacheHitRate: 0.82,
+                                      sessionCost: 1.23, totalTokens: 48000)
+        live.tokensPerSecond = 52
+        live.transcript = [
+            TranscriptEntry(id: "1", role: .user, title: "", text: "请检查这个会话的输出。"),
+            TranscriptEntry(id: "2", role: .tool, title: "Read", text: String(repeating: "/sources", count: 40)),
+            TranscriptEntry(id: "3", role: .assistant, title: "", text: String(repeating: "Session output\n", count: 60))
+        ]
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            for size in sizes + [NSSize(width: 314, height: 500)] {
+                let detail = SessionDetailView(session: live, theme: theme, loadInspection: { _, _ in },
+                                               layout: .regular, onBack: {})
+                let label = "\(language) transcript \(size)"
+                let host = render(detail, size: size, label)
+                let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first, label)
+                let document = try XCTUnwrap(scroll.documentView, label)
+                let frames = document.descendants.filter { !$0.bounds.isEmpty }.map {
+                    document.convert($0.bounds, from: $0)
+                }
+                XCTAssertGreaterThanOrEqual(frames.count, live.transcript.count, label)
+                XCTAssertTrue(frames.contains { $0.height > scroll.contentSize.height }, label)
+                for frame in frames {
+                    XCTAssertGreaterThanOrEqual(frame.minX, -0.5, label)
+                    XCTAssertLessThanOrEqual(frame.maxX, scroll.contentSize.width + 0.5, label)
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testTranscriptFollowsBusyAppendAndInitialContextBar() throws {
+        try checkTranscriptScroll(scrollUpBeforeInspection: false)
+    }
+
+    @MainActor
+    func testTranscriptPreservesIdleScrollPositionWhenContextBarAppears() throws {
+        try checkTranscriptScroll(scrollUpBeforeInspection: true)
+    }
+
+    @MainActor
+    private func checkTranscriptScroll(scrollUpBeforeInspection: Bool) throws {
+        var live = session("follow")
+        live.transcript = [
+            TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "Output\n", count: 80))
+        ]
+        var complete: ((SessionInspection) -> Void)?
+        func detail() -> SessionDetailView {
+            SessionDetailView(session: live, theme: theme, loadInspection: { _, callback in
+                complete = callback
+            }, layout: .regular, onBack: {})
+        }
+        let host = NSHostingView(rootView: detail())
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: sizes[0]), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
+        let document = try XCTUnwrap(scroll.documentView)
+        func settleLayout(animated: Bool = false) {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(animated ? 0.35 : 0.05))
+            host.layoutSubtreeIfNeeded()
+        }
+        settleLayout()
+        let height = document.bounds.height
+        XCTAssertGreaterThan(height, scroll.contentSize.height)
+        XCTAssertEqual(scroll.documentVisibleRect.maxY, height, accuracy: 1)
+        if !scrollUpBeforeInspection {
+            live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "",
+                                                   text: String(repeating: "More output\n", count: 40)))
+            host.rootView = detail()
+            settleLayout(animated: true)
+            XCTAssertGreaterThan(document.bounds.height, height)
+            XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
+        }
+
+        live.lastActivity = .distantPast
+        host.rootView = detail()
+        settleLayout()
+        if scrollUpBeforeInspection {
+            document.scroll(.zero)
+            settleLayout()
+            XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        }
+        let viewport = scroll.contentSize.height
+        let metrics = SessionMetrics(contextTokens: 42000, contextWindow: 200000)
+        try XCTUnwrap(complete)(SessionInspection(metrics: metrics, steps: []))
+        settleLayout()
+        XCTAssertLessThan(scroll.contentSize.height, viewport)
+        if scrollUpBeforeInspection {
+            XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
+        } else {
+            XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
+        }
+    }
+
+    @MainActor
+    func testFirstTranscriptOpensAutomaticallyAndNewSessionResetsTab() {
+        func detail(_ session: AgentSession) -> SessionDetailView {
+            SessionDetailView(session: session, theme: theme, loadInspection: { _, _ in },
+                              layout: .regular, onBack: {})
+        }
+        var live = session("live")
+        let host = render(detail(live), size: sizes[0], "waiting for transcript")
+        func hasTranscriptScrollView() -> Bool {
+            host.layoutSubtreeIfNeeded()
+            return host.descendants.contains { $0 is NSScrollView }
+        }
+        XCTAssertFalse(hasTranscriptScrollView())
+        live.transcript = [TranscriptEntry(id: "1", role: .user, title: "", text: "Hello")]
+        host.rootView = detail(live)
+        XCTAssertTrue(hasTranscriptScrollView())
+        host.rootView = detail(session("empty"))
+        XCTAssertFalse(hasTranscriptScrollView())
+        host.rootView = detail(session("fallback", snippet: "Answer"))
+        XCTAssertTrue(hasTranscriptScrollView())
+    }
+
+    @MainActor
+    func testSessionStepsUseAvailableHeightAndFilterAnomalies() throws {
+        let steps = (1...30).map { index in
+            SessionStep(id: "\(index)", index: index, timestamp: Date(), model: "claude-sonnet",
+                        inputTokens: 2000, cacheReadTokens: 1500, cacheWriteTokens: 0, outputTokens: 128,
+                        reasoningTokens: 0, contextTokens: 3500, durationSeconds: 5, cost: 0.01,
+                        anomalies: index == 1 ? [.slowResponse] : [])
+        }
+        XCTAssertEqual(SessionDetailView.visibleSteps(steps, onlyAnomalies: false), steps)
+        XCTAssertEqual(SessionDetailView.visibleSteps(steps, onlyAnomalies: true), [steps[0]])
+        let detail = SessionDetailView(session: session("steps"), theme: theme, loadInspection: { target, complete in
+            complete(SessionInspection(metrics: target.metrics, steps: steps, totalStepCount: steps.count))
+        }, layout: .regular, onBack: {})
+        for size in [NSSize(width: 314, height: 600)] + sizes {
+            let host = render(detail, size: size, "session steps")
+            host.layoutSubtreeIfNeeded()
+            let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
+            XCTAssertGreaterThan(scroll.contentSize.height, 280)
+        }
     }
 
     @MainActor
