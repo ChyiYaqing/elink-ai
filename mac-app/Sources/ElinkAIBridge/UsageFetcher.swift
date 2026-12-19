@@ -23,12 +23,13 @@ final class UsageFetcher {
     private var geminiProjectIDCache: (identity: String, projectID: String)?
     private var fetching = false
     private var pendingForcedRefresh = false
+    private let pollTime: () -> Date
     private var nextAllowed = Date.distantPast
+    private var nextGeminiCLIAllowed = Date.distantPast
     private var lastLogSummary = ""
     private var timer: Timer?
     private var refreshCompletions: [() -> Void] = []
-    /// 本轮 fetch 中服务端要求的最长等待。只在 refresh 的串行 async 块里写，
-    /// 在同一块末尾读出并清空，因此不需要额外加锁。
+    /// 串行刷新时分别取出并清空 Claude/Codex 和 Gemini CLI 的最长等待时间。
     private var pendingRetryAfter: TimeInterval?
     private let claudeCredentialProvider: () -> Result<ClaudeCredential, CredentialError>
     /// 入参是「这轮刷新是否由用户主动触发」，返回是否观察到凭据续上。
@@ -101,7 +102,9 @@ final class UsageFetcher {
          antigravityStatuslinePath: String = UsageFetcher.antigravityStatuslinePath,
          antigravityUsageProvider: (() -> Data?)? = nil,
          antigravityLoginProvider: (() -> Data?)? = nil,
+         pollTime: @escaping () -> Date = Date.init,
          requestHandler: ((URLRequest) -> HTTPOutcome?)? = nil) {
+        self.pollTime = pollTime
         self.cacheStore = cacheStore
         accountsInvalid = accounts.invalid
         var pollers: [String: [AccountPoller]] = [:]
@@ -205,7 +208,7 @@ final class UsageFetcher {
                 if force { pendingForcedRefresh = true }
                 return false
             }
-            guard force || Date() >= nextAllowed else {
+            guard force || pollTime() >= nextAllowed else {
                 completeWithoutRefresh = completion != nil
                 return false
             }
@@ -228,12 +231,15 @@ final class UsageFetcher {
             guard let self else { return }
             let claude = self.accountPollers["claude"] == nil ? self.fetchClaude(userInitiated: force) : ProviderUsage()
             let codex = self.accountPollers["codex"] == nil ? self.fetchCodex() : ProviderUsage()
+            let retryAfter = self.takeRetryAfter()
             var local = LocalAccounts()
             let automaticGemini = self.accountPollers["gemini"] == nil
             let observation = automaticGemini ? self.fetchAntigravity() : nil
             let agy = observation?.usage
             if agy?.quotaOwnerID == nil { local.antigravity = observation?.login.email }
-            let cli = (automaticGemini ? self.fetchGeminiFromAPI() : nil) ?? ProviderUsage()
+            // CLI 退避期间保留上一份快照，Antigravity 仍按正常周期更新。
+            let pollCLI = automaticGemini && (force || self.pollTime() >= self.nextGeminiCLIAllowed)
+            let cli = pollCLI ? (self.fetchGeminiFromAPI() ?? ProviderUsage()) : nil
             if self.accountPollers["claude"] == nil, claude.quotaOwnerID == nil,
                let email = Self.claudeConfigAccount(self.claudeConfigProvider())?["emailAddress"] as? String {
                 local.claude = AccountCrypto.normalizedEmail(email)
@@ -246,18 +252,22 @@ final class UsageFetcher {
                 self.storedAntigravity = agy.map {
                     Self.keepLastGood(old: self.storedAntigravity ?? ProviderUsage(), new: $0)
                 }
-                self.storedGeminiCLI = Self.keepLastGood(old: self.storedGeminiCLI, new: cli)
+                let now = self.pollTime()
+                if let cli {
+                    self.storedGeminiCLI = Self.keepLastGood(old: self.storedGeminiCLI, new: cli)
+                    let delay = Self.backoffInterval(retryAfter: self.takeRetryAfter(),
+                                                     rateLimited: cli.error?.contains("429") == true)
+                    self.nextGeminiCLIAllowed = now.addingTimeInterval(delay)
+                }
                 let rateLimited = claude.error?.contains("429") == true
                     || codex.error?.contains("429") == true
-                    || cli.error?.contains("429") == true
-                self.nextAllowed = Date().addingTimeInterval(
-                    Self.backoffInterval(retryAfter: self.pendingRetryAfter, rateLimited: rateLimited))
-                self.pendingRetryAfter = nil
+                self.nextAllowed = now.addingTimeInterval(
+                    Self.backoffInterval(retryAfter: retryAfter, rateLimited: rateLimited))
                 let summary = "usage claude=\(Self.describe(claude)) codex=\(Self.describe(codex))"
-                    + " agy=\(agy.map(Self.describe) ?? "n/a") gemini=\(Self.describe(cli))"
+                    + " agy=\(agy.map(Self.describe) ?? "n/a") gemini=\(cli.map(Self.describe) ?? "n/a")"
                 if summary != self.lastLogSummary {
                     self.lastLogSummary = summary
-                    if claude.error != nil || codex.error != nil || cli.error != nil {
+                    if claude.error != nil || codex.error != nil || cli?.error != nil {
                         Log.warning(summary, category: "usage")
                     } else {
                         Log.info(summary, category: "usage")
@@ -1107,7 +1117,7 @@ final class UsageFetcher {
         return (token, Date().addingTimeInterval(expiresIn))
     }
 
-    private func resolveGeminiProjectID(token: String, identity: String, useEnvironment: Bool) -> String? {
+    private func knownGeminiProjectID(identity: String, useEnvironment: Bool) -> String? {
         for key in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
             if useEnvironment, let envProject = ProcessInfo.processInfo.environment[key], !envProject.isEmpty {
                 return envProject
@@ -1116,6 +1126,10 @@ final class UsageFetcher {
         if let cached = geminiProjectIDCache, cached.identity == identity, !cached.projectID.isEmpty {
             return cached.projectID
         }
+        return nil
+    }
+
+    private func loadGeminiProjectID(token: String, identity: String) -> String? {
         var request = URLRequest(url: URL(string: "\(Self.geminiCodeAssistBaseURL):loadCodeAssist")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 20
@@ -1149,8 +1163,21 @@ final class UsageFetcher {
     private struct AntigravityLogin {
         let before: String?
         let email: String?
+        let signedOut: Bool
+
+        init(before: Data? = nil, after: Data? = nil) {
+            self.before = before.flatMap(UsageFetcher.antigravityLoginEmail)
+            email = after.flatMap(UsageFetcher.antigravityLoginEmail)
+            signedOut = email == nil && [before, after].compactMap { $0 }.contains(where: Self.isSignedOut)
+        }
+
+        static func isSignedOut(_ data: Data) -> Bool {
+            let line = String(decoding: data, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            return line == "Error: not signed in; run 'agy login' to sign in" || line == "Not signed in."
+        }
 
         func accepts(_ usage: ProviderUsage, fresh: Bool) -> Bool {
+            if signedOut { return false }
             if let email { return usage.quotaOwnerID == QuotaIdentity.antigravity(email: email) }
             // 登录在查询期间消失时，不能借另一份快照恢复账号。
             return usage.quotaOwnerID == nil || (before == nil && fresh)
@@ -1177,14 +1204,14 @@ final class UsageFetcher {
             readUsage = antigravityUsageProvider
             readLogin = antigravityLoginProvider ?? { nil }
         } else {
-            guard let binary = Self.antigravityBinary() else { return (nil, AntigravityLogin(before: nil, email: nil)) }
+            guard let binary = Self.antigravityBinary() else { return (nil, AntigravityLogin()) }
             readUsage = { Self.runAntigravityCLI(binary: binary, arguments: ["usage", "--json"], timeout: 20) }
             readLogin = { Self.runAntigravityCLI(binary: binary, arguments: ["login", "--status"], timeout: 5) }
         }
-        let before = readLogin().flatMap(Self.antigravityLoginEmail)
+        let before = readLogin()
         let data = readUsage()
-        let login = AntigravityLogin(before: before, email: readLogin().flatMap(Self.antigravityLoginEmail))
-        guard let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+        let login = AntigravityLogin(before: before, after: readLogin())
+        guard !login.signedOut, let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               var usage = Self.antigravityCLIUsage(json, fetchedAt: Date()) else { return (nil, login) }
         if usage.quotaOwnerID != nil {
             return (login.accepts(usage, fresh: true) ? usage : nil, login)
@@ -1192,7 +1219,7 @@ final class UsageFetcher {
 
         // Only fill an omitted identity. Conflicting or malformed fields must
         // never be overridden by the login of a separate command.
-        guard let after = login.email, before == after, Self.antigravityEmailFields(json).isEmpty,
+        guard let after = login.email, login.before == after, Self.antigravityEmailFields(json).isEmpty,
               let owner = QuotaIdentity.antigravity(email: after) else { return (usage, login) }
         usage.quotaOwnerID = owner
         usage.accountEmail = after
@@ -1247,7 +1274,9 @@ final class UsageFetcher {
         process.currentDirectoryURL = URL(fileURLWithPath: NSTemporaryDirectory(), isDirectory: true)
         process.standardInput = FileHandle.nullDevice
         process.standardOutput = output
-        process.standardError = FileHandle.nullDevice
+        // agy login --status 未登录时以状态码 1 退出，提示写入 stderr。
+        let checkingLogin = arguments == ["login", "--status"]
+        process.standardError = checkingLogin ? output : FileHandle.nullDevice
         guard (try? process.run()) != nil else { return nil }
 
         // 与 UpdateChecker.runCLI 一致：超时用 SIGKILL 保证管道必 EOF，避免卡死。
@@ -1268,6 +1297,7 @@ final class UsageFetcher {
             Log.warning("agy \(arguments.joined(separator: " ")) timed out after \(Int(timeout))s", category: "usage")
             return nil
         }
+        if checkingLogin, process.terminationStatus == 1, AntigravityLogin.isSignedOut(data) { return data }
         guard process.terminationStatus == 0, !data.isEmpty else { return nil }
         return data
     }
@@ -1334,22 +1364,17 @@ final class UsageFetcher {
             return ProviderUsage()
         }
         let identity = creds.cacheIdentity
-        var projectID: String?
+        var projectID = knownGeminiProjectID(identity: identity, useEnvironment: useEnvironment)
         func attributed(_ usage: ProviderUsage) -> ProviderUsage {
             guard useEnvironment else { return usage } // Explicit file profiles retain their own binding.
-            // Keep the disk cache project-specific. The published pool belongs to
-            // the Google subject even if project discovery or token renewal fails.
-            let source = "gemini-code-assist"
-            let scope = QuotaIdentity.account(source, parts: [creds.quotaSubject, projectID])
-            var value = automaticUsage(usage, source: source, credential: identity,
-                                       localOwner: scope, requestScope: projectID)
-            value.quotaOwnerID = QuotaIdentity.account(source, parts: [creds.quotaSubject])
-            return value
+            let owner = QuotaIdentity.account("gemini-code-assist", parts: [creds.quotaSubject, projectID])
+            return automaticUsage(usage, source: "gemini-code-assist", credential: identity,
+                                  localOwner: owner, requestScope: projectID)
         }
         guard let token = resolveGeminiAccessToken(creds, forceRefresh: forceRefresh) else {
             return attributed(ProviderUsage(error: CredentialError.expiredGeminiCredentials.localizedDescription))
         }
-        projectID = resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
+        if projectID == nil { projectID = loadGeminiProjectID(token: token, identity: identity) }
         let outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
         if outcome?.status == 401, !forceRefresh {
             return fetchGeminiFromAPI(useEnvironment: useEnvironment, forceRefresh: true)
