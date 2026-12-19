@@ -146,7 +146,7 @@ struct SessionsWorkspaceView: View {
         .buttonStyle(WorkspaceButtonStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])
         .contextMenu {
-            if let path = session.projectDirectory {
+            if !session.isRemote, let path = session.projectDirectory {
                 Button(tr("在 Finder 中打开", "Open in Finder")) {
                     NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
                 }
@@ -197,12 +197,16 @@ struct SessionSummaryRow: View {
                         .foregroundStyle(theme.textSecondary)
                         .fixedSize()
                 }
-                if let path = session.projectDirectory {
-                    Text(verbatim: (path as NSString).abbreviatingWithTildeInPath)
-                        .font(.system(size: 11))
-                        .foregroundStyle(theme.textSecondary)
-                        .help(Text(verbatim: path))
+                HStack(spacing: 4) {
+                    Text(verbatim: session.deviceLabel)
+                        .layoutPriority(1)
+                        .help(Text(verbatim: session.deviceLabel))
+                    if let path = session.projectDirectory {
+                        let display = session.isRemote ? path : (path as NSString).abbreviatingWithTildeInPath
+                        Text(verbatim: "· " + display).help(Text(verbatim: path))
+                    }
                 }
+                .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
                 HStack(spacing: 4) {
                     Text(session.agentName).layoutPriority(1)
                     if !session.model.isEmpty {

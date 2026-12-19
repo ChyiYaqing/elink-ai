@@ -290,6 +290,9 @@ final class AgentSessionMonitorTests: XCTestCase {
         ], to: "rollout-old.jsonl", under: codexRoot, mtime: old)
 
         XCTAssertTrue(scanner().scan(live: [], claudeCwdCounts: [:]).isEmpty)
+        let cloudScanner = scanner()
+        cloudScanner.recentInterval = ClusterSessionSnapshot.history
+        XCTAssertEqual(cloudScanner.scan(live: [], claudeCwdCounts: [:]).count, 2)
     }
 
     // MARK: - 解析缓存

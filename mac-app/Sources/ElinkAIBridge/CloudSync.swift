@@ -4,17 +4,19 @@ struct CloudSync {
     let store: UsageStore
     let api: CloudAPI
 
-    func run(session: CloudSession, epoch: Int, live: ClusterLiveStatus?) async throws -> [ClusterLiveStatus] {
+    func run(session: CloudSession, epoch: Int, live: ClusterLiveStatus?,
+             sessions: [AgentSession]? = nil) async throws -> [ClusterLiveStatus] {
         do {
-            return try await attempt(session: session, epoch: epoch, live: live)
+            return try await attempt(session: session, epoch: epoch, live: live, sessions: sessions)
         } catch CloudAPIError.invalidCursor {
             try Task.checkCancellation()
             try store.resetCloudProgress(ifEpoch: epoch)
-            return try await attempt(session: session, epoch: epoch, live: live)
+            return try await attempt(session: session, epoch: epoch, live: live, sessions: sessions)
         }
     }
 
-    private func attempt(session: CloudSession, epoch: Int, live: ClusterLiveStatus?) async throws -> [ClusterLiveStatus] {
+    private func attempt(session: CloudSession, epoch: Int, live: ClusterLiveStatus?,
+                         sessions: [AgentSession]?) async throws -> [ClusterLiveStatus] {
         let cipher = try AccountCrypto.RecordCipher(session.secret)
         let pending = try store.cloudPending(ifEpoch: epoch)
         var cursor = pending.cursor
@@ -50,6 +52,7 @@ struct CloudSync {
                 let decoded = try decode(page, after: cursor, cipher: cipher)
                 let remote = decoded.live.filter { $0.nodeID != live?.nodeID }
                 try store.applyCloudPage(cursor: page.cursor, snapshots: decoded.snapshots, live: remote,
+                                         sessions: decoded.sessions, sessionAck: batch.sessionAck,
                                          acknowledged: batch.acknowledged, ifEpoch: epoch)
                 received.append(contentsOf: remote)
                 cursor = page.cursor
@@ -61,8 +64,37 @@ struct CloudSync {
             }
         }
 
-        if let live, let record = prepare(.live(status: live)) {
-            batch.append(record)
+        if var live {
+            if let sessions {
+                var sending = pending.sessions
+                do {
+                    let slots = try ClusterSessionSnapshot.slots(sessions, live: live, previous: pending.sessions)
+                    var acknowledged = pending.sessions
+                    var revisions: [String: Int64] = [:]
+                    // 12 个 32 KiB 槽位和一条在线状态（含 Base64）总能放在同一个请求里。
+                    for (snapshot, ack) in slots {
+                        let slot = snapshot.slot
+                        if pending.sessions[slot]?.hash != ack.hash {
+                            guard let record = prepare(.session(snapshot: snapshot)) else { continue }
+                            batch.append(record)
+                            acknowledged[slot] = ack
+                            sending[slot] = ack
+                            sending[slot]?.hash = nil
+                        }
+                        if snapshot.session?.isLive == true { revisions[String(slot)] = ack.revision }
+                    }
+                    if !batch.records.isEmpty {
+                        batch.sessionAck = acknowledged
+                    }
+                    live.liveSessionRevisions = revisions
+                } catch {
+                    uploadError = .invalidResponse
+                }
+                if batch.sessionAck != nil {
+                    try store.stageSessionUploads(sending, ifEpoch: epoch)
+                }
+            }
+            if let record = prepare(.live(status: live)) { batch.append(record) }
         }
         let keys = pending.descriptors.map(\.key)
         for offset in stride(from: 0, to: keys.count, by: 256) {
@@ -82,6 +114,7 @@ struct CloudSync {
     private struct Batch {
         var records: [CloudRecord] = []
         var acknowledged: [ClusterSnapshotDescriptor] = []
+        var sessionAck: [Int: ClusterSessionSnapshot.Acknowledgement]?
         // CloudAPI 不转义斜杠。预留游标和外层 JSON 64 字节，每条另含 ID、版本和标点。
         private var bytes = 64
         private let recordOverhead = 128
@@ -97,7 +130,7 @@ struct CloudSync {
     }
 
     private func decode(_ page: CloudPage, after cursor: Int64, cipher: AccountCrypto.RecordCipher) throws
-        -> (snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus]) {
+        -> (snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus], sessions: [ClusterSessionSnapshot]) {
         guard page.records.count <= 256, page.cursor >= cursor,
               page.records.isEmpty ? (page.cursor == cursor && !page.hasMore)
                                    : page.cursor - cursor >= Int64(page.records.count) else {
@@ -105,6 +138,7 @@ struct CloudSync {
         }
         var snapshots: [ClusterUsageSnapshot] = []
         var live: [ClusterLiveStatus] = []
+        var sessions: [ClusterSessionSnapshot] = []
         var bytes = 0
         for record in page.records {
             guard record.revision > 0, record.recordID.utf8.count == 64, record.sealed.utf8.count <= 87_384,
@@ -118,19 +152,26 @@ struct CloudSync {
             switch payload {
             case .usage(let snapshot): snapshots.append(snapshot)
             case .live(let status): live.append(status)
+            case .session(let snapshot):
+                guard data.count + 28 <= ClusterSessionSnapshot.sealedLimit else { throw CloudAPIError.invalidResponse }
+                sessions.append(snapshot)
             }
         }
-        return (snapshots, live)
+        return (snapshots, live, sessions)
     }
 
-    private enum Payload: Codable {
+    enum Payload: Codable {
         case usage(snapshot: ClusterUsageSnapshot)
         case live(status: ClusterLiveStatus)
+        case session(snapshot: ClusterSessionSnapshot)
 
         func seal(_ cipher: AccountCrypto.RecordCipher) throws -> CloudRecord {
             guard let identity else { throw CloudAPIError.invalidResponse }
             let id = cipher.recordID(identity.kind)
             let data = try ClusterCrypto.encoder.encode(self)
+            if case .session = self, data.count + 28 > ClusterSessionSnapshot.sealedLimit {
+                throw CloudAPIError.quotaExceeded
+            }
             guard data.count + 28 <= 65_536 else { throw CloudAPIError.quotaExceeded }
             let sealed = try cipher.seal(data, recordID: id, revision: identity.revision)
             return CloudRecord(recordID: id, revision: identity.revision, sealed: sealed)
@@ -152,6 +193,15 @@ struct CloudSync {
                       snapshot.categories?.allSatisfy({ Self.validName($0.key) && Self.validCounts($0.value) }) ?? true
                 else { return nil }
                 return (.usage(node: key.originNodeID, day: key.day, provider: key.provider), snapshot.revision)
+            case .session(let snapshot):
+                guard Self.validName(snapshot.nodeID), Self.validName(snapshot.nodeName),
+                      (0..<ClusterSessionSnapshot.slotCount).contains(snapshot.slot), Self.validDate(snapshot.observedAt),
+                      let revision = snapshot.revision, revision > 0 else { return nil }
+                if let session = snapshot.session {
+                    guard Self.validName(session.id), Self.validDate(session.lastModified),
+                          session.lastActivity.map(Self.validDate) ?? true else { return nil }
+                }
+                return (.session(node: snapshot.nodeID, slot: snapshot.slot), revision)
             case .live(let status):
                 guard Self.validName(status.nodeID), Self.validName(status.nodeName), Self.validDate(status.observedAt),
                       let revision = Int64(exactly: (status.observedAt.timeIntervalSince1970 * 1000).rounded()),

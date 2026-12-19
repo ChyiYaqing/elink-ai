@@ -394,3 +394,159 @@ final class CloudSyncTests: XCTestCase {
         }
     }
 }
+
+extension CloudSyncTests {
+    private func status(_ now: Date) -> ClusterLiveStatus {
+        ClusterLiveStatus(nodeID: "a", nodeName: "Studio@home", observedAt: now,
+                          claude: AgentStatus(), codex: AgentStatus())
+    }
+
+    private func agent(_ id: String, at date: Date, live: Bool = false) -> AgentSession {
+        AgentSession(id: id, kind: .codex, title: "title", snippet: "snippet", model: "model",
+                     lastModified: date, prompt: "prompt", isLive: live, lastActivity: date,
+                     metrics: SessionMetrics(totalTokens: 123), projectDirectory: "/project")
+    }
+
+    func testSessionSlotsPrioritizeLiveThenActivityAndKeepOnlyNewestTranscriptThatFits() throws {
+        let now = Date()
+        var recent = (0..<15).map { agent(String($0), at: now.addingTimeInterval(-Double($0))) }
+        var active = agent("live", at: now.addingTimeInterval(-100_000), live: true)
+        active.transcript = (0..<40).map {
+            TranscriptEntry(id: String($0), role: .assistant, title: "", text: String(repeating: "你好\n", count: 2000))
+        }
+        recent.append(active)
+        let slots = try ClusterSessionSnapshot.slots(recent, live: status(now), previous: [:])
+        XCTAssertEqual(slots.count, 12)
+        XCTAssertEqual(slots.compactMap { $0.snapshot.session?.id }, ["live"] + (0..<11).map(String.init))
+        let snapshot = slots[0].snapshot
+        let tail = try XCTUnwrap(snapshot.session?.transcript)
+        XCTAssertFalse(tail.isEmpty)
+        XCTAssertLessThan(tail.count, active.transcript.count)
+        XCTAssertEqual(tail.map(\.id), active.transcript.suffix(tail.count).map(\.id))
+        XCTAssertEqual(tail.last?.text.unicodeScalars.count, 2048)
+        let cipher = try AccountCrypto.RecordCipher(session.secret)
+        let record = try CloudSync.Payload.session(snapshot: snapshot).seal(cipher)
+        XCTAssertLessThanOrEqual(try XCTUnwrap(Data(base64Encoded: record.sealed)).count, 32 * 1024)
+        var expired = agent("expired", at: now)
+        expired.lastActivity = now.addingTimeInterval(-86_401)
+        let empty = try ClusterSessionSnapshot.slots([expired], live: status(now), previous: [:])
+        XCTAssertTrue(empty.allSatisfy { $0.snapshot.session == nil })
+    }
+
+    func testSessionSyncRoundTripAcknowledgementHeartbeatAndTombstone() async throws {
+        let a = store("a"), b = store("b")
+        let now = Date()
+        var root = agent("/same/path", at: now, live: true)
+        root.transcript = [TranscriptEntry(id: "1", role: .user, title: "", text: "hello")]
+        root.children = [agent("child", at: now.addingTimeInterval(-10))]
+        let cipher = try AccountCrypto.RecordCipher(session.secret)
+        var uploads: [[CloudRecord]] = []
+        let sender = sync(a) { cursor, records in
+            uploads.append(records)
+            if uploads.count == 1 { throw URLError(.networkConnectionLost) }
+            return CloudPage(cursor: cursor + Int64(records.count), records: records, hasMore: false)
+        }
+        func send(_ seconds: TimeInterval, _ sessions: [AgentSession]) async throws {
+            _ = try await sender.run(session: session, epoch: a.clusterDataEpoch(),
+                                     live: status(now.addingTimeInterval(seconds)), sessions: sessions)
+        }
+        do {
+            try await send(0, [root])
+            XCTFail("Lost reply must not acknowledge session slots")
+        } catch { XCTAssertEqual(error as? CloudAPIError, .unavailable) }
+        try await send(1, [root])
+        try await send(61, [root])
+        root.children = []
+        try await send(62, [root])
+        try await send(63, [])
+        XCTAssertEqual(uploads.map(\.count), [13, 13, 1, 2, 2])
+        XCTAssertEqual(uploads[2][0].recordID, cipher.recordID(.live(node: "a")))
+        XCTAssertTrue(a.cloudSessions().isEmpty)
+        func receive(_ records: [CloudRecord]) async throws {
+            let receiver = sync(b) { cursor, outgoing in
+                XCTAssertTrue(outgoing.isEmpty)
+                return CloudPage(cursor: cursor + Int64(records.count), records: records, hasMore: false)
+            }
+            _ = try await receiver.run(session: session, epoch: b.clusterDataEpoch(), live: nil)
+        }
+        func roots(_ seconds: TimeInterval) -> [AgentSession] {
+            ClusterSessionSnapshot.roots(b.cloudSessions(), now: now.addingTimeInterval(seconds))
+        }
+        try await receive(uploads[1])
+        XCTAssertEqual(roots(2).count, 1)
+        let remote = try XCTUnwrap(roots(2).first)
+        XCTAssertTrue(remote.isLive)
+        XCTAssertTrue(remote.isRemote)
+        XCTAssertEqual(remote.deviceLabel, QuotaIdentity.nodeLabel("a", name: "Studio@home"))
+        XCTAssertNotEqual(remote.id, root.id)
+        XCTAssertEqual(remote.transcript.first?.text, "hello")
+        XCTAssertEqual(remote.metrics, root.metrics)
+        XCTAssertEqual(remote.projectDirectory, root.projectDirectory)
+        XCTAssertEqual(remote.children.first?.deviceLabel, remote.deviceLabel)
+        XCTAssertFalse(try XCTUnwrap(roots(100).first).isLive)
+        try await receive(uploads[2])
+        XCTAssertTrue(try XCTUnwrap(roots(100).first).isLive)
+        XCTAssertFalse(try XCTUnwrap(roots(152).first).isLive)
+        try await receive(uploads[3])
+        XCTAssertTrue(try XCTUnwrap(roots(64).first).children.isEmpty)
+        try await receive(uploads[4])
+        try await receive(uploads[1])
+        XCTAssertTrue(b.cloudSessions().isEmpty)
+    }
+
+    func testSessionClearedAfterLostReplyEvenIfLastAcknowledgedSlotWasEmpty() async throws {
+        let a = store("a")
+        let now = Date()
+        var uploads: [[CloudRecord]] = []
+        let client = sync(a) { cursor, records in
+            uploads.append(records)
+            if uploads.count == 2 { throw URLError(.networkConnectionLost) }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        let epoch = a.clusterDataEpoch()
+        _ = try await client.run(session: session, epoch: epoch, live: status(now), sessions: [])
+        do {
+            _ = try await client.run(session: session, epoch: epoch, live: status(now.addingTimeInterval(1)),
+                                     sessions: [agent("temporary", at: now)])
+            XCTFail("Expected lost reply")
+        } catch { XCTAssertEqual(error as? CloudAPIError, .unavailable) }
+        _ = try await client.run(session: session, epoch: epoch, live: status(now.addingTimeInterval(2)), sessions: [])
+        let id = try AccountCrypto.RecordCipher(session.secret).recordID(.session(node: "a", slot: 0))
+        let update = try XCTUnwrap(uploads[1].first { $0.recordID == id })
+        let cleared = try XCTUnwrap(uploads[2].first { $0.recordID == id })
+        XCTAssertGreaterThan(cleared.revision, update.revision)
+        XCTAssertEqual(uploads[2].count, 2)
+    }
+
+    func testSessionCacheClearedOnSignOutEpochAndCursorReset() throws {
+        let b = store("b")
+        let old = ClusterCredentials(nodeID: "b", nodeName: "b")
+        var active = old
+        active.cloud = .active(session)
+        try b.saveCloudCredentials(active, replacing: old)
+        let now = Date()
+        let snapshot = ClusterSessionSnapshot(nodeID: "a", nodeName: "a", slot: 3, observedAt: now,
+                                               session: SyncedSession(agent("one", at: now), parentID: nil))
+        func insert() throws {
+            try b.applyCloudPage(cursor: 5, snapshots: [], live: [], sessions: [snapshot],
+                                 acknowledged: [], ifEpoch: b.clusterDataEpoch())
+            XCTAssertEqual(b.cloudSessions().count, 1)
+        }
+        try insert()
+        try b.resetCloudProgress(ifEpoch: b.clusterDataEpoch())
+        XCTAssertTrue(b.cloudSessions().isEmpty)
+        try insert()
+        b.resetRemoteClusterData(localNodeID: "b")
+        XCTAssertTrue(b.cloudSessions().isEmpty)
+        try insert()
+        var signedOut = active
+        signedOut.cloud = .signedOut(CloudIdentity.active(session).owner)
+        let epoch = b.clusterDataEpoch()
+        try b.saveCloudCredentials(signedOut, replacing: active)
+        XCTAssertTrue(b.cloudSessions().isEmpty)
+        XCTAssertThrowsError(try b.applyCloudPage(cursor: 6, snapshots: [], live: [], sessions: [snapshot],
+                                                  acknowledged: [], ifEpoch: epoch))
+        try b.saveCloudCredentials(active, replacing: signedOut)
+        XCTAssertEqual(try b.cloudPending(ifEpoch: b.clusterDataEpoch()).cursor, 0)
+    }
+}

@@ -358,7 +358,7 @@ struct SettingsView: View {
             }
             return tr("等待首次同步", "Waiting for first sync")
         }
-        return tr("登录 Elink，在设备间同步用量", "Sign in to sync usage across devices")
+        return tr("登录 Elink，同步用量和最近的 Agent 对话", "Sign in to sync usage and recent Agent chats")
     }
 
     private func clusterSettings(_ theme: PanelTheme) -> some View {
@@ -930,8 +930,8 @@ struct SettingsView: View {
     private func agentSessionsSettings(_ theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
             settingsHeader(theme, title: tr("Agent 会话", "Agent Sessions"),
-                           subtitle: tr("在面板显示运行中的 Claude Code / Codex 会话",
-                                        "Show running Claude Code / Codex sessions in the panel"))
+                           subtitle: tr("显示 Agent 会话，登录后加密同步最近的对话",
+                                        "Show Agent sessions and sync encrypted recent conversations when signed in"))
             Toggle("", isOn: Binding(
                 get: { model.agentSessionsEnabled },
                 set: { model.onSetAgentSessionsEnabled?($0) }

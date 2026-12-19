@@ -7,7 +7,7 @@ import Foundation
 
 // MARK: - 模型
 
-enum AgentKind: String { case claude = "Claude Code", codex = "Codex", gemini = "Gemini CLI" }
+enum AgentKind: String, Codable { case claude = "Claude Code", codex = "Codex", gemini = "Gemini CLI" }
 
 private func sanitizedClaudeProjectPath(_ path: String) -> String {
     path.replacingOccurrences(of: "[^a-zA-Z0-9]", with: "-", options: .regularExpression)
@@ -15,8 +15,8 @@ private func sanitizedClaudeProjectPath(_ path: String) -> String {
 
 /// 展开会话时滚动区里的一行。transcript 里没有 token 级流式数据 —— 两家都是
 /// 整条消息写完才追加一行 —— 所以「实时」的颗粒度就是这里的一条。
-struct TranscriptEntry: Identifiable {
-    enum Role { case user, assistant, tool }
+struct TranscriptEntry: Identifiable, Codable {
+    enum Role: String, Codable { case user, assistant, tool }
     let id: String
     let role: Role
     /// 工具行的工具名；对话行为空
@@ -25,7 +25,7 @@ struct TranscriptEntry: Identifiable {
 }
 
 /// 单会话轻量实时监控摘要（随每 3 秒轮询缓存计算，不常驻全量步骤数组）。
-struct SessionMetrics: Equatable {
+struct SessionMetrics: Equatable, Codable {
     /// 最新一次模型调用的上下文长度（含输入 + 缓存读取 + 缓存写入）；无法可靠获取时为 nil
     var contextTokens: Int?
     /// 模型上下文窗口上限；未知模型时为 nil（UI 仅展示绝对 token 数）
@@ -133,6 +133,9 @@ struct AgentSession: Identifiable {
     var metrics: SessionMetrics = SessionMetrics()
     var projectDirectory: String?
     var isAntigravity = false
+    var remoteDevice: String?
+    var isRemote: Bool { remoteDevice != nil }
+    var deviceLabel: String { remoteDevice ?? tr("本机", "This Mac") }
     var agentName: String { isAntigravity ? "Antigravity" : kind.rawValue }
 
     static func localDirectory(_ value: String?) -> String? {
@@ -412,6 +415,7 @@ private final class Reaped {
 // MARK: - 会话扫描
 
 final class SessionScanner {
+    var recentInterval: TimeInterval = 6 * 3600
     private let fm = FileManager.default
     private let claudeRoot: URL
     private let codexRoot: URL
@@ -465,7 +469,7 @@ final class SessionScanner {
     func scan(live: Set<String>, claudeCwdCounts: [String: Int],
               geminiCwdCounts: [String: Int] = [:], antigravityLive: Int = 0,
               pricing: [String: ModelPricing] = Pricing.table()) -> [AgentSession] {
-        let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < 6 * 3600 }
+        let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < self.recentInterval }
         touched = []
         var sessions = scanClaude(live: live, cwdCounts: claudeCwdCounts, pricing: pricing).filter(recent)
             + groupCodex(scanCodex(live: live, pricing: pricing).filter(recent))
@@ -514,7 +518,7 @@ final class SessionScanner {
                 dirSeen[dir] = idx + 1
                 isLive = idx < liveByDir[dir, default: 0]
             }
-            guard isLive || Date().timeIntervalSince(mtime) < 6 * 3600 else { continue }
+            guard isLive || Date().timeIntervalSince(mtime) < recentInterval else { continue }
             let info = cachedGeminiInfo(of: file, mtime: mtime, antigravity: antigravity, pricing: pricing)
             out.append(AgentSession(
                 id: file.path,
@@ -986,7 +990,7 @@ final class SessionScanner {
             for (idx, (f, mtime)) in dated.enumerated() {
                 let isLive = live.contains(f.path) || idx < liveByCwd
                 // 与 scan() 的过滤条件一致：反正会被丢弃的旧文件不读内容
-                if !isLive && Date().timeIntervalSince(mtime) >= 6 * 3600 { continue }
+                if !isLive && Date().timeIntervalSince(mtime) >= recentInterval { continue }
                 let projName = proj.lastPathComponent.split(separator: "-").last.map(String.init) ?? proj.lastPathComponent
                 let info = cachedTailInfo(of: f, kind: .claude, mtime: mtime, pricing: pricing)
                 var sess = AgentSession(id: f.path, kind: .claude, title: projName,
@@ -1011,7 +1015,7 @@ final class SessionScanner {
         for case let f as URL in en where f.pathExtension == "jsonl" {
             guard let mtime = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else { continue }
             // 旧文件提前跳过，避免读内容
-            if Date().timeIntervalSince(mtime) > 6 * 3600 { continue }
+            if !live.contains(f.path) && Date().timeIntervalSince(mtime) > recentInterval { continue }
             let meta = codexMeta(of: f)
             let info = cachedTailInfo(of: f, kind: .codex, mtime: mtime, pricing: pricing)
             var sess = AgentSession(id: f.path, kind: .codex, title: meta.title,
@@ -1038,7 +1042,7 @@ final class SessionScanner {
         var kids: [AgentSession] = []
         for c in files where c.pathExtension == "jsonl" {
             guard let mtime = (try? c.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate,
-                  Date().timeIntervalSince(mtime) < 6 * 3600 else { continue }
+                  Date().timeIntervalSince(mtime) < recentInterval else { continue }
             let info = cachedTailInfo(of: c, kind: .claude, mtime: mtime, pricing: pricing)
             var kid = AgentSession(id: c.path, kind: .claude, title: "subagent",
                                    snippet: info.snippet, model: info.model, lastModified: mtime)
@@ -2157,9 +2161,12 @@ final class AgentSessionMonitor {
         self.inspectSession = inspectSession
     }
 
+    var includeCloudHistory = false
+
     func poll(completion: @escaping ([AgentSession]) -> Void) {
-        queue.async { [weak self] in
+        queue.async { [weak self, includeCloudHistory] in
             guard let self else { return }
+            self.scanner.recentInterval = includeCloudHistory ? ClusterSessionSnapshot.history : 6 * 3600
             let snapshots = self.discovery.liveTranscripts()
             let tracked = self.tracker.update(snapshots: snapshots)
             var sessions = self.scanner.scan(live: tracked.live,
@@ -2173,6 +2180,7 @@ final class AgentSessionMonitor {
 
     func inspect(session: AgentSession, consumer: AnyHashable = "default",
                  completion: @escaping (SessionInspection) -> Void) {
+        guard !session.isRemote else { return }
         inspectLock.withLock {
             var state = consumerStates[consumer] ?? ConsumerInspectionState(sessionID: session.id)
             // 同会话刷新只合并下一次请求，不能让正在解析的快照失效。

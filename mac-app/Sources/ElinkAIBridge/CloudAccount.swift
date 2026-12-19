@@ -44,6 +44,11 @@ final class CloudAccount: ObservableObject {
         return false
     }
 
+    static let syncInterval: TimeInterval = 30
+    // 首次扫描返回前不写槽位。空数组表示本机已没有可同步的会话。
+    var localSessions: [AgentSession]?
+    private(set) var remoteSessions: [ClusterSessionSnapshot] = []
+
     let deviceID: String
     private let deviceName: String
     private let store: UsageStore
@@ -58,6 +63,7 @@ final class CloudAccount: ObservableObject {
         self.store = store
         self.api = api
         identity = credentials.cloud
+        if credentials.cloud?.session != nil { remoteSessions = store.cloudSessions() }
         deviceID = credentials.nodeID
         deviceName = String(credentials.nodeName.unicodeScalars.prefix(64))
     }
@@ -73,7 +79,7 @@ final class CloudAccount: ObservableObject {
         periodic = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.syncNow()
-                do { try await Task.sleep(nanoseconds: 30_000_000_000) }
+                do { try await Task.sleep(nanoseconds: UInt64(Self.syncInterval * 1_000_000_000)) }
                 catch { return }
             }
         }
@@ -94,6 +100,8 @@ final class CloudAccount: ObservableObject {
     private func transition(to next: CloudIdentity) throws {
         guard let manager else { throw CloudAPIError.unavailable }
         try manager.setCloudIdentity(next)
+        remoteSessions = []
+        localSessions = nil
         identity = next
         devices = []
         lastSync = nil
@@ -132,6 +140,7 @@ final class CloudAccount: ObservableObject {
             setError(tr("另一进程已更改同步账户，请重新启动 Elink。",
                         "Another process changed the sync account. Restart Elink."), sync: sync)
             devices = []
+            remoteSessions = []
             return false
         }
         return true
@@ -246,13 +255,16 @@ final class CloudAccount: ObservableObject {
         }
         do {
             let live = await manager.cloudLiveStatus()
-            let updates = try await CloudSync(store: store, api: api).run(session: session, epoch: epoch, live: live)
+            let updates = try await CloudSync(store: store, api: api).run(
+                session: session, epoch: epoch, live: live, sessions: localSessions)
             guard identity?.session == session, checkIdentity(sync: true) else { return false }
+            remoteSessions = store.cloudSessions()
             manager.acceptCloudUpdates(updates)
             lastSync = Date()
             setError(nil, sync: true)
         } catch {
             if identity?.session == session, !(error is CancellationError) {
+                remoteSessions = store.cloudSessions()
                 manager.restoreCloudUpdates()
                 handle(error, sync: true)
             }

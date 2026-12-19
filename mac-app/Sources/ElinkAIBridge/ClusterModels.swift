@@ -77,6 +77,8 @@ struct ClusterLiveStatus: Codable, Equatable {
     let claude: AgentStatus
     let codex: AgentStatus
     let gemini: AgentStatus?
+    /// 云端仅为本轮仍在运行的槽位版本续期，不重复发送对话正文。
+    var liveSessionRevisions: [String: Int64]?
 
     init(nodeID: String, nodeName: String, observedAt: Date,
          claude: AgentStatus, codex: AgentStatus, gemini: AgentStatus? = nil) {

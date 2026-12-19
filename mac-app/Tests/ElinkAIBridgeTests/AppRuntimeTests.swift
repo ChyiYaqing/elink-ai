@@ -356,6 +356,44 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testCloudSessionsMergeOnlyInUIAndDisappearOnLogout() async throws {
+        enableSessionsForTest()
+        let account = CloudSession(email: "test@example.com", token: "test", secret: .generate(timezone: "UTC"))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        let local = session("/same/path")
+        let runtime = try makeRuntime(cloud: .active(account), cloudAPI: CloudAPI(session: URLSession(configuration: config))) {
+            $0.pollSessions = { _, completion in completion([local]) }
+        }
+        let cloud = runtime.cluster.cloud
+        let remote = ClusterSessionSnapshot(nodeID: "other", nodeName: "Mini", slot: 0, observedAt: Date(),
+                                            session: SyncedSession(local, parentID: nil))
+        let record = try CloudSync.Payload.session(snapshot: remote).seal(AccountCrypto.RecordCipher(account.secret))
+        let response = String(decoding: try JSONEncoder().encode(record), as: UTF8.self)
+        CloudAPIStub.handler = { request in
+            if request.url?.path == "/v1/sync" {
+                return (200, #"{"records":[\#(response)],"cursor":1,"has_more":false}"#)
+            }
+            return request.httpMethod == "DELETE" ? (204, "") : (200, #"{"devices":[]}"#)
+        }
+        defer { CloudAPIStub.handler = nil }
+        runtime.startBackgroundSessionPolling()
+        let synced = await cloud.syncNow()
+        XCTAssertTrue(synced)
+        runtime.backgroundSessionTimer?.fire()
+        let rows = runtime.model.agentSessions
+        XCTAssertEqual(Set(rows.map(\.id)).count, 2)
+        XCTAssertEqual(rows.first(where: \.isRemote)?.deviceLabel, "Mini")
+        XCTAssertEqual(rows.first { !$0.isRemote }?.deviceLabel, tr("本机", "This Mac"))
+        XCTAssertEqual(cloud.localSessions?.map(\.id), [local.id])
+        XCTAssertEqual(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions.count, 1)
+        let signedOut = await cloud.logout()
+        XCTAssertTrue(signedOut)
+        XCTAssertEqual(runtime.model.agentSessions.map(\.id), [local.id])
+        XCTAssertTrue(cloud.remoteSessions.isEmpty)
+    }
+
+    @MainActor
     func testBothTimersShareOneScanAndPublishTheSameSessions() throws {
         enableSessionsForTest()
         var monitors: [AgentSessionMonitor] = []

@@ -179,7 +179,7 @@ struct CloudAuthView: View {
                  : tr("仅限 @gmail.com 注册，请使用独立密码。", "Use a Gmail address and a unique password."))
                 .foregroundStyle(.primary.opacity(0.68))
         } else {
-            Label(tr("用量在这台 Mac 上加密后同步。", "Usage is encrypted on this Mac before syncing."),
+            Label(tr("用量和最近的 Agent 对话在本机加密后同步。", "Usage and recent Agent chats are encrypted on this Mac before syncing."),
                   systemImage: "lock").foregroundStyle(.primary.opacity(0.68))
         }
     }
