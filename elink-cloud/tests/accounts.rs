@@ -476,6 +476,44 @@ async fn sync_only_advances_for_newer_versions_within_one_account() {
 }
 
 #[tokio::test]
+async fn sync_filters_tagged_records_before_paging_for_legacy_clients() {
+    let server = Server::new("open");
+    let token = server.register(EMAIL, 1, "a").await;
+    let mut tagged = record(1, 1, 32);
+    tagged["stream"] = json!("sessions");
+    let legacy = record(2, 1, 32);
+    let mut tail = record(3, 1, 32);
+    tail["stream"] = json!("sessions");
+    let records = [tagged, legacy.clone(), tail];
+    let upload = json!({"cursor":0,"records":records,"streams":[]});
+    let (status, page) = server
+        .call("POST /v1/sync/streams", Some(&token), upload)
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["records"], json!([legacy]));
+    let page = server.sync(&token, 0, &[]).await;
+    assert_eq!(
+        page,
+        json!({"cursor":2,"records":[legacy],"has_more":false})
+    );
+    assert_eq!(
+        server.sync(&token, 2, &[]).await,
+        json!({"cursor":2,"records":[],"has_more":false})
+    );
+    let request = json!({"cursor":0,"records":[],"streams":["sessions"]});
+    let (status, page) = server.call("POST /v1/sync", Some(&token), request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        page,
+        json!({"cursor":3,"records":records,"has_more":false,
+                            "supported_streams":["sessions"]})
+    );
+    let request = json!({"cursor":0,"records":[],"streams":["other"]});
+    let (_, page) = server.call("POST /v1/sync", Some(&token), request).await;
+    assert_eq!(page["records"], json!([legacy]));
+}
+
+#[tokio::test]
 async fn sync_pages_follow_the_last_returned_sequence_even_across_gaps() {
     let server = Server::new("open");
     let token = server.register(EMAIL, 1, "a").await;
@@ -509,6 +547,8 @@ async fn sync_rejects_invalid_batches_atomically() {
         ("record_id", json!("A".repeat(64))),
         ("record_id", json!("a".repeat(63))),
         ("revision", json!(0)),
+        ("stream", json!("")),
+        ("stream", json!("x".repeat(65))),
         ("sealed", json!("?")),
         ("sealed", json!(BASE64_STANDARD.encode([0; 27]))),
         ("sealed", json!(BASE64_STANDARD.encode(vec![0; 65537]))),
@@ -527,6 +567,7 @@ async fn sync_rejects_invalid_batches_atomically() {
     }
     for request in [
         json!({"cursor":-1,"records":[]}),
+        json!({"cursor":0,"records":[valid],"streams":[""]}),
         json!({"cursor":1,"records":[valid]}),
         json!({"cursor":0,"records":vec![valid;257]}),
         json!({"cursor":0,"records":vec![record(1,1,65536);12]}),

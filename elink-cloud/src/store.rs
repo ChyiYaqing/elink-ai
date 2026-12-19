@@ -71,6 +71,7 @@ pub enum AddDevice {
 }
 
 pub(crate) struct Record {
+    pub stream: String,
     pub record_id: String,
     pub revision: i64,
     pub sealed: Vec<u8>,
@@ -151,6 +152,9 @@ impl Store {
                DELETE FROM email_codes WHERE email = OLD.email AND purpose = 'reset';
              END;",
         )?;
+        if !tx.column_exists(None, "records", "stream")? {
+            tx.execute_batch("ALTER TABLE records ADD COLUMN stream TEXT NOT NULL DEFAULT '';")?;
+        }
         if !tx.column_exists(None, "accounts", "sealed_bytes")? {
             tx.execute_batch(
                 "ALTER TABLE accounts ADD COLUMN sealed_bytes INTEGER NOT NULL DEFAULT 0;
@@ -332,6 +336,7 @@ impl Store {
         account_id: i64,
         cursor: i64,
         records: &[Record],
+        streams: &[String],
     ) -> Result<SyncResult> {
         let tx = self.write()?;
         let latest: i64 = tx.query_row(
@@ -345,10 +350,11 @@ impl Store {
         let mut seq = latest;
         if !records.is_empty() {
             let mut upsert = tx.prepare_cached(
-                "INSERT INTO records (account_id, record_id, revision, sealed, seq)
-                 VALUES (?, ?, ?, ?, ?)
+                "INSERT INTO records (account_id, record_id, revision, sealed, seq, stream)
+                 VALUES (?, ?, ?, ?, ?, ?)
                  ON CONFLICT (account_id, record_id) DO UPDATE SET
-                   revision = excluded.revision, sealed = excluded.sealed, seq = excluded.seq
+                   revision = excluded.revision, sealed = excluded.sealed, seq = excluded.seq,
+                   stream = excluded.stream
                  WHERE excluded.revision > records.revision",
             )?;
             for record in records {
@@ -357,7 +363,8 @@ impl Store {
                     record.record_id,
                     record.revision,
                     record.sealed,
-                    seq + 1
+                    seq + 1,
+                    record.stream
                 ])?;
                 seq += changed as i64;
             }
@@ -372,7 +379,7 @@ impl Store {
                 return Ok(SyncResult::QuotaExceeded);
             }
         }
-        let page = sync_page(&tx, account_id, cursor, seq)?;
+        let page = sync_page(&tx, account_id, cursor, streams)?;
         tx.commit()?;
         Ok(page)
     }
@@ -486,23 +493,35 @@ fn sync_page(
     tx: &Transaction<'_>,
     account_id: i64,
     mut cursor: i64,
-    latest: i64,
+    streams: &[String],
 ) -> Result<SyncResult> {
     let mut statement = tx.prepare_cached(
-        "SELECT seq, record_id, revision, sealed FROM records
-         WHERE account_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+        "SELECT seq, record_id, revision, sealed, stream FROM records
+         WHERE account_id = ? AND seq > ?
+           AND (stream = '' OR stream IN (SELECT value FROM json_each(?)))
+         ORDER BY seq LIMIT ?",
     )?;
-    let mut rows = statement.query([account_id, cursor, MAX_SYNC_RECORDS as i64])?;
+    // Look ahead one visible row. A filtered tail must not produce an empty
+    // page that advances the cursor or tells a legacy client to keep pulling.
+    let mut rows = statement.query(params![
+        account_id,
+        cursor,
+        serde_json::to_string(streams)?,
+        MAX_SYNC_RECORDS as i64 + 1
+    ])?;
+    let mut has_more = false;
     let mut records = Vec::new();
     let mut bytes = 0;
     while let Some(row) = rows.next()? {
         let sealed: Vec<u8> = row.get(3)?;
         bytes += sealed.len();
-        if bytes > MAX_PAGE_BYTES {
+        if records.len() == MAX_SYNC_RECORDS || bytes > MAX_PAGE_BYTES {
+            has_more = true;
             break;
         }
         cursor = row.get(0)?;
         records.push(Record {
+            stream: row.get(4)?,
             record_id: row.get(1)?,
             revision: row.get(2)?,
             sealed,
@@ -511,7 +530,7 @@ fn sync_page(
     Ok(SyncResult::Page {
         cursor,
         records,
-        has_more: cursor < latest,
+        has_more,
     })
 }
 
@@ -639,17 +658,29 @@ mod tests {
         )?;
         let store = Store::prepare(conn)?;
         let mut store = Store::prepare(store.conn)?;
+        let SyncResult::Page {
+            records,
+            cursor,
+            has_more,
+        } = store.sync(1, 0, &[], &[])?
+        else {
+            panic!("expected legacy records");
+        };
+        assert_eq!(cursor, 12);
+        assert!(has_more);
+        assert!(records.iter().all(|record| record.stream.is_empty()));
         let upload = [Record {
+            stream: "sessions".to_owned(),
             record_id: "0".repeat(64),
             revision: 1,
             sealed: vec![1; 28],
         }];
         assert!(matches!(
-            store.sync(1, 320, &upload)?,
+            store.sync(1, 320, &upload, &[])?,
             SyncResult::QuotaExceeded
         ));
         assert!(matches!(
-            store.sync(2, 0, &upload)?,
+            store.sync(2, 0, &upload, &["sessions".to_owned()])?,
             SyncResult::Page { cursor: 1, .. }
         ));
         let bytes: i64 = store.conn.query_row(

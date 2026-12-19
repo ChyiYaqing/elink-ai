@@ -208,15 +208,35 @@ revision and a standard Base64 string. The decoded bytes contain the AES-GCM
 nonce, ciphertext and tag. Clients authenticate the ID and revision when
 decrypting. The server treats the contents as opaque.
 
-The encrypted plaintext is UTF-8 JSON with one of two outer keys.
+The optional plaintext record field `stream` names a stream (1–64 ASCII
+letters, digits, underscores or hyphens). A pull always includes untagged
+records and includes tagged records only for names in the optional request
+array `streams`. When that array is present, even if empty, the server
+advertises `supported_streams: ["sessions"]` in the response. Filtering
+precedes pagination. Hidden records can leave gaps in the sequence.
+
+Agent session sync is opt-in per device and account. On enabling it, pull
+from zero with `"streams":["sessions"]` to recover previously skipped slots.
+Only after the current sync response advertises `sessions`, send changed
+slots with `"stream":"sessions"` in a separate batch to `POST /v1/sync/streams`.
+This alias uses the same handler and limits as `/v1/sync` and prevents an
+old server from accepting tagged writes during a version change. On disabling
+sync, stop requesting sessions and clear published slots with encrypted empty
+markers. All streams share the account quota and sequence.
+
+The encrypted plaintext is UTF-8 JSON with one of the following outer keys.
 
 | Plaintext shape | Record key input | Revision |
 | --- | --- | --- |
 | `{"usage":{"snapshot":…}}` | `usage\0<originNodeID>\0<day>\0<provider>` | The snapshot’s positive revision |
 | `{"live":{"status":…}}` | `live\0<nodeID>` | `observedAt` in milliseconds, rounded to the nearest integer |
+| `{"session":{"snapshot":…}}` | `session\0<nodeID>\0<slot>` | Snapshot time in milliseconds, as for live status |
 
 Each `\0` denotes one zero byte. The nested fields match
 `ClusterUsageSnapshot` and `ClusterLiveStatus` from the direct sync protocol.
+A `ClusterSessionSnapshot` carries the device ID, name, slot (0–11),
+observation time and an optional session with recent conversation entries.
+Each sealed slot is at most 32 KiB.
 Dates use Unix seconds with fractional precision. After decryption, recompute
 the record ID and revision from the payload before applying the page.
 
