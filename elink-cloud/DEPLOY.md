@@ -144,3 +144,29 @@ public health endpoint and re-enable the backup cron entry.
 sudo unlink /etc/nginx/elink-cloud.maintenance
 curl -fsS https://cloud.example.com/v1/health
 ```
+
+### Roll back to a server without stream support
+
+An older server reads every record as legacy data. A single session record
+can block clients from syncing usage and live status. Before starting **any**
+old instance, enable maintenance as above, stop all cloud instances and take
+a private SQLite backup. This rollback permanently removes all non-legacy
+records, including Agent sessions, from every account in the active database.
+
+Run the following transaction against `data/usage.db`. The byte counters
+have insert and update triggers only, so deletion requires a recount.
+
+```sql
+BEGIN IMMEDIATE;
+DELETE FROM records WHERE stream != '';
+UPDATE accounts SET sealed_bytes = (
+  SELECT COALESCE(SUM(length(sealed)), 0)
+  FROM records WHERE account_id = accounts.id
+);
+COMMIT;
+```
+
+On error, roll back and keep the service stopped. Only after a successful
+commit, start the old binary. Verify health and legacy sync over loopback
+before disabling maintenance. Repeat this procedure if restoring a backup
+containing tagged records to an old server.

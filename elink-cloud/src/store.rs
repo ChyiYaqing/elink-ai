@@ -693,6 +693,49 @@ mod tests {
     }
 
     #[test]
+    fn rollback_keeps_only_legacy_records_and_their_bytes() -> Result<()> {
+        let mut store = Store::in_memory()?;
+        store.register(EMAIL, &secret(b"key"), &device("d", "t"), 0)?;
+        let account = store.login(EMAIL, b"key")?.unwrap().account_id;
+        let records =
+            [("usage", ""), ("slot", "sessions"), ("live", "")].map(|(id, stream)| Record {
+                stream: stream.to_owned(),
+                record_id: id.to_owned(),
+                revision: 1,
+                sealed: vec![1; 28],
+            });
+        store.sync(account, 0, &records, &[])?;
+
+        // Keep this rollback in sync with DEPLOY.md.
+        store.conn.execute_batch(
+            "BEGIN IMMEDIATE;
+             DELETE FROM records WHERE stream != '';
+             UPDATE accounts SET sealed_bytes = (
+               SELECT COALESCE(SUM(length(sealed)), 0)
+               FROM records WHERE account_id = accounts.id
+             );
+             COMMIT;",
+        )?;
+        let mut legacy = store.conn.prepare(
+            "SELECT seq, record_id, revision, sealed FROM records
+             WHERE account_id = ? AND seq > ? ORDER BY seq LIMIT ?",
+        )?;
+        let ids = legacy
+            .query_map([account, 0, MAX_SYNC_RECORDS as i64], |row| {
+                row.get::<_, String>(1)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(ids, ["usage", "live"]);
+        let bytes: i64 = store.conn.query_row(
+            "SELECT sealed_bytes FROM accounts WHERE id = ?",
+            [account],
+            |row| row.get(0),
+        )?;
+        assert_eq!(bytes, 56);
+        Ok(())
+    }
+
+    #[test]
     fn data_survives_reopening_the_file() {
         let path = std::env::temp_dir().join(format!("elink-cloud-{}.db", std::process::id()));
         Store::open(&path)
