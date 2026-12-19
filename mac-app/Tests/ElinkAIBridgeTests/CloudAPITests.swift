@@ -1,3 +1,4 @@
+import OSLog
 import XCTest
 @testable import ElinkAIBridge
 
@@ -196,7 +197,6 @@ final class CloudAPITests: XCTestCase {
             switch request.url?.path {
             case "/v1/devices", "/v1/login": return (401, "private detail")
             case "/v1/codes": return (429, "")
-            case "/v1/devices/a": return (503, "")
             default: throw URLError(.notConnectedToInternet)
             }
         }
@@ -207,6 +207,24 @@ final class CloudAPITests: XCTestCase {
         }
         await expect(.rateLimited) { try await api.sendCode(email: "fixture@gmail.com") }
         await expect(.unavailable) { _ = try await api.sync(cursor: 0, records: [], token: "fixture") }
+    }
+
+    func testUnavailableLogsCauseWithoutErrorText() async throws {
+        let start = Date()
+        let api = api { request in
+            if request.url?.path == "/v1/devices/a" { return (503, "") }
+            throw URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "Bearer secret-marker"])
+        }
+        await expect(.unavailable) { _ = try await api.sync(cursor: 0, records: [], token: "fixture") }
         await expect(.unavailable) { try await api.removeDevice(id: "a", token: "fixture") }
+
+        let store = try OSLogStore(scope: .currentProcessIdentifier)
+        let entries = try store.getEntries(
+            at: store.position(date: start),
+            matching: NSPredicate(format: "subsystem == 'local.elink-ai.bridge' AND category == 'cloud'"))
+        XCTAssertEqual(entries.map(\.composedMessage), [
+            "POST v1/sync failed: NSURLErrorDomain -1001",
+            "DELETE v1/devices/a returned HTTP 503"
+        ])
     }
 }

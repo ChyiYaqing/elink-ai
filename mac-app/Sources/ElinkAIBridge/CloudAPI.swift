@@ -224,7 +224,7 @@ struct CloudAPI {
         } catch {
             try Task.checkCancellation()
             let error = error as NSError
-            cloudLog.error("\(method, privacy: .public) v1/\(path, privacy: .public) failed: \(error.domain, privacy: .public) \(error.code, privacy: .public) \(error.localizedDescription, privacy: .public)")
+            cloudLog.error("\(method, privacy: .public) v1/\(path, privacy: .public) failed: \(error.domain, privacy: .public) \(error.code, privacy: .public)")
             throw CloudAPIError.unavailable
         }
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw CloudAPIError.invalidResponse }
