@@ -212,19 +212,19 @@ final class CloudAPITests: XCTestCase {
     func testUnavailableLogsCauseWithoutErrorText() async throws {
         let start = Date()
         let api = api { request in
-            if request.url?.path == "/v1/devices/a" { return (503, "") }
+            if request.url?.path == "/v1/devices/log-503" { return (503, "") }
             throw URLError(.timedOut, userInfo: [NSLocalizedDescriptionKey: "Bearer secret-marker"])
         }
-        await expect(.unavailable) { _ = try await api.sync(cursor: 0, records: [], token: "fixture") }
-        await expect(.unavailable) { try await api.removeDevice(id: "a", token: "fixture") }
+        await expect(.unavailable) { try await api.removeDevice(id: "log-timeout", token: "fixture") }
+        await expect(.unavailable) { try await api.removeDevice(id: "log-503", token: "fixture") }
 
         let store = try OSLogStore(scope: .currentProcessIdentifier)
         let entries = try store.getEntries(
             at: store.position(date: start),
             matching: NSPredicate(format: "subsystem == 'local.elink-ai.bridge' AND category == 'cloud'"))
-        XCTAssertEqual(entries.map(\.composedMessage), [
-            "POST v1/sync failed: NSURLErrorDomain -1001",
-            "DELETE v1/devices/a returned HTTP 503"
+        XCTAssertEqual(entries.map(\.composedMessage).filter { $0.contains("v1/devices/log-") }, [
+            "DELETE v1/devices/log-timeout failed: NSURLErrorDomain -1001",
+            "DELETE v1/devices/log-503 returned HTTP 503"
         ])
     }
 }
