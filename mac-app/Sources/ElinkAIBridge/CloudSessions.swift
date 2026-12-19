@@ -54,9 +54,14 @@ struct ClusterSessionSnapshot: Codable {
     var observedAt: Date
     var session: SyncedSession?
 
-    struct Acknowledgement: Codable {
-        let key: Data?
-        var hash: Data?
+    struct SlotState: Codable, Equatable {
+        enum Content: Codable, Equatable {
+            case unknown
+            case confirmedEmpty
+            case published(key: Data, hash: Data)
+        }
+
+        let content: Content
         let revision: Int64
     }
 
@@ -68,8 +73,8 @@ struct ClusterSessionSnapshot: Codable {
     }
 
     /// 排名决定入选，已入选的会话尽量留在原槽位，避免一条新消息触发整组重传。
-    static func slots(_ roots: [AgentSession], live: ClusterLiveStatus, previous: [Int: Acknowledgement])
-        throws -> [(snapshot: Self, ack: Acknowledgement)] {
+    static func slots(_ roots: [AgentSession], live: ClusterLiveStatus, previous: [Int: SlotState])
+        throws -> [(snapshot: Self, ack: SlotState)] {
         var candidates: [Candidate] = []
         for root in roots where !root.isRemote {
             candidates.append(Candidate(session: root, parent: nil))
@@ -87,7 +92,10 @@ struct ClusterSessionSnapshot: Codable {
         var new: [Candidate] = []
         for item in candidates.prefix(slotCount) {
             let key = item.key
-            if let slot = previous.first(where: { $0.value.key == key })?.key {
+            if let slot = previous.first(where: {
+                if case .published(key, _) = $0.value.content { return true }
+                return false
+            })?.key {
                 assigned[slot] = item
             } else {
                 new.append(item)
@@ -105,15 +113,21 @@ struct ClusterSessionSnapshot: Codable {
             var snapshot = Self(nodeID: live.nodeID, nodeName: live.nodeName, slot: slot,
                                 observedAt: Date(timeIntervalSince1970: 0), session: value)
             if let item { try snapshot.appendTail(item.session.transcript) }
-            let hash = ClusterCrypto.sha256(try ClusterCrypto.encoder.encode(snapshot))
+            let content: SlotState.Content
+            if let item {
+                let hash = ClusterCrypto.sha256(try ClusterCrypto.encoder.encode(snapshot))
+                content = .published(key: item.key, hash: hash)
+            } else {
+                content = .confirmedEmpty
+            }
             let revision: Int64
             if let old = previous[slot] {
-                revision = old.hash == hash ? old.revision : max(millis, old.revision + 1)
+                revision = old.content == content ? old.revision : max(millis, old.revision + 1)
             } else {
                 revision = millis
             }
             snapshot.observedAt = Date(timeIntervalSince1970: Double(revision) / 1000)
-            return (snapshot, Acknowledgement(key: item?.key, hash: hash, revision: revision))
+            return (snapshot, SlotState(content: content, revision: revision))
         }
     }
 

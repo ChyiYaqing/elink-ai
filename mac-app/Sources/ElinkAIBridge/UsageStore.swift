@@ -1831,14 +1831,13 @@ final class UsageStore {
         }
     }
 
-    private func clearCloudProgressLocked(keepSessionAck: Bool = false) -> Bool {
+    private func clearCloudProgressLocked() -> Bool {
         let sql = """
         DELETE FROM cloud_ack;
         DELETE FROM cloud_live;
         DELETE FROM cloud_sessions;
         """
         return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
-            && (keepSessionAck || saveSessionAckLocked([:]))
             && setMetadataValueLocked("cloud_cursor", value: "0")
     }
 
@@ -1848,17 +1847,13 @@ final class UsageStore {
                   sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
                 throw Self.cloudStoreError
             }
-            // 关闭后仍需知道哪些槽位待清空，游标失效不能取消清理。
-            let enabled = metadataValueLocked("cloud_session_sync")
-            let saved = currentGenerationLocked() && enabled.succeeded
-                && clearCloudProgressLocked(keepSessionAck: enabled.value != "1")
+            let saved = currentGenerationLocked() && clearCloudProgressLocked()
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
         }
     }
 
     func cloudPending(ifEpoch epoch: Int) throws
-        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor],
-            sessionsEnabled: Bool, sessions: [Int: ClusterSessionSnapshot.Acknowledgement]) {
+        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor], sessionsEnabled: Bool) {
         try queue.sync {
             guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
             let result = metadataValueLocked("cloud_cursor")
@@ -1866,13 +1861,9 @@ final class UsageStore {
                 throw Self.cloudStoreError
             }
             let descriptors = try manifestLocked(pendingOnly: true)
-            guard currentGenerationLocked() else { throw Self.cloudStoreError }
-            let ack = metadataValueLocked("cloud_session_ack")
             let enabled = metadataValueLocked("cloud_session_sync")
-            guard ack.succeeded, enabled.succeeded else { throw Self.cloudStoreError }
-            let sessions = try ClusterCrypto.decoder.decode(
-                [Int: ClusterSessionSnapshot.Acknowledgement].self, from: Data((ack.value ?? "{}").utf8))
-            return (cursor, descriptors, enabled.value == "1", sessions)
+            guard enabled.succeeded, currentGenerationLocked() else { throw Self.cloudStoreError }
+            return (cursor, descriptors, enabled.value == "1")
         }
     }
 
@@ -1888,17 +1879,35 @@ final class UsageStore {
         }
     }
 
-    private func saveSessionAckLocked(_ slots: [Int: ClusterSessionSnapshot.Acknowledgement]) -> Bool {
-        guard let data = try? ClusterCrypto.encoder.encode(slots) else { return false }
-        return setMetadataValueLocked("cloud_session_ack", value: String(decoding: data, as: UTF8.self))
+    // 本机上传状态按账户保留，独立于拉取游标和换号时丢弃的远端对话缓存。
+    struct SessionSlots {
+        fileprivate let metadataKey: String
+        var states: [Int: ClusterSessionSnapshot.SlotState]
     }
 
-    // 回包丢失时服务端可能已经写入。先保留版本并撤销旧哈希，即使内容又变回原样也要重传。
-    func stageSessionUploads(_ slots: [Int: ClusterSessionSnapshot.Acknowledgement], ifEpoch epoch: Int) throws {
+    func sessionSlots(for owner: CloudIdentity.Owner, ifEpoch epoch: Int) throws -> SessionSlots {
+        try queue.sync {
+            guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
+            let digest = ClusterCrypto.sha256(try ClusterCrypto.encoder.encode(owner))
+            let key = "cloud_session_slots_" + digest.base64EncodedString()
+            let stored = metadataValueLocked(key)
+            guard stored.succeeded, currentGenerationLocked() else { throw Self.cloudStoreError }
+            let states = try ClusterCrypto.decoder.decode(
+                [Int: ClusterSessionSnapshot.SlotState].self, from: Data((stored.value ?? "{}").utf8))
+            return SessionSlots(metadataKey: key, states: states)
+        }
+    }
+
+    private func saveSessionSlotsLocked(_ slots: SessionSlots) -> Bool {
+        guard let data = try? ClusterCrypto.encoder.encode(slots.states) else { return false }
+        return setMetadataValueLocked(slots.metadataKey, value: String(decoding: data, as: UTF8.self))
+    }
+
+    func saveSessionSlots(_ slots: SessionSlots, ifEpoch epoch: Int) throws {
         try queue.sync {
             guard db != nil, epoch == clusterDataEpochValue,
                   sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK,
-                  finishTransactionLocked(currentGenerationLocked() && saveSessionAckLocked(slots)) else {
+                  finishTransactionLocked(currentGenerationLocked() && saveSessionSlotsLocked(slots)) else {
                 throw Self.cloudStoreError
             }
         }
@@ -1906,7 +1915,7 @@ final class UsageStore {
 
     func applyCloudPage(cursor: Int64, snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus],
                         sessions: [ClusterSessionSnapshot] = [],
-                        sessionAck: [Int: ClusterSessionSnapshot.Acknowledgement]? = nil,
+                        sessionAck: SessionSlots? = nil,
                         acknowledged: [ClusterSnapshotDescriptor], ifEpoch epoch: Int) throws {
         let changed = try queue.sync { () -> Bool in
             guard db != nil, epoch == clusterDataEpochValue,
@@ -1932,7 +1941,7 @@ final class UsageStore {
                     nodeID: status.nodeID, name: status.nodeName, endpoint: nil,
                     lastSeenAt: status.observedAt, lastSyncAt: status.observedAt))
             } && sessions.allSatisfy { $0.nodeID == clusterNodeID || saveCloudSessionLocked($0) }
-                && (sessionAck.map(saveSessionAckLocked) ?? true)
+                && (sessionAck.map(saveSessionSlotsLocked) ?? true)
                 && acknowledgeLocked(acknowledged + received.map(\.descriptor))
                 && setMetadataValueLocked("cloud_cursor", value: String(cursor))
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }

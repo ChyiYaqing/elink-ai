@@ -26,7 +26,11 @@ struct CloudSync {
         let pending = try store.cloudPending(ifEpoch: epoch)
         var cursor = pending.cursor
         var result = Result()
-        let clearing = !pending.sessionsEnabled && pending.sessions.values.contains { $0.key != nil || $0.hash == nil }
+        let previous = try store.sessionSlots(for: CloudIdentity.active(session).owner, ifEpoch: epoch)
+        var beforeUpload = previous
+        let indices = 0..<ClusterSessionSnapshot.slotCount
+        let clearing = !pending.sessionsEnabled && live != nil
+            && indices.contains { previous.states[$0]?.content != .confirmedEmpty }
         let streams: [String]? = pending.sessionsEnabled ? ["sessions"] : (clearing ? [] : nil)
         var supportsSessions = false
         var batch = Batch()
@@ -52,6 +56,8 @@ struct CloudSync {
                     supportsSessions = page.supportedStreams?.contains("sessions") == true
                 } catch CloudAPIError.quotaExceeded where !batch.records.isEmpty {
                     if batch.sessionAck != nil {
+                        // 服务端 413 回滚整个批次，恢复发送前的状态，包括更早丢失回包的槽位。
+                        try store.saveSessionSlots(beforeUpload, ifEpoch: epoch)
                         result.sessionQuotaExceeded = true
                     } else {
                         uploadError = .quotaExceeded
@@ -64,9 +70,26 @@ struct CloudSync {
                 try Task.checkCancellation()
                 let decoded = try decode(page, after: cursor, cipher: cipher)
                 let remote = decoded.live.filter { $0.nodeID != live?.nodeID }
+                var sessionAck = batch.sessionAck
+                // 首次完整拉取可确认哪些槽位从未创建。不能据此覆盖已记录的在途发送。
+                if pending.sessionsEnabled, pending.cursor == 0, supportsSessions, !finishedPull,
+                   previous.states.count < indices.count, let live {
+                    for snapshot in decoded.sessions where snapshot.nodeID == live.nodeID
+                        && previous.states[snapshot.slot] == nil {
+                        beforeUpload.states[snapshot.slot] = .init(
+                            content: snapshot.session == nil ? .confirmedEmpty : .unknown,
+                            revision: snapshot.revision ?? 0)
+                    }
+                    if !page.hasMore {
+                        for slot in indices where beforeUpload.states[slot] == nil {
+                            beforeUpload.states[slot] = .init(content: .confirmedEmpty, revision: 0)
+                        }
+                        sessionAck = beforeUpload
+                    }
+                }
                 try store.applyCloudPage(cursor: page.cursor, snapshots: decoded.snapshots, live: remote,
                                          sessions: pending.sessionsEnabled ? decoded.sessions : [],
-                                         sessionAck: batch.sessionAck,
+                                         sessionAck: sessionAck,
                                          acknowledged: batch.acknowledged, ifEpoch: epoch)
                 result.live.append(contentsOf: remote)
                 cursor = page.cursor
@@ -78,14 +101,14 @@ struct CloudSync {
             }
         }
 
-        var slots: [(snapshot: ClusterSessionSnapshot, ack: ClusterSessionSnapshot.Acknowledgement)] = []
+        var slots: [(snapshot: ClusterSessionSnapshot, ack: ClusterSessionSnapshot.SlotState)] = []
         if var live {
             if let local = pending.sessionsEnabled ? sessions : (clearing ? [] : nil) {
                 do {
-                    slots = try ClusterSessionSnapshot.slots(local, live: live, previous: pending.sessions)
+                    slots = try ClusterSessionSnapshot.slots(local, live: live, previous: previous.states)
                     var revisions: [String: Int64] = [:]
                     for (snapshot, ack) in slots where snapshot.session?.isLive == true {
-                        if pending.sessions[snapshot.slot]?.hash == ack.hash {
+                        if previous.states[snapshot.slot] == ack {
                             revisions[String(snapshot.slot)] = ack.revision
                         }
                     }
@@ -109,19 +132,18 @@ struct CloudSync {
         try await exchange()
         // 先独立确认用量和在线状态。每轮都要收到本次服务端的明确声明，才可写会话（包括空标记）。
         if supportsSessions && !slots.isEmpty {
-            var sending = pending.sessions
-            var acknowledged = pending.sessions
-            for (snapshot, ack) in slots where pending.sessions[snapshot.slot]?.hash != ack.hash {
+            var sending = beforeUpload
+            var acknowledged = beforeUpload
+            for (snapshot, ack) in slots where previous.states[snapshot.slot] != ack {
                 guard let record = prepare(.session(snapshot: snapshot)) else { continue }
                 batch.append(record)
-                acknowledged[snapshot.slot] = ack
-                sending[snapshot.slot] = ack
-                sending[snapshot.slot]?.hash = nil
+                acknowledged.states[snapshot.slot] = ack
+                sending.states[snapshot.slot] = .init(content: .unknown, revision: ack.revision)
             }
             // 最多 12 个 32 KiB 槽位，含 Base64 仍小于单次请求上限。
             if !batch.records.isEmpty {
                 batch.sessionAck = acknowledged
-                try store.stageSessionUploads(sending, ifEpoch: epoch)
+                try store.saveSessionSlots(sending, ifEpoch: epoch)
                 try await exchange()
             }
         }
@@ -132,7 +154,7 @@ struct CloudSync {
     private struct Batch {
         var records: [CloudRecord] = []
         var acknowledged: [ClusterSnapshotDescriptor] = []
-        var sessionAck: [Int: ClusterSessionSnapshot.Acknowledgement]?
+        var sessionAck: UsageStore.SessionSlots?
         // CloudAPI 不转义斜杠。预留游标、订阅及外层 JSON 96 字节，每条另含 ID、版本和标点。
         private var bytes = 96
         private let recordOverhead = 128
