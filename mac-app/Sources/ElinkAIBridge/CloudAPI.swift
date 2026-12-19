@@ -24,10 +24,11 @@ struct CloudRecord: Codable, Equatable {
     let recordID: String
     let revision: Int64
     let sealed: String
+    var stream: String?
 
     enum CodingKeys: String, CodingKey {
         case recordID = "record_id"
-        case revision, sealed
+        case revision, sealed, stream
     }
 }
 
@@ -35,10 +36,12 @@ struct CloudPage: Decodable, Equatable {
     let cursor: Int64
     let records: [CloudRecord]
     let hasMore: Bool
+    var supportedStreams: [String]?
 
     enum CodingKeys: String, CodingKey {
         case cursor, records
         case hasMore = "has_more"
+        case supportedStreams = "supported_streams"
     }
 }
 
@@ -176,15 +179,18 @@ struct CloudAPI {
         _ = try await request("devices/\(id)", method: "DELETE", token: token, expected: 204)
     }
 
-    func sync(cursor: Int64, records: [CloudRecord], token: String) async throws -> CloudPage {
+    func sync(cursor: Int64, records: [CloudRecord], streams: [String]? = nil, token: String) async throws -> CloudPage {
         struct Upload: Encodable {
             let cursor: Int64
             let records: [CloudRecord]
+            let streams: [String]?
         }
         let encoder = JSONEncoder()
         encoder.outputFormatting = .withoutEscapingSlashes
-        let data = try encoder.encode(Upload(cursor: cursor, records: records))
-        let reply = try await request("sync", body: data, token: token)
+        let data = try encoder.encode(Upload(cursor: cursor, records: records, streams: streams))
+        // 能力协商后即使切到旧服务端，也不能让它把会话当成普通记录写入。
+        let path = records.contains { $0.stream != nil } ? "sync/streams" : "sync"
+        let reply = try await request(path, body: data, token: token)
         return try decode(CloudPage.self, from: reply)
     }
 
@@ -230,7 +236,7 @@ struct CloudAPI {
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw CloudAPIError.invalidResponse }
         switch status {
         case expected: return data
-        case 400 where path == "sync":
+        case 400 where path == "sync" || path == "sync/streams":
             guard let body = try? JSONDecoder().decode([String: String].self, from: data),
                   body["error"] == "invalid_request", body["field"] == "cursor" else {
                 throw CloudAPIError.invalidResponse

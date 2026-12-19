@@ -1784,6 +1784,7 @@ final class UsageStore {
             let saved = (same || migrating || resetRemoteRowsLocked(localNodeID: node))
                 && (!migrating || promoteOriginalsLocked(node))
                 && (same ? clearRemoteSessionsLocked() : clearCloudProgressLocked())
+                && (same || setMetadataValueLocked("cloud_session_sync", value: "0"))
                 && upsertCredentialsLocked(data)
                 && setMetadataValueLocked("cloud_generation", value: generation)
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
@@ -1804,34 +1805,60 @@ final class UsageStore {
     }
 
     // 同账号退出也清除对话。仅在删除了快照时回退游标，重登后可重新拉取未变的槽位。
-    private func clearRemoteSessionsLocked() -> Bool {
+    private func clearRemoteSessionsLocked(rewind: Bool = true) -> Bool {
         sqlite3_exec(db, "DELETE FROM cloud_sessions", nil, nil, nil) == SQLITE_OK
-            && (sqlite3_changes(db) == 0 || setMetadataValueLocked("cloud_cursor", value: "0"))
+            && (!rewind || sqlite3_changes(db) == 0 || setMetadataValueLocked("cloud_cursor", value: "0"))
     }
 
-    private func clearCloudProgressLocked() -> Bool {
+    var cloudSessionSyncEnabled: Bool {
+        queue.sync { currentGenerationLocked() && metadataValueLocked("cloud_session_sync").value == "1" }
+    }
+
+    // 扩大订阅范围时从头补拉，保留用量确认。切换后旧请求和其他进程都不能再写回旧订阅的进度。
+    func setCloudSessionSyncEnabled(_ enabled: Bool) throws {
+        try queue.sync {
+            guard db != nil, sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+                throw Self.cloudStoreError
+            }
+            let generation = UUID().uuidString
+            let saved = currentGenerationLocked()
+                && setMetadataValueLocked("cloud_session_sync", value: enabled ? "1" : "0")
+                && (enabled ? setMetadataValueLocked("cloud_cursor", value: "0") : clearRemoteSessionsLocked(rewind: false))
+                && setMetadataValueLocked("cloud_generation", value: generation)
+            guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
+            cloudGeneration = generation
+            clusterDataEpochValue += 1
+        }
+    }
+
+    private func clearCloudProgressLocked(keepSessionAck: Bool = false) -> Bool {
         let sql = """
         DELETE FROM cloud_ack;
         DELETE FROM cloud_live;
         DELETE FROM cloud_sessions;
-        DELETE FROM usage_metadata WHERE key = 'cloud_session_ack';
         """
         return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+            && (keepSessionAck || saveSessionAckLocked([:]))
             && setMetadataValueLocked("cloud_cursor", value: "0")
     }
 
     func resetCloudProgress(ifEpoch epoch: Int) throws {
         try queue.sync {
             guard db != nil, epoch == clusterDataEpochValue,
-                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK,
-                  finishTransactionLocked(currentGenerationLocked() && clearCloudProgressLocked()) else {
+                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
                 throw Self.cloudStoreError
             }
+            // 关闭后仍需知道哪些槽位待清空，游标失效不能取消清理。
+            let enabled = metadataValueLocked("cloud_session_sync")
+            let saved = currentGenerationLocked() && enabled.succeeded
+                && clearCloudProgressLocked(keepSessionAck: enabled.value != "1")
+            guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
         }
     }
 
     func cloudPending(ifEpoch epoch: Int) throws
-        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor], sessions: [Int: ClusterSessionSnapshot.Acknowledgement]) {
+        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor],
+            sessionsEnabled: Bool, sessions: [Int: ClusterSessionSnapshot.Acknowledgement]) {
         try queue.sync {
             guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
             let result = metadataValueLocked("cloud_cursor")
@@ -1841,10 +1868,11 @@ final class UsageStore {
             let descriptors = try manifestLocked(pendingOnly: true)
             guard currentGenerationLocked() else { throw Self.cloudStoreError }
             let ack = metadataValueLocked("cloud_session_ack")
-            guard ack.succeeded else { throw Self.cloudStoreError }
+            let enabled = metadataValueLocked("cloud_session_sync")
+            guard ack.succeeded, enabled.succeeded else { throw Self.cloudStoreError }
             let sessions = try ClusterCrypto.decoder.decode(
                 [Int: ClusterSessionSnapshot.Acknowledgement].self, from: Data((ack.value ?? "{}").utf8))
-            return (cursor, descriptors, sessions)
+            return (cursor, descriptors, enabled.value == "1", sessions)
         }
     }
 

@@ -224,6 +224,9 @@ final class AppRuntime {
     }
 
     private func observeFeedback() {
+        cluster.cloud.$sessionSyncEnabled.dropFirst().sink { [weak self] enabled in
+            if !enabled { self?.model.agentSessions.removeAll { $0.isRemote } }
+        }.store(in: &feedbackChanges)
         cluster.cloud.$syncing.combineLatest(cluster.cloud.$syncErrorMessage, cluster.cloud.$accountErrorMessage)
             .removeDuplicates(by: ==)
             .sink { [weak self] syncing, syncError, accountError in
@@ -719,7 +722,7 @@ final class AppRuntime {
         guard syncSessionPreference(), !loadingSessions else { return }
         loadingSessions = true
         let generation = sessionPollGeneration
-        sessionMonitor.includeCloudHistory = cluster.cloud.signedIn
+        sessionMonitor.includeCloudHistory = cluster.cloud.sessionSyncEnabled
         let account = accountGeneration
         hooks.pollSessions(sessionMonitor) { [weak self] sessions in
             guard let self, self.sessionPollGeneration == generation else { return }
@@ -727,7 +730,7 @@ final class AppRuntime {
             guard self.syncSessionPreference() else { return }
             self.status.updateSessions(sessions)
             let cloud = self.cluster.cloud
-            if account == self.accountGeneration && cloud.signedIn { cloud.localSessions = sessions }
+            if account == self.accountGeneration && cloud.sessionSyncEnabled { cloud.localSessions = sessions }
             let remote = ClusterSessionSnapshot.roots(cloud.remoteSessions)
             withAnimation(.easeOut(duration: 0.2)) {
                 self.model.agentSessions = remote.isEmpty ? sessions

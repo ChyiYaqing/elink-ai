@@ -30,6 +30,8 @@ final class CloudAccount: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var syncing = false
     @Published private(set) var lastSync: Date?
+    @Published private(set) var sessionSyncEnabled = false
+    @Published private(set) var sessionSyncWarning: String?
     @Published private(set) var syncErrorMessage: String?
     @Published private(set) var accountErrorMessage: String?
     @Published private(set) var devices: [CloudDevice] = []
@@ -63,9 +65,10 @@ final class CloudAccount: ObservableObject {
         self.store = store
         self.api = api
         identity = credentials.cloud
-        if credentials.cloud?.session != nil { remoteSessions = store.cloudSessions() }
+        sessionSyncEnabled = credentials.cloud?.session != nil && store.cloudSessionSyncEnabled
         deviceID = credentials.nodeID
         deviceName = String(credentials.nodeName.unicodeScalars.prefix(64))
+        if sessionSyncEnabled { remoteSessions = store.cloudSessions() }
     }
 
     deinit {
@@ -103,6 +106,8 @@ final class CloudAccount: ObservableObject {
         remoteSessions = []
         localSessions = nil
         identity = next
+        sessionSyncEnabled = signedIn && store.cloudSessionSyncEnabled
+        sessionSyncWarning = nil
         devices = []
         lastSync = nil
         syncErrorMessage = nil
@@ -237,6 +242,21 @@ final class CloudAccount: ObservableObject {
         }
     }
 
+    @MainActor
+    func setSessionSyncEnabled(_ enabled: Bool) {
+        guard signedIn, enabled != sessionSyncEnabled, checkIdentity() else { return }
+        do {
+            try store.setCloudSessionSyncEnabled(enabled)
+            localSessions = nil
+            remoteSessions = []
+            sessionSyncWarning = nil
+            sessionSyncEnabled = enabled
+            usageChanged()
+        } catch {
+            handle(error)
+        }
+    }
+
     @MainActor @discardableResult
     func syncNow() async -> Bool {
         guard let session = identity?.session, let manager, checkIdentity(sync: true) else { return false }
@@ -257,14 +277,19 @@ final class CloudAccount: ObservableObject {
             let live = await manager.cloudLiveStatus()
             let updates = try await CloudSync(store: store, api: api).run(
                 session: session, epoch: epoch, live: live, sessions: localSessions)
-            guard identity?.session == session, checkIdentity(sync: true) else { return false }
-            remoteSessions = store.cloudSessions()
-            manager.acceptCloudUpdates(updates)
+            guard identity?.session == session, store.clusterDataEpoch() == epoch,
+                  checkIdentity(sync: true) else { return false }
+            remoteSessions = sessionSyncEnabled ? store.cloudSessions() : []
+            manager.acceptCloudUpdates(updates.live)
+            sessionSyncWarning = updates.sessionQuotaExceeded
+                ? tr("云空间不足，Agent 会话未同步。用量和在线状态已同步。",
+                     "Cloud storage is full. Usage and live status synced, but Agent sessions didn’t.")
+                : nil
             lastSync = Date()
             setError(nil, sync: true)
         } catch {
-            if identity?.session == session, !(error is CancellationError) {
-                remoteSessions = store.cloudSessions()
+            if identity?.session == session, store.clusterDataEpoch() == epoch, !(error is CancellationError) {
+                remoteSessions = sessionSyncEnabled ? store.cloudSessions() : []
                 manager.restoreCloudUpdates()
                 handle(error, sync: true)
             }
