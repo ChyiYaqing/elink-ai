@@ -189,10 +189,10 @@ final class StatusService {
         var value = input
         if self.usage.accountsInvalid {
             value.quota = ProviderUsage(error: tr("accounts.json 配置无效", "Invalid accounts.json"))
-        } else if let accounts = self.usage.accounts(for: provider), let first = accounts.first {
-            // Never fill a named account's missing windows from unattributed session logs.
-            value.accounts = accounts
-            value.quota = first.usage
+        } else if let accounts = self.usage.accounts(for: provider) {
+            // An unavailable named pool must not enable automatic discovery or inherit log windows.
+            value.accounts = accounts.isEmpty ? nil : accounts
+            value.quota = accounts.first?.usage ?? ProviderUsage()
         } else {
             let observations = usages()
             let accounts = observations.compactMap { usage -> QuotaAccount? in

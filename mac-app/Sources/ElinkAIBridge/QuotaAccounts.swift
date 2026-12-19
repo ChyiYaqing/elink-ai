@@ -169,7 +169,7 @@ final class AccountPoller {
     private let cache: UsageStore?
     private let queue = DispatchQueue(label: "ai.elink.account", qos: .utility)
     private let lock = NSLock()
-    private var last = ProviderUsage()
+    private var last: ProviderUsage? = ProviderUsage()
     private var nextAllowed = Date.distantPast
     private let request: (URLRequest) -> UsageFetcher.HTTPOutcome?
     private var client: UsageFetcher?
@@ -183,8 +183,9 @@ final class AccountPoller {
         self.request = request
     }
 
-    var snapshot: QuotaAccount {
-        QuotaAccount(id: profile.id, label: profile.label, usage: lock.holding { last }).current(at: Date())
+    var snapshot: QuotaAccount? {
+        guard let usage = lock.holding({ last }) else { return nil }
+        return QuotaAccount(id: profile.id, label: profile.label, usage: usage).current(at: Date())
     }
 
     func poll(force: Bool, group: DispatchGroup) {
@@ -192,10 +193,14 @@ final class AccountPoller {
             guard force || Date() >= nextAllowed else { return }
             let fresh = read()
             let delay = UsageFetcher.backoffInterval(retryAfter: client?.takeRetryAfter(),
-                                                      rateLimited: fresh.error?.contains("429") == true)
+                                                      rateLimited: fresh?.error?.contains("429") == true)
             nextAllowed = Date().addingTimeInterval(delay)
+            guard let fresh else {
+                lock.holding { last = nil }
+                return
+            }
             lock.holding {
-                last = profile.source == "statusline" ? fresh : UsageFetcher.keepLastGood(old: last, new: fresh)
+                last = profile.source == "statusline" ? fresh : UsageFetcher.keepLastGood(old: last ?? ProviderUsage(), new: fresh)
             }
             if let binding { cache?.cacheUsage(provider: binding, usage: fresh) }
         }
@@ -205,7 +210,7 @@ final class AccountPoller {
         ProviderUsage(error: tr("账号数据不可用", "Account data unavailable"))
     }
 
-    private func read() -> ProviderUsage {
+    private func read() -> ProviderUsage? {
         if profile.source == "keychain" {
             guard let token = try? ElinkClaudeTokenStore.shared.token() else { return unavailable }
             return authenticated(Data(token.utf8)).fetchClaude(token: token)

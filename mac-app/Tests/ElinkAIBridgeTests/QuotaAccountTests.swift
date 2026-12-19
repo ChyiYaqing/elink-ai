@@ -262,7 +262,7 @@ final class QuotaAccountTests: XCTestCase {
                           ClusterCrypto.protectedQuotaID(rawGemini, clusterKey: otherCluster))
     }
 
-    private func geminiDevice(agy: Bool, project: String?, status: Int = 200,
+    private func geminiDevice(agy: Bool, project: String?, status: @escaping () -> Int = { 200 },
                               subject: String = "private-sub") throws -> UsageFetcher {
         let token = try jwt(["iss": "https://accounts.google.com", "sub": subject, "email": "cli@example.test"])
         let data = try JSONSerialization.data(withJSONObject: ["access_token": "secret-" + (project ?? "other"),
@@ -281,7 +281,7 @@ final class QuotaAccountTests: XCTestCase {
                 if request.url?.path.hasSuffix(":loadCodeAssist") == true {
                     return project.map { outcome(#"{"cloudaicompanionProject":"\#($0)"}"#) }
                 }
-                return outcome(#"{"buckets":[{"modelId":"gemini-pro","remainingFraction":0.5}]}"#, status)
+                return outcome(#"{"buckets":[{"modelId":"gemini-pro","remainingFraction":0.5}]}"#, status())
             })
     }
 
@@ -322,28 +322,87 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(merged.filter { $0.id == cli.accounts?.first?.id }.count, 1)
     }
 
-    func testGeminiCLIFailureWithoutProjectDoesNotDisappearBehindStatusline() throws {
+    func testForbiddenGeminiCLIIsAbsentEvenAfterSuccessfulQuota() throws {
+        var code = 200
+        let fetcher = try geminiDevice(agy: false, project: "one", status: { code })
+        XCTAssertEqual(refresh(fetcher).gemini.primary.percent, 50)
+        code = 429
+        let limited = refresh(fetcher).gemini
+        XCTAssertEqual(limited.primary.percent, 50)
+        XCTAssertTrue(limited.error?.contains("429") == true)
+        code = 403
+        let forbidden = refresh(fetcher).gemini
+        XCTAssertNil(forbidden.accounts)
+        XCTAssertNil(forbidden.error)
+        XCTAssertFalse(forbidden.quota.hasWindows)
+        code = 200
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.count, 1)
+    }
+
+    func testForbiddenNamedGeminiCLIDoesNotFallBackToAutomaticDiscovery() throws {
+        try write("gemini-oauth", ["access_token": "test"])
+        let accounts = QuotaConfiguration.load(from: try write("accounts.json", [
+            "gemini": [profile("work", "gemini-oauth")]
+        ]))
+        try write("agy", ["email": "other@example.test", "quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        let fetcher = UsageFetcher(accounts: accounts,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeStatuslinePath: root.appendingPathComponent("none").path,
+            antigravityStatuslinePath: root.appendingPathComponent("agy").path,
+            requestHandler: { [self] _ in outcome("{}", 403) })
+        let status = refresh(fetcher).gemini
+        XCTAssertNil(status.accounts)
+        XCTAssertNil(status.error)
+        XCTAssertFalse(status.quota.hasWindows)
+    }
+
+    func testAntigravityStatuslineMustMatchLoginEvenWhenUsageFailsOrFileChanges() throws {
         let file = try write("agy", ["email": "agy@example.test", "quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
         try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: file.path)
-        let fetcher = try geminiDevice(agy: false, project: nil, status: 403)
+        let fetcher = try geminiDevice(agy: false, project: nil, status: { 403 })
         let status = refresh(fetcher).gemini
-        XCTAssertEqual(status.accounts?.count, 2)
+        XCTAssertEqual(status.accounts?.count, 1)
         XCTAssertNil(status.error)
         XCTAssertEqual(status.weekly.percent, 75)
-        XCTAssertTrue(status.accounts?.last?.usage.error?.contains("403") == true)
-        XCTAssertFalse(status.accounts?.last?.usage.hasWindows == true)
 
         try write("agy", ["email": "switched@example.test", "quota": ["gemini-5h": ["remaining_fraction": 0.5]]])
         let next = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
-        XCTAssertEqual(next.primary.percent, 50)
-        XCTAssertNil(next.weekly.percent)
-        XCTAssertNotEqual(next.accounts?.first?.id, status.accounts?.first?.id)
-        XCTAssertEqual(next.accounts?.last, status.accounts?.last)
+        XCTAssertEqual(next.weekly.percent, 75)
+        XCTAssertNil(next.primary.percent)
+        XCTAssertEqual(next.accounts?.first?.id, status.accounts?.first?.id)
+        let failed = refresh(fetcher).gemini
+        XCTAssertNil(failed.accounts)
+        XCTAssertFalse(failed.quota.hasWindows)
+
+        try write("agy", ["email": "AGY@example.test", "quota": ["gemini-5h": ["remaining_fraction": 0.5]]])
+        let matching = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertEqual(matching.primary.percent, 50)
+        XCTAssertNil(matching.weekly.percent)
+        XCTAssertEqual(matching.accounts?.first?.id, status.accounts?.first?.id)
+    }
+
+    func testAntigravityLogoutDropsStaleIdentityEvenWithUnexpiredWindows() throws {
+        let file = try write("agy", ["email": "old@example.test", "quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        var login: Data? = Data("Signed in as old@example.test (Google OAuth).".utf8)
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeStatuslinePath: root.appendingPathComponent("none").path,
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: file.path,
+            antigravityUsageProvider: { nil }, antigravityLoginProvider: { login })
+        XCTAssertNil(StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini.accounts)
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.count, 1)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-900)], ofItemAtPath: file.path)
+        login = nil
+        let signedOut = refresh(fetcher).gemini
+        XCTAssertNil(signedOut.accounts)
+        XCTAssertFalse(signedOut.quota.hasWindows)
     }
 
     func testGeminiCLIRetainsIdentityWhenRenewalFails() throws {
         let valid = refresh(try geminiDevice(agy: false, project: "one")).gemini
-        let expired = refresh(try geminiDevice(agy: true, project: "two", status: 401)).gemini
+        let expired = refresh(try geminiDevice(agy: true, project: "two", status: { 401 })).gemini
         XCTAssertEqual(expired.accounts?.count, 2)
         XCTAssertEqual(expired.accounts?.last?.id, valid.accounts?.first?.id)
         XCTAssertNotNil(expired.accounts?.last?.usage.error)
@@ -443,6 +502,8 @@ final class QuotaAccountTests: XCTestCase {
         fields = #""email":"a@example.test","#
         nested = #""account":{"email":"b@example.test"},"#
         XCTAssertNil(refresh(fetcher).gemini.accounts)
+        fields = ""
+        XCTAssertNil(refresh(fetcher).gemini.accounts, "A different embedded email cannot override the current login")
         nested = ""
         XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.id, initial.id)
     }
@@ -502,6 +563,12 @@ final class QuotaAccountTests: XCTestCase {
 
         login = Data("Signed in as other@example.test (Google OAuth).".utf8)
         cli = cli.replacingOccurrences(of: #""command":"#, with: #""email":"owner@example.test","command":"#)
+        let conflict = refresh(fetcher).gemini
+        XCTAssertNil(conflict.accounts)
+        XCTAssertFalse(conflict.quota.hasWindows)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "other@example.test")
+
+        login = nil
         XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.email, "owner@example.test")
         XCTAssertNil(fetcher.localAccounts.antigravity)
     }
@@ -596,6 +663,11 @@ final class QuotaAccountTests: XCTestCase {
             XCTAssertTrue(restored.isCached)
             XCTAssertTrue(restored.error?.contains("429") == true)
         }
+
+        let forbidden = refresh(make(403, token: token)).gemini
+        XCTAssertNil(forbidden.accounts)
+        XCTAssertFalse(forbidden.quota.hasWindows)
+        XCTAssertNil(forbidden.error)
 
         let switched = make(429, token: token, scope: "second")
         XCTAssertNil(switched.codex.primary.percent)
