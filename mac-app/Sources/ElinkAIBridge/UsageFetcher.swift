@@ -83,6 +83,11 @@ final class UsageFetcher {
         if primary.isCached, primary.quotaOwnerID == nil {
             return [Self.mergeGeminiFallback(live: live, stale: primary)]
         }
+        // 没有 Google sub 时，实时 CLI 额度仍可独立显示，不能归给旧缓存的账号。
+        if primary.isCached, live.hasWindows, let date = primary.fetchedAt,
+           now.timeIntervalSince(date) > Self.antigravityCacheFreshness {
+            return [live, primary]
+        }
         return [primary]
     }
 

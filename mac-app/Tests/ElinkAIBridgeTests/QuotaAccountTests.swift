@@ -263,10 +263,12 @@ final class QuotaAccountTests: XCTestCase {
     }
 
     private func geminiDevice(agy: Bool, project: String?, status: @escaping () -> Int = { 200 },
-                              subject: String = "private-sub") throws -> UsageFetcher {
-        let token = try jwt(["iss": "https://accounts.google.com", "sub": subject, "email": "cli@example.test"])
-        let data = try JSONSerialization.data(withJSONObject: ["access_token": "secret-" + (project ?? "other"),
-                                                               "id_token": token])
+                              subject: String? = "private-sub") throws -> UsageFetcher {
+        var credentials = ["access_token": "secret-" + (project ?? "other")]
+        if let subject {
+            credentials["id_token"] = try jwt(["iss": "https://accounts.google.com", "sub": subject, "email": "cli@example.test"])
+        }
+        let data = try JSONSerialization.data(withJSONObject: credentials)
         return UsageFetcher(
             claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
             codexCredentialsProvider: { .failure(.missingCodexFile) },
@@ -333,6 +335,32 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(merged.count, 3)
         XCTAssertEqual(merged.first?.id, accounts.first?.id)
         XCTAssertEqual(merged.filter { $0.id == cli.accounts?.first?.id }.count, 1)
+    }
+
+    func testAnonymousGeminiCLIStaysNodeScopedAlongsideStaleAntigravity() throws {
+        let file = try write("agy", ["email": "agy@example.test", "quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-900)], ofItemAtPath: file.path)
+        let status = refresh(try geminiDevice(agy: false, project: "one", subject: nil)).gemini
+        let rows = try XCTUnwrap(status.accounts)
+        XCTAssertEqual(status.primary.percent, 50)
+        XCTAssertEqual(rows.map(\.usage.primary.percent), [50, nil])
+        XCTAssertEqual(rows.map(\.usage.weekly.percent), [nil, 75])
+        XCTAssertEqual(rows.first?.label, "Gemini CLI")
+        XCTAssertEqual(rows.first?.unidentified, true)
+        XCTAssertTrue(rows.first?.id.hasPrefix("node-") == true)
+        XCTAssertEqual(rows.last?.geminiProduct, "Antigravity")
+        XCTAssertTrue(rows.last?.usage.isCached == true)
+    }
+
+    func testExpiredRemoteAntigravityDoesNotDisplaceLocalGeminiCLI() throws {
+        let now = Date()
+        let local = refresh(try geminiDevice(agy: false, project: "one")).gemini
+        var remote = refresh(try geminiDevice(agy: true, project: "one", status: { 403 })).gemini
+        remote.accounts?[0].usage.weekly.resetAt = now.addingTimeInterval(-1)
+        let rows = try XCTUnwrap(ClusterManager.mergeAccounts([(now, remote), (now, local)], now: now))
+        XCTAssertEqual(rows.map(\.geminiProduct), ["Gemini CLI", "Antigravity"])
+        XCTAssertEqual(rows.first?.usage.primary.percent, 50)
+        XCTAssertEqual(rows.last?.usage.hasWindows, false)
     }
 
     func testGeminiCLIBackoffDoesNotPauseOtherAutomaticSources() throws {

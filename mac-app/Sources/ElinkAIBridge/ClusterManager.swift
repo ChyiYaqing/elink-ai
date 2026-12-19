@@ -550,7 +550,7 @@ final class ClusterManager: ObservableObject {
         }
         // A CLI-only Mac can learn about the primary Antigravity pool from a peer.
         if merged.first?.geminiProduct == "Gemini CLI",
-           let index = merged.firstIndex(where: { $0.geminiProduct == "Antigravity" }) {
+           let index = merged.firstIndex(where: { $0.geminiProduct == "Antigravity" && $0.usage.hasWindows }) {
             let primary = merged.remove(at: index)
             merged.insert(primary, at: 0)
         }

@@ -197,8 +197,8 @@ final class StatusService {
             let observations = usages()
             let accounts = observations.compactMap { usage -> QuotaAccount? in
                 if observations.count > 1, usage.quotaOwnerID == nil {
-                    // Keep anonymous agy windows node-scoped alongside an identified CLI account.
-                    return QuotaIdentity.node(cluster?.nodeID ?? "local", name: "Antigravity", usage: usage)
+                    let product = usage.quotaSource?.hasPrefix("gemini-code-assist:") == true ? "Gemini CLI" : "Antigravity"
+                    return QuotaIdentity.node(cluster?.nodeID ?? "local", name: product, usage: usage)
                 }
                 return QuotaIdentity.automatic(usage) { identity in
                     cluster?.protectedQuotaID(identity) ?? ClusterCrypto.protectedQuotaID(identity)
