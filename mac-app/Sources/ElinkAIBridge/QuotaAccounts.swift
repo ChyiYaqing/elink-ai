@@ -4,7 +4,7 @@ import Foundation
 /// Only a safe label and opaque ID travel with quota, never an email, path or login.
 struct QuotaAccount: Codable, Equatable, Identifiable {
     let id: String
-    let label: String
+    var label: String
     var usage: ProviderUsage
     var unidentified: Bool? = nil
     var sourceNode: String? = nil
@@ -16,6 +16,12 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
     }
 
     var displayName: String { email ?? label }
+
+    // The safe label is also available on peers, where collector metadata is absent.
+    var geminiProduct: String? {
+        guard id.hasPrefix("auto-") else { return nil }
+        return ["Antigravity", "Gemini CLI"].first { label == QuotaIdentity.automaticLabel(id, product: $0) }
+    }
 
     var status: AgentStatus {
         var value = AgentStatus()
@@ -81,11 +87,22 @@ enum QuotaIdentity {
         return value
     }
 
+    static func automaticLabel(_ id: String, product: String? = nil) -> String {
+        let prefix = product ?? tr("账号", "Account")
+        return "\(prefix) \(id.suffix(6).uppercased())"
+    }
+
     static func automatic(_ usage: ProviderUsage,
                           protect: (String) -> String) -> QuotaAccount? {
         guard let identity = usage.quotaOwnerID else { return nil }
         let id = protect(identity)
-        let label = tr("账号 \(id.suffix(6).uppercased())", "Account \(id.suffix(6).uppercased())")
+        let product: String?
+        switch usage.quotaSource?.split(separator: ":").first {
+        case "antigravity-live", "antigravity-statusline": product = "Antigravity"
+        case "gemini-code-assist": product = "Gemini CLI"
+        default: product = nil
+        }
+        let label = automaticLabel(id, product: product)
         return QuotaAccount(id: id, label: label, usage: usage, email: usage.accountEmail)
     }
 

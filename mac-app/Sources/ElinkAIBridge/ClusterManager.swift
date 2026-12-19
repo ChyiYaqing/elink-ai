@@ -532,7 +532,7 @@ final class ClusterManager: ObservableObject {
         guard !candidates.isEmpty else { return nil }
         let local = statuses.last?.1.accounts?.map(\.id) ?? []
         let ids = local + candidates.keys.filter { !local.contains($0) }.sorted()
-        return ids.prefix(32).compactMap { id in
+        var merged = ids.prefix(32).compactMap { id -> QuotaAccount? in
             guard let rows = candidates[id],
                   let status = preferredUsageStatus(rows.map { ($0.date, $0.account.status) },
                                                     now: now, errorFreeTolerance: 0) else { return nil }
@@ -542,8 +542,19 @@ final class ClusterManager: ObservableObject {
                 .first?.account
             // Peers never send the email; keep this Mac's own when theirs is newer.
             chosen?.email = rows.compactMap(\.account.email).first
+            // An older peer can supply fresher usage but only a generic label.
+            if let labeled = rows.first(where: { $0.account.geminiProduct != nil }) {
+                chosen?.label = labeled.account.label
+            }
             return chosen
         }
+        // A CLI-only Mac can learn about the primary Antigravity pool from a peer.
+        if merged.first?.geminiProduct == "Gemini CLI",
+           let index = merged.firstIndex(where: { $0.geminiProduct == "Antigravity" }) {
+            let primary = merged.remove(at: index)
+            merged.insert(primary, at: 0)
+        }
+        return merged
     }
 
     static func preferredUsageStatus(_ statuses: [(Date, AgentStatus)], now: Date,

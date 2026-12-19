@@ -16,7 +16,8 @@ final class UsageFetcher {
     private let cacheStore: UsageStore?
     private var storedClaude = ProviderUsage()
     private var storedCodex = ProviderUsage()
-    private var storedGemini = ProviderUsage()
+    private var storedAntigravity: ProviderUsage?
+    private var storedGeminiCLI = ProviderUsage()
     private var geminiAccessTokenCache: (identity: String, token: String, expiresAt: Date)?
     private var geminiProjectIDCache: (identity: String, projectID: String)?
     private var fetching = false
@@ -45,28 +46,35 @@ final class UsageFetcher {
 
     var claude: ProviderUsage { lock.holding { Self.discardingExpiredWindows(storedClaude) } }
     var codex: ProviderUsage { lock.holding { Self.discardingExpiredWindows(storedCodex) } }
-    var gemini: ProviderUsage {
-        // antigravity.json 是本地 statusLine 缓存，无 API 限流成本；文件有更新鲜的
-        // 写入时直接同步，避免卡片滞后于 120 秒定时轮询。
+    var gemini: ProviderUsage { geminiUsages.first ?? ProviderUsage() }
+
+    var geminiUsages: [ProviderUsage] {
+        // statusLine 可在两次轮询之间更新，只替换 Antigravity 的整份快照。
         let now = Date()
-        let current = lock.holding { storedGemini }
+        let last = lock.holding { storedAntigravity?.fetchedAt }
         if let attrs = try? FileManager.default.attributesOfItem(atPath: antigravityStatuslineFilePath),
            let modified = attrs[.modificationDate] as? Date,
            modified <= now,
            now.timeIntervalSince(modified) <= Self.antigravityCacheFreshness,
-           current.fetchedAt.map({ modified > $0 }) ?? true,
+           last.map({ modified > $0 }) ?? true,
            let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath, now: now),
            cached.fresh {
-            let updated = lock.holding { () -> ProviderUsage in
-                if storedGemini.fetchedAt.map({ modified > $0 }) ?? true {
-                    storedGemini = cached.usage
+            lock.holding {
+                if storedAntigravity?.fetchedAt.map({ modified > $0 }) ?? true {
+                    storedAntigravity = cached.usage
                     storedLocalAccounts.antigravity = nil
                 }
-                return storedGemini
             }
-            return Self.discardingExpiredWindows(updated, now: now)
         }
-        return Self.discardingExpiredWindows(current, now: now)
+        let (agy, cli) = lock.holding { (storedAntigravity, storedGeminiCLI) }
+        let live = Self.discardingExpiredWindows(cli, now: now)
+        guard let agy else { return [live] }
+        let primary = Self.discardingExpiredWindows(agy, now: now)
+        if live.quotaOwnerID != nil { return [primary, live] }
+        if primary.isCached, primary.quotaOwnerID == nil {
+            return [Self.mergeGeminiFallback(live: live, stale: primary)]
+        }
+        return [primary]
     }
 
     func accounts(for provider: String) -> [QuotaAccount]? {
@@ -213,8 +221,9 @@ final class UsageFetcher {
             let claude = self.accountPollers["claude"] == nil ? self.fetchClaude(userInitiated: force) : ProviderUsage()
             let codex = self.accountPollers["codex"] == nil ? self.fetchCodex() : ProviderUsage()
             var local = LocalAccounts()
-            let gemini = self.accountPollers["gemini"] == nil
-                ? self.fetchGemini(localLogin: &local.antigravity) : ProviderUsage()
+            let automaticGemini = self.accountPollers["gemini"] == nil
+            let agy = automaticGemini ? self.fetchAntigravity(localLogin: &local.antigravity) : nil
+            let cli = automaticGemini ? self.fetchGeminiFromAPI() : ProviderUsage()
             if self.accountPollers["claude"] == nil, claude.quotaOwnerID == nil,
                let email = Self.claudeConfigAccount(self.claudeConfigProvider())?["emailAddress"] as? String {
                 local.claude = AccountCrypto.normalizedEmail(email)
@@ -223,17 +232,21 @@ final class UsageFetcher {
                 self.storedLocalAccounts = local
                 self.storedClaude = Self.keepLastGood(old: self.storedClaude, new: claude)
                 self.storedCodex = Self.keepLastGood(old: self.storedCodex, new: codex)
-                self.storedGemini = Self.keepLastGood(old: self.storedGemini, new: gemini)
+                self.storedAntigravity = agy.map {
+                    Self.keepLastGood(old: self.storedAntigravity ?? ProviderUsage(), new: $0)
+                }
+                self.storedGeminiCLI = Self.keepLastGood(old: self.storedGeminiCLI, new: cli)
                 let rateLimited = claude.error?.contains("429") == true
                     || codex.error?.contains("429") == true
-                    || gemini.error?.contains("429") == true
+                    || cli.error?.contains("429") == true
                 self.nextAllowed = Date().addingTimeInterval(
                     Self.backoffInterval(retryAfter: self.pendingRetryAfter, rateLimited: rateLimited))
                 self.pendingRetryAfter = nil
-                let summary = "usage claude=\(Self.describe(claude)) codex=\(Self.describe(codex)) gemini=\(Self.describe(gemini))"
+                let summary = "usage claude=\(Self.describe(claude)) codex=\(Self.describe(codex))"
+                    + " agy=\(agy.map(Self.describe) ?? "n/a") gemini=\(Self.describe(cli))"
                 if summary != self.lastLogSummary {
                     self.lastLogSummary = summary
-                    if claude.error != nil || codex.error != nil || gemini.error != nil {
+                    if claude.error != nil || codex.error != nil || cli.error != nil {
                         Log.warning(summary, category: "usage")
                     } else {
                         Log.info(summary, category: "usage")
@@ -1040,48 +1053,19 @@ final class UsageFetcher {
         return Self.geminiCredentials(fileData: data)
     }
 
-    private func resolveGeminiAccessToken(
-        forceRefresh: Bool = false
-    ) -> Result<(token: String, identity: String, quotaSubject: String?), CredentialError>? {
-        let now = Date()
-        guard let diskResult = geminiCredentialsProvider() else {
-            geminiAccessTokenCache = nil
-            geminiProjectIDCache = nil
-            return nil
+    private func resolveGeminiAccessToken(_ creds: GeminiCredentials, forceRefresh: Bool) -> String? {
+        let identity = creds.cacheIdentity
+        if geminiAccessTokenCache?.identity != identity { geminiAccessTokenCache = nil }
+        if geminiProjectIDCache?.identity != identity { geminiProjectIDCache = nil }
+        if !forceRefresh, creds.accessTokenIsValid() { return creds.accessToken }
+        if !forceRefresh, let cached = geminiAccessTokenCache,
+           cached.expiresAt.timeIntervalSinceNow > 60 {
+            return cached.token
         }
-        switch diskResult {
-        case let .failure(error):
-            geminiAccessTokenCache = nil
-            geminiProjectIDCache = nil
-            return .failure(error)
-        case let .success(creds):
-            let identity = creds.cacheIdentity
-            if geminiAccessTokenCache?.identity != identity {
-                geminiAccessTokenCache = nil
-            }
-            if geminiProjectIDCache?.identity != identity {
-                geminiProjectIDCache = nil
-            }
-            if !forceRefresh, creds.accessTokenIsValid(at: now), let token = creds.accessToken {
-                return .success((token, identity, creds.quotaSubject))
-            }
-            if !forceRefresh, let cached = geminiAccessTokenCache,
-               cached.expiresAt.timeIntervalSince(now) > 60 {
-                return .success((cached.token, identity, creds.quotaSubject))
-            }
-            guard let refreshToken = creds.refreshToken else {
-                return .failure(.expiredGeminiCredentials)
-            }
-            guard let refreshed = refreshGeminiOAuthToken(refreshToken: refreshToken) else {
-                return .failure(.expiredGeminiCredentials)
-            }
-            geminiAccessTokenCache = (
-                identity: identity,
-                token: refreshed.token,
-                expiresAt: refreshed.expiresAt
-            )
-            return .success((refreshed.token, identity, creds.quotaSubject))
-        }
+        guard let refreshToken = creds.refreshToken,
+              let refreshed = refreshGeminiOAuthToken(refreshToken: refreshToken) else { return nil }
+        geminiAccessTokenCache = (identity, refreshed.token, refreshed.expiresAt)
+        return refreshed.token
     }
 
     private func refreshGeminiOAuthToken(refreshToken: String) -> (token: String, expiresAt: Date)? {
@@ -1151,10 +1135,7 @@ final class UsageFetcher {
         return nil
     }
 
-    private func fetchGemini(localLogin: inout String?) -> ProviderUsage {
-        // 1. 优先调用官方子命令 `agy usage --json`：直接拿实时权威的 4 组配额
-        //    （gemini-5h / gemini-weekly / 3p-5h / 3p-weekly），不依赖 statusLine
-        //    配置，也不受旧 Gemini CLI 个人账号 403 限制。
+    private func fetchAntigravity(localLogin: inout String?) -> ProviderUsage? {
         let cli = fetchGeminiFromAntigravityCLI()
         if let cli, cli.usage.quotaOwnerID != nil { return cli.usage }
         let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath)
@@ -1170,13 +1151,10 @@ final class UsageFetcher {
             observed.isCached = true
             return observed
         }
-        // 2. 未安装 agy 或命令失败时，退回本地 statusLine 缓存与 Code Assist API。
-        if let cached, cached.fresh { return cached.usage }
-        var live = fetchGeminiFromAPI()
-        if live.quotaSource == nil {
-            live = QuotaIdentity.bound(live, source: "gemini-unavailable")
-        }
-        return Self.mergeGeminiFallback(live: live, stale: cached?.usage)
+        guard let cached else { return nil }
+        var usage = cached.usage
+        usage.isCached = !cached.fresh
+        return usage
     }
 
     private func fetchGeminiFromAntigravityCLI() -> (usage: ProviderUsage, login: String?)? {
@@ -1320,13 +1298,8 @@ final class UsageFetcher {
         return value
     }
 
-    /// API 拿到任一窗口就整份用 API 的：两个来源各窗口的采集时间不同，而
-    /// UsageWindow 不带时间，拼起来会把旧窗口当成本轮数据。API 完全没数据时
-    /// 才退回旧缓存，标为缓存（让 keepLastGood 的时间戳检查保住内存里更新的
-    /// 值），并保留 API 的错误，429 退避靠它识别；但个人账号调 Code Assist
-    /// 固定返回 HTTP 403，有 statusLine 缓存兜底时不挂这条常驻报错。
-    ///
-    /// 不把另一个登录来源的 Claude/GPT 桶拼进 API 的账号额度。
+    /// 仅在两个来源都无法识别账号时保留旧的匿名回退行为。
+    /// UsageWindow 不带时间，不能把旧缓存的窗口拼进 API 的快照。
     static func mergeGeminiFallback(live: ProviderUsage, stale: ProviderUsage?) -> ProviderUsage {
         guard let stale else { return live }
         guard !live.hasWindows else { return live }
@@ -1336,44 +1309,36 @@ final class UsageFetcher {
         return usage
     }
 
-    func fetchGeminiFromAPI(useEnvironment: Bool = true) -> ProviderUsage {
-        guard let tokenResult = resolveGeminiAccessToken() else {
+    func fetchGeminiFromAPI(useEnvironment: Bool = true, forceRefresh: Bool = false) -> ProviderUsage {
+        let result = geminiCredentialsProvider()
+        guard case let .success(creds) = result else {
+            geminiAccessTokenCache = nil
+            geminiProjectIDCache = nil
+            if case let .failure(error) = result {
+                return QuotaIdentity.bound(ProviderUsage(error: error.localizedDescription), source: "gemini-unavailable")
+            }
             return ProviderUsage()
         }
-        var token: String
-        var identity: String
-        var quotaSubject: String?
-        switch tokenResult {
-        case let .success(value):
-            token = value.token
-            identity = value.identity
-            quotaSubject = value.quotaSubject
-        case let .failure(error):
-            return ProviderUsage(error: error.localizedDescription)
-        }
-        var projectID = resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
-        var outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
-        if outcome?.status == 401 {
-            if let retryResult = resolveGeminiAccessToken(forceRefresh: true) {
-                switch retryResult {
-                case let .success(refreshed):
-                    token = refreshed.token
-                    let sameAccount = refreshed.identity == identity
-                    identity = refreshed.identity
-                    quotaSubject = refreshed.quotaSubject
-                    projectID = (sameAccount ? projectID : nil)
-                        ?? resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
-                    outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
-                case let .failure(error):
-                    return ProviderUsage(error: error.localizedDescription)
-                }
-            }
-        }
+        let identity = creds.cacheIdentity
+        var projectID: String?
         func attributed(_ usage: ProviderUsage) -> ProviderUsage {
             guard useEnvironment else { return usage } // Explicit file profiles retain their own binding.
-            let owner = QuotaIdentity.account("gemini-code-assist", parts: [quotaSubject, projectID])
-            return automaticUsage(usage, source: "gemini-code-assist", credential: identity,
-                                  localOwner: owner, requestScope: projectID)
+            // Keep the disk cache project-specific. The published pool belongs to
+            // the Google subject even if project discovery or token renewal fails.
+            let source = "gemini-code-assist"
+            let scope = QuotaIdentity.account(source, parts: [creds.quotaSubject, projectID])
+            var value = automaticUsage(usage, source: source, credential: identity,
+                                       localOwner: scope, requestScope: projectID)
+            value.quotaOwnerID = QuotaIdentity.account(source, parts: [creds.quotaSubject])
+            return value
+        }
+        guard let token = resolveGeminiAccessToken(creds, forceRefresh: forceRefresh) else {
+            return attributed(ProviderUsage(error: CredentialError.expiredGeminiCredentials.localizedDescription))
+        }
+        projectID = resolveGeminiProjectID(token: token, identity: identity, useEnvironment: useEnvironment)
+        let outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
+        if outcome?.status == 401, !forceRefresh {
+            return fetchGeminiFromAPI(useEnvironment: useEnvironment, forceRefresh: true)
         }
         guard let outcome else {
             return attributed(ProviderUsage(error: tr("Gemini 用量请求失败", "Gemini usage request failed")))
@@ -1397,10 +1362,9 @@ final class UsageFetcher {
         ("~/.cache/statusline/antigravity.json" as NSString).expandingTildeInPath
     }
 
-    /// statusLine 缓存在这个时长内视为新鲜，直接使用而不请求 API。
+    /// statusLine 缓存在这个时长内视为新鲜。
     static let antigravityCacheFreshness: TimeInterval = 10 * 60
 
-    /// `fresh` 为 false 表示缓存仍可作兜底，但应先尝试 API。
     static func cachedAntigravityGeminiUsage(
         path: String = antigravityStatuslinePath,
         now: Date = Date()

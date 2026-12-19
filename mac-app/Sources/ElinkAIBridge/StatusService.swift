@@ -82,9 +82,9 @@ final class StatusService {
         var value = input
         return lock.holding {
             value.generatedAt = Date()
-            value.claude = overlay(value.claude, provider: "claude", usage: usage.claude)
-            value.codex = overlay(value.codex, provider: "codex", usage: usage.codex)
-            value.gemini = overlay(value.gemini, provider: "gemini", usage: usage.gemini)
+            value.claude = overlay(value.claude, provider: "claude", usages: [usage.claude])
+            value.codex = overlay(value.codex, provider: "codex", usages: [usage.codex])
+            value.gemini = overlay(value.gemini, provider: "gemini", usages: usage.geminiUsages)
             value.usageFetchedAt = Self.latestUsageFetchedAt(
                 claude: value.claude.usageFetchedAt,
                 codex: value.codex.usageFetchedAt,
@@ -185,7 +185,7 @@ final class StatusService {
         return String(printable.prefix(limit))
     }
 
-    private func overlay(_ input: AgentStatus, provider: String, usage: @autoclosure () -> ProviderUsage) -> AgentStatus {
+    private func overlay(_ input: AgentStatus, provider: String, usages: @autoclosure () -> [ProviderUsage]) -> AgentStatus {
         var value = input
         if self.usage.accountsInvalid {
             value.quota = ProviderUsage(error: tr("accounts.json 配置无效", "Invalid accounts.json"))
@@ -194,14 +194,23 @@ final class StatusService {
             value.accounts = accounts
             value.quota = first.usage
         } else {
-            let usage = usage()
-            let account = QuotaIdentity.automatic(usage, protect: { identity in
-                cluster?.protectedQuotaID(identity) ?? ClusterCrypto.protectedQuotaID(identity)
-            })
-            value.accounts = account.map { [$0] }
+            let observations = usages()
+            let accounts = observations.compactMap { usage -> QuotaAccount? in
+                if observations.count > 1, usage.quotaOwnerID == nil {
+                    // Keep anonymous agy windows node-scoped alongside an identified CLI account.
+                    return QuotaIdentity.node(cluster?.nodeID ?? "local", name: "Antigravity", usage: usage)
+                }
+                return QuotaIdentity.automatic(usage) { identity in
+                    cluster?.protectedQuotaID(identity) ?? ClusterCrypto.protectedQuotaID(identity)
+                }
+            }
+            value.accounts = accounts.isEmpty ? nil : accounts
             // Logs may belong to a previous login. Keep each observation whole,
             // including its timestamp, even when the current owner is unknown.
-            if account != nil || usage.hasWindows {
+            let usage = observations.first ?? ProviderUsage()
+            if let first = accounts.first {
+                value.quota = first.usage
+            } else if usage.hasWindows {
                 value.quota = usage
             } else {
                 // No identified account or quota: keep the log snapshot as-is.
