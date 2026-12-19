@@ -6,6 +6,21 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc3
+
+### Added
+
+- The macOS Sessions sidebar shows the project name and working directory
+  when available. Hover over the path to see it in full, or right-click the
+  session to copy the path or open the folder in Finder.
+
+### Fixed
+
+- Antigravity sessions now have a distinct label from Gemini CLI. Their
+  previews skip generated log entries and prioritize user requests.
+- When the cloud service is unavailable, the macOS app now records transport
+  error domains and codes or HTTP 5xx status codes in the system log.
+
 ## 0.2.1-rc2
 
 ### Changed
