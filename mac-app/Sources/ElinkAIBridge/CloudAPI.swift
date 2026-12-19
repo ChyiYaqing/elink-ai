@@ -1,4 +1,7 @@
 import Foundation
+import os
+
+private let cloudLog = Logger(subsystem: "local.elink-ai.bridge", category: "cloud")
 
 struct CloudSession: Codable, Equatable {
     let email: String
@@ -220,6 +223,8 @@ struct CloudAPI {
             (data, response) = try await session.data(for: request, delegate: CloudRedirectBlocker())
         } catch {
             try Task.checkCancellation()
+            let error = error as NSError
+            cloudLog.error("\(method, privacy: .public) v1/\(path, privacy: .public) failed: \(error.domain, privacy: .public) \(error.code, privacy: .public)")
             throw CloudAPIError.unavailable
         }
         guard let status = (response as? HTTPURLResponse)?.statusCode else { throw CloudAPIError.invalidResponse }
@@ -236,7 +241,9 @@ struct CloudAPI {
         case 409: throw CloudAPIError.deviceLimit
         case 413: throw CloudAPIError.quotaExceeded
         case 429: throw CloudAPIError.rateLimited
-        case 500...599: throw CloudAPIError.unavailable
+        case 500...599:
+            cloudLog.error("\(method, privacy: .public) v1/\(path, privacy: .public) returned HTTP \(status, privacy: .public)")
+            throw CloudAPIError.unavailable
         default: throw CloudAPIError.invalidResponse
         }
     }
