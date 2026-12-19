@@ -196,6 +196,7 @@ final class CloudAPITests: XCTestCase {
             switch request.url?.path {
             case "/v1/devices", "/v1/login": return (401, "private detail")
             case "/v1/codes": return (429, "")
+            case "/v1/devices/a": return (503, "")
             default: throw URLError(.notConnectedToInternet)
             }
         }
@@ -206,5 +207,6 @@ final class CloudAPITests: XCTestCase {
         }
         await expect(.rateLimited) { try await api.sendCode(email: "fixture@gmail.com") }
         await expect(.unavailable) { _ = try await api.sync(cursor: 0, records: [], token: "fixture") }
+        await expect(.unavailable) { try await api.removeDevice(id: "a", token: "fixture") }
     }
 }
