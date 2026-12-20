@@ -6,6 +6,28 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc4
+
+### Added
+
+- The macOS menu bar lists every Gemini account that any of your devices
+  reports, one row per account. The same account on several devices appears
+  once. Antigravity and Gemini CLI accounts are labeled by product.
+- Agent sessions, including recent conversation, can sync between your Macs
+  through your cloud account with end-to-end encryption. Each session shows
+  the device it runs on. Turn on "Sync Agent sessions to other devices" in
+  Settings on each Mac; it is off by default and needs the updated cloud
+  service.
+
+### Fixed
+
+- Gemini quota is attributed to the account currently signed in to
+  Antigravity. Macs that are not signed in no longer report an old account
+  from cached data.
+- Gemini CLI accounts without a Code Assist quota are hidden instead of
+  showing stale windows, and a Gemini CLI rate limit no longer pauses other
+  Gemini sources.
+
 ## 0.2.1-rc3
 
 ### Added
