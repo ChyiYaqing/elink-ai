@@ -259,7 +259,10 @@ enum UsagePresentation {
             visibleName = accounts.contains { $0.id != account.id && $0.label == account.label }
                 ? (account.unidentified == true ? "\(account.label) \(account.id.suffix(6))" : account.id)
                 : account.label
-            heading = account.displayName
+            // Publish the product even from a single-source Mac so peers can
+            // distinguish mixed pools, but keep the original single-row heading.
+            heading = accounts.count == 1 && account.email == nil && account.geminiProduct != nil
+                ? QuotaIdentity.automaticLabel(account.id) : account.displayName
             let peers = accounts.filter { $0.displayName == account.displayName }
             if peers.count > 1 {
                 let suffix = account.id.suffix(6).uppercased()
@@ -269,8 +272,11 @@ enum UsagePresentation {
                 headingSuffix = nil
             }
             tagsWindows = account.email == nil && account.unidentified != true
-            identityCaption = account.unidentified == true
-                ? tr("账号未识别", "Account unknown") : nil
+            if account.unidentified == true {
+                identityCaption = tr("账号未识别", "Account unknown")
+            } else {
+                identityCaption = accounts.count > 1 && account.email != nil ? account.geminiProduct : nil
+            }
             fullName = account.unidentified == true
                 ? tr("账号未识别 · \(account.label)", "Account unknown · \(account.label)")
                 : "\(account.displayName) · \(account.id)"

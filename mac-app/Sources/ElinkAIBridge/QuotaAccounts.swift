@@ -4,7 +4,7 @@ import Foundation
 /// Only a safe label and opaque ID travel with quota, never an email, path or login.
 struct QuotaAccount: Codable, Equatable, Identifiable {
     let id: String
-    let label: String
+    var label: String
     var usage: ProviderUsage
     var unidentified: Bool? = nil
     var sourceNode: String? = nil
@@ -16,6 +16,12 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
     }
 
     var displayName: String { email ?? label }
+
+    // The safe label is also available on peers, where collector metadata is absent.
+    var geminiProduct: String? {
+        guard id.hasPrefix("auto-") else { return nil }
+        return ["Antigravity", "Gemini CLI"].first { label == QuotaIdentity.automaticLabel(id, product: $0) }
+    }
 
     var status: AgentStatus {
         var value = AgentStatus()
@@ -81,11 +87,22 @@ enum QuotaIdentity {
         return value
     }
 
+    static func automaticLabel(_ id: String, product: String? = nil) -> String {
+        let prefix = product ?? tr("账号", "Account")
+        return "\(prefix) \(id.suffix(6).uppercased())"
+    }
+
     static func automatic(_ usage: ProviderUsage,
                           protect: (String) -> String) -> QuotaAccount? {
         guard let identity = usage.quotaOwnerID else { return nil }
         let id = protect(identity)
-        let label = tr("账号 \(id.suffix(6).uppercased())", "Account \(id.suffix(6).uppercased())")
+        let product: String?
+        switch usage.quotaSource?.split(separator: ":").first {
+        case "antigravity-live", "antigravity-statusline": product = "Antigravity"
+        case "gemini-code-assist": product = "Gemini CLI"
+        default: product = nil
+        }
+        let label = automaticLabel(id, product: product)
         return QuotaAccount(id: id, label: label, usage: usage, email: usage.accountEmail)
     }
 
@@ -152,7 +169,7 @@ final class AccountPoller {
     private let cache: UsageStore?
     private let queue = DispatchQueue(label: "ai.elink.account", qos: .utility)
     private let lock = NSLock()
-    private var last = ProviderUsage()
+    private var last: ProviderUsage? = ProviderUsage()
     private var nextAllowed = Date.distantPast
     private let request: (URLRequest) -> UsageFetcher.HTTPOutcome?
     private var client: UsageFetcher?
@@ -166,8 +183,9 @@ final class AccountPoller {
         self.request = request
     }
 
-    var snapshot: QuotaAccount {
-        QuotaAccount(id: profile.id, label: profile.label, usage: lock.holding { last }).current(at: Date())
+    var snapshot: QuotaAccount? {
+        guard let usage = lock.holding({ last }) else { return nil }
+        return QuotaAccount(id: profile.id, label: profile.label, usage: usage).current(at: Date())
     }
 
     func poll(force: Bool, group: DispatchGroup) {
@@ -175,10 +193,14 @@ final class AccountPoller {
             guard force || Date() >= nextAllowed else { return }
             let fresh = read()
             let delay = UsageFetcher.backoffInterval(retryAfter: client?.takeRetryAfter(),
-                                                      rateLimited: fresh.error?.contains("429") == true)
+                                                      rateLimited: fresh?.error?.contains("429") == true)
             nextAllowed = Date().addingTimeInterval(delay)
+            guard let fresh else {
+                lock.holding { last = nil }
+                return
+            }
             lock.holding {
-                last = profile.source == "statusline" ? fresh : UsageFetcher.keepLastGood(old: last, new: fresh)
+                last = profile.source == "statusline" ? fresh : UsageFetcher.keepLastGood(old: last ?? ProviderUsage(), new: fresh)
             }
             if let binding { cache?.cacheUsage(provider: binding, usage: fresh) }
         }
@@ -188,7 +210,7 @@ final class AccountPoller {
         ProviderUsage(error: tr("账号数据不可用", "Account data unavailable"))
     }
 
-    private func read() -> ProviderUsage {
+    private func read() -> ProviderUsage? {
         if profile.source == "keychain" {
             guard let token = try? ElinkClaudeTokenStore.shared.token() else { return unavailable }
             return authenticated(Data(token.utf8)).fetchClaude(token: token)

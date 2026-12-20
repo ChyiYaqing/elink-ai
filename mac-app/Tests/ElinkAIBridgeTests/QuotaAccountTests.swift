@@ -52,6 +52,8 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertFalse(accounts.invalid)
         let fetcher = UsageFetcher(accounts: accounts, claudeTokenProvider: {
             XCTFail("unexpected global keychain"); return .failure(.invalidClaudeCredentials)
+        }, geminiCredentialsProvider: {
+            XCTFail("unexpected global Gemini CLI"); return nil
         }, antigravityUsageProvider: {
             XCTFail("unexpected global Antigravity"); return nil
         }, requestHandler: { [self] request in
@@ -228,7 +230,7 @@ final class QuotaAccountTests: XCTestCase {
         }, codexCredentialsProvider: {
             .success((token, "private-workspace"))
         }, claudeConfigProvider: { claudeConfig },
-        antigravityStatuslinePath: emptyCache, antigravityUsageProvider: { agy },
+        geminiCredentialsProvider: { nil }, antigravityStatuslinePath: emptyCache, antigravityUsageProvider: { agy },
         requestHandler: { [self] request in
             switch request.url?.host {
             case "api.anthropic.com": return outcome(#"{"five_hour":{"utilization":20}}"#)
@@ -260,6 +262,311 @@ final class QuotaAccountTests: XCTestCase {
                           ClusterCrypto.protectedQuotaID(rawGemini, clusterKey: otherCluster))
     }
 
+    private func geminiDevice(agy: Bool, project: String?, status: @escaping () -> Int = { 200 },
+                              subject: String? = "private-sub", cacheStore: UsageStore? = nil) throws -> UsageFetcher {
+        var credentials = ["access_token": "secret-one"]
+        if let subject {
+            credentials["id_token"] = try jwt(["iss": "https://accounts.google.com", "sub": subject, "email": "cli@example.test"])
+        }
+        let data = try JSONSerialization.data(withJSONObject: credentials)
+        return UsageFetcher(
+            cacheStore: cacheStore,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil }, claudeStatuslinePath: root.appendingPathComponent("missing").path,
+            geminiCredentialsProvider: { UsageFetcher.geminiCredentials(fileData: data) },
+            antigravityStatuslinePath: root.appendingPathComponent("agy").path,
+            antigravityUsageProvider: {
+                guard agy else { return nil }
+                return Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.25}]}]}}}"#.utf8)
+            }, antigravityLoginProvider: { Data("Signed in as agy@example.test (Google OAuth).".utf8) },
+            requestHandler: { [self] request in
+                if request.url?.path.hasSuffix(":loadCodeAssist") == true {
+                    return project.map { outcome(#"{"cloudaicompanionProject":"\#($0)"}"#) }
+                }
+                return outcome(#"{"buckets":[{"modelId":"gemini-pro","remainingFraction":0.5}]}"#, status())
+            })
+    }
+
+    func testAutomaticGeminiPublishesSeparatePoolsAndMergesAcrossDevices() throws {
+        let key = "GOOGLE_CLOUD_PROJECT"
+        let previous = ProcessInfo.processInfo.environment[key]
+        setenv(key, "one", 1)
+        defer {
+            if let previous { setenv(key, previous, 1) } else { unsetenv(key) }
+        }
+        let local = refresh(try geminiDevice(agy: true, project: "one")).gemini
+        let accounts = try XCTUnwrap(local.accounts)
+        XCTAssertEqual(accounts.map(\.usage.weekly.percent), [75, nil])
+        XCTAssertEqual(accounts.map(\.usage.primary.percent), [nil, 50])
+        XCTAssertEqual(local.weekly.percent, 75)
+        XCTAssertNil(local.primary.percent)
+        XCTAssertEqual(Set(accounts.map(\.id)).count, 2)
+        XCTAssertTrue(accounts.allSatisfy { QuotaAccount.valid(id: $0.id, label: $0.label) })
+        XCTAssertTrue(accounts.first?.label.contains("Antigravity") == true)
+        XCTAssertTrue(accounts.last?.label.contains("Gemini CLI") == true)
+        let heading = CompactPopoverView.quotaIdentity(local, localEmail: nil).heading
+        XCTAssertTrue(heading?.contains("Antigravity") == true)
+        XCTAssertTrue(heading?.contains("agy@example.test") == true)
+        let wire = try ClusterCrypto.encoder.encode(local)
+        for secret in ["@example.test", "private-sub", "secret-one"] {
+            XCTAssertFalse(String(decoding: wire, as: UTF8.self).contains(secret))
+        }
+        let remote = try ClusterCrypto.decoder.decode(AgentStatus.self, from: wire)
+        var cli = refresh(try geminiDevice(agy: false, project: "one")).gemini
+        XCTAssertEqual(cli.accounts?.count, 1)
+        XCTAssertEqual(cli.primary.percent, 50)
+        XCTAssertEqual(cli.accounts?.first?.id, accounts.last?.id)
+        XCTAssertFalse(CompactPopoverView.quotaIdentity(cli, localEmail: nil).heading?.contains("Gemini CLI") == true)
+        let legacy = try XCTUnwrap(QuotaIdentity.account("gemini-code-assist", parts: ["private-sub", "one"]))
+        let legacyID = ClusterCrypto.protectedQuotaID(legacy)
+        XCTAssertEqual(cli.accounts?.first?.id, legacyID)
+        cli.accounts = [QuotaAccount(id: legacyID, label: QuotaIdentity.automaticLabel(legacyID), usage: cli.quota)]
+        let other = refresh(try geminiDevice(agy: false, project: "one", subject: "another")).gemini
+        setenv(key, "two", 1)
+        let differentProject = refresh(try geminiDevice(agy: false, project: "two")).gemini
+        XCTAssertNotEqual(differentProject.accounts?.first?.id, accounts.last?.id)
+        let now = Date()
+        let nodes = [("mini", remote), ("pro", other), ("air", cli)].map { node, status in
+            ClusterLiveStatus(nodeID: node, nodeName: node, observedAt: now,
+                              claude: AgentStatus(), codex: AgentStatus(), gemini: status)
+        }
+        let merged = try XCTUnwrap(ClusterManager.mergeAccounts(
+            ClusterManager.quotaObservations("gemini", from: nodes), now: now))
+        XCTAssertEqual(merged.count, 3)
+        XCTAssertEqual(merged.first?.id, accounts.first?.id)
+        XCTAssertEqual(merged.filter { $0.id == cli.accounts?.first?.id }.count, 1)
+    }
+
+    func testAnonymousGeminiCLIStaysNodeScopedAlongsideStaleAntigravity() throws {
+        let file = try write("agy", ["email": "agy@example.test", "quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-900)], ofItemAtPath: file.path)
+        let status = refresh(try geminiDevice(agy: false, project: "one", subject: nil)).gemini
+        let rows = try XCTUnwrap(status.accounts)
+        XCTAssertEqual(status.primary.percent, 50)
+        XCTAssertEqual(rows.map(\.usage.primary.percent), [50, nil])
+        XCTAssertEqual(rows.map(\.usage.weekly.percent), [nil, 75])
+        XCTAssertEqual(rows.first?.label, "Gemini CLI")
+        XCTAssertEqual(rows.first?.unidentified, true)
+        XCTAssertTrue(rows.first?.id.hasPrefix("node-") == true)
+        XCTAssertEqual(rows.last?.geminiProduct, "Antigravity")
+        XCTAssertTrue(rows.last?.usage.isCached == true)
+    }
+
+    func testExpiredRemoteAntigravityDoesNotDisplaceLocalGeminiCLI() throws {
+        let now = Date()
+        let local = refresh(try geminiDevice(agy: false, project: "one")).gemini
+        var remote = refresh(try geminiDevice(agy: true, project: "one", status: { 403 })).gemini
+        remote.accounts?[0].usage.weekly.resetAt = now.addingTimeInterval(-1)
+        let rows = try XCTUnwrap(ClusterManager.mergeAccounts([(now, remote), (now, local)], now: now))
+        XCTAssertEqual(rows.map(\.geminiProduct), ["Gemini CLI", "Antigravity"])
+        XCTAssertEqual(rows.first?.usage.primary.percent, 50)
+        XCTAssertEqual(rows.last?.usage.hasWindows, false)
+    }
+
+    func testGeminiCLIBackoffDoesNotPauseOtherAutomaticSources() throws {
+        let cases: [(Int, TimeInterval?, TimeInterval)] = [(429, nil, 300), (503, 600, 605)]
+        for (code, retry, delay) in cases {
+            var now = Date()
+            var polls: [String: Int] = [:]
+            let fetcher = UsageFetcher(claudeCredentialProvider: {
+                polls["claude", default: 0] += 1
+                return .failure(.invalidClaudeCredentials)
+            }, codexCredentialsProvider: {
+                polls["codex", default: 0] += 1
+                return .failure(.missingCodexFile)
+            }, claudeStatuslinePath: root.appendingPathComponent("none").path,
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "token", refreshToken: nil, expiresAt: nil, quotaSubject: "subject"))
+            }, antigravityStatuslinePath: root.appendingPathComponent("agy").path,
+            antigravityUsageProvider: {
+                polls["agy", default: 0] += 1
+                return nil
+            }, pollTime: { now }, requestHandler: { [self] request in
+                if request.url?.path.hasSuffix(":loadCodeAssist") == true {
+                    return outcome(#"{"cloudaicompanionProject":"one"}"#)
+                }
+                polls["cli", default: 0] += 1
+                return .init(data: Data(), status: code, retryAfter: retry)
+            })
+            let first = refresh(fetcher, force: false).gemini
+            now.addTimeInterval(delay - 60)
+            let second = refresh(fetcher, force: false).gemini
+            XCTAssertEqual(polls, ["claude": 2, "codex": 2, "agy": 2, "cli": 1])
+            XCTAssertEqual(second.accounts?.first?.id, try XCTUnwrap(first.accounts?.first?.id))
+            now.addTimeInterval(60)
+            _ = refresh(fetcher, force: false)
+            XCTAssertEqual(polls["cli"], 2)
+        }
+    }
+
+    func testForbiddenGeminiCLIIsAbsentEvenAfterSuccessfulQuota() throws {
+        var code = 200
+        let fetcher = try geminiDevice(agy: false, project: "one", status: { code })
+        XCTAssertEqual(refresh(fetcher).gemini.primary.percent, 50)
+        code = 429
+        let limited = refresh(fetcher).gemini
+        XCTAssertEqual(limited.primary.percent, 50)
+        XCTAssertTrue(limited.error?.contains("429") == true)
+        code = 403
+        let forbidden = refresh(fetcher).gemini
+        XCTAssertNil(forbidden.accounts)
+        XCTAssertNil(forbidden.error)
+        XCTAssertFalse(forbidden.quota.hasWindows)
+        code = 200
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.count, 1)
+    }
+
+    func testForbiddenGeminiCLIInvalidatesOnlyItsPersistedQuota() throws {
+        for key in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
+            if let previous = ProcessInfo.processInfo.environment[key] {
+                unsetenv(key)
+                addTeardownBlock { setenv(key, previous, 1) }
+            }
+        }
+        let path = root.appendingPathComponent("gemini.db").path
+        func poll(_ code: Int, project: String = "one") throws -> AgentStatus {
+            let fetcher = try geminiDevice(agy: false, project: project, status: { code },
+                                           cacheStore: UsageStore(path: path))
+            return refresh(fetcher).gemini
+        }
+        XCTAssertEqual(try poll(200, project: "two").primary.percent, 50)
+        XCTAssertEqual(try poll(200).primary.percent, 50)
+        XCTAssertNil(try poll(403).accounts)
+        let limited = try poll(429)
+        XCTAssertFalse(limited.quota.hasWindows)
+        XCTAssertFalse(limited.accounts?.contains { $0.usage.hasWindows } == true)
+        let restored = try poll(429, project: "two")
+        XCTAssertTrue(restored.quota.isCached)
+        XCTAssertEqual(restored.primary.percent, 50)
+    }
+
+    func testForbiddenNamedGeminiCLIDoesNotFallBackToAutomaticDiscovery() throws {
+        try write("gemini-oauth", ["access_token": "test"])
+        let accounts = QuotaConfiguration.load(from: try write("accounts.json", [
+            "gemini": [profile("work", "gemini-oauth")]
+        ]))
+        try write("agy", ["email": "other@example.test", "quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        let fetcher = UsageFetcher(accounts: accounts,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeStatuslinePath: root.appendingPathComponent("none").path,
+            antigravityStatuslinePath: root.appendingPathComponent("agy").path,
+            requestHandler: { [self] _ in outcome("{}", 403) })
+        let status = refresh(fetcher).gemini
+        XCTAssertNil(status.accounts)
+        XCTAssertNil(status.error)
+        XCTAssertFalse(status.quota.hasWindows)
+    }
+
+    func testAntigravityStatuslineMustMatchLoginEvenWhenUsageFailsOrFileChanges() throws {
+        let file = try write("agy", ["email": "agy@example.test", "quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: file.path)
+        let fetcher = try geminiDevice(agy: false, project: nil, status: { 403 })
+        let status = refresh(fetcher).gemini
+        XCTAssertEqual(status.accounts?.count, 1)
+        XCTAssertNil(status.error)
+        XCTAssertEqual(status.weekly.percent, 75)
+
+        try write("agy", ["email": "switched@example.test", "quota": ["gemini-5h": ["remaining_fraction": 0.5]]])
+        let next = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertEqual(next.weekly.percent, 75)
+        XCTAssertNil(next.primary.percent)
+        XCTAssertEqual(next.accounts?.first?.id, status.accounts?.first?.id)
+        let failed = refresh(fetcher).gemini
+        XCTAssertNil(failed.accounts)
+        XCTAssertFalse(failed.quota.hasWindows)
+
+        try write("agy", ["email": "AGY@example.test", "quota": ["gemini-5h": ["remaining_fraction": 0.5]]])
+        let matching = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertEqual(matching.primary.percent, 50)
+        XCTAssertNil(matching.weekly.percent)
+        XCTAssertEqual(matching.accounts?.first?.id, status.accounts?.first?.id)
+    }
+
+    func testNewerAnonymousStatuslinePreservesVerifiedAntigravityUsage() throws {
+        let fetcher = try geminiDevice(agy: true, project: nil, status: { 403 })
+        let account = try XCTUnwrap(refresh(fetcher).gemini.accounts?.first)
+        let file = try write("agy", ["quota": ["gemini-5h": ["remaining_fraction": 0.5]]])
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+
+        let next = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertEqual(next.accounts?.first?.id, account.id)
+        XCTAssertEqual(next.weekly.percent, 75)
+        XCTAssertNil(next.primary.percent)
+    }
+
+    func testAnonymousStatuslineIsRejectedWhenAntigravityLoginSwitchesDuringQuery() throws {
+        let file = try write("agy", ["quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        var login: String? = "a@example.test"
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil }, claudeStatuslinePath: root.appendingPathComponent("missing").path,
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: file.path,
+            antigravityUsageProvider: {
+                login = "b@example.test"
+                return nil
+            }, antigravityLoginProvider: {
+                login.map { Data("Signed in as \($0) (Google OAuth).".utf8) }
+            })
+        let switched = refresh(fetcher).gemini
+        XCTAssertFalse(switched.quota.hasWindows)
+        XCTAssertNil(switched.accounts)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "b@example.test")
+
+        login = nil
+        let unknownBefore = refresh(fetcher).gemini
+        XCTAssertEqual(unknownBefore.weekly.percent, 75)
+        XCTAssertNil(unknownBefore.accounts)
+    }
+
+    func testFreshAntigravityStatuslineWithoutEmailStaysAnonymous() throws {
+        let quota = ["gemini-weekly": ["remaining_fraction": 0.25]]
+        try write("agy", ["quota": quota])
+        let fetcher = try geminiDevice(agy: false, project: nil, status: { 403 })
+        let anonymous = refresh(fetcher).gemini
+        XCTAssertEqual(anonymous.weekly.percent, 75)
+        XCTAssertNil(anonymous.accounts)
+        XCTAssertNil(fetcher.gemini.quotaOwnerID)
+        XCTAssertNil(fetcher.gemini.accountEmail)
+
+        try write("agy", ["email": "other@example.test", "quota": quota])
+        let mismatched = refresh(fetcher).gemini
+        XCTAssertFalse(mismatched.quota.hasWindows)
+        XCTAssertNil(mismatched.accounts)
+    }
+
+    func testAntigravityLogoutRejectsFreshCacheButUnreadableLoginAllowsIt() throws {
+        let file = try write("agy", ["email": "old@example.test", "quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        var login: Data? = Data("Signed in as old@example.test (Google OAuth).".utf8)
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeStatuslinePath: root.appendingPathComponent("none").path,
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: file.path,
+            antigravityUsageProvider: { nil }, antigravityLoginProvider: { login })
+        XCTAssertNil(StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini.accounts)
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.count, 1)
+        login = Data("Error: not signed in; run 'agy login' to sign in\n".utf8)
+        let signedOut = refresh(fetcher).gemini
+        XCTAssertNil(signedOut.accounts)
+        XCTAssertFalse(signedOut.quota.hasWindows)
+        login = nil
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.count, 1)
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-900)], ofItemAtPath: file.path)
+        XCTAssertNil(refresh(fetcher).gemini.accounts)
+    }
+
+    func testGeminiCLIRetainsIdentityWhenRenewalFails() throws {
+        let valid = refresh(try geminiDevice(agy: false, project: "one")).gemini
+        let expired = refresh(try geminiDevice(agy: true, project: "one", status: { 401 })).gemini
+        XCTAssertEqual(expired.accounts?.count, 2)
+        XCTAssertEqual(expired.accounts?.last?.id, valid.accounts?.first?.id)
+        XCTAssertNotNil(expired.accounts?.last?.usage.error)
+        XCTAssertNil(expired.error)
+    }
+
     func testStableAntigravityLoginMergesOnlyTheSameAccountAcrossMacs() throws {
         var email = "Work@example.test"
         var remaining = 0.75
@@ -268,7 +575,7 @@ final class QuotaAccountTests: XCTestCase {
             claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
             codexCredentialsProvider: { .failure(.missingCodexFile) },
             claudeConfigProvider: { nil }, claudeStatuslinePath: root.appendingPathComponent("missing").path,
-            antigravityStatuslinePath: root.appendingPathComponent("none").path,
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: root.appendingPathComponent("none").path,
             antigravityUsageProvider: {
                 calls.append("usage")
                 return Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":\#(remaining)}]}]}}}"#.utf8)
@@ -322,7 +629,7 @@ final class QuotaAccountTests: XCTestCase {
             claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
             codexCredentialsProvider: { .failure(.missingCodexFile) },
             claudeConfigProvider: { nil }, claudeStatuslinePath: root.appendingPathComponent("missing").path,
-            antigravityStatuslinePath: root.appendingPathComponent("none").path,
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: root.appendingPathComponent("none").path,
             antigravityUsageProvider: {
                 login = next
                 return Data("""
@@ -353,6 +660,8 @@ final class QuotaAccountTests: XCTestCase {
         fields = #""email":"a@example.test","#
         nested = #""account":{"email":"b@example.test"},"#
         XCTAssertNil(refresh(fetcher).gemini.accounts)
+        fields = ""
+        XCTAssertNil(refresh(fetcher).gemini.accounts, "A different embedded email cannot override the current login")
         nested = ""
         XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.id, initial.id)
     }
@@ -371,7 +680,7 @@ final class QuotaAccountTests: XCTestCase {
             claudeCredentialProvider: { .failure(.expiredClaudeCredentials) },
             codexCredentialsProvider: { .failure(.missingCodexFile) },
             claudeRefresher: { _ in false }, claudeConfigProvider: { config },
-            claudeStatuslinePath: cache.path,
+            claudeStatuslinePath: cache.path, geminiCredentialsProvider: { nil },
             antigravityStatuslinePath: root.appendingPathComponent("missing").path,
             antigravityUsageProvider: { Data(cli.utf8) }, antigravityLoginProvider: {
                 // A single successful check can supply a local hint only.
@@ -412,6 +721,12 @@ final class QuotaAccountTests: XCTestCase {
 
         login = Data("Signed in as other@example.test (Google OAuth).".utf8)
         cli = cli.replacingOccurrences(of: #""command":"#, with: #""email":"owner@example.test","command":"#)
+        let conflict = refresh(fetcher).gemini
+        XCTAssertNil(conflict.accounts)
+        XCTAssertFalse(conflict.quota.hasWindows)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "other@example.test")
+
+        login = nil
         XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.email, "owner@example.test")
         XCTAssertNil(fetcher.localAccounts.antigravity)
     }
@@ -470,6 +785,7 @@ final class QuotaAccountTests: XCTestCase {
                 .success(.init(token: "claude-test-token", expiresAt: nil, quotaOwnerID:
                     QuotaIdentity.account("claude-oauth", parts: ["test-account", scope])))
             }, codexCredentialsProvider: { .success((token, scope)) },
+            claudeStatuslinePath: root.appendingPathComponent("missing-claude").path,
             geminiCredentialsProvider: {
                 .success(.init(accessToken: "gemini-test-token", refreshToken: nil,
                                expiresAt: nil, quotaSubject: "test-subject"))
@@ -505,6 +821,11 @@ final class QuotaAccountTests: XCTestCase {
             XCTAssertTrue(restored.isCached)
             XCTAssertTrue(restored.error?.contains("429") == true)
         }
+
+        let forbidden = refresh(make(403, token: token)).gemini
+        XCTAssertNil(forbidden.accounts)
+        XCTAssertFalse(forbidden.quota.hasWindows)
+        XCTAssertNil(forbidden.error)
 
         let switched = make(429, token: token, scope: "second")
         XCTAssertNil(switched.codex.primary.percent)

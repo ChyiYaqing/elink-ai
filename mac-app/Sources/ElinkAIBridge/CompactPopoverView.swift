@@ -146,11 +146,7 @@ struct CompactPopoverView: View {
                     }
                 }
                 let primaryLabel = name == "Gemini" ? tr("主额度", "Primary") : "5h"
-                metric(primaryLabel, primary.primary, theme)
-                metric("7d", primary.weekly, theme)
-                ForEach(primary.scopedLimits, id: \.id) { limit in
-                    metric(limit.title, limit.window, theme, scoped: true)
-                }
+                quotaMetrics(primary, primaryLabel, theme)
                 if let extra = primary.extraUsage {
                     HStack(spacing: 7) {
                         metricBar(tr("额外用量", "Extra"), percent: extra.percent, theme)
@@ -164,7 +160,19 @@ struct CompactPopoverView: View {
                         Text(UsageFormat.credits(balance)).font(.system(size: 12, weight: .semibold))
                     }
                 }
-                providerSummary(primary, accounts, theme, primaryLabel: primaryLabel)
+                if name == "Gemini", accounts.count > 1 {
+                    providerSummary(primary, [], theme, primaryLabel: primaryLabel)
+                    ForEach(accounts.dropFirst()) { account in
+                        PanelDivider(theme: theme)
+                        let label = Self.accountLabel(account, among: accounts)
+                        Text(verbatim: label).foregroundStyle(theme.textSecondary)
+                            .truncationMode(.middle).help(label)
+                        quotaMetrics(account.status, primaryLabel, theme)
+                        providerSummary(account.status, [], theme, primaryLabel: primaryLabel)
+                    }
+                } else {
+                    providerSummary(primary, accounts, theme, primaryLabel: primaryLabel)
+                }
                 if let note = identity.loginNote {
                     Text(verbatim: note).foregroundStyle(theme.textTertiary).help(note)
                 }
@@ -173,6 +181,15 @@ struct CompactPopoverView: View {
             .rowHighlight(theme, radius: 0)
         }
         .buttonStyle(.plain)
+    }
+
+    @ViewBuilder
+    private func quotaMetrics(_ status: AgentStatus, _ primaryLabel: String, _ theme: PanelTheme) -> some View {
+        metric(primaryLabel, status.primary, theme)
+        metric("7d", status.weekly, theme)
+        ForEach(status.scopedLimits, id: \.id) { limit in
+            metric(limit.title, limit.window, theme, scoped: true)
+        }
     }
 
     @ViewBuilder

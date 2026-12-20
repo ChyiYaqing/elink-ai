@@ -82,9 +82,9 @@ final class StatusService {
         var value = input
         return lock.holding {
             value.generatedAt = Date()
-            value.claude = overlay(value.claude, provider: "claude", usage: usage.claude)
-            value.codex = overlay(value.codex, provider: "codex", usage: usage.codex)
-            value.gemini = overlay(value.gemini, provider: "gemini", usage: usage.gemini)
+            value.claude = overlay(value.claude, provider: "claude", usages: [usage.claude])
+            value.codex = overlay(value.codex, provider: "codex", usages: [usage.codex])
+            value.gemini = overlay(value.gemini, provider: "gemini", usages: usage.geminiUsages)
             value.usageFetchedAt = Self.latestUsageFetchedAt(
                 claude: value.claude.usageFetchedAt,
                 codex: value.codex.usageFetchedAt,
@@ -185,23 +185,32 @@ final class StatusService {
         return String(printable.prefix(limit))
     }
 
-    private func overlay(_ input: AgentStatus, provider: String, usage: @autoclosure () -> ProviderUsage) -> AgentStatus {
+    private func overlay(_ input: AgentStatus, provider: String, usages: @autoclosure () -> [ProviderUsage]) -> AgentStatus {
         var value = input
         if self.usage.accountsInvalid {
             value.quota = ProviderUsage(error: tr("accounts.json 配置无效", "Invalid accounts.json"))
-        } else if let accounts = self.usage.accounts(for: provider), let first = accounts.first {
-            // Never fill a named account's missing windows from unattributed session logs.
-            value.accounts = accounts
-            value.quota = first.usage
+        } else if let accounts = self.usage.accounts(for: provider) {
+            // An unavailable named pool must not enable automatic discovery or inherit log windows.
+            value.accounts = accounts.isEmpty ? nil : accounts
+            value.quota = accounts.first?.usage ?? ProviderUsage()
         } else {
-            let usage = usage()
-            let account = QuotaIdentity.automatic(usage, protect: { identity in
-                cluster?.protectedQuotaID(identity) ?? ClusterCrypto.protectedQuotaID(identity)
-            })
-            value.accounts = account.map { [$0] }
+            let observations = usages()
+            let accounts = observations.compactMap { usage -> QuotaAccount? in
+                if observations.count > 1, usage.quotaOwnerID == nil {
+                    let product = usage.quotaSource?.hasPrefix("gemini-code-assist:") == true ? "Gemini CLI" : "Antigravity"
+                    return QuotaIdentity.node(cluster?.nodeID ?? "local", name: product, usage: usage)
+                }
+                return QuotaIdentity.automatic(usage) { identity in
+                    cluster?.protectedQuotaID(identity) ?? ClusterCrypto.protectedQuotaID(identity)
+                }
+            }
+            value.accounts = accounts.isEmpty ? nil : accounts
             // Logs may belong to a previous login. Keep each observation whole,
             // including its timestamp, even when the current owner is unknown.
-            if account != nil || usage.hasWindows {
+            let usage = observations.first ?? ProviderUsage()
+            if let first = accounts.first {
+                value.quota = first.usage
+            } else if usage.hasWindows {
                 value.quota = usage
             } else {
                 // No identified account or quota: keep the log snapshot as-is.
