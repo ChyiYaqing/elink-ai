@@ -155,6 +155,13 @@ final class UsageFetcher {
 
     /// The local owner includes the workspace, organization or project.
     /// Never store raw credentials or a stable, publicly guessable account ID.
+    private static func automaticCacheID(source: String, credential: String, localOwner: String) -> String {
+        let key = SymmetricKey(data: Data(credential.utf8))
+        let scope = Data("automatic-quota-v1\0\(source)\0\(localOwner)".utf8)
+        let mac = HMAC<SHA256>.authenticationCode(for: scope, using: key)
+        return "automatic:" + Data(mac).base64EncodedString()
+    }
+
     private func automaticUsage(_ usage: ProviderUsage, source: String, credential: String,
                                 localOwner: String?, requestScope: String? = nil) -> ProviderUsage {
         // An opaque token can access several workspaces. Even without a
@@ -164,10 +171,7 @@ final class UsageFetcher {
                                         ownerID: usage.quotaOwnerID ?? localOwner)
         guard let cacheStore, !credential.isEmpty, let localOwner,
               value.quotaOwnerID == localOwner else { return value }
-        let key = SymmetricKey(data: Data(credential.utf8))
-        let scope = Data("automatic-quota-v1\0\(source)\0\(localOwner)".utf8)
-        let mac = HMAC<SHA256>.authenticationCode(for: scope, using: key)
-        let cacheID = "automatic:" + Data(mac).base64EncodedString()
+        let cacheID = Self.automaticCacheID(source: source, credential: credential, localOwner: localOwner)
         if value.hasWindows {
             cacheStore.cacheUsage(provider: cacheID, usage: value)
         } else if let cached = cacheStore.cachedUsage(provider: cacheID) {
@@ -1183,7 +1187,10 @@ final class UsageFetcher {
 
         func accepts(_ usage: ProviderUsage, fresh: Bool) -> Bool {
             if signedOut { return false }
-            if let email { return usage.quotaOwnerID == QuotaIdentity.antigravity(email: email) }
+            if let email {
+                guard let owner = usage.quotaOwnerID else { return fresh }
+                return owner == QuotaIdentity.antigravity(email: email)
+            }
             // 登录在查询期间消失时，不能借另一份快照恢复账号。
             return usage.quotaOwnerID == nil || (before == nil && fresh)
         }
@@ -1370,9 +1377,9 @@ final class UsageFetcher {
         }
         let identity = creds.cacheIdentity
         var projectID = knownGeminiProjectID(identity: identity, useEnvironment: useEnvironment)
+        var owner: String? { QuotaIdentity.account("gemini-code-assist", parts: [creds.quotaSubject, projectID]) }
         func attributed(_ usage: ProviderUsage) -> ProviderUsage {
             guard useEnvironment else { return usage } // Explicit file profiles retain their own binding.
-            let owner = QuotaIdentity.account("gemini-code-assist", parts: [creds.quotaSubject, projectID])
             return automaticUsage(usage, source: "gemini-code-assist", credential: identity,
                                   localOwner: owner, requestScope: projectID)
         }
@@ -1391,7 +1398,13 @@ final class UsageFetcher {
             return attributed(ProviderUsage(error: CredentialError.expiredGeminiCredentials.localizedDescription))
         }
         // 个人账号可能没有 Code Assist 额度池。不要恢复旧窗口或发布错误行。
-        if outcome.status == 403 { return nil }
+        if outcome.status == 403 {
+            if useEnvironment, let cacheStore, !identity.isEmpty, let owner {
+                let cacheID = Self.automaticCacheID(source: "gemini-code-assist", credential: identity, localOwner: owner)
+                cacheStore.invalidateCachedUsage(provider: cacheID)
+            }
+            return nil
+        }
         guard outcome.status == 200 else {
             noteRetryAfter(outcome)
             return attributed(ProviderUsage(

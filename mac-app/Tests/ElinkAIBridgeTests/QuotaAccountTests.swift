@@ -263,13 +263,14 @@ final class QuotaAccountTests: XCTestCase {
     }
 
     private func geminiDevice(agy: Bool, project: String?, status: @escaping () -> Int = { 200 },
-                              subject: String? = "private-sub") throws -> UsageFetcher {
+                              subject: String? = "private-sub", cacheStore: UsageStore? = nil) throws -> UsageFetcher {
         var credentials = ["access_token": "secret-" + (project ?? "other")]
         if let subject {
             credentials["id_token"] = try jwt(["iss": "https://accounts.google.com", "sub": subject, "email": "cli@example.test"])
         }
         let data = try JSONSerialization.data(withJSONObject: credentials)
         return UsageFetcher(
+            cacheStore: cacheStore,
             claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
             codexCredentialsProvider: { .failure(.missingCodexFile) },
             claudeConfigProvider: { nil }, claudeStatuslinePath: root.appendingPathComponent("missing").path,
@@ -416,6 +417,22 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(refresh(fetcher).gemini.accounts?.count, 1)
     }
 
+    func testForbiddenGeminiCLIInvalidatesOnlyItsPersistedQuota() throws {
+        let path = root.appendingPathComponent("gemini.db").path
+        func poll(_ code: Int, project: String = "one") throws -> AgentStatus {
+            let fetcher = try geminiDevice(agy: false, project: project, status: { code },
+                                           cacheStore: UsageStore(path: path))
+            return refresh(fetcher).gemini
+        }
+        XCTAssertEqual(try poll(200, project: "two").primary.percent, 50)
+        XCTAssertEqual(try poll(200).primary.percent, 50)
+        XCTAssertNil(try poll(403).accounts)
+        let limited = try poll(429)
+        XCTAssertFalse(limited.quota.hasWindows)
+        XCTAssertFalse(limited.accounts?.contains { $0.usage.hasWindows } == true)
+        XCTAssertEqual(try poll(429, project: "two").primary.percent, 50)
+    }
+
     func testForbiddenNamedGeminiCLIDoesNotFallBackToAutomaticDiscovery() throws {
         try write("gemini-oauth", ["access_token": "test"])
         let accounts = QuotaConfiguration.load(from: try write("accounts.json", [
@@ -457,6 +474,22 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(matching.primary.percent, 50)
         XCTAssertNil(matching.weekly.percent)
         XCTAssertEqual(matching.accounts?.first?.id, status.accounts?.first?.id)
+    }
+
+    func testFreshAntigravityStatuslineWithoutEmailStaysAnonymous() throws {
+        let quota = ["gemini-weekly": ["remaining_fraction": 0.25]]
+        try write("agy", ["quota": quota])
+        let fetcher = try geminiDevice(agy: false, project: nil, status: { 403 })
+        let anonymous = refresh(fetcher).gemini
+        XCTAssertEqual(anonymous.weekly.percent, 75)
+        XCTAssertNil(anonymous.accounts)
+        XCTAssertNil(fetcher.gemini.quotaOwnerID)
+        XCTAssertNil(fetcher.gemini.accountEmail)
+
+        try write("agy", ["email": "other@example.test", "quota": quota])
+        let mismatched = refresh(fetcher).gemini
+        XCTAssertFalse(mismatched.quota.hasWindows)
+        XCTAssertNil(mismatched.accounts)
     }
 
     func testAntigravityLogoutRejectsFreshCacheButUnreadableLoginAllowsIt() throws {

@@ -1313,6 +1313,22 @@ final class UsageStore {
         }
     }
 
+    func invalidateCachedUsage(provider: String) {
+        queue.sync {
+            guard db != nil else { return }
+            _ = deleteCachedUsageLocked(provider: provider)
+        }
+    }
+
+    private func deleteCachedUsageLocked(provider: String) -> Bool {
+        let sql = "DELETE FROM provider_usage_cache WHERE provider = ?"
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(statement) }
+        sqlite3_bind_text(statement, 1, provider, -1, Self.transient)
+        return sqlite3_step(statement) == SQLITE_DONE
+    }
+
     /// 只保存配额窗口；OAuth 凭据永远不会写入数据库。
     func cacheUsage(provider: String, usage: ProviderUsage) {
         let fetchedAt = usage.fetchedAt ?? Date()
@@ -1341,17 +1357,7 @@ final class UsageStore {
             sqlite3_finalize(latestStatement)
 
             guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return }
-            var succeeded = true
-
-            var deleteStatement: OpaquePointer?
-            if sqlite3_prepare_v2(db, "DELETE FROM provider_usage_cache WHERE provider = ?", -1,
-                                  &deleteStatement, nil) == SQLITE_OK {
-                sqlite3_bind_text(deleteStatement, 1, provider, -1, Self.transient)
-                succeeded = sqlite3_step(deleteStatement) == SQLITE_DONE
-            } else {
-                succeeded = false
-            }
-            sqlite3_finalize(deleteStatement)
+            var succeeded = deleteCachedUsageLocked(provider: provider)
 
             let insert = """
             INSERT INTO provider_usage_cache
