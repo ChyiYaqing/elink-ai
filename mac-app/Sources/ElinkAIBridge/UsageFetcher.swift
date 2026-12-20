@@ -63,7 +63,8 @@ final class UsageFetcher {
            cached.fresh {
             lock.holding {
                 // 首次检查登录前不发布缓存里的账号。轮询之后也要检查新写入的文件。
-                guard antigravityLogin?.accepts(cached.usage, fresh: true) ?? (cached.usage.quotaOwnerID == nil),
+                guard cached.usage.quotaOwnerID != nil || storedAntigravity?.quotaOwnerID == nil,
+                      antigravityLogin?.accepts(cached.usage, fresh: true) ?? (cached.usage.quotaOwnerID == nil),
                       storedAntigravity?.fetchedAt.map({ modified > $0 }) ?? true else { return }
                 storedAntigravity = cached.usage
                 storedLocalAccounts.antigravity = nil
@@ -1188,7 +1189,7 @@ final class UsageFetcher {
         func accepts(_ usage: ProviderUsage, fresh: Bool) -> Bool {
             if signedOut { return false }
             if let email {
-                guard let owner = usage.quotaOwnerID else { return fresh }
+                guard let owner = usage.quotaOwnerID else { return fresh && (before == nil || before == email) }
                 return owner == QuotaIdentity.antigravity(email: email)
             }
             // 登录在查询期间消失时，不能借另一份快照恢复账号。

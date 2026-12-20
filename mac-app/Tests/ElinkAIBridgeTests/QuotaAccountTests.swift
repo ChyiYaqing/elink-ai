@@ -264,7 +264,7 @@ final class QuotaAccountTests: XCTestCase {
 
     private func geminiDevice(agy: Bool, project: String?, status: @escaping () -> Int = { 200 },
                               subject: String? = "private-sub", cacheStore: UsageStore? = nil) throws -> UsageFetcher {
-        var credentials = ["access_token": "secret-" + (project ?? "other")]
+        var credentials = ["access_token": "secret-one"]
         if let subject {
             credentials["id_token"] = try jwt(["iss": "https://accounts.google.com", "sub": subject, "email": "cli@example.test"])
         }
@@ -418,6 +418,12 @@ final class QuotaAccountTests: XCTestCase {
     }
 
     func testForbiddenGeminiCLIInvalidatesOnlyItsPersistedQuota() throws {
+        for key in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
+            if let previous = ProcessInfo.processInfo.environment[key] {
+                unsetenv(key)
+                addTeardownBlock { setenv(key, previous, 1) }
+            }
+        }
         let path = root.appendingPathComponent("gemini.db").path
         func poll(_ code: Int, project: String = "one") throws -> AgentStatus {
             let fetcher = try geminiDevice(agy: false, project: project, status: { code },
@@ -430,7 +436,9 @@ final class QuotaAccountTests: XCTestCase {
         let limited = try poll(429)
         XCTAssertFalse(limited.quota.hasWindows)
         XCTAssertFalse(limited.accounts?.contains { $0.usage.hasWindows } == true)
-        XCTAssertEqual(try poll(429, project: "two").primary.percent, 50)
+        let restored = try poll(429, project: "two")
+        XCTAssertTrue(restored.quota.isCached)
+        XCTAssertEqual(restored.primary.percent, 50)
     }
 
     func testForbiddenNamedGeminiCLIDoesNotFallBackToAutomaticDiscovery() throws {
@@ -474,6 +482,43 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(matching.primary.percent, 50)
         XCTAssertNil(matching.weekly.percent)
         XCTAssertEqual(matching.accounts?.first?.id, status.accounts?.first?.id)
+    }
+
+    func testNewerAnonymousStatuslinePreservesVerifiedAntigravityUsage() throws {
+        let fetcher = try geminiDevice(agy: true, project: nil, status: { 403 })
+        let account = try XCTUnwrap(refresh(fetcher).gemini.accounts?.first)
+        let file = try write("agy", ["quota": ["gemini-5h": ["remaining_fraction": 0.5]]])
+        try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: file.path)
+
+        let next = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertEqual(next.accounts?.first?.id, account.id)
+        XCTAssertEqual(next.weekly.percent, 75)
+        XCTAssertNil(next.primary.percent)
+    }
+
+    func testAnonymousStatuslineIsRejectedWhenAntigravityLoginSwitchesDuringQuery() throws {
+        let file = try write("agy", ["quota": ["gemini-weekly": ["remaining_fraction": 0.25]]])
+        var login: String? = "a@example.test"
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil }, claudeStatuslinePath: root.appendingPathComponent("missing").path,
+            geminiCredentialsProvider: { nil }, antigravityStatuslinePath: file.path,
+            antigravityUsageProvider: {
+                login = "b@example.test"
+                return nil
+            }, antigravityLoginProvider: {
+                login.map { Data("Signed in as \($0) (Google OAuth).".utf8) }
+            })
+        let switched = refresh(fetcher).gemini
+        XCTAssertFalse(switched.quota.hasWindows)
+        XCTAssertNil(switched.accounts)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "b@example.test")
+
+        login = nil
+        let unknownBefore = refresh(fetcher).gemini
+        XCTAssertEqual(unknownBefore.weekly.percent, 75)
+        XCTAssertNil(unknownBefore.accounts)
     }
 
     func testFreshAntigravityStatuslineWithoutEmailStaysAnonymous() throws {
