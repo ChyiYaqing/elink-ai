@@ -102,6 +102,7 @@ final class AppRuntime {
         accountChanges = cluster.cloud.$identity.dropFirst().sink { [weak self] _ in
             guard let self else { return }
             self.accountGeneration += 1
+            self.model.agentSessions.removeAll { $0.isRemote }
             self.model.claude = AgentStatus()
             self.model.codex = AgentStatus()
             self.model.gemini = AgentStatus()
@@ -223,6 +224,9 @@ final class AppRuntime {
     }
 
     private func observeFeedback() {
+        cluster.cloud.$sessionSyncEnabled.dropFirst().sink { [weak self] enabled in
+            if !enabled { self?.model.agentSessions.removeAll { $0.isRemote } }
+        }.store(in: &feedbackChanges)
         cluster.cloud.$syncing.combineLatest(cluster.cloud.$syncErrorMessage, cluster.cloud.$accountErrorMessage)
             .removeDuplicates(by: ==)
             .sink { [weak self] syncing, syncError, accountError in
@@ -707,6 +711,7 @@ final class AppRuntime {
         }
         if model.agentSessionsEnabled != enabled { model.agentSessionsEnabled = enabled }
         if !enabled {
+            cluster.cloud.localSessions = []
             status.updateSessions([])
             if !model.agentSessions.isEmpty { model.agentSessions = [] }
         }
@@ -717,13 +722,19 @@ final class AppRuntime {
         guard syncSessionPreference(), !loadingSessions else { return }
         loadingSessions = true
         let generation = sessionPollGeneration
+        sessionMonitor.includeCloudHistory = cluster.cloud.sessionSyncEnabled
+        let account = accountGeneration
         hooks.pollSessions(sessionMonitor) { [weak self] sessions in
             guard let self, self.sessionPollGeneration == generation else { return }
             self.loadingSessions = false
             guard self.syncSessionPreference() else { return }
             self.status.updateSessions(sessions)
+            let cloud = self.cluster.cloud
+            if account == self.accountGeneration && cloud.sessionSyncEnabled { cloud.localSessions = sessions }
+            let remote = ClusterSessionSnapshot.roots(cloud.remoteSessions)
             withAnimation(.easeOut(duration: 0.2)) {
-                self.model.agentSessions = sessions
+                self.model.agentSessions = remote.isEmpty ? sessions
+                    : (sessions + remote).sorted { $0.effectiveActivity > $1.effectiveActivity }
             }
         }
     }

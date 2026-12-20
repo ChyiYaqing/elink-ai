@@ -144,3 +144,43 @@ public health endpoint and re-enable the backup cron entry.
 sudo unlink /etc/nginx/elink-cloud.maintenance
 curl -fsS https://cloud.example.com/v1/health
 ```
+
+### Roll back to a server without stream support
+
+An older server reads every record as legacy data. A single session record
+can block clients from syncing usage and live status. Before starting **any**
+old instance, enable maintenance as above, stop all cloud instances and take
+a private SQLite backup. This rollback permanently removes all non-legacy
+records, including Agent sessions, from every account in the active database.
+
+Run the following transaction with `sqlite3 -bail data/usage.db` so the CLI
+stops on the first error. The byte counters have insert and update triggers
+only, so deletion requires a recount.
+The old server allocates `MAX(seq) + 1` per account, so moving the last legacy
+record to the original maximum prevents reuse of numbers already passed by
+offline clients. If an account has only tagged records, the `NOT NULL`
+constraint stops the rollback because no legacy record can hold that maximum.
+
+```sql
+BEGIN IMMEDIATE;
+CREATE TEMP TABLE rollback_seq (account_id INTEGER PRIMARY KEY, latest INTEGER, legacy INTEGER NOT NULL);
+INSERT INTO rollback_seq
+  SELECT account_id, MAX(seq) AS latest, MAX(seq) FILTER (WHERE stream = '') AS legacy
+  FROM records GROUP BY account_id;
+DELETE FROM records WHERE stream != '';
+UPDATE records SET seq = rollback_seq.latest
+FROM rollback_seq
+WHERE records.account_id = rollback_seq.account_id
+  AND records.seq = rollback_seq.legacy AND rollback_seq.legacy < rollback_seq.latest;
+DROP TABLE rollback_seq;
+UPDATE accounts SET sealed_bytes = (
+  SELECT COALESCE(SUM(length(sealed)), 0)
+  FROM records WHERE account_id = accounts.id
+);
+COMMIT;
+```
+
+On error, roll back and keep the service stopped. Only after a successful
+commit, start the old binary. Verify health and legacy sync over loopback
+before disabling maintenance. Repeat this procedure if restoring a backup
+containing tagged records to an old server.

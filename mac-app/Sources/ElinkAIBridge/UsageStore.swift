@@ -1659,7 +1659,7 @@ final class UsageStore {
     }
 
     private func resetRemoteRowsLocked(localNodeID: String) -> Bool {
-        var succeeded = true
+        var succeeded = clearRemoteSessionsLocked()
         for table in ["cluster_model_usage", "cluster_hourly_usage", "cluster_model_category_usage",
                       "cluster_usage_snapshots"] {
             var statement: OpaquePointer?
@@ -1789,7 +1789,8 @@ final class UsageStore {
             let generation = UUID().uuidString
             let saved = (same || migrating || resetRemoteRowsLocked(localNodeID: node))
                 && (!migrating || promoteOriginalsLocked(node))
-                && (same || clearCloudProgressLocked())
+                && (same ? clearRemoteSessionsLocked() : clearCloudProgressLocked())
+                && (same || setMetadataValueLocked("cloud_session_sync", value: "0"))
                 && upsertCredentialsLocked(data)
                 && setMetadataValueLocked("cloud_generation", value: generation)
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
@@ -1809,22 +1810,56 @@ final class UsageStore {
         return sqlite3_step(stmt) == SQLITE_DONE
     }
 
+    // 同账号退出也清除对话。仅在删除了快照时回退游标，重登后可重新拉取未变的槽位。
+    private func clearRemoteSessionsLocked(rewind: Bool = true) -> Bool {
+        sqlite3_exec(db, "DELETE FROM cloud_sessions", nil, nil, nil) == SQLITE_OK
+            && (!rewind || sqlite3_changes(db) == 0 || setMetadataValueLocked("cloud_cursor", value: "0"))
+    }
+
+    var cloudSessionSyncEnabled: Bool {
+        queue.sync { currentGenerationLocked() && metadataValueLocked("cloud_session_sync").value == "1" }
+    }
+
+    // 扩大订阅范围时从头补拉，保留用量确认。切换后旧请求和其他进程都不能再写回旧订阅的进度。
+    func setCloudSessionSyncEnabled(_ enabled: Bool) throws {
+        try queue.sync {
+            guard db != nil, sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+                throw Self.cloudStoreError
+            }
+            let generation = UUID().uuidString
+            let saved = currentGenerationLocked()
+                && setMetadataValueLocked("cloud_session_sync", value: enabled ? "1" : "0")
+                && (enabled ? setMetadataValueLocked("cloud_cursor", value: "0") : clearRemoteSessionsLocked(rewind: false))
+                && setMetadataValueLocked("cloud_generation", value: generation)
+            guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
+            cloudGeneration = generation
+            clusterDataEpochValue += 1
+        }
+    }
+
     private func clearCloudProgressLocked() -> Bool {
-        sqlite3_exec(db, "DELETE FROM cloud_ack; DELETE FROM cloud_live", nil, nil, nil) == SQLITE_OK
+        let sql = """
+        DELETE FROM cloud_ack;
+        DELETE FROM cloud_live;
+        DELETE FROM cloud_sessions;
+        """
+        return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
             && setMetadataValueLocked("cloud_cursor", value: "0")
     }
 
     func resetCloudProgress(ifEpoch epoch: Int) throws {
         try queue.sync {
             guard db != nil, epoch == clusterDataEpochValue,
-                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK,
-                  finishTransactionLocked(currentGenerationLocked() && clearCloudProgressLocked()) else {
+                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
                 throw Self.cloudStoreError
             }
+            let saved = currentGenerationLocked() && clearCloudProgressLocked()
+            guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
         }
     }
 
-    func cloudPending(ifEpoch epoch: Int) throws -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor]) {
+    func cloudPending(ifEpoch epoch: Int) throws
+        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor], sessionsEnabled: Bool) {
         try queue.sync {
             guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
             let result = metadataValueLocked("cloud_cursor")
@@ -1832,8 +1867,9 @@ final class UsageStore {
                 throw Self.cloudStoreError
             }
             let descriptors = try manifestLocked(pendingOnly: true)
-            guard currentGenerationLocked() else { throw Self.cloudStoreError }
-            return (cursor, descriptors)
+            let enabled = metadataValueLocked("cloud_session_sync")
+            guard enabled.succeeded, currentGenerationLocked() else { throw Self.cloudStoreError }
+            return (cursor, descriptors, enabled.value == "1")
         }
     }
 
@@ -1849,7 +1885,43 @@ final class UsageStore {
         }
     }
 
+    // 本机上传状态按账户保留，独立于拉取游标和换号时丢弃的远端对话缓存。
+    struct SessionSlots {
+        fileprivate let metadataKey: String
+        var states: [Int: ClusterSessionSnapshot.SlotState]
+    }
+
+    func sessionSlots(for owner: CloudIdentity.Owner, ifEpoch epoch: Int) throws -> SessionSlots {
+        try queue.sync {
+            guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
+            let digest = ClusterCrypto.sha256(try ClusterCrypto.encoder.encode(owner))
+            let key = "cloud_session_slots_" + digest.base64EncodedString()
+            let stored = metadataValueLocked(key)
+            guard stored.succeeded, currentGenerationLocked() else { throw Self.cloudStoreError }
+            let states = try ClusterCrypto.decoder.decode(
+                [Int: ClusterSessionSnapshot.SlotState].self, from: Data((stored.value ?? "{}").utf8))
+            return SessionSlots(metadataKey: key, states: states)
+        }
+    }
+
+    private func saveSessionSlotsLocked(_ slots: SessionSlots) -> Bool {
+        guard let data = try? ClusterCrypto.encoder.encode(slots.states) else { return false }
+        return setMetadataValueLocked(slots.metadataKey, value: String(decoding: data, as: UTF8.self))
+    }
+
+    func saveSessionSlots(_ slots: SessionSlots, ifEpoch epoch: Int) throws {
+        try queue.sync {
+            guard db != nil, epoch == clusterDataEpochValue,
+                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK,
+                  finishTransactionLocked(currentGenerationLocked() && saveSessionSlotsLocked(slots)) else {
+                throw Self.cloudStoreError
+            }
+        }
+    }
+
     func applyCloudPage(cursor: Int64, snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus],
+                        sessions: [ClusterSessionSnapshot] = [],
+                        sessionAck: SessionSlots? = nil,
                         acknowledged: [ClusterSnapshotDescriptor], ifEpoch epoch: Int) throws {
         let changed = try queue.sync { () -> Bool in
             guard db != nil, epoch == clusterDataEpochValue,
@@ -1874,12 +1946,55 @@ final class UsageStore {
                 saveCloudLiveLocked(status) && upsertNodeLocked(ClusterNodeRecord(
                     nodeID: status.nodeID, name: status.nodeName, endpoint: nil,
                     lastSeenAt: status.observedAt, lastSyncAt: status.observedAt))
-            } && acknowledgeLocked(acknowledged + received.map(\.descriptor))
+            } && sessions.allSatisfy { $0.nodeID == clusterNodeID || saveCloudSessionLocked($0) }
+                && (sessionAck.map(saveSessionSlotsLocked) ?? true)
+                && acknowledgeLocked(acknowledged + received.map(\.descriptor))
                 && setMetadataValueLocked("cloud_cursor", value: String(cursor))
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
             return changed
         }
         if changed { Self.notifyDataChanged() }
+    }
+
+    private func saveCloudSessionLocked(_ snapshot: ClusterSessionSnapshot) -> Bool {
+        let sql = """
+        INSERT INTO cloud_sessions(node_id, slot, observed_at, payload) VALUES (?, ?, ?, ?)
+        ON CONFLICT(node_id, slot) DO UPDATE SET observed_at = excluded.observed_at, payload = excluded.payload
+        WHERE excluded.observed_at > cloud_sessions.observed_at
+        """
+        var stmt: OpaquePointer?
+        guard let data = try? ClusterCrypto.encoder.encode(snapshot),
+              sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(stmt) }
+        sqlite3_bind_text(stmt, 1, snapshot.nodeID, -1, Self.transient)
+        sqlite3_bind_int64(stmt, 2, Int64(snapshot.slot))
+        sqlite3_bind_double(stmt, 3, snapshot.observedAt.timeIntervalSince1970)
+        _ = data.withUnsafeBytes { sqlite3_bind_blob(stmt, 4, $0.baseAddress, Int32(data.count), Self.transient) }
+        return sqlite3_step(stmt) == SQLITE_DONE
+    }
+
+    func cloudSessions() -> [ClusterSessionSnapshot] {
+        let live = cloudLiveStatuses()
+        return queue.sync {
+            var stmt: OpaquePointer?
+            guard db != nil, sqlite3_prepare_v2(db, "SELECT payload FROM cloud_sessions", -1, &stmt, nil) == SQLITE_OK
+            else { return [] }
+            defer { sqlite3_finalize(stmt) }
+            var snapshots: [ClusterSessionSnapshot] = []
+            while sqlite3_step(stmt) == SQLITE_ROW, let bytes = sqlite3_column_blob(stmt, 0) {
+                let data = Data(bytes: bytes, count: Int(sqlite3_column_bytes(stmt, 0)))
+                guard var snapshot = try? ClusterCrypto.decoder.decode(ClusterSessionSnapshot.self, from: data),
+                      snapshot.nodeID != clusterNodeID, snapshot.session != nil else { continue }
+                // 心跳只能确认同一槽位的同一版本，绝不延长被替换会话的寿命。
+                if let status = live[snapshot.nodeID], let revisions = status.liveSessionRevisions,
+                   status.observedAt > snapshot.observedAt,
+                   let revision = snapshot.revision, revisions[String(snapshot.slot)] == revision {
+                    snapshot.observedAt = status.observedAt
+                }
+                snapshots.append(snapshot)
+            }
+            return currentGenerationLocked() ? snapshots : []
+        }
     }
 
     private func saveCloudLiveLocked(_ status: ClusterLiveStatus) -> Bool {
@@ -2614,6 +2729,13 @@ final class UsageStore {
           category TEXT NOT NULL,
           tokens INTEGER NOT NULL,
           PRIMARY KEY (origin_node_id, day, provider, model, category)
+        );
+        CREATE TABLE IF NOT EXISTS cloud_sessions (
+          node_id TEXT NOT NULL,
+          slot INTEGER NOT NULL,
+          observed_at REAL NOT NULL,
+          payload BLOB NOT NULL,
+          PRIMARY KEY (node_id, slot)
         );
         CREATE TABLE IF NOT EXISTS cloud_live (
           node_id TEXT PRIMARY KEY,

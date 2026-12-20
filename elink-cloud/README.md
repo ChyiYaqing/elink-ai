@@ -34,7 +34,8 @@ Bodies are JSON. `token` goes in `Authorization: Bearer <token>`. `auth_key` is
 | `POST /v1/codes` | `email`, `purpose` (`register` or `reset`) | Always 202, whether or not the address has an account |
 | `POST /v1/register` | `email`, `code`, `auth_key`, `kdf_version`, `wrapped`, `device_id`, `device_name` | `token` |
 | `POST /v1/login` | `email`, `auth_key`, `device_id`, `device_name` | `token`, `kdf_version`, `wrapped` |
-| [`POST /v1/sync`](../docs/protocol.md#cloud-account-sync-v1) | `cursor`, `records` | `cursor`, `records`, `has_more` |
+| [`POST /v1/sync`](../docs/protocol.md#cloud-account-sync-v1) | `cursor`, `records`, optional `streams` | `cursor`, `records`, `has_more`, optional `supported_streams` |
+| `POST /v1/sync/streams` | Same as sync, for tagged uploads | Same as sync |
 | `GET /v1/devices` | | `current`, `devices` |
 | `DELETE /v1/devices/{id}` | | 204, and that device's token stops working |
 | `POST /v1/password` | `current_auth_key`, `auth_key`, `kdf_version`, `wrapped` | 204, and other devices are signed out |

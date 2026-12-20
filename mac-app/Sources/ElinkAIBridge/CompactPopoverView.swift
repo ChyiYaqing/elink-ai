@@ -314,6 +314,8 @@ struct CompactPopoverView: View {
                             .frame(width: 5, height: 5)
                         Text(Self.sessionTitle(session)).font(.system(size: 12, weight: .medium))
                         Spacer()
+                        Text(verbatim: session.deviceLabel).foregroundStyle(theme.textSecondary)
+                            .layoutPriority(1).help(Text(verbatim: session.deviceLabel))
                         Text(session.model).foregroundStyle(theme.textTertiary).truncationMode(.middle)
                         Text(AgentSessionsCard.relativeTime(session.effectiveActivity))
                             .foregroundStyle(theme.textTertiary).monospacedDigit().fixedSize()

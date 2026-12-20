@@ -546,6 +546,21 @@ final class MainWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testRemoteSessionDetailNeverInspectsLocalFiles() {
+        var remote = session("/remote/path")
+        remote.remoteDevice = "Mini"
+        XCTAssertEqual(SessionDetailView.defaultTab(for: remote), .transcript)
+        remote.transcript = [TranscriptEntry(id: "1", role: .assistant, title: "", text: "answer")]
+        let model = PanelModel()
+        model.agentSessions = [remote]
+        model.onInspectSession = { _, _, _ in XCTFail("Remote inspection") }
+        let window = MainWindowModel(destination: WorkspaceDestination(section: .sessions))
+        window.isVisible = true
+        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: theme)
+        render(view, size: NSSize(width: 588, height: 500), "remote session")
+    }
+
+    @MainActor
     func testSessionInspectionResumesWhenWindowBecomesVisible() {
         let model = PanelModel()
         let window = MainWindowModel(destination: WorkspaceDestination(section: .sessions))

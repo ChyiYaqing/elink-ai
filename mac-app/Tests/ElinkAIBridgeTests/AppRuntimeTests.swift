@@ -20,9 +20,10 @@ final class AppRuntimeTests: XCTestCase {
             try FileManager.default.removeItem(at: directory)
         }
         let store = UsageStore(path: directory.appendingPathComponent("usage.db").path)
-        let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
-            nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil, cloud: cloud
-        ), cloudAPI: cloudAPI)
+        let credentials = ClusterCredentials(
+            nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil, cloud: cloud)
+        if cloud != nil { XCTAssertTrue(store.saveClusterCredentialsData(try ClusterCrypto.encoder.encode(credentials))) }
+        let cluster = ClusterManager(store: store, credentials: credentials, cloudAPI: cloudAPI)
         let usage = usageFetcher ?? UsageFetcher(
             accounts: QuotaConfiguration(invalid: true),
             antigravityStatuslinePath: directory.appendingPathComponent("missing").path
@@ -353,6 +354,64 @@ final class AppRuntimeTests: XCTestCase {
         XCTAssertEqual(runtime.model.agentSessions.first?.id, fresh.id)
         XCTAssertEqual(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions,
                        StatusService.sessionSummaries([fresh]))
+    }
+
+    @MainActor
+    func testCloudSessionsMergeOnlyInUIAndDisappearOnLogout() async throws {
+        enableSessionsForTest()
+        let account = CloudSession(email: "test@example.com", token: "test", secret: .generate(timezone: "UTC"))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        let local = session("/same/path")
+        let runtime = try makeRuntime(cloud: .active(account), cloudAPI: CloudAPI(session: URLSession(configuration: config))) {
+            $0.pollSessions = { _, completion in completion([local]) }
+        }
+        let cloud = runtime.cluster.cloud
+        let remote = ClusterSessionSnapshot(nodeID: "other", nodeName: "Mini", slot: 0, observedAt: Date(),
+                                            session: SyncedSession(local, parentID: nil))
+        let record = try CloudSync.Payload.session(snapshot: remote).seal(AccountCrypto.RecordCipher(account.secret))
+        let response = String(decoding: try JSONEncoder().encode(record), as: UTF8.self)
+        CloudAPIStub.handler = { request in
+            if request.url?.path == "/v1/sync" {
+                let body = try CloudAPIStub.body(request)
+                guard let streams = body["streams"] as? [String], !streams.isEmpty else {
+                    return (200, #"{"records":[],"cursor":0,"has_more":false}"#)
+                }
+                XCTAssertEqual(streams, ["sessions"])
+                return (200, #"{"records":[\#(response)],"cursor":1,"has_more":false,"supported_streams":["sessions"]}"#)
+            }
+            if request.url?.path == "/v1/sync/streams" { return (413, "") }
+            return request.httpMethod == "DELETE" ? (204, "") : (200, #"{"devices":[]}"#)
+        }
+        defer { CloudAPIStub.handler = nil }
+        runtime.startBackgroundSessionPolling()
+        XCTAssertFalse(cloud.sessionSyncEnabled)
+        XCTAssertNil(cloud.localSessions)
+        let initial = await cloud.syncNow()
+        XCTAssertTrue(initial)
+        XCTAssertTrue(cloud.remoteSessions.isEmpty)
+        cloud.setSessionSyncEnabled(true)
+        runtime.backgroundSessionTimer?.fire()
+        let synced = await cloud.syncNow()
+        XCTAssertTrue(synced)
+        XCTAssertNotNil(cloud.sessionSyncWarning)
+        XCTAssertNil(cloud.syncErrorMessage)
+        XCTAssertNotNil(cloud.lastSync)
+        runtime.backgroundSessionTimer?.fire()
+        let rows = runtime.model.agentSessions
+        XCTAssertEqual(Set(rows.map(\.id)).count, 2)
+        XCTAssertEqual(rows.first(where: \.isRemote)?.deviceLabel, "Mini")
+        XCTAssertEqual(rows.first { !$0.isRemote }?.deviceLabel, tr("本机", "This Mac"))
+        XCTAssertEqual(cloud.localSessions?.map(\.id), [local.id])
+        XCTAssertEqual(runtime.status.applyingQuota(to: BridgeSnapshot()).currentSessions.count, 1)
+        cloud.setSessionSyncEnabled(false)
+        XCTAssertEqual(runtime.model.agentSessions.map(\.id), [local.id])
+        XCTAssertTrue(cloud.remoteSessions.isEmpty)
+        XCTAssertNil(cloud.sessionSyncWarning)
+        let signedOut = await cloud.logout()
+        XCTAssertTrue(signedOut)
+        XCTAssertEqual(runtime.model.agentSessions.map(\.id), [local.id])
+        XCTAssertTrue(cloud.remoteSessions.isEmpty)
     }
 
     @MainActor

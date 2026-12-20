@@ -86,6 +86,7 @@ impl App {
 }
 
 pub fn router(app: Arc<App>) -> Router {
+    let sync_route = post(sync).layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES));
     Router::new()
         .route("/v1/health", get(|| async { "ok" }))
         .route("/v1/codes", post(send_code))
@@ -97,10 +98,9 @@ pub fn router(app: Arc<App>) -> Router {
         .route("/v1/devices/{id}", delete(remove_device))
         .route("/v1/account", delete(delete_account))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
-        .route(
-            "/v1/sync",
-            post(sync).layer(DefaultBodyLimit::max(MAX_SYNC_BODY_BYTES)),
-        )
+        .route("/v1/sync", sync_route.clone())
+        // Tagged writes fail closed if routed to an older server after negotiation.
+        .route("/v1/sync/streams", sync_route)
         .with_state(app)
 }
 
@@ -460,9 +460,18 @@ async fn login(
 
 #[derive(Deserialize, Serialize)]
 struct RecordBody {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    stream: Option<String>,
     record_id: String,
     revision: i64,
     sealed: String,
+}
+
+fn valid_stream(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
 impl RecordBody {
@@ -475,6 +484,9 @@ impl RecordBody {
         {
             return Err(ApiError::Invalid("record_id"));
         }
+        if self.stream.as_deref().is_some_and(|s| !valid_stream(s)) {
+            return Err(ApiError::Invalid("stream"));
+        }
         if self.revision <= 0 {
             return Err(ApiError::Invalid("revision"));
         }
@@ -484,6 +496,7 @@ impl RecordBody {
             .filter(|data| (28..=MAX_SEALED_BYTES).contains(&data.len()))
             .ok_or(ApiError::Invalid("sealed"))?;
         Ok(Record {
+            stream: self.stream.unwrap_or_default(),
             record_id: self.record_id,
             revision: self.revision,
             sealed,
@@ -493,12 +506,15 @@ impl RecordBody {
 
 #[derive(Deserialize)]
 struct SyncRequest {
+    streams: Option<Vec<String>>,
     cursor: i64,
     records: Vec<RecordBody>,
 }
 
 #[derive(Serialize)]
 struct SyncPage {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    supported_streams: Option<[&'static str; 1]>,
     cursor: i64,
     records: Vec<RecordBody>,
     has_more: bool,
@@ -512,6 +528,10 @@ async fn sync(
     if request.records.len() > MAX_SYNC_RECORDS {
         return Err(ApiError::Invalid("records"));
     }
+    let streams = request.streams.as_deref().unwrap_or_default();
+    if streams.len() > MAX_SYNC_RECORDS || !streams.iter().all(|s| valid_stream(s)) {
+        return Err(ApiError::Invalid("streams"));
+    }
     let records = request
         .records
         .into_iter()
@@ -520,7 +540,7 @@ async fn sync(
     let result = {
         let mut store = app.store();
         let session = authenticate(&store, &headers)?;
-        store.sync(session.account_id, request.cursor, &records)?
+        store.sync(session.account_id, request.cursor, &records, streams)?
     };
     match result {
         SyncResult::InvalidCursor => Err(ApiError::Invalid("cursor")),
@@ -530,10 +550,12 @@ async fn sync(
             records,
             has_more,
         } => Ok(axum::Json(SyncPage {
+            supported_streams: request.streams.map(|_| ["sessions"]),
             cursor,
             records: records
                 .into_iter()
                 .map(|record| RecordBody {
+                    stream: (!record.stream.is_empty()).then_some(record.stream),
                     record_id: record.record_id,
                     revision: record.revision,
                     sealed: BASE64_STANDARD.encode(record.sealed),

@@ -8,7 +8,7 @@ struct SessionDetailView: View {
     }
 
     static func defaultTab(for session: AgentSession) -> DetailTab {
-        AgentSessionsCard.hasTranscript(session) || !session.prompt.isEmpty || !session.snippet.isEmpty
+        session.isRemote || AgentSessionsCard.hasTranscript(session) || !session.prompt.isEmpty || !session.snippet.isEmpty
             ? .transcript : .steps
     }
 
@@ -78,7 +78,15 @@ struct SessionDetailView: View {
             if activeMetrics.contextTokens != nil {
                 contextBar
             }
-            tabBar
+            if session.isRemote {
+                Label(tr("最近对话", "Recent transcript") + " · " + session.deviceLabel, systemImage: "desktopcomputer")
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                tabBar
+            }
             switch tab {
             case .transcript: transcriptList
             case .steps: stepList
@@ -159,7 +167,7 @@ struct SessionDetailView: View {
     private var metricGrid: some View {
         let rateText = session.tokensPerSecond.map { String(format: "%.0f", $0) } ?? "—"
         let total = UsageFormat.tokens(activeMetrics.totalTokens)
-        let unpriced = inspection?.unpricedModels.isEmpty == false
+        let unpriced = session.isRemote ? activeMetrics.hasUnpricedModels : inspection?.unpricedModels.isEmpty == false
         let ctxText = Self.contextValueText(activeMetrics)
         let cacheText = activeMetrics.cacheHitRate.map { String(format: "%.1f%%", $0 * 100) } ?? "—"
         let costText = activeMetrics.sessionCost.map { UsageFormat.money($0) } ?? "—"
@@ -309,7 +317,7 @@ struct SessionDetailView: View {
 
     @ViewBuilder
     private var transcriptList: some View {
-        if Self.defaultTab(for: session) == .steps {
+        if session.transcript.isEmpty && session.prompt.isEmpty && session.snippet.isEmpty {
             Text(tr("暂无实时对话正文", "No live transcript yet"))
                 .font(.system(size: 12))
                 .foregroundStyle(theme.textTertiary)
@@ -509,7 +517,7 @@ struct SessionDetailView: View {
     }
 
     private func refresh(isVisible: Bool) {
-        guard isVisible else { return }
+        guard isVisible, !session.isRemote else { return }
         let target = session
         loadInspection(target) { result in
             if session.id == target.id {

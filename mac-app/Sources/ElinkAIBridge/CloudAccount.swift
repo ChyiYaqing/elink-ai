@@ -30,6 +30,8 @@ final class CloudAccount: ObservableObject {
     @Published private(set) var busy = false
     @Published private(set) var syncing = false
     @Published private(set) var lastSync: Date?
+    @Published private(set) var sessionSyncEnabled = false
+    @Published private(set) var sessionSyncWarning: String?
     @Published private(set) var syncErrorMessage: String?
     @Published private(set) var accountErrorMessage: String?
     @Published private(set) var devices: [CloudDevice] = []
@@ -43,6 +45,11 @@ final class CloudAccount: ObservableObject {
         if case .expired = identity { return true }
         return false
     }
+
+    static let syncInterval: TimeInterval = 30
+    // 首次扫描返回前不写槽位。空数组表示本机已没有可同步的会话。
+    var localSessions: [AgentSession]?
+    private(set) var remoteSessions: [ClusterSessionSnapshot] = []
 
     let deviceID: String
     private let deviceName: String
@@ -58,8 +65,10 @@ final class CloudAccount: ObservableObject {
         self.store = store
         self.api = api
         identity = credentials.cloud
+        sessionSyncEnabled = credentials.cloud?.session != nil && store.cloudSessionSyncEnabled
         deviceID = credentials.nodeID
         deviceName = String(credentials.nodeName.unicodeScalars.prefix(64))
+        if sessionSyncEnabled { remoteSessions = store.cloudSessions() }
     }
 
     deinit {
@@ -73,7 +82,7 @@ final class CloudAccount: ObservableObject {
         periodic = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.syncNow()
-                do { try await Task.sleep(nanoseconds: 30_000_000_000) }
+                do { try await Task.sleep(nanoseconds: UInt64(Self.syncInterval * 1_000_000_000)) }
                 catch { return }
             }
         }
@@ -94,7 +103,11 @@ final class CloudAccount: ObservableObject {
     private func transition(to next: CloudIdentity) throws {
         guard let manager else { throw CloudAPIError.unavailable }
         try manager.setCloudIdentity(next)
+        remoteSessions = []
+        localSessions = nil
         identity = next
+        sessionSyncEnabled = signedIn && store.cloudSessionSyncEnabled
+        sessionSyncWarning = nil
         devices = []
         lastSync = nil
         syncErrorMessage = nil
@@ -132,6 +145,7 @@ final class CloudAccount: ObservableObject {
             setError(tr("另一进程已更改同步账户，请重新启动 Elink。",
                         "Another process changed the sync account. Restart Elink."), sync: sync)
             devices = []
+            remoteSessions = []
             return false
         }
         return true
@@ -228,6 +242,21 @@ final class CloudAccount: ObservableObject {
         }
     }
 
+    @MainActor
+    func setSessionSyncEnabled(_ enabled: Bool) {
+        guard signedIn, enabled != sessionSyncEnabled, checkIdentity() else { return }
+        do {
+            try store.setCloudSessionSyncEnabled(enabled)
+            localSessions = nil
+            remoteSessions = []
+            sessionSyncWarning = nil
+            sessionSyncEnabled = enabled
+            usageChanged()
+        } catch {
+            handle(error)
+        }
+    }
+
     @MainActor @discardableResult
     func syncNow() async -> Bool {
         guard let session = identity?.session, let manager, checkIdentity(sync: true) else { return false }
@@ -246,13 +275,21 @@ final class CloudAccount: ObservableObject {
         }
         do {
             let live = await manager.cloudLiveStatus()
-            let updates = try await CloudSync(store: store, api: api).run(session: session, epoch: epoch, live: live)
-            guard identity?.session == session, checkIdentity(sync: true) else { return false }
-            manager.acceptCloudUpdates(updates)
+            let updates = try await CloudSync(store: store, api: api).run(
+                session: session, epoch: epoch, live: live, sessions: localSessions)
+            guard identity?.session == session, store.clusterDataEpoch() == epoch,
+                  checkIdentity(sync: true) else { return false }
+            remoteSessions = sessionSyncEnabled ? store.cloudSessions() : []
+            manager.acceptCloudUpdates(updates.live)
+            sessionSyncWarning = updates.sessionQuotaExceeded
+                ? tr("云空间不足，Agent 会话未同步。用量和在线状态已同步。",
+                     "Cloud storage is full. Usage and live status synced, but Agent sessions didn’t.")
+                : nil
             lastSync = Date()
             setError(nil, sync: true)
         } catch {
-            if identity?.session == session, !(error is CancellationError) {
+            if identity?.session == session, store.clusterDataEpoch() == epoch, !(error is CancellationError) {
+                remoteSessions = sessionSyncEnabled ? store.cloudSessions() : []
                 manager.restoreCloudUpdates()
                 handle(error, sync: true)
             }

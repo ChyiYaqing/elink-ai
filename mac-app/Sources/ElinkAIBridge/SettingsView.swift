@@ -374,6 +374,21 @@ struct SettingsView: View {
                 }
             }
             if cloud.signedIn {
+                let title = tr("同步 Agent 会话到其他设备", "Sync Agent sessions to other devices")
+                HStack(spacing: 8) {
+                    settingsHeader(theme, title: title, subtitle: tr(
+                        "加密同步最近的对话和项目路径。关闭后，下次同步会清空本机上传的会话。",
+                        "Sync encrypted recent chats and project paths. Turning this off clears this Mac’s uploads on the next sync."))
+                    Toggle("", isOn: Binding(get: { cloud.sessionSyncEnabled }, set: { cloud.setSessionSyncEnabled($0) }))
+                        .toggleStyle(.switch)
+                        .tint(theme.statusHealthy)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .accessibilityLabel(title)
+                }
+                if let warning = cloud.sessionSyncWarning {
+                    Text(warning).font(.system(size: 11)).foregroundStyle(theme.statusWarning)
+                }
                 CloudAccountView(cloud: cloud, nodes: cluster.nodes, theme: theme)
                     .task { await cloud.refreshDevices() }
             }
