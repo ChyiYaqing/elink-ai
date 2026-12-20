@@ -179,6 +179,8 @@ struct CloudAPI {
         _ = try await request("devices/\(id)", method: "DELETE", token: token, expected: 204)
     }
 
+    struct MissingStreamRoute: Error {}
+
     func sync(cursor: Int64, records: [CloudRecord], streams: [String]? = nil, token: String) async throws -> CloudPage {
         struct Upload: Encodable {
             let cursor: Int64
@@ -244,6 +246,7 @@ struct CloudAPI {
             throw CloudAPIError.invalidCursor
         case 401: throw token == nil ? CloudAPIError.invalidLogin : CloudAPIError.unauthorized
         case 403: throw CloudAPIError.invalidCode
+        case 404 where path == "sync/streams": throw MissingStreamRoute()
         case 409: throw CloudAPIError.deviceLimit
         case 413: throw CloudAPIError.quotaExceeded
         case 429: throw CloudAPIError.rateLimited

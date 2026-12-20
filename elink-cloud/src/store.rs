@@ -697,6 +697,8 @@ mod tests {
         let mut store = Store::in_memory()?;
         store.register(EMAIL, &secret(b"key"), &device("d", "t"), 0)?;
         let account = store.login(EMAIL, b"key")?.unwrap().account_id;
+        store.register("b@example.test", &secret(b"key"), &device("b", "u"), 0)?;
+        let other = store.login("b@example.test", b"key")?.unwrap().account_id;
         let records =
             [("usage", ""), ("slot", "sessions"), ("live", "")].map(|(id, stream)| Record {
                 stream: stream.to_owned(),
@@ -704,34 +706,68 @@ mod tests {
                 revision: 1,
                 sealed: vec![1; 28],
             });
-        store.sync(account, 0, &records, &[])?;
+        store.sync(account, 0, &records[..2], &[])?;
+        store.sync(other, 0, &records, &[])?;
 
-        // Keep this rollback in sync with DEPLOY.md.
-        store.conn.execute_batch(
-            "BEGIN IMMEDIATE;
-             DELETE FROM records WHERE stream != '';
-             UPDATE accounts SET sealed_bytes = (
-               SELECT COALESCE(SUM(length(sealed)), 0)
-               FROM records WHERE account_id = accounts.id
-             );
-             COMMIT;",
-        )?;
+        let (_, section) = include_str!("../DEPLOY.md")
+            .split_once("### Roll back to a server without stream support")
+            .unwrap();
+        let (_, block) = section.split_once("```sql").unwrap();
+        let (rollback, _) = block.split_once("```").unwrap();
+        store.conn.execute_batch(rollback)?;
         let mut legacy = store.conn.prepare(
             "SELECT seq, record_id, revision, sealed FROM records
              WHERE account_id = ? AND seq > ? ORDER BY seq LIMIT ?",
         )?;
-        let ids = legacy
-            .query_map([account, 0, MAX_SYNC_RECORDS as i64], |row| {
-                row.get::<_, String>(1)
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        assert_eq!(ids, ["usage", "live"]);
-        let bytes: i64 = store.conn.query_row(
-            "SELECT sealed_bytes FROM accounts WHERE id = ?",
+        for (id, old_cursor, expected) in [
+            (account, 2, &["usage"][..]),
+            (other, 3, &["usage", "live"][..]),
+        ] {
+            let ids = legacy
+                .query_map([id, 0, MAX_SYNC_RECORDS as i64], |row| {
+                    row.get::<_, String>(1)
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            assert_eq!(ids, expected);
+            let bytes: i64 = store.conn.query_row(
+                "SELECT sealed_bytes FROM accounts WHERE id = ?",
+                [id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(bytes, 28 * expected.len() as i64);
+
+            // Another device writes through the old server before the offline client reconnects.
+            let latest: i64 = store.conn.query_row(
+                "SELECT COALESCE(MAX(seq), 0) FROM records WHERE account_id = ?",
+                [id],
+                |row| row.get(0),
+            )?;
+            assert_eq!(latest, old_cursor);
+            store.conn.execute(
+                "INSERT INTO records (account_id, record_id, revision, sealed, seq)
+                 VALUES (?, 'usage', 2, zeroblob(28), ?)
+                 ON CONFLICT (account_id, record_id) DO UPDATE SET
+                   revision = excluded.revision, sealed = excluded.sealed, seq = excluded.seq
+                 WHERE excluded.revision > records.revision",
+                [id, latest + 1],
+            )?;
+            let update = legacy.query_row([id, old_cursor, MAX_SYNC_RECORDS as i64], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            assert_eq!(update, (old_cursor + 1, "usage".to_owned()));
+        }
+
+        // A tagged-only account has no legacy record to carry its cursor.
+        store.conn.execute(
+            "UPDATE records SET stream = 'sessions' WHERE account_id = ?",
             [account],
-            |row| row.get(0),
         )?;
-        assert_eq!(bytes, 56);
+        let error = store.conn.execute_batch(rollback).unwrap_err();
+        assert_eq!(
+            error.sqlite_error_code(),
+            Some(rusqlite::ErrorCode::ConstraintViolation)
+        );
+        store.conn.execute_batch("ROLLBACK;")?;
         Ok(())
     }
 

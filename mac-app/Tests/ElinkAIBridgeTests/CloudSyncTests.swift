@@ -5,7 +5,7 @@ final class CloudSyncTests: XCTestCase {
     private let session = CloudSession(email: "fixture@gmail.com", token: "token", secret: .generate(timezone: "UTC"))
 
     private enum Rejection: Int, Error {
-        case invalidCursor = 400, revoked = 401, quota = 413
+        case invalidCursor = 400, revoked = 401, missingRoute = 404, quota = 413
     }
 
     override func tearDown() {
@@ -53,7 +53,7 @@ final class CloudSyncTests: XCTestCase {
                 return (rejection.rawValue, body)
             }
             let advertised = supportsSessions && upload.streams != nil
-            let response = Response(supported_streams: advertised ? ["sessions"] : nil,
+            let response = Response(supported_streams: advertised ? (page.supportedStreams ?? ["sessions"]) : nil,
                                     cursor: page.cursor, records: page.records, has_more: page.hasMore)
             return (200, String(decoding: try JSONEncoder().encode(response), as: UTF8.self))
         }
@@ -485,6 +485,65 @@ extension CloudSyncTests {
         XCTAssertTrue(try a.sessionSlots(for: CloudIdentity.active(session).owner, ifEpoch: epoch).states.isEmpty)
     }
 
+    func testRollbackAndUpgradeRepublishUnchangedSessionSlotsOnce() async throws {
+        let a = store("a")
+        try a.setCloudSessionSyncEnabled(true)
+        let epoch = a.clusterDataEpoch()
+        let now = Date()
+        let local = [agent("one", at: now)]
+        var batches: [[CloudRecord]] = []
+        func publish() async throws {
+            let client = sync(a) { cursor, records in
+                if records.first?.stream != nil { batches.append(records) }
+                return CloudPage(cursor: cursor + Int64(records.count), records: records, hasMore: false)
+            }
+            _ = try await client.run(session: session, epoch: epoch, live: status(now), sessions: local)
+        }
+        try await publish()
+        let initial = try XCTUnwrap(batches.first)
+        XCTAssertEqual(initial.count, ClusterSessionSnapshot.slotCount)
+        for advertised in [false, true] {
+            let old = sync(a, supportsSessions: advertised) { cursor, records in
+                XCTAssertTrue(records.allSatisfy { $0.stream == nil })
+                return CloudPage(cursor: cursor, records: [], hasMore: false, supportedStreams: [])
+            }
+            _ = try await old.run(session: session, epoch: epoch, live: status(now), sessions: local)
+            batches.removeAll()
+            try await publish()
+            try await publish()
+            XCTAssertEqual(batches.map { $0.map(\.recordID) }, [initial.map(\.recordID)])
+            let resent = try XCTUnwrap(batches.first?.first)
+            XCTAssertGreaterThan(resent.revision, initial[0].revision)
+            let cipher = try AccountCrypto.RecordCipher(session.secret)
+            let data = try cipher.open(resent.sealed, recordID: resent.recordID, revision: resent.revision)
+            guard case .session(let snapshot) = try ClusterCrypto.decoder.decode(CloudSync.Payload.self, from: data)
+            else { return XCTFail("Expected republished session") }
+            XCTAssertEqual(snapshot.session?.id, "one")
+        }
+    }
+
+    func testMissingStreamRouteInvalidatesEvenUnchangedSlots() async throws {
+        let a = store("a")
+        try a.setCloudSessionSyncEnabled(true)
+        let epoch = a.clusterDataEpoch()
+        let now = Date()
+        let local = [agent("one", at: now)]
+        var uploads: [Int] = []
+        let client = sync(a) { cursor, records in
+            if records.first?.stream != nil {
+                uploads.append(records.count)
+                if uploads.count == 2 { throw Rejection.missingRoute }
+            }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        _ = try await client.run(session: session, epoch: epoch, live: status(now), sessions: local)
+        let changed = local + [agent("second", at: now)]
+        for _ in 0..<2 {
+            _ = try await client.run(session: session, epoch: epoch, live: status(now), sessions: changed)
+        }
+        XCTAssertEqual(uploads, [ClusterSessionSnapshot.slotCount, 1, ClusterSessionSnapshot.slotCount])
+    }
+
     func testLegacyPullSkipsSlotsAndOptInBackfillsWithoutReuploadingUsage() async throws {
         enum LegacyPayload: Decodable {
             case live(status: ClusterLiveStatus)
@@ -689,7 +748,7 @@ extension CloudSyncTests {
             return CloudPage(cursor: cursor, records: [], hasMore: false)
         }
         _ = try await retry.run(session: session, epoch: epoch, live: status(now.addingTimeInterval(2)))
-        XCTAssertEqual(cleared, 1)
+        XCTAssertEqual(cleared, ClusterSessionSnapshot.slotCount)
     }
 
     private func checkCleanup(_ store: UsageStore, after published: CloudRecord, at now: Date) async throws {

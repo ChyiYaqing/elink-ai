@@ -26,12 +26,13 @@ struct CloudSync {
         let pending = try store.cloudPending(ifEpoch: epoch)
         var cursor = pending.cursor
         var result = Result()
-        let previous = try store.sessionSlots(for: CloudIdentity.active(session).owner, ifEpoch: epoch)
+        let owner = CloudIdentity.active(session).owner
+        let previous = try store.sessionSlots(for: owner, ifEpoch: epoch)
         var beforeUpload = previous
         let indices = 0..<ClusterSessionSnapshot.slotCount
         let clearing = !pending.sessionsEnabled && live != nil
             && indices.contains { previous.states[$0]?.content != .confirmedEmpty }
-        let streams: [String]? = pending.sessionsEnabled ? ["sessions"] : (clearing ? [] : nil)
+        var streams: [String]? = pending.sessionsEnabled ? ["sessions"] : (clearing ? [] : nil)
         var supportsSessions = false
         var batch = Batch()
         var uploadError: CloudAPIError?
@@ -46,6 +47,14 @@ struct CloudSync {
             }
         }
 
+        func invalidateSessionSlots() throws {
+            // 回滚旧服务端会删除会话流。保留版本号，恢复支持后重新发布所有槽位。
+            var slots = try store.sessionSlots(for: owner, ifEpoch: epoch)
+            guard slots.states.values.contains(where: { $0.content != .unknown }) else { return }
+            slots.states = slots.states.mapValues { .init(content: .unknown, revision: $0.revision) }
+            try store.saveSessionSlots(slots, ifEpoch: epoch)
+        }
+
         func exchange() async throws {
             while true {
                 try Task.checkCancellation()
@@ -53,7 +62,14 @@ struct CloudSync {
                 let page: CloudPage
                 do {
                     page = try await api.sync(cursor: cursor, records: batch.records, streams: streams, token: session.token)
-                    supportsSessions = page.supportedStreams?.contains("sessions") == true
+                    supportsSessions = streams != nil && page.supportedStreams?.contains("sessions") == true
+                    if streams != nil && !supportsSessions {
+                        try invalidateSessionSlots()
+                        streams = nil
+                    }
+                } catch is CloudAPI.MissingStreamRoute {
+                    try invalidateSessionSlots()
+                    return
                 } catch CloudAPIError.quotaExceeded where !batch.records.isEmpty {
                     if batch.sessionAck != nil {
                         // 服务端 413 回滚整个批次，恢复发送前的状态，包括更早丢失回包的槽位。
@@ -70,7 +86,7 @@ struct CloudSync {
                 try Task.checkCancellation()
                 let decoded = try decode(page, after: cursor, cipher: cipher)
                 let remote = decoded.live.filter { $0.nodeID != live?.nodeID }
-                var sessionAck = batch.sessionAck
+                var sessionAck = supportsSessions ? batch.sessionAck : nil
                 // 首次完整拉取可确认哪些槽位从未创建。不能据此覆盖已记录的在途发送。
                 if pending.sessionsEnabled, pending.cursor == 0, supportsSessions, !finishedPull,
                    previous.states.count < indices.count, let live {
