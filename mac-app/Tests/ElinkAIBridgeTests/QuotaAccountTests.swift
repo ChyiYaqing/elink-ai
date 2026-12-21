@@ -1214,4 +1214,697 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertNil(foreign.accountEmail)
     }
 
+    func testUsagePlanNormalizeCoversProvidersAndRejectsInvalidValues() {
+        // Claude
+        XCTAssertEqual(UsagePlan.normalize("claude_pro"), "Pro")
+        XCTAssertEqual(UsagePlan.normalize("claude_max"), "Max")
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_5x"), "Max 5x")
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_20x"), "Max 20x")
+        XCTAssertEqual(UsagePlan.normalize(nil, rateLimitTier: "default_claude_max_5x"), "Max 5x")
+        XCTAssertEqual(UsagePlan.normalize(nil, rateLimitTier: "default_claude_max_20x"), "Max 20x")
+        XCTAssertNil(UsagePlan.normalize("default_claude_ai"))
+        XCTAssertEqual(UsagePlan.normalize("default_claude_ai", rateLimitTier: "default_claude_max_20x"), "Max 20x")
+
+        // Codex
+        XCTAssertEqual(UsagePlan.normalize("plus"), "Plus")
+        XCTAssertEqual(UsagePlan.normalize("pro"), "Pro")
+        XCTAssertEqual(UsagePlan.normalize("prolite"), "Pro Lite")
+        XCTAssertEqual(UsagePlan.normalize("chatgpt_pro_lite"), "Pro Lite")
+        XCTAssertEqual(UsagePlan.normalize("team"), "Team")
+        XCTAssertEqual(UsagePlan.normalize("enterprise"), "Enterprise")
+        XCTAssertEqual(UsagePlan.normalize("business"), "Business")
+        XCTAssertEqual(UsagePlan.normalize("edu"), "Edu")
+        XCTAssertEqual(UsagePlan.normalize("go"), "Go")
+        XCTAssertEqual(UsagePlan.normalize("free"), "Free")
+
+        // Gemini
+        XCTAssertEqual(UsagePlan.normalize("Google AI Pro"), "Pro")
+        XCTAssertEqual(UsagePlan.normalize("Google AI Ultra"), "Ultra")
+        XCTAssertEqual(UsagePlan.normalize("g1-pro-tier"), "Pro")
+        XCTAssertEqual(UsagePlan.normalize("free-tier"), "Free")
+        XCTAssertEqual(UsagePlan.normalize("standard-tier"), "Standard")
+        XCTAssertNil(UsagePlan.normalize("legacy-tier"))
+
+        // Reject emails, control characters, overly long strings, and opaque IDs
+        for invalid in [
+            "", "   ", "user@example.test", "pro\0injected",
+            String(repeating: "a", count: 49),
+            "default", "unknown", "none", "legacy", "null", "org_internal_1234",
+        ] {
+            XCTAssertNil(UsagePlan.normalize(invalid), "Expected nil for \(invalid)")
+        }
+    }
+
+    func testClaudePlanExtractionFromKeychainConfigAndResponse() throws {
+        // Keychain subscriptionType + rateLimitTier
+        let keychainData = Data(#"{"claudeAiOauth":{"accessToken":"tok","accountUuid":"u1","organizationUuid":"o1","subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}"#.utf8)
+        let cred = try XCTUnwrap(UsageFetcher.claudeCredential(keychainData))
+        XCTAssertEqual(cred.plan, "Max 20x")
+
+        // ~/.claude.json oauthAccount matching ownerID only
+        let configData = Data(#"{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o1","emailAddress":"me@example.test","organizationType":"claude_pro"}}"#.utf8)
+        let matchingOwner = try XCTUnwrap(QuotaIdentity.account("claude-oauth", parts: ["u1", "o1"]))
+        let wrongOwner = try XCTUnwrap(QuotaIdentity.account("claude-oauth", parts: ["u2", "o1"]))
+        XCTAssertEqual(UsageFetcher.claudePlan(ownerID: matchingOwner, config: configData), "Pro")
+        XCTAssertNil(UsageFetcher.claudePlan(ownerID: wrongOwner, config: configData))
+        XCTAssertNil(UsageFetcher.claudePlan(ownerID: nil, config: configData))
+
+        // Fetcher prefers API organization plan, then config plan, then credential plan
+        let configOnlyFetcher = UsageFetcher(
+            claudeCredentialProvider: {
+                .success(.init(token: "tok", expiresAt: nil, quotaOwnerID: matchingOwner, plan: "Max 5x"))
+            },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { configData },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { nil },
+            requestHandler: { [self] _ in
+                outcome(#"{"five_hour":{"utilization":15},"account":{"uuid":"u1"},"organization":{"uuid":"o1"}}"#)
+            }
+        )
+        let fromConfig = refresh(configOnlyFetcher)
+        XCTAssertEqual(fromConfig.claude.accounts?.first?.plan, "Pro")
+        XCTAssertEqual(fromConfig.claude.plan, "Pro")
+
+        // Mismatched credential owner must not leak credential.plan onto another org's usage
+        let mismatchedFetcher = UsageFetcher(
+            claudeCredentialProvider: {
+                .success(.init(token: "tok", expiresAt: nil, quotaOwnerID: wrongOwner, plan: "Max 20x"))
+            },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { nil },
+            requestHandler: { [self] _ in
+                outcome(#"{"five_hour":{"utilization":15},"account":{"uuid":"u1"},"organization":{"uuid":"o1"}}"#)
+            }
+        )
+        XCTAssertNil(refresh(mismatchedFetcher).claude.accounts?.first?.plan)
+    }
+
+    func testCodexPlanExtractionFromUsageResponseAndJWTFallback() throws {
+        // Direct wham/usage plan_type
+        let usage = UsageFetcher.codexUsage([
+            "plan_type": "plus",
+            "rate_limit": ["primary_window": ["used_percent": 12]],
+        ], fetchedAt: Date())
+        XCTAssertEqual(usage.plan, "Plus")
+
+        // JWT chatgpt_plan_type fallback when wham/usage omits plan_type
+        let token = try jwt([
+            "sub": "codex-user-1",
+            "https://api.openai.com/profile": ["email": "codex@example.test"],
+            "https://api.openai.com/auth": [
+                "chatgpt_user_id": "codex-user-1",
+                "chatgpt_account_id": "ws-1",
+                "chatgpt_plan_type": "prolite",
+            ],
+        ])
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .success((token, "ws-1")) },
+            claudeConfigProvider: { nil },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { nil },
+            requestHandler: { [self] _ in
+                outcome(#"{"user_id":"codex-user-1","account_id":"ws-1","rate_limit":{"primary_window":{"used_percent":25}}}"#)
+            }
+        )
+        let snapshot = refresh(fetcher)
+        XCTAssertEqual(snapshot.codex.accounts?.first?.plan, "Pro Lite")
+        XCTAssertEqual(snapshot.codex.accounts?.first?.status.quota.plan, "Pro Lite")
+    }
+
+    func testAntigravityPlanExtractionAndOwnerBoundStatuslineCarryOver() throws {
+        let matchingFile = try write("agy-match.json", [
+            "email": "agy@example.test",
+            "plan_tier": "Google AI Pro",
+            "quota": ["gemini-5h": ["remaining_fraction": 0.5]],
+        ])
+        let matchingOwner = try XCTUnwrap(QuotaIdentity.antigravity(email: "agy@example.test"))
+        let otherOwner = try XCTUnwrap(QuotaIdentity.antigravity(email: "other@example.test"))
+        XCTAssertEqual(UsageFetcher.cachedAntigravityPlan(forOwnerID: matchingOwner, path: matchingFile.path), "Pro")
+        XCTAssertNil(UsageFetcher.cachedAntigravityPlan(forOwnerID: otherOwner, path: matchingFile.path))
+
+        // Live agy usage --json without plan_tier carries plan from statusline ONLY when email matches
+        func runWithLogin(_ email: String) -> QuotaAccount? {
+            let fetcher = UsageFetcher(
+                claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+                codexCredentialsProvider: { .failure(.missingCodexFile) },
+                claudeConfigProvider: { nil },
+                geminiCredentialsProvider: { nil },
+                antigravityStatuslinePath: matchingFile.path,
+                antigravityUsageProvider: {
+                    Data(#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.7}]}]}}}"#.utf8)
+                },
+                antigravityLoginProvider: {
+                    Data("Signed in as \(email) (Google OAuth).".utf8)
+                }
+            )
+            return refresh(fetcher).gemini.accounts?.first
+        }
+
+        XCTAssertEqual(runWithLogin("agy@example.test")?.plan, "Pro")
+        XCTAssertNil(runWithLogin("other@example.test")?.plan, "Must never borrow plan_tier across different emails")
+    }
+
+    func testQuotaAccountPlanBackwardCompatibilityAndRoundTrip() throws {
+        // Legacy JSON without "plan" decodes cleanly with plan == nil
+        let legacyJSON = Data("""
+        {
+          "id": "auto-abc123",
+          "label": "Account ABC123",
+          "usage": {
+            "primary": {"percent": 20},
+            "weekly": {},
+            "scopedLimits": [],
+            "isCached": false
+          }
+        }
+        """.utf8)
+        let decodedLegacy = try ClusterCrypto.decoder.decode(QuotaAccount.self, from: legacyJSON)
+        XCTAssertNil(decodedLegacy.plan)
+        XCTAssertNil(decodedLegacy.usage.plan)
+        XCTAssertEqual(decodedLegacy.usage.primary.percent, 20)
+
+        // Round-trip with plan == "Ultra"
+        let account = QuotaAccount(
+            id: "auto-abc123",
+            label: "Account ABC123",
+            usage: ProviderUsage(primary: .init(percent: 15)),
+            email: "ultra@example.test",
+            plan: "Google AI Ultra"
+        )
+        XCTAssertEqual(account.plan, "Ultra")
+        XCTAssertEqual(account.status.quota.plan, "Ultra")
+        let encoded = try ClusterCrypto.encoder.encode(account)
+        let roundTripped = try ClusterCrypto.decoder.decode(QuotaAccount.self, from: encoded)
+        XCTAssertEqual(roundTripped.plan, "Ultra")
+        XCTAssertEqual(roundTripped.usage.plan, "Ultra")
+        XCTAssertEqual(roundTripped.status.quota.plan, "Ultra")
+
+        // Unidentified account clears plan on init and decode
+        let unidentified = QuotaAccount(
+            id: "node-abc123",
+            label: "Mac",
+            usage: ProviderUsage(primary: .init(percent: 15), plan: "Pro"),
+            unidentified: true,
+            plan: "Pro"
+        )
+        XCTAssertNil(unidentified.plan)
+        XCTAssertNil(unidentified.usage.plan)
+    }
+
+    func testMergeAccountsPreservesPlanClearsUnidentifiedAndUsesLocalEmailHints() throws {
+        let now = Date()
+        let rawOwner = try XCTUnwrap(QuotaIdentity.antigravity(email: "chyi@example.test"))
+        let protectedID = ClusterCrypto.protectedQuotaID(rawOwner)
+        let label = QuotaIdentity.automaticLabel(protectedID, product: "Antigravity")
+
+        // Remote node ("Chyi's iMac") reports newer quota with missing email and no plan
+        let remoteAccount = QuotaAccount(
+            id: protectedID,
+            label: label,
+            usage: ProviderUsage(primary: .init(percent: 45), fetchedAt: now.addingTimeInterval(-5)),
+            sourceNode: "Chyi s iMac",
+            email: nil,
+            plan: nil
+        )
+        // Older peer observation carries plan
+        let peerWithPlan = QuotaAccount(
+            id: protectedID,
+            label: label,
+            usage: ProviderUsage(primary: .init(percent: 30), fetchedAt: now.addingTimeInterval(-120)),
+            sourceNode: "MacBook Pro",
+            email: nil,
+            plan: "Ultra"
+        )
+        let merged = try XCTUnwrap(ClusterManager.mergeAccounts(
+            [
+                (now, AgentStatus(accounts: [remoteAccount])),
+                (now, AgentStatus(accounts: [peerWithPlan])),
+            ],
+            now: now,
+            localEmailHints: [protectedID: "chyi@example.test"]
+        )?.first)
+        XCTAssertEqual(merged.usage.primary.percent, 45)
+        XCTAssertEqual(merged.email, "chyi@example.test")
+        XCTAssertEqual(merged.displayName, "chyi@example.test")
+        XCTAssertEqual(merged.plan, "Ultra")
+        XCTAssertEqual(merged.usage.plan, "Ultra")
+        XCTAssertEqual(merged.status.quota.plan, "Ultra")
+
+        // Unidentified account must never receive plan or local email hint
+        let unidentifiedRemote = QuotaAccount(
+            id: "node-112233",
+            label: "Mac",
+            usage: ProviderUsage(primary: .init(percent: 60), fetchedAt: now),
+            unidentified: true,
+            sourceNode: "Mac",
+            email: nil,
+            plan: "Pro"
+        )
+        let mergedUnidentified = try XCTUnwrap(ClusterManager.mergeAccounts(
+            [(now, AgentStatus(accounts: [unidentifiedRemote]))],
+            now: now,
+            localEmailHints: ["node-112233": "should-not-apply@example.test"]
+        )?.first)
+        XCTAssertNil(mergedUnidentified.email)
+        XCTAssertNil(mergedUnidentified.plan)
+        XCTAssertNil(mergedUnidentified.usage.plan)
+
+        // UsageFetcher.localEmailHints builds deterministic hints for Claude & Antigravity
+        let claudeConfig = Data(#"{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o1","emailAddress":"Claude@Example.Test"}}"#.utf8)
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { claudeConfig },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { Data("Signed in as chyi@example.test (Google OAuth).".utf8) }
+        )
+        _ = refresh(fetcher)
+        let hints = fetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }
+        let expectedClaudeID = ClusterCrypto.protectedQuotaID(
+            try XCTUnwrap(QuotaIdentity.account("claude-oauth", parts: ["u1", "o1"]))
+        )
+        XCTAssertEqual(hints["gemini"]?[protectedID], "chyi@example.test")
+        XCTAssertEqual(hints["claude"]?[expectedClaudeID], "claude@example.test")
+    }
+
+    func testEarlyAntigravityEmailHintAndAccountsIsolation() throws {
+        // 1. Early hint is available while agy usage --json is still blocked (before readUsage finishes).
+        let enteredUsage = DispatchSemaphore(value: 0)
+        let releaseUsage = DispatchSemaphore(value: 0)
+        let rawOwner = try XCTUnwrap(QuotaIdentity.antigravity(email: "early@example.test"))
+        let expectedID = ClusterCrypto.protectedQuotaID(rawOwner)
+        let earlyFetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("missing-agy").path,
+            antigravityUsageProvider: {
+                enteredUsage.signal()
+                _ = releaseUsage.wait(timeout: .now() + 5)
+                return Data(#"{"status":"SUCCESS","command":{"data":{"groups":[{"buckets":[{"id":"gemini-5h","remaining_fraction":0.5}]}]}}}"#.utf8)
+            },
+            antigravityLoginProvider: {
+                Data("Signed in as early@example.test (Google OAuth).".utf8)
+            }
+        )
+        let done = expectation(description: "early refresh finishes")
+        earlyFetcher.refresh(force: true) { done.fulfill() }
+        XCTAssertEqual(enteredUsage.wait(timeout: .now() + 5), .success)
+        let earlyHints = earlyFetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }
+        XCTAssertEqual(earlyHints["gemini"]?[expectedID], "early@example.test")
+        releaseUsage.signal()
+        wait(for: [done], timeout: 5)
+
+        // 2. Invalid accounts.json returns empty hints without reading claudeConfigProvider.
+        var claudeConfigReads = 0
+        let invalidFetcher = UsageFetcher(
+            accounts: QuotaConfiguration(profiles: [:], invalid: true),
+            claudeConfigProvider: {
+                claudeConfigReads += 1
+                return Data(#"{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o1","emailAddress":"a@example.test"}}"#.utf8)
+            }
+        )
+        XCTAssertTrue(invalidFetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }.isEmpty)
+        XCTAssertEqual(claudeConfigReads, 0)
+
+        // 3. Explicit accounts.json profiles suppress default Claude/Antigravity hints.
+        try write("c-prof", ["claudeAiOauth": ["accessToken": "tok"]])
+        try write("g-prof", ["access_token": "tok"])
+        let explicitAccounts = QuotaConfiguration.load(from: try write("explicit-accounts.json", [
+            "claude": [profile("work-c", "c-prof")],
+            "gemini": [profile("work-g", "g-prof")],
+        ]))
+        XCTAssertFalse(explicitAccounts.invalid)
+        let explicitFetcher = UsageFetcher(
+            accounts: explicitAccounts,
+            claudeConfigProvider: {
+                claudeConfigReads += 1
+                return Data(#"{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o1","emailAddress":"a@example.test"}}"#.utf8)
+            },
+            antigravityLoginProvider: { Data("Signed in as explicit@example.test (Google OAuth).".utf8) }
+        )
+        XCTAssertTrue(explicitFetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }.isEmpty)
+        XCTAssertEqual(claudeConfigReads, 0)
+    }
+
+    func testCodexJWTPlanFallbackRequiresMatchingWorkspaceAndWorksForNamedPoller() throws {
+        let token = try jwt([
+            "sub": "user-a",
+            "https://api.openai.com/auth": [
+                "chatgpt_user_id": "user-a",
+                "chatgpt_account_id": "ws-a",
+                "chatgpt_plan_type": "plus",
+            ],
+        ])
+        XCTAssertEqual(
+            UsageFetcher.codexJWTPlan(token: token, requestAccount: "ws-a", responseUserID: "user-a", responseAccountID: "ws-a"),
+            "Plus"
+        )
+        XCTAssertNil(
+            UsageFetcher.codexJWTPlan(token: token, requestAccount: "ws-b", responseUserID: "user-a", responseAccountID: nil),
+            "Must reject mismatched request workspace"
+        )
+        XCTAssertNil(
+            UsageFetcher.codexJWTPlan(token: token, requestAccount: "ws-b", responseUserID: nil, responseAccountID: "ws-a"),
+            "Must reject mismatched request workspace even when response workspace matches JWT"
+        )
+        XCTAssertNil(
+            UsageFetcher.codexJWTPlan(token: token, requestAccount: "ws-a", responseUserID: "user-a", responseAccountID: "ws-b"),
+            "Must reject mismatched response workspace"
+        )
+        XCTAssertNil(
+            UsageFetcher.codexJWTPlan(token: token, requestAccount: "ws-a", responseUserID: "user-b", responseAccountID: "ws-a"),
+            "Must reject mismatched response user"
+        )
+
+        // Named Codex AccountPoller receives JWT plan fallback when workspace matches and rejects when mismatched.
+        try write("codex-match", ["tokens": ["access_token": token, "account_id": "ws-a"]])
+        try write("codex-mismatch", ["tokens": ["access_token": token, "account_id": "ws-b"]])
+        let accounts = QuotaConfiguration.load(from: try write("codex-accounts.json", [
+            "codex": [profile("match", "codex-match"), profile("mismatch", "codex-mismatch")],
+        ]))
+        XCTAssertFalse(accounts.invalid)
+        let missing = root.appendingPathComponent("missing-codex-test").path
+        let fetcher = UsageFetcher(
+            accounts: accounts,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeRefresher: { _ in false },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: missing,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { nil },
+            requestHandler: { [self] request in
+                let acct = request.value(forHTTPHeaderField: "ChatGPT-Account-Id") ?? ""
+                return outcome(#"{"user_id":"user-a","account_id":"\#(acct)","rate_limit":{"primary_window":{"used_percent":20}}}"#)
+            }
+        )
+        let snapshot = refresh(fetcher)
+        let rows = try XCTUnwrap(snapshot.codex.accounts)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[0].plan, "Plus")
+        XCTAssertNil(rows[1].plan)
+    }
+
+    func testNamedClaudeAccountPollerChecksOwnerBeforeCredentialPlanFallback() throws {
+        try write("claude-match", ["claudeAiOauth": [
+            "accessToken": "tok-match",
+            "accountUuid": "u1",
+            "organizationUuid": "o1",
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_20x",
+        ]])
+        try write("claude-mismatch", ["claudeAiOauth": [
+            "accessToken": "tok-mismatch",
+            "accountUuid": "u2",
+            "organizationUuid": "o2",
+            "subscriptionType": "max",
+            "rateLimitTier": "default_claude_max_20x",
+        ]])
+        let accounts = QuotaConfiguration.load(from: try write("claude-accounts.json", [
+            "claude": [profile("match", "claude-match"), profile("mismatch", "claude-mismatch")],
+        ]))
+        XCTAssertFalse(accounts.invalid)
+        let missing = root.appendingPathComponent("missing-claude-test").path
+        let fetcher = UsageFetcher(
+            accounts: accounts,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeRefresher: { _ in false },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: missing,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { nil },
+            requestHandler: { [self] _ in
+                outcome(#"{"five_hour":{"utilization":15},"account":{"uuid":"u1"},"organization":{"uuid":"o1"}}"#)
+            }
+        )
+        let rows = try XCTUnwrap(refresh(fetcher).claude.accounts)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[0].plan, "Max 20x")
+        XCTAssertNil(rows[1].plan, "Mismatched owner must not inherit credential.plan")
+    }
+
+    func testMergeAccountsTieBreakIsOrderIndependentForConflictingPlansAtEqualTimestamp() throws {
+        let now = Date()
+        let usageFree = ProviderUsage(primary: .init(percent: 40), plan: "Free", fetchedAt: now)
+        let usagePlus = ProviderUsage(primary: .init(percent: 40), plan: "Plus", fetchedAt: now)
+        let rowFree = QuotaAccount(id: "auto-tie", label: "Account TIE", usage: usageFree, sourceNode: "Peer", plan: "Free")
+        let rowPlus = QuotaAccount(id: "auto-tie", label: "Account TIE", usage: usagePlus, sourceNode: "Peer", plan: "Plus")
+
+        let mergedAB = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [rowFree])),
+            (now, AgentStatus(accounts: [rowPlus])),
+        ], now: now)?.first)
+        let mergedBA = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [rowPlus])),
+            (now, AgentStatus(accounts: [rowFree])),
+        ], now: now)?.first)
+        XCTAssertEqual(mergedAB.plan, mergedBA.plan)
+        XCTAssertEqual(mergedAB.usage.plan, mergedBA.usage.plan)
+        XCTAssertEqual(mergedAB.plan, "Free")
+    }
+
+    func testCachedAntigravityPlanRejectsStaleAndFutureStatuslineFiles() throws {
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        let file = try write("agy-plan-freshness.json", [
+            "email": "agy@example.test",
+            "plan_tier": "Google AI Ultra",
+        ])
+        let owner = try XCTUnwrap(QuotaIdentity.antigravity(email: "agy@example.test"))
+
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-3600)], ofItemAtPath: file.path)
+        XCTAssertEqual(UsageFetcher.cachedAntigravityPlan(forOwnerID: owner, path: file.path, now: now), "Ultra")
+
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-(24 * 3600 + 1))], ofItemAtPath: file.path)
+        XCTAssertNil(UsageFetcher.cachedAntigravityPlan(forOwnerID: owner, path: file.path, now: now))
+
+        try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(60)], ofItemAtPath: file.path)
+        XCTAssertNil(UsageFetcher.cachedAntigravityPlan(forOwnerID: owner, path: file.path, now: now))
+    }
+
+    func testAgentStatusDecodeValidatesPlanAndPrimaryIsFiveHour() throws {
+        let leaked = try JSONDecoder().decode(
+            AgentStatus.self,
+            from: Data(#"{"state":"idle","plan":"leak@example.test","primaryIsFiveHour":false}"#.utf8)
+        )
+        XCTAssertNil(leaked.plan)
+        XCTAssertEqual(leaked.primaryIsFiveHour, false)
+
+        let nonStringPlan = try JSONDecoder().decode(
+            AgentStatus.self,
+            from: Data(#"{"state":"idle","plan":123,"primaryIsFiveHour":"invalid"}"#.utf8)
+        )
+        XCTAssertNil(nonStringPlan.plan)
+        XCTAssertNil(nonStringPlan.primaryIsFiveHour)
+
+        let valid = try JSONDecoder().decode(
+            AgentStatus.self,
+            from: Data(#"{"state":"working","plan":"Ultra","primaryIsFiveHour":true}"#.utf8)
+        )
+        XCTAssertEqual(valid.plan, "Ultra")
+        XCTAssertEqual(valid.primaryIsFiveHour, true)
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var original = AgentStatus(
+            state: "working",
+            tokensToday: 4200,
+            modelUsageToday: [ModelUsage(model: "claude-opus-4", tokens: 4200)],
+            primary: UsageWindow(percent: 33, resetMinutes: 120, resetAt: now.addingTimeInterval(7200)),
+            weekly: UsageWindow(percent: 55, resetMinutes: 5000, resetAt: now.addingTimeInterval(300_000)),
+            scopedLimits: [ScopedLimit(id: "opus", title: "Opus", window: UsageWindow(percent: 60))],
+            extraUsage: ExtraUsage(used: 12.5, limit: 100, percent: 12.5, unit: "USD"),
+            creditBalance: 9.5,
+            plan: "Max 20x",
+            primaryIsFiveHour: true,
+            costToday: 1.25,
+            unpricedModels: ["custom-model"],
+            needsInput: true,
+            error: "temporary",
+            usageFetchedAt: now,
+            usageCached: true,
+            accounts: [QuotaAccount(id: "work", label: "Work", usage: ProviderUsage(primary: .init(percent: 33)), plan: "Max 20x")]
+        )
+        let encoded = try ClusterCrypto.encoder.encode(original)
+        let decoded = try ClusterCrypto.decoder.decode(AgentStatus.self, from: encoded)
+        XCTAssertEqual(decoded, original)
+        original.plan = nil
+        XCTAssertNotEqual(decoded, original)
+    }
+
+    func testMergeAccountsPreservesPrimaryIsFiveHourAcrossMixedVersionPeers() throws {
+        let now = Date()
+        let olderLocal = QuotaAccount(
+            id: "work-cli",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 20), primaryIsFiveHour: false, fetchedAt: now.addingTimeInterval(-120)),
+            sourceNode: "LocalMac"
+        )
+        let newerOldPeer = QuotaAccount(
+            id: "work-cli",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 35), primaryIsFiveHour: nil, fetchedAt: now.addingTimeInterval(-10)),
+            sourceNode: "OlderPeer"
+        )
+
+        let merged = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [newerOldPeer])),
+            (now, AgentStatus(accounts: [olderLocal])),
+        ], now: now, includesLocalLast: true)?.first)
+        XCTAssertEqual(merged.usage.primary.percent, 35)
+        XCTAssertEqual(merged.usage.primaryIsFiveHour, false)
+
+        // Also works deterministically when both rows come from remote peers.
+        let remoteOnlyAB = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [newerOldPeer])),
+            (now, AgentStatus(accounts: [olderLocal])),
+        ], now: now, includesLocalLast: false)?.first)
+        let remoteOnlyBA = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [olderLocal])),
+            (now, AgentStatus(accounts: [newerOldPeer])),
+        ], now: now, includesLocalLast: false)?.first)
+        XCTAssertEqual(remoteOnlyAB.usage.primaryIsFiveHour, false)
+        XCTAssertEqual(remoteOnlyBA.usage.primaryIsFiveHour, false)
+    }
+
+    func testUsagePlanRateLimitTierUsesExactTokens() {
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_25x"), "Max")
+        XCTAssertNil(UsagePlan.normalize(nil, rateLimitTier: "default_claude_max_25x"))
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_120x"), "Max")
+        XCTAssertNil(UsagePlan.normalize(nil, rateLimitTier: "default_claude_max_120x"))
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_5x"), "Max 5x")
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_20x"), "Max 20x")
+    }
+
+    func testQuotaAccountNormalizesOuterAndInnerPlanIndependently() throws {
+        let fromInit = QuotaAccount(
+            id: "work-gemini",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 10), plan: "Ultra"),
+            plan: "unknown_tier"
+        )
+        XCTAssertEqual(fromInit.plan, "Ultra")
+        XCTAssertEqual(fromInit.usage.plan, "Ultra")
+
+        let json = Data(#"{"id":"work-gemini","label":"Work","plan":"unknown_tier","usage":{"primary":{"percent":10},"plan":"Ultra"}}"#.utf8)
+        let fromJSON = try JSONDecoder().decode(QuotaAccount.self, from: json)
+        XCTAssertEqual(fromJSON.plan, "Ultra")
+        XCTAssertEqual(fromJSON.usage.plan, "Ultra")
+    }
+
+    func testProviderUsageDecodeToleratesMalformedPrimaryIsFiveHour() throws {
+        let usage = try JSONDecoder().decode(
+            ProviderUsage.self,
+            from: Data(#"{"primary":{"percent":25},"plan":"Pro","primaryIsFiveHour":"true"}"#.utf8)
+        )
+        XCTAssertEqual(usage.primary.percent, 25)
+        XCTAssertEqual(usage.plan, "Pro")
+        XCTAssertNil(usage.primaryIsFiveHour)
+
+        let account = try JSONDecoder().decode(
+            QuotaAccount.self,
+            from: Data(#"{"id":"work-gemini","label":"Work","usage":{"primary":{"percent":30},"primaryIsFiveHour":"true"}}"#.utf8)
+        )
+        XCTAssertEqual(account.usage.primary.percent, 30)
+        XCTAssertNil(account.usage.primaryIsFiveHour)
+    }
+
+    func testCodexCachedRecoveryOn429AttachesVerifiedJWTPlan() throws {
+        let storePath = root.appendingPathComponent("codex-429-plan.db").path
+        let store = UsageStore(path: storePath)
+        let token = try jwt([
+            "sub": "codex-429-user",
+            "https://api.openai.com/profile": ["email": "codex429@example.test"],
+            "https://api.openai.com/auth": [
+                "chatgpt_user_id": "codex-429-user",
+                "chatgpt_account_id": "ws-429",
+                "chatgpt_plan_type": "plus",
+            ],
+        ])
+        var status = 200
+        let fetcher = UsageFetcher(
+            cacheStore: store,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .success((token, "ws-429")) },
+            claudeConfigProvider: { nil },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { nil },
+            requestHandler: { [self] _ in
+                if status == 200 {
+                    return outcome(#"{"user_id":"codex-429-user","account_id":"ws-429","rate_limit":{"primary_window":{"used_percent":30}}}"#)
+                }
+                return UsageFetcher.HTTPOutcome(data: Data("{}".utf8), status: 429, retryAfter: 60)
+            }
+        )
+
+        // Seed cache on HTTP 200.
+        let initial = refresh(fetcher)
+        XCTAssertEqual(initial.codex.accounts?.first?.plan, "Plus")
+        XCTAssertEqual(initial.codex.accounts?.first?.usage.primary.percent, 30)
+
+        // Fresh fetcher against the same UsageStore receives 429 and recovers cached windows + verified JWT plan.
+        status = 429
+        let recoveringFetcher = UsageFetcher(
+            cacheStore: store,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .success((token, "ws-429")) },
+            claudeConfigProvider: { nil },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { nil },
+            requestHandler: { _ in
+                UsageFetcher.HTTPOutcome(data: Data("{}".utf8), status: 429, retryAfter: 60)
+            }
+        )
+        let recovered = refresh(recoveringFetcher)
+        XCTAssertEqual(recovered.codex.accounts?.first?.usage.isCached, true)
+        XCTAssertEqual(recovered.codex.accounts?.first?.usage.primary.percent, 30)
+        XCTAssertEqual(recovered.codex.accounts?.first?.plan, "Plus")
+        XCTAssertEqual(recovered.codex.plan, "Plus")
+    }
+
+    func testClaudePlanPreservesSpecificMaxMultiplierOverGenericMax() throws {
+        XCTAssertEqual(UsageFetcher.preferredClaudePlan("Max", fallback: "Max 20x"), "Max 20x")
+        XCTAssertEqual(UsageFetcher.preferredClaudePlan("Max", fallback: "Max 5x"), "Max 5x")
+        XCTAssertEqual(UsageFetcher.preferredClaudePlan("Pro", fallback: "Max 20x"), "Pro")
+        XCTAssertEqual(UsageFetcher.preferredClaudePlan("Max 5x", fallback: "Max 20x"), "Max 5x")
+        XCTAssertEqual(UsageFetcher.preferredClaudePlan(nil, fallback: "Max 20x"), "Max 20x")
+        XCTAssertEqual(UsageFetcher.preferredClaudePlan("Max", fallback: nil), "Max")
+
+        let keychainData = Data(#"{"claudeAiOauth":{"accessToken":"tok","accountUuid":"u1","organizationUuid":"o1","subscriptionType":"max","rateLimitTier":"default_claude_max_20x"}}"#.utf8)
+        let cred = try XCTUnwrap(UsageFetcher.claudeCredential(keychainData))
+        XCTAssertEqual(cred.plan, "Max 20x")
+
+        let configData = Data(#"{"oauthAccount":{"accountUuid":"u1","organizationUuid":"o1","emailAddress":"max@example.test","organizationType":"claude_max"}}"#.utf8)
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .success(cred) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { configData },
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("missing").path,
+            antigravityUsageProvider: { nil },
+            requestHandler: { [self] _ in
+                outcome(#"{"five_hour":{"utilization":15},"account":{"uuid":"u1"},"organization":{"uuid":"o1"}}"#)
+            }
+        )
+        let snapshot = refresh(fetcher)
+        XCTAssertEqual(snapshot.claude.accounts?.first?.plan, "Max 20x")
+        XCTAssertEqual(snapshot.claude.plan, "Max 20x")
+    }
+
 }

@@ -45,6 +45,8 @@ pub struct ProviderStatus {
     /// credit pool at all, which is not the same as a balance of zero.
     #[serde(default)]
     pub credit_balance: Option<f64>,
+    #[serde(default)]
+    pub primary_is_five_hour: Option<bool>,
     pub accounts: Vec<QuotaAccount>,
     pub account_id: Option<String>,
 }
@@ -126,6 +128,7 @@ impl Default for ProviderStatus {
             scoped_limits: Vec::new(),
             extra_usage: None,
             credit_balance: None,
+            primary_is_five_hour: None,
             accounts: Vec::new(),
             account_id: None,
         }

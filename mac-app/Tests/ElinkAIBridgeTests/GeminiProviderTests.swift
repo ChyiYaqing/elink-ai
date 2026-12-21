@@ -793,4 +793,496 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertEqual(quotaCalls.last?.auth, "Bearer refreshed-b")
         XCTAssertEqual(quotaCalls.last?.project, "project-b")
     }
+
+    func testGeminiCLILoadCodeAssistExtractsPaidAndCurrentTierPlan() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        func fetchPlan(loadCodeAssistJSON: String) -> String? {
+            let fetcher = UsageFetcher(
+                claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+                codexCredentialsProvider: { .failure(.missingCodexFile) },
+                geminiCredentialsProvider: {
+                    .success(.init(accessToken: "valid-token", refreshToken: nil,
+                                   expiresAt: Date().addingTimeInterval(3600), quotaSubject: "sub-plan"))
+                },
+                antigravityStatuslinePath: NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json",
+                antigravityUsageProvider: { nil },
+                requestHandler: { request in
+                    let url = request.url?.absoluteString ?? ""
+                    if url.hasSuffix(":loadCodeAssist") {
+                        return UsageFetcher.HTTPOutcome(data: Data(loadCodeAssistJSON.utf8), status: 200, retryAfter: nil)
+                    }
+                    let quota = """
+                    {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.6,"resetTime":"\(futureReset)","window":"5h"}]}
+                    """
+                    return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+                }
+            )
+            let done = expectation(description: "gemini plan refresh")
+            fetcher.refresh(force: true) { done.fulfill() }
+            wait(for: [done], timeout: 5)
+            return fetcher.gemini.plan
+        }
+
+        XCTAssertEqual(
+            fetchPlan(loadCodeAssistJSON: #"{"cloudaicompanionProject":"proj-1","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"},"currentTier":{"id":"free-tier","name":"Free"}}"#),
+            "Pro"
+        )
+        XCTAssertEqual(
+            fetchPlan(loadCodeAssistJSON: #"{"cloudaicompanionProject":"proj-2","currentTier":{"id":"standard-tier","name":"Gemini Code Assist Standard"}}"#),
+            "Standard"
+        )
+        XCTAssertEqual(
+            fetchPlan(loadCodeAssistJSON: #"{"cloudaicompanionProject":"proj-3","currentTier":{"id":"free-tier"}}"#),
+            "Free"
+        )
+    }
+
+    func testGeminiCLIWithEnvProjectLoadsPlanAndDoesNotLeakAcrossProjects() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        var requestedProjects: [String?] = []
+        var loadResponse: (String?) -> String? = { project in
+            if project == "proj-a" {
+                return #"{"cloudaicompanionProject":"proj-a","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+            }
+            // Simulate backend returning proj-a's tier even though proj-b was requested.
+            return #"{"cloudaicompanionProject":"proj-a","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+        }
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "valid-token", refreshToken: nil,
+                               expiresAt: Date().addingTimeInterval(3600), quotaSubject: "sub-env"))
+            },
+            antigravityStatuslinePath: NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json",
+            antigravityUsageProvider: { nil },
+            requestHandler: { request in
+                let url = request.url?.absoluteString ?? ""
+                if url.hasSuffix(":loadCodeAssist") {
+                    let body = request.httpBody
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    let project = body?["cloudaicompanionProject"] as? String
+                    requestedProjects.append(project)
+                    guard let json = loadResponse(project) else { return nil }
+                    return UsageFetcher.HTTPOutcome(data: Data(json.utf8), status: 200, retryAfter: nil)
+                }
+                let quota = """
+                {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.6,"resetTime":"\(futureReset)","window":"5h"}]}
+                """
+                return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+            }
+        )
+
+        func runRefresh() -> ProviderUsage {
+            let done = expectation(description: "env gemini refresh")
+            fetcher.refresh(force: true) { done.fulfill() }
+            wait(for: [done], timeout: 5)
+            return fetcher.gemini
+        }
+
+        // 1. GOOGLE_CLOUD_PROJECT=proj-a loads plan "Pro" and sets primaryIsFiveHour == false.
+        setenv("GOOGLE_CLOUD_PROJECT", "proj-a", 1)
+        let first = runRefresh()
+        XCTAssertEqual(first.plan, "Pro")
+        XCTAssertEqual(first.primaryIsFiveHour, false)
+        XCTAssertEqual(requestedProjects, ["proj-a"])
+
+        // 2. Switching to proj-b where server replies with proj-a must NOT attach proj-a's plan.
+        setenv("GOOGLE_CLOUD_PROJECT", "proj-b", 1)
+        let mismatched = runRefresh()
+        XCTAssertNil(mismatched.plan, "Must not leak proj-a plan onto proj-b")
+        XCTAssertEqual(requestedProjects, ["proj-a", "proj-b"])
+
+        // 3. Switching to proj-c where loadCodeAssist fails must NOT leak cached plan either.
+        loadResponse = { _ in nil }
+        setenv("GOOGLE_CLOUD_PROJECT", "proj-c", 1)
+        let failedLoad = runRefresh()
+        XCTAssertNil(failedLoad.plan)
+        XCTAssertEqual(failedLoad.primary.percent ?? -1, 40.0, accuracy: 0.01)
+    }
+
+    func testGeminiCLIDoesNotPairProjectlessPlanWithStaleCachedProject() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        var loadReply: String? = #"{"cloudaicompanionProject":"proj-a","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+        var quotaProjects: [String?] = []
+        let missing = NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json"
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "valid-token", refreshToken: nil,
+                               expiresAt: Date().addingTimeInterval(7200), quotaSubject: "sub-projectless"))
+            },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            pollTime: { now },
+            requestHandler: { request in
+                let url = request.url?.absoluteString ?? ""
+                if url.hasSuffix(":loadCodeAssist") {
+                    guard let json = loadReply else { return nil }
+                    return UsageFetcher.HTTPOutcome(data: Data(json.utf8), status: 200, retryAfter: nil)
+                }
+                let body = request.httpBody
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                quotaProjects.append(body?["project"] as? String)
+                let quota = """
+                {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.6,"resetTime":"\(futureReset)","window":"5h"}]}
+                """
+                return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+            }
+        )
+
+        // 1. Initial load returns proj-a + Pro.
+        let first = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(first.plan, "Pro")
+        XCTAssertEqual(quotaProjects, ["proj-a"])
+
+        // 2. After cache TTL expires (>1h), loadCodeAssist fails (network error):
+        //    keep prior proj-a for quota request, but do NOT attach stale Pro plan.
+        now = now.addingTimeInterval(3601)
+        loadReply = nil
+        let failed = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertNil(failed.plan)
+        XCTAssertEqual(quotaProjects, ["proj-a", "proj-a"])
+
+        // 3. Next loadCodeAssist returns plan Free with NO cloudaicompanionProject:
+        //    quota request must NOT pair Free with stale proj-a.
+        now = now.addingTimeInterval(60)
+        loadReply = #"{"currentTier":{"id":"free-tier","name":"Free"}}"#
+        let downgraded = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(downgraded.plan, "Free")
+        XCTAssertEqual(quotaProjects.count, 3)
+        XCTAssertNil(quotaProjects[2], "Must not pair project-less Free plan with stale cached proj-a")
+    }
+
+    func testGeminiCLILoadCodeAssistRespectsRetryAfterBackoff() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+        setenv("GOOGLE_CLOUD_PROJECT", "proj-backoff", 1)
+
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        var loadCalls = 0
+        let missing = NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json"
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "valid-token", refreshToken: nil,
+                               expiresAt: Date().addingTimeInterval(7200), quotaSubject: "sub-backoff"))
+            },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            pollTime: { now },
+            requestHandler: { request in
+                let url = request.url?.absoluteString ?? ""
+                if url.hasSuffix(":loadCodeAssist") {
+                    loadCalls += 1
+                    if loadCalls == 1 {
+                        return UsageFetcher.HTTPOutcome(data: Data("{}".utf8), status: 429, retryAfter: 600)
+                    }
+                    let json = #"{"cloudaicompanionProject":"proj-backoff","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+                    return UsageFetcher.HTTPOutcome(data: Data(json.utf8), status: 200, retryAfter: nil)
+                }
+                let quota = """
+                {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.5,"resetTime":"\(futureReset)","window":"5h"}]}
+                """
+                return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+            }
+        )
+
+        // t=0: loadCodeAssist returns 429 with Retry-After: 600; quota succeeds.
+        let r1 = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertNil(r1.plan)
+        XCTAssertEqual(r1.primary.percent ?? -1, 50.0, accuracy: 0.01)
+        XCTAssertEqual(loadCalls, 1)
+
+        // t=+120s: still inside Retry-After window -> must NOT call loadCodeAssist again.
+        now = now.addingTimeInterval(120)
+        let r2 = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertNil(r2.plan)
+        XCTAssertEqual(loadCalls, 1)
+
+        // t=+601s from t=0: backoff expired -> retries loadCodeAssist and picks up Pro.
+        now = now.addingTimeInterval(481)
+        let r3 = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(r3.plan, "Pro")
+        XCTAssertEqual(loadCalls, 2)
+    }
+
+    func testGeminiCLILoadCodeAssistBackoffIsScopedByCredentialIdentity() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        var currentCreds = UsageFetcher.GeminiCredentials(
+            accessToken: "token-a",
+            refreshToken: nil,
+            expiresAt: Date().addingTimeInterval(7200),
+            quotaSubject: "sub-a"
+        )
+        var loadTokens: [String] = []
+        let missing = NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json"
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: { .success(currentCreds) },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            pollTime: { now },
+            requestHandler: { request in
+                let url = request.url?.absoluteString ?? ""
+                let auth = request.value(forHTTPHeaderField: "Authorization") ?? ""
+                if url.hasSuffix(":loadCodeAssist") {
+                    loadTokens.append(auth)
+                    if auth == "Bearer token-a" && loadTokens.filter({ $0 == "Bearer token-a" }).count == 1 {
+                        return UsageFetcher.HTTPOutcome(data: Data("{}".utf8), status: 429, retryAfter: 600)
+                    }
+                    let json = #"{"cloudaicompanionProject":"proj-\#(auth == "Bearer token-a" ? "a" : "b")","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+                    return UsageFetcher.HTTPOutcome(data: Data(json.utf8), status: 200, retryAfter: nil)
+                }
+                let quota = """
+                {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.5,"resetTime":"\(futureReset)","window":"5h"}]}
+                """
+                return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+            }
+        )
+
+        // Account A hits 429 on :loadCodeAssist.
+        let a1 = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertNil(a1.plan)
+        XCTAssertEqual(loadTokens, ["Bearer token-a"])
+
+        // Switching to Account B must NOT be blocked by Account A's 429.
+        currentCreds = UsageFetcher.GeminiCredentials(
+            accessToken: "token-b",
+            refreshToken: nil,
+            expiresAt: Date().addingTimeInterval(7200),
+            quotaSubject: "sub-b"
+        )
+        let b1 = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(b1.plan, "Pro")
+        XCTAssertEqual(loadTokens, ["Bearer token-a", "Bearer token-b"])
+
+        // Switching back to Account A inside backoff still skips :loadCodeAssist.
+        currentCreds = UsageFetcher.GeminiCredentials(
+            accessToken: "token-a",
+            refreshToken: nil,
+            expiresAt: Date().addingTimeInterval(7200),
+            quotaSubject: "sub-a"
+        )
+        now = now.addingTimeInterval(120)
+        let a2 = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertNil(a2.plan)
+        XCTAssertEqual(loadTokens, ["Bearer token-a", "Bearer token-b"])
+
+        // After Account A's backoff expires, A retries and succeeds.
+        now = now.addingTimeInterval(481)
+        let a3 = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(a3.plan, "Pro")
+        XCTAssertEqual(loadTokens, ["Bearer token-a", "Bearer token-b", "Bearer token-a"])
+    }
+
+    func testGeminiCLIDoesNotCacheEmptyLoadCodeAssistResponse() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+
+        var now = Date(timeIntervalSince1970: 1_800_000_000)
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        var loadReply = #"{"cloudaicompanionProject":"proj-stale","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+        var loadCalls = 0
+        var quotaProjects: [String?] = []
+        let missing = NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json"
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "valid-token", refreshToken: nil,
+                               expiresAt: Date().addingTimeInterval(7200), quotaSubject: "sub-empty"))
+            },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            pollTime: { now },
+            requestHandler: { request in
+                let url = request.url?.absoluteString ?? ""
+                if url.hasSuffix(":loadCodeAssist") {
+                    loadCalls += 1
+                    return UsageFetcher.HTTPOutcome(data: Data(loadReply.utf8), status: 200, retryAfter: nil)
+                }
+                let body = request.httpBody
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                quotaProjects.append(body?["project"] as? String)
+                let quota = """
+                {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.6,"resetTime":"\(futureReset)","window":"5h"}]}
+                """
+                return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+            }
+        )
+
+        // Seed cache with proj-stale.
+        let seeded = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(seeded.plan, "Pro")
+        XCTAssertEqual(quotaProjects, ["proj-stale"])
+        XCTAssertEqual(loadCalls, 1)
+
+        // After TTL expires, :loadCodeAssist returns empty {} -> clears stale cache and does NOT cache empty response.
+        now = now.addingTimeInterval(3601)
+        loadReply = "{}"
+        let emptyResp = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertNil(emptyResp.plan)
+        XCTAssertEqual(loadCalls, 2)
+        XCTAssertEqual(quotaProjects.count, 2)
+        XCTAssertNil(quotaProjects[1])
+
+        // 60s later (well within TTL), fetcher must retry :loadCodeAssist instead of reusing cached empty response.
+        now = now.addingTimeInterval(60)
+        loadReply = #"{"cloudaicompanionProject":"proj-fresh","paidTier":{"id":"g1-ultra-tier","name":"Google AI Ultra"}}"#
+        let recovered = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(recovered.plan, "Ultra")
+        XCTAssertEqual(loadCalls, 3)
+        XCTAssertEqual(quotaProjects.last ?? nil, "proj-fresh")
+    }
+
+    func testGeminiCLICacheDistinguishesEnvironmentProjectFromAutoDiscovery() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        var loadRequestedProjects: [String?] = []
+        var quotaProjects: [String?] = []
+        let missing = NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json"
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "valid-token", refreshToken: nil,
+                               expiresAt: Date().addingTimeInterval(7200), quotaSubject: "sub-env-switch"))
+            },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            pollTime: { now },
+            requestHandler: { request in
+                let url = request.url?.absoluteString ?? ""
+                let body = request.httpBody
+                    .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                if url.hasSuffix(":loadCodeAssist") {
+                    let reqProject = body?["cloudaicompanionProject"] as? String
+                    loadRequestedProjects.append(reqProject)
+                    let json = reqProject == "prod"
+                        ? #"{"cloudaicompanionProject":"prod","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+                        : #"{"cloudaicompanionProject":"default-proj","paidTier":{"id":"standard-tier","name":"Gemini Code Assist Standard"}}"#
+                    return UsageFetcher.HTTPOutcome(data: Data(json.utf8), status: 200, retryAfter: nil)
+                }
+                quotaProjects.append(body?["project"] as? String)
+                let quota = """
+                {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.6,"resetTime":"\(futureReset)","window":"5h"}]}
+                """
+                return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+            }
+        )
+
+        // 1. Explicit GOOGLE_CLOUD_PROJECT=prod
+        setenv("GOOGLE_CLOUD_PROJECT", "prod", 1)
+        let envUsage = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(envUsage.plan, "Pro")
+        XCTAssertEqual(loadRequestedProjects, ["prod"])
+        XCTAssertEqual(quotaProjects, ["prod"])
+
+        // 2. Unset GOOGLE_CLOUD_PROJECT on same fetcher -> must re-discover default project via :loadCodeAssist.
+        unsetenv("GOOGLE_CLOUD_PROJECT")
+        let discovered = try XCTUnwrap(fetcher.fetchGeminiFromAPI(useEnvironment: true))
+        XCTAssertEqual(discovered.plan, "Standard")
+        XCTAssertEqual(loadRequestedProjects.count, 2)
+        XCTAssertNil(loadRequestedProjects[1])
+        XCTAssertEqual(quotaProjects, ["prod", "default-proj"])
+    }
 }

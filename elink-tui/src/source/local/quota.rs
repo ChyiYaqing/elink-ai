@@ -266,6 +266,7 @@ pub struct ProviderUsage {
     /// the API says the account actually has a credit pool — hanging a
     /// "balance 0" row on every Plus user is noise.
     pub credit_balance: Option<f64>,
+    pub primary_is_five_hour: Option<bool>,
     pub error: Option<String>,
     pub fetched_at: Option<i64>,
     pub is_cached: bool,
@@ -410,6 +411,7 @@ pub fn gemini_usage(json: &Value, fetched_at: i64, now: i64) -> ProviderUsage {
         primary,
         weekly,
         scoped_limits,
+        primary_is_five_hour: Some(false),
         fetched_at: Some(fetched_at),
         ..ProviderUsage::default()
     }
@@ -559,6 +561,7 @@ pub fn antigravity_statusline_gemini_usage(
         primary: pick_worst(&primary_windows),
         weekly: pick_worst(&weekly_windows),
         scoped_limits,
+        primary_is_five_hour: Some(true),
         fetched_at: Some(fetched_at),
         ..ProviderUsage::default()
     }
@@ -667,6 +670,7 @@ pub fn claude_usage(json: &Value, fetched_at: i64, now: i64) -> ProviderUsage {
         scoped_limits: claude_scoped_limits(json, now),
         extra_usage: claude_extra_usage(&json["extra_usage"]),
         credit_balance: None,
+        primary_is_five_hour: Some(true),
         error: None,
         fetched_at: Some(fetched_at),
         is_cached: false,
@@ -1008,6 +1012,7 @@ pub fn keep_last_good(old: &ProviderUsage, new: ProviderUsage, now: i64) -> Prov
         scoped_limits: old.scoped_limits.clone(),
         extra_usage: old.extra_usage,
         credit_balance: old.credit_balance,
+        primary_is_five_hour: old.primary_is_five_hour,
         error,
         fetched_at: old.fetched_at,
         is_cached: true,
@@ -2133,6 +2138,7 @@ mod tests {
         let usage = gemini_usage(&json, NOW, NOW);
         assert!((usage.primary.percent.unwrap() - 25.0).abs() < 1e-6);
         assert_eq!(usage.weekly.percent, None);
+        assert_eq!(usage.primary_is_five_hour, Some(false));
         assert!(usage.scoped_limits.is_empty());
     }
 }

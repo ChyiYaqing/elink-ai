@@ -52,6 +52,90 @@ struct ScopedLimit: Codable, Equatable {
     }
 }
 
+enum UsagePlan {
+    private static let prefixes = [
+        "google ai ", "google_ai_", "google-ai-",
+        "gemini code assist ", "gemini_code_assist_", "gemini-code-assist-",
+        "claude_", "claude-", "claude ",
+        "chatgpt_", "chatgpt-", "chatgpt ",
+        "g1-", "g1_",
+    ]
+    private static let suffixes = ["-tier", "_tier", " tier"]
+
+    static func normalize(_ raw: String?, rateLimitTier: String? = nil) -> String? {
+        let tierMax = normalizedRateLimitTier(rateLimitTier)
+        guard let raw else { return tierMax }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return tierMax }
+        guard trimmed.count <= 48,
+              !trimmed.contains("@"),
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+
+        var value = trimmed.lowercased()
+        for prefix in prefixes where value.hasPrefix(prefix) {
+            value = String(value.dropFirst(prefix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+        for suffix in suffixes where value.hasSuffix(suffix) {
+            value = String(value.dropLast(suffix.count))
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            break
+        }
+
+        switch value {
+        case "prolite", "pro_lite", "pro-lite", "pro lite":
+            return "Pro Lite"
+        case "ultra":
+            return "Ultra"
+        case "pro":
+            return "Pro"
+        case "plus":
+            return "Plus"
+        case "max":
+            return tierMax ?? "Max"
+        case "max_20x", "max-20x", "max 20x":
+            return "Max 20x"
+        case "max_5x", "max-5x", "max 5x":
+            return "Max 5x"
+        case "team":
+            return "Team"
+        case "enterprise":
+            return "Enterprise"
+        case "business":
+            return "Business"
+        case "edu":
+            return "Edu"
+        case "go":
+            return "Go"
+        case "standard":
+            return "Standard"
+        case "free":
+            return "Free"
+        default:
+            return tierMax
+        }
+    }
+
+    private static func normalizedRateLimitTier(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              !trimmed.contains("@"),
+              !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
+            return nil
+        }
+        let tokens = trimmed.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        if tokens.contains("20x") { return "Max 20x" }
+        if tokens.contains("5x") { return "Max 5x" }
+        return nil
+    }
+}
+
 struct ProviderUsage: Codable, Equatable {
     var primary = UsageWindow()
     var weekly = UsageWindow()
@@ -60,6 +144,8 @@ struct ProviderUsage: Codable, Equatable {
     /// 账号上还剩多少积分（Codex 的 `credits.balance`）。只有接口说这个账号
     /// 真的有积分池时才是非 nil——给每个 Plus 用户挂一行「余额 0」是噪声。
     var creditBalance: Double?
+    var plan: String? = nil
+    var primaryIsFiveHour: Bool? = nil
     var error: String?
     var fetchedAt: Date?
     var isCached = false
@@ -73,13 +159,36 @@ struct ProviderUsage: Codable, Equatable {
     var accountEmail: String?
 
     enum CodingKeys: String, CodingKey {
-        case primary, weekly, scopedLimits, extraUsage, creditBalance, error, fetchedAt, isCached
+        case primary, weekly, scopedLimits, extraUsage, creditBalance, plan, primaryIsFiveHour, error, fetchedAt, isCached
     }
 
     var hasWindows: Bool {
         primary.percent != nil || weekly.percent != nil
             || scopedLimits.contains { $0.window.percent != nil }
             || extraUsage != nil || creditBalance != nil
+    }
+
+    func ignoringPlan() -> ProviderUsage {
+        var copy = self
+        copy.plan = nil
+        return copy
+    }
+}
+
+extension ProviderUsage {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        primary = try container.decodeIfPresent(UsageWindow.self, forKey: .primary) ?? UsageWindow()
+        weekly = try container.decodeIfPresent(UsageWindow.self, forKey: .weekly) ?? UsageWindow()
+        scopedLimits = try container.decodeIfPresent([ScopedLimit].self, forKey: .scopedLimits) ?? []
+        extraUsage = try container.decodeIfPresent(ExtraUsage.self, forKey: .extraUsage)
+        creditBalance = try container.decodeIfPresent(Double.self, forKey: .creditBalance)
+        let rawPlan = (try? container.decodeIfPresent(String.self, forKey: .plan)) ?? nil
+        plan = UsagePlan.normalize(rawPlan)
+        primaryIsFiveHour = (try? container.decodeIfPresent(Bool.self, forKey: .primaryIsFiveHour)) ?? nil
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        fetchedAt = try container.decodeIfPresent(Date.self, forKey: .fetchedAt)
+        isCached = try container.decodeIfPresent(Bool.self, forKey: .isCached) ?? false
     }
 }
 
@@ -113,6 +222,8 @@ struct AgentStatus: Codable, Equatable {
     var scopedLimits: [ScopedLimit] = []
     var extraUsage: ExtraUsage?
     var creditBalance: Double?
+    var plan: String? = nil
+    var primaryIsFiveHour: Bool? = nil
     /// 今日用量的 API 等价成本，nil 表示连一条分类明细都没有。
     /// 这不是账单：订阅额度内不按 token 收费，读者必须照这个口径措辞。
     var costToday: Double?
@@ -126,10 +237,17 @@ struct AgentStatus: Codable, Equatable {
     /// nil keeps pre-account cluster peers and single-provider clients compatible.
     var accounts: [QuotaAccount]?
 
+    enum CodingKeys: String, CodingKey {
+        case state, tokensToday, modelUsageToday, primary, weekly, scopedLimits
+        case extraUsage, creditBalance, plan, primaryIsFiveHour, costToday
+        case unpricedModels, needsInput, error, usageFetchedAt, usageCached, accounts
+    }
+
     var quota: ProviderUsage {
         get {
             ProviderUsage(primary: primary, weekly: weekly, scopedLimits: scopedLimits,
-                          extraUsage: extraUsage, creditBalance: creditBalance, error: error,
+                          extraUsage: extraUsage, creditBalance: creditBalance, plan: plan,
+                          primaryIsFiveHour: primaryIsFiveHour, error: error,
                           fetchedAt: usageFetchedAt, isCached: usageCached)
         }
         set {
@@ -138,6 +256,8 @@ struct AgentStatus: Codable, Equatable {
             scopedLimits = newValue.scopedLimits
             extraUsage = newValue.extraUsage
             creditBalance = newValue.creditBalance
+            plan = newValue.plan
+            primaryIsFiveHour = newValue.primaryIsFiveHour
             error = newValue.error
             usageFetchedAt = newValue.fetchedAt
             usageCached = newValue.isCached
@@ -146,6 +266,30 @@ struct AgentStatus: Codable, Equatable {
 
     var highestWeeklyPercent: Double? {
         accounts?.compactMap { $0.usage.weekly.percent }.max() ?? weekly.percent
+    }
+}
+
+extension AgentStatus {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        state = try container.decodeIfPresent(String.self, forKey: .state) ?? "offline"
+        tokensToday = try container.decodeIfPresent(Int.self, forKey: .tokensToday) ?? 0
+        modelUsageToday = try container.decodeIfPresent([ModelUsage].self, forKey: .modelUsageToday) ?? []
+        primary = try container.decodeIfPresent(UsageWindow.self, forKey: .primary) ?? UsageWindow()
+        weekly = try container.decodeIfPresent(UsageWindow.self, forKey: .weekly) ?? UsageWindow()
+        scopedLimits = try container.decodeIfPresent([ScopedLimit].self, forKey: .scopedLimits) ?? []
+        extraUsage = try container.decodeIfPresent(ExtraUsage.self, forKey: .extraUsage)
+        creditBalance = try container.decodeIfPresent(Double.self, forKey: .creditBalance)
+        let rawPlan = (try? container.decodeIfPresent(String.self, forKey: .plan)) ?? nil
+        plan = UsagePlan.normalize(rawPlan)
+        primaryIsFiveHour = (try? container.decodeIfPresent(Bool.self, forKey: .primaryIsFiveHour)) ?? nil
+        costToday = try container.decodeIfPresent(Double.self, forKey: .costToday)
+        unpricedModels = try container.decodeIfPresent([String].self, forKey: .unpricedModels) ?? []
+        needsInput = try container.decodeIfPresent(Bool.self, forKey: .needsInput) ?? false
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        usageFetchedAt = try container.decodeIfPresent(Date.self, forKey: .usageFetchedAt)
+        usageCached = try container.decodeIfPresent(Bool.self, forKey: .usageCached) ?? false
+        accounts = try container.decodeIfPresent([QuotaAccount].self, forKey: .accounts)
     }
 }
 

@@ -397,12 +397,26 @@ struct ProviderCard: View {
         return tr("额度归属未确认", "Quota owner unknown")
     }
 
+    func primaryIsFiveHour(for account: QuotaAccount?) -> Bool {
+        if primaryIsFiveHour { return true }
+        if let explicit = account?.usage.primaryIsFiveHour ?? (account == nil ? status.quota.primaryIsFiveHour : nil) {
+            return explicit
+        }
+        if account?.geminiProduct == "Antigravity" { return true }
+        if account != nil { return false }
+        if let reset = status.primary.resetMinutes, reset > 300 { return false }
+        return true
+    }
+
     var body: some View {
         Button(action: onOpenStats) {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     PixelPetView(art: pet, color: accent).frame(width: 24, height: 17)
                     Text(name).font(.system(size: 14, weight: .semibold)).fixedSize()
+                    if status.accounts?.isEmpty != false, let plan = status.quota.plan {
+                        planBadge(plan)
+                    }
                     Spacer(minLength: 0)
                     LiveProviderStatus(status: status, theme: theme)
                     Image(systemName: "chevron.right")
@@ -416,22 +430,29 @@ struct ProviderCard: View {
                     ForEach(accounts) { account in
                         let owner = UsagePresentation.QuotaOwner(account, among: accounts)
                         if account.id != accounts.first?.id { PanelDivider(theme: theme) }
-                        HStack {
+                        HStack(spacing: 5) {
                             accountHeading(owner.heading, caption: account.unidentified == true && localAccount != nil
                                            ? tr("额度归属未确认", "Quota owner unknown") : owner.identityCaption)
                             if let suffix = owner.headingSuffix {
-                                Text(suffix).foregroundStyle(theme.textSecondary)
+                                Text(suffix)
+                                    .foregroundStyle(theme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            }
+                            if let plan = account.plan ?? account.usage.plan {
+                                planBadge(plan)
                             }
                         }
                         .help(owner.fullName)
-                        quotaSection(account.status, owner: owner, isPrimaryAccount: account.id == accounts.first?.id)
+                        quotaSection(account.status, owner: owner, isPrimaryAccount: account.id == accounts.first?.id,
+                                     fiveHourPrimary: primaryIsFiveHour(for: account))
                     }
                 } else {
                     if let anonymousQuotaHeading {
                         PanelDivider(theme: theme)
                         accountHeading(anonymousQuotaHeading, caption: nil)
                     }
-                    quotaSection(status, owner: .init(nil))
+                    quotaSection(status, owner: .init(nil), fiveHourPrimary: primaryIsFiveHour(for: nil))
                 }
                 if let cost, !cost.isEmpty {
                     costSection(cost)
@@ -472,10 +493,21 @@ struct ProviderCard: View {
         .help(title)
     }
 
+    private func planBadge(_ plan: String) -> some View {
+        Text(verbatim: plan)
+            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+            .foregroundStyle(accent)
+            .padding(.horizontal, 5)
+            .padding(.vertical, 1.5)
+            .background(accent.opacity(theme.dark ? 0.16 : 0.12), in: Capsule())
+            .fixedSize()
+    }
+
     @ViewBuilder
     private func quotaSection(_ status: AgentStatus, owner: UsagePresentation.QuotaOwner,
-                              isPrimaryAccount: Bool = true) -> some View {
-        let primaryLabel = primaryIsFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary")
+                              isPrimaryAccount: Bool = true, fiveHourPrimary: Bool? = nil) -> some View {
+        let isFiveHour = fiveHourPrimary ?? primaryIsFiveHour
+        let primaryLabel = isFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary")
         if status.primary.percent != nil || (isPrimaryAccount && status.weekly.percent != nil) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(status.primary.percent.map { String(Int($0)) } ?? "—")
@@ -492,10 +524,10 @@ struct ProviderCard: View {
             UsageBar(percent: status.primary.percent ?? 0, theme: theme)
                 .opacity(status.primary.percent == nil ? 0 : 1)
             footnote(status.primary.percent == nil
-                     ? UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: primaryIsFiveHour)
+                     ? UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: isFiveHour)
                      : UsagePresentation.quotaResetText(status.primary.resetMinutes))
         } else if !status.quota.hasWindows || (status.weekly.percent == nil && status.error != nil) {
-            let message = UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: primaryIsFiveHour)
+            let message = UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: isFiveHour)
             Text(message).foregroundStyle(status.error == nil ? theme.textTertiary : theme.statusWarning)
                 .lineLimit(2).help(message)
         }

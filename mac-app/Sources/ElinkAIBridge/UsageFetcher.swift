@@ -18,9 +18,12 @@ final class UsageFetcher {
     private var storedCodex = ProviderUsage()
     private var storedAntigravity: ProviderUsage?
     private var antigravityLogin: AntigravityLogin?
+    private var observedAntigravityLoginEmail: String?
     private var storedGeminiCLI = ProviderUsage()
     private var geminiAccessTokenCache: (identity: String, token: String, expiresAt: Date)?
-    private var geminiProjectIDCache: (identity: String, projectID: String)?
+    private var geminiCodeAssistCache: (identity: String, fromEnvironment: Bool, projectID: String?, plan: String?, fetchedAt: Date)?
+    private var geminiCodeAssistBlockedUntil: [String: Date] = [:]
+    private static let geminiCodeAssistTTL: TimeInterval = 3600
     private var fetching = false
     private var pendingForcedRefresh = false
     private let pollTime: () -> Date
@@ -94,6 +97,38 @@ final class UsageFetcher {
 
     func accounts(for provider: String) -> [QuotaAccount]? {
         accountPollers[provider]?.compactMap { $0.snapshot }
+    }
+
+    func localEmailHints(protect: (String) -> String) -> [String: [String: String]] {
+        let state = lock.holding { () -> (invalid: Bool, explicitClaude: Bool, explicitGemini: Bool, agyEmails: [String?]) in
+            (
+                accountsInvalid,
+                accountPollers["claude"] != nil,
+                accountPollers["gemini"] != nil,
+                [observedAntigravityLoginEmail, storedLocalAccounts.antigravity, storedAntigravity?.accountEmail]
+            )
+        }
+        guard !state.invalid else { return [:] }
+        var hints: [String: [String: String]] = [:]
+        if !state.explicitGemini {
+            var geminiHints: [String: String] = [:]
+            for email in state.agyEmails.compactMap({ $0.flatMap(AccountCrypto.normalizedEmail) }) {
+                if let owner = QuotaIdentity.antigravity(email: email) {
+                    geminiHints[protect(owner)] = email
+                }
+            }
+            if !geminiHints.isEmpty { hints["gemini"] = geminiHints }
+        }
+        if !state.explicitClaude,
+           let account = Self.claudeConfigAccount(claudeConfigProvider()),
+           let email = (account["emailAddress"] as? String).flatMap(AccountCrypto.normalizedEmail),
+           let owner = QuotaIdentity.account("claude-oauth", parts: [
+               account["accountUuid"] as? String,
+               account["organizationUuid"] as? String,
+           ]) {
+            hints["claude"] = [protect(owner): email]
+        }
+        return hints
     }
 
     init(cacheStore: UsageStore? = nil,
@@ -180,6 +215,10 @@ final class UsageFetcher {
             value.weekly = cached.weekly
             value.fetchedAt = cached.fetchedAt
             value.isCached = true
+            if value.plan == nil { value.plan = cached.plan }
+            if value.primaryIsFiveHour == nil {
+                value.primaryIsFiveHour = cached.primaryIsFiveHour ?? (source == "gemini-code-assist" ? false : nil)
+            }
         }
         return value
     }
@@ -259,6 +298,7 @@ final class UsageFetcher {
                 self.storedClaude = Self.keepLastGood(old: self.storedClaude, new: claude)
                 self.storedCodex = Self.keepLastGood(old: self.storedCodex, new: codex)
                 self.antigravityLogin = observation?.login
+                self.observedAntigravityLoginEmail = observation?.login.signedOut == true ? nil : observation?.login.email
                 self.storedAntigravity = agy.map {
                     Self.keepLastGood(old: self.storedAntigravity ?? ProviderUsage(), new: $0)
                 }
@@ -332,6 +372,8 @@ final class UsageFetcher {
             if current.extraUsage == nil { current.extraUsage = old.extraUsage }
             if current.creditBalance == nil { current.creditBalance = old.creditBalance }
             if current.scopedLimits.isEmpty { current.scopedLimits = old.scopedLimits }
+            if current.plan == nil { current.plan = old.plan }
+            if current.primaryIsFiveHour == nil { current.primaryIsFiveHour = old.primaryIsFiveHour }
         }
         current.primary = current.primary.discardingIfExpired(at: now)
         current.weekly = current.weekly.discardingIfExpired(at: now)
@@ -350,6 +392,7 @@ final class UsageFetcher {
             return retained
         }
         guard current.primary.percent == nil, current.weekly.percent == nil, hadGoodValue else {
+            if current.primaryIsFiveHour == nil { current.primaryIsFiveHour = old.primaryIsFiveHour }
             return current
         }
         var retained = old
@@ -406,9 +449,17 @@ final class UsageFetcher {
         }
         var usage = automaticUsage(fetchClaude(token: credential.token), source: "claude-oauth",
                                    credential: credential.token, localOwner: credential.quotaOwnerID)
+        let config = claudeConfigProvider()
         if usage.quotaOwnerID != nil {
-            usage.accountEmail = Self.claudeEmail(ownerID: usage.quotaOwnerID, config: claudeConfigProvider())
+            usage.accountEmail = Self.claudeEmail(ownerID: usage.quotaOwnerID, config: config)
         }
+        let configPlan = Self.claudePlan(ownerID: usage.quotaOwnerID, config: config)
+        let credentialPlan = (usage.quotaOwnerID == nil || credential.quotaOwnerID == nil || usage.quotaOwnerID == credential.quotaOwnerID)
+            ? credential.plan : nil
+        usage.plan = Self.preferredClaudePlan(
+            Self.preferredClaudePlan(usage.plan, fallback: configPlan),
+            fallback: credentialPlan
+        )
         if !usage.hasWindows, let error = usage.error, let cached = cachedClaudeUsage() {
             // The fallback may come from a different shell login. It is a
             // separate observation, not an authenticated substitute.
@@ -435,6 +486,25 @@ final class UsageFetcher {
         return (account["emailAddress"] as? String).flatMap(AccountCrypto.normalizedEmail)
     }
 
+    static func preferredClaudePlan(_ primary: String?, fallback: String?) -> String? {
+        if primary == "Max", let fallback, fallback.hasPrefix("Max ") {
+            return fallback
+        }
+        return primary ?? fallback
+    }
+
+    static func claudePlan(ownerID: String?, config: Data?) -> String? {
+        guard let ownerID, let account = claudeConfigAccount(config),
+              QuotaIdentity.account("claude-oauth", parts: [account["accountUuid"] as? String,
+                                                            account["organizationUuid"] as? String]) == ownerID
+        else { return nil }
+        return UsagePlan.normalize(
+            account["organizationType"] as? String,
+            rateLimitTier: (account["userRateLimitTier"] as? String)
+                ?? (account["organizationRateLimitTier"] as? String)
+        )
+    }
+
     /// Explicit profiles must not fall back to the global statusline.
     func fetchClaude(token: String) -> ProviderUsage {
         guard let outcome = requestHandler(Self.claudeUsageRequest(token: token)) else {
@@ -449,9 +519,17 @@ final class UsageFetcher {
             return ProviderUsage(error: tr("Claude 用量响应解析失败", "Failed to parse Claude usage response"))
         }
         var usage = Self.claudeUsage(json, fetchedAt: Date())
-        if let account = json["account"] as? [String: Any], let org = json["organization"] as? [String: Any] {
-            usage.quotaOwnerID = QuotaIdentity.account("claude-oauth",
-                parts: [account["uuid"] as? String, org["uuid"] as? String])
+        if let org = json["organization"] as? [String: Any] {
+            if usage.plan == nil {
+                usage.plan = UsagePlan.normalize(
+                    (org["organization_type"] as? String) ?? (org["plan_type"] as? String),
+                    rateLimitTier: org["rate_limit_tier"] as? String
+                )
+            }
+            if let account = json["account"] as? [String: Any] {
+                usage.quotaOwnerID = QuotaIdentity.account("claude-oauth",
+                    parts: [account["uuid"] as? String, org["uuid"] as? String])
+            }
         }
         return usage
     }
@@ -723,10 +801,31 @@ final class UsageFetcher {
         var value = automaticUsage(usage, source: "codex-oauth", credential: credentials.token,
                                    localOwner: owner, requestScope: credentials.account)
         if value.quotaOwnerID == owner {
-            let profile = Self.jwtClaims(credentials.token)?["https://api.openai.com/profile"] as? [String: Any]
+            let claims = Self.jwtClaims(credentials.token)
+            let profile = claims?["https://api.openai.com/profile"] as? [String: Any]
             value.accountEmail = (profile?["email"] as? String).flatMap(AccountCrypto.normalizedEmail)
+            if value.plan == nil, owner != nil {
+                value.plan = Self.codexJWTPlan(
+                    token: credentials.token,
+                    requestAccount: credentials.account,
+                    responseUserID: nil,
+                    responseAccountID: nil
+                )
+            }
         }
         return value
+    }
+
+    static func codexJWTPlan(token: String, requestAccount: String?,
+                             responseUserID: String?, responseAccountID: String?) -> String? {
+        let claims = jwtClaims(token)
+        let auth = claims?["https://api.openai.com/auth"] as? [String: Any]
+        let jwtUser = auth?["chatgpt_user_id"] as? String ?? auth?["user_id"] as? String ?? claims?["sub"] as? String
+        let jwtAccount = auth?["chatgpt_account_id"] as? String
+        if let requestAccount, !requestAccount.isEmpty, jwtAccount != requestAccount { return nil }
+        if let responseAccountID, !responseAccountID.isEmpty, jwtAccount != responseAccountID { return nil }
+        if let responseUserID, !responseUserID.isEmpty, jwtUser != responseUserID { return nil }
+        return UsagePlan.normalize(auth?["chatgpt_plan_type"] as? String)
     }
 
     static func codexQuotaOwner(token: String, account: String?) -> String? {
@@ -764,6 +863,14 @@ final class UsageFetcher {
             return ProviderUsage(error: tr("Codex 用量响应解析失败", "Failed to parse Codex usage response"))
         }
         var usage = Self.codexUsage(json, fetchedAt: Date())
+        if usage.plan == nil {
+            usage.plan = Self.codexJWTPlan(
+                token: credentials.token,
+                requestAccount: credentials.account,
+                responseUserID: json["user_id"] as? String,
+                responseAccountID: json["account_id"] as? String
+            )
+        }
         if identify {
             usage.quotaOwnerID = QuotaIdentity.account("codex-oauth",
                 parts: [json["user_id"] as? String, json["account_id"] as? String ?? credentials.account])
@@ -780,6 +887,7 @@ final class UsageFetcher {
             scopedLimits: codexScopedLimits(json, now: now),
             extraUsage: codexExtraUsage(json),
             creditBalance: codexCreditBalance(json),
+            plan: UsagePlan.normalize(json["plan_type"] as? String),
             fetchedAt: fetchedAt
         )
     }
@@ -1093,7 +1201,7 @@ final class UsageFetcher {
     private func resolveGeminiAccessToken(_ creds: GeminiCredentials, forceRefresh: Bool) -> String? {
         let identity = creds.cacheIdentity
         if geminiAccessTokenCache?.identity != identity { geminiAccessTokenCache = nil }
-        if geminiProjectIDCache?.identity != identity { geminiProjectIDCache = nil }
+        if geminiCodeAssistCache?.identity != identity { geminiCodeAssistCache = nil }
         if !forceRefresh, creds.accessTokenIsValid() { return creds.accessToken }
         if !forceRefresh, let cached = geminiAccessTokenCache,
            cached.expiresAt.timeIntervalSinceNow > 60 {
@@ -1133,47 +1241,71 @@ final class UsageFetcher {
         return (token, Date().addingTimeInterval(expiresIn))
     }
 
-    private func knownGeminiProjectID(identity: String, useEnvironment: Bool) -> String? {
+    private func environmentGeminiProjectID(useEnvironment: Bool) -> String? {
+        guard useEnvironment else { return nil }
         for key in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
-            if useEnvironment, let envProject = ProcessInfo.processInfo.environment[key], !envProject.isEmpty {
+            if let envProject = ProcessInfo.processInfo.environment[key], !envProject.isEmpty {
                 return envProject
             }
-        }
-        if let cached = geminiProjectIDCache, cached.identity == identity, !cached.projectID.isEmpty {
-            return cached.projectID
         }
         return nil
     }
 
-    private func loadGeminiProjectID(token: String, identity: String) -> String? {
+    private func loadGeminiCodeAssist(
+        token: String,
+        identity: String,
+        requestedProjectID: String?,
+        now: Date
+    ) -> (projectID: String?, plan: String?)? {
+        if let blockedUntil = geminiCodeAssistBlockedUntil[identity], now < blockedUntil {
+            return nil
+        }
         var request = URLRequest(url: URL(string: "\(Self.geminiCodeAssistBaseURL):loadCodeAssist")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 20
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
-        let body: [String: Any] = [
+        var body: [String: Any] = [
             "metadata": [
                 "ideType": "IDE_UNSPECIFIED",
                 "platform": "PLATFORM_UNSPECIFIED",
                 "pluginType": "GEMINI",
             ]
         ]
+        if let requestedProjectID, !requestedProjectID.isEmpty {
+            body["cloudaicompanionProject"] = requestedProjectID
+        }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let outcome = requestHandler(request), outcome.status == 200,
+        guard let outcome = requestHandler(request) else {
+            return nil
+        }
+        if outcome.status == 429 || outcome.status == 503 {
+            let delay = outcome.retryAfter.map { min(max($0, 60), 3600) } ?? 300
+            geminiCodeAssistBlockedUntil[identity] = now.addingTimeInterval(delay)
+            return nil
+        }
+        guard outcome.status == 200,
               let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any] else {
             return nil
         }
-        if let project = json["cloudaicompanionProject"] as? String, !project.isEmpty {
-            geminiProjectIDCache = (identity: identity, projectID: project)
-            return project
+        geminiCodeAssistBlockedUntil.removeValue(forKey: identity)
+        let project: String?
+        if let value = json["cloudaicompanionProject"] as? String, !value.isEmpty {
+            project = value
+        } else if let projectObj = json["cloudaicompanionProject"] as? [String: Any],
+                  let id = projectObj["id"] as? String, !id.isEmpty {
+            project = id
+        } else {
+            project = nil
         }
-        if let projectObj = json["cloudaicompanionProject"] as? [String: Any],
-           let id = projectObj["id"] as? String, !id.isEmpty {
-            geminiProjectIDCache = (identity: identity, projectID: id)
-            return id
-        }
-        return nil
+        let paidTier = json["paidTier"] as? [String: Any]
+        let currentTier = json["currentTier"] as? [String: Any]
+        let plan = UsagePlan.normalize(paidTier?["name"] as? String)
+            ?? UsagePlan.normalize(paidTier?["id"] as? String)
+            ?? UsagePlan.normalize(currentTier?["name"] as? String)
+            ?? UsagePlan.normalize(currentTier?["id"] as? String)
+        return (project, plan)
     }
 
     private struct AntigravityLogin {
@@ -1205,7 +1337,16 @@ final class UsageFetcher {
 
     private func fetchAntigravity() -> (usage: ProviderUsage?, login: AntigravityLogin) {
         let (live, login) = fetchGeminiFromAntigravityCLI()
-        if let live, live.quotaOwnerID != nil { return (live, login) }
+        if var live, let owner = live.quotaOwnerID {
+            if live.plan == nil {
+                live.plan = Self.cachedAntigravityPlan(
+                    forOwnerID: owner,
+                    path: antigravityStatuslineFilePath,
+                    now: pollTime()
+                )
+            }
+            return (live, login)
+        }
         guard let cached = Self.cachedAntigravityGeminiUsage(path: antigravityStatuslineFilePath),
               login.accepts(cached.usage, fresh: cached.fresh) else { return (live, login) }
         // Anonymous live windows can only be replaced by a complete fresh observation.
@@ -1228,8 +1369,17 @@ final class UsageFetcher {
             readLogin = { Self.runAntigravityCLI(binary: binary, arguments: ["login", "--status"], timeout: 5) }
         }
         let before = readLogin()
+        if let before {
+            let earlyLogin = AntigravityLogin(before: before, after: before)
+            lock.holding {
+                observedAntigravityLoginEmail = earlyLogin.signedOut ? nil : earlyLogin.email
+            }
+        }
         let data = readUsage()
         let login = AntigravityLogin(before: before, after: readLogin())
+        lock.holding {
+            observedAntigravityLoginEmail = login.signedOut ? nil : login.email
+        }
         guard !login.signedOut, let data, let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               var usage = Self.antigravityCLIUsage(json, fetchedAt: Date()) else { return (nil, login) }
         if usage.quotaOwnerID != nil {
@@ -1358,6 +1508,13 @@ final class UsageFetcher {
             value.quotaOwnerID = QuotaIdentity.antigravity(email: emails.first)
             value.accountEmail = emails.first
         }
+        let account = data["account"] as? [String: Any]
+        let rawPlan = [
+            json["plan_tier"], json["planTier"],
+            data["plan_tier"], data["planTier"],
+            account?["plan_tier"], account?["planTier"], account?["tier"],
+        ].compactMap { $0 as? String }.first { UsagePlan.normalize($0) != nil }
+        value.plan = UsagePlan.normalize(rawPlan)
         return value
     }
 
@@ -1376,14 +1533,39 @@ final class UsageFetcher {
         let result = geminiCredentialsProvider()
         guard case let .success(creds) = result else {
             geminiAccessTokenCache = nil
-            geminiProjectIDCache = nil
+            geminiCodeAssistCache = nil
+            geminiCodeAssistBlockedUntil.removeAll()
             if case let .failure(error) = result {
                 return QuotaIdentity.bound(ProviderUsage(error: error.localizedDescription), source: "gemini-unavailable")
             }
             return ProviderUsage()
         }
         let identity = creds.cacheIdentity
-        var projectID = knownGeminiProjectID(identity: identity, useEnvironment: useEnvironment)
+        let envProject = environmentGeminiProjectID(useEnvironment: useEnvironment)
+        let fromEnvironment = envProject != nil
+        let now = pollTime()
+        let matchingCache: (identity: String, fromEnvironment: Bool, projectID: String?, plan: String?, fetchedAt: Date)? = {
+            guard let cached = geminiCodeAssistCache,
+                  cached.identity == identity,
+                  cached.fromEnvironment == fromEnvironment else { return nil }
+            return cached
+        }()
+        let freshCache: (identity: String, fromEnvironment: Bool, projectID: String?, plan: String?, fetchedAt: Date)? = {
+            guard let cached = matchingCache, !forceRefresh else { return nil }
+            let age = now.timeIntervalSince(cached.fetchedAt)
+            guard age >= 0, age < Self.geminiCodeAssistTTL else { return nil }
+            return cached
+        }()
+        var projectID: String? = envProject ?? matchingCache?.projectID
+        var resolvedPlan: String?
+        if let envProject {
+            if let freshCache, freshCache.projectID == envProject {
+                resolvedPlan = freshCache.plan
+            }
+        } else if let freshCache {
+            projectID = freshCache.projectID
+            resolvedPlan = freshCache.plan
+        }
         var owner: String? { QuotaIdentity.account("gemini-code-assist", parts: [creds.quotaSubject, projectID]) }
         func attributed(_ usage: ProviderUsage) -> ProviderUsage {
             guard useEnvironment else { return usage } // Explicit file profiles retain their own binding.
@@ -1397,7 +1579,37 @@ final class UsageFetcher {
         guard let token = resolveGeminiAccessToken(creds, forceRefresh: forceRefresh) else {
             return attributed(ProviderUsage(error: CredentialError.expiredGeminiCredentials.localizedDescription))
         }
-        if projectID == nil { projectID = loadGeminiProjectID(token: token, identity: identity) }
+        if let envProject {
+            if freshCache?.projectID != envProject {
+                if let resp = loadGeminiCodeAssist(token: token, identity: identity, requestedProjectID: envProject, now: now) {
+                    let acceptedPlan = (resp.projectID == nil || resp.projectID == envProject) ? resp.plan : nil
+                    resolvedPlan = acceptedPlan
+                    geminiCodeAssistCache = (
+                        identity: identity,
+                        fromEnvironment: true,
+                        projectID: envProject,
+                        plan: acceptedPlan,
+                        fetchedAt: now
+                    )
+                }
+            }
+        } else if freshCache == nil {
+            if let resp = loadGeminiCodeAssist(token: token, identity: identity, requestedProjectID: nil, now: now) {
+                projectID = resp.projectID
+                resolvedPlan = resp.plan
+                if resp.projectID != nil || resp.plan != nil {
+                    geminiCodeAssistCache = (
+                        identity: identity,
+                        fromEnvironment: false,
+                        projectID: resp.projectID,
+                        plan: resp.plan,
+                        fetchedAt: now
+                    )
+                } else if geminiCodeAssistCache?.identity == identity {
+                    geminiCodeAssistCache = nil
+                }
+            }
+        }
         let outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))
         if outcome?.status == 401, !forceRefresh {
             return fetchGeminiFromAPI(useEnvironment: useEnvironment, forceRefresh: true)
@@ -1425,7 +1637,30 @@ final class UsageFetcher {
         guard let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any] else {
             return attributed(ProviderUsage(error: tr("Gemini 用量响应解析失败", "Failed to parse Gemini usage response")))
         }
-        return attributed(Self.geminiUsage(json, fetchedAt: Date()))
+        var usage = Self.geminiUsage(json, fetchedAt: Date())
+        if usage.plan == nil {
+            usage.plan = resolvedPlan
+        }
+        return attributed(usage)
+    }
+
+    static func cachedAntigravityPlan(
+        forOwnerID ownerID: String,
+        path: String = antigravityStatuslinePath,
+        now: Date = Date(),
+        maxAge: TimeInterval = 24 * 3600
+    ) -> String? {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: path),
+              let modified = attrs[.modificationDate] as? Date,
+              modified <= now,
+              now.timeIntervalSince(modified) <= maxAge,
+              let data = FileManager.default.contents(atPath: path),
+              let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let email = (json["email"] as? String).flatMap(AccountCrypto.normalizedEmail),
+              QuotaIdentity.antigravity(email: email) == ownerID else {
+            return nil
+        }
+        return UsagePlan.normalize((json["plan_tier"] as? String) ?? (json["planTier"] as? String))
     }
 
     static var antigravityStatuslinePath: String {
@@ -1571,6 +1806,8 @@ final class UsageFetcher {
             primary: pickWorst(primaryWindows),
             weekly: pickWorst(weeklyWindows),
             scopedLimits: scopedLimits,
+            plan: UsagePlan.normalize((json["plan_tier"] as? String) ?? (json["planTier"] as? String)),
+            primaryIsFiveHour: true,
             fetchedAt: fetchedAt,
             isCached: false
         )
@@ -1681,6 +1918,7 @@ final class UsageFetcher {
             primary: primary,
             weekly: weekly,
             scopedLimits: scopedLimits,
+            primaryIsFiveHour: false,
             fetchedAt: fetchedAt
         )
     }
@@ -1827,6 +2065,7 @@ final class UsageFetcher {
         let token: String
         let expiresAt: Date?
         var quotaOwnerID: String? = nil
+        var plan: String? = nil
 
         /// 缺少 `expiresAt` 时视为有效——旧格式没有该字段，不能因此丢弃唯一的
         /// 凭据。预留 60 秒余量，避免卡在过期边界上白费一轮请求。
@@ -1848,10 +2087,15 @@ final class UsageFetcher {
         } else {
             expiresAt = nil
         }
+        let plan = UsagePlan.normalize(
+            oauth["subscriptionType"] as? String,
+            rateLimitTier: oauth["rateLimitTier"] as? String
+        )
         return ClaudeCredential(token: token, expiresAt: expiresAt,
                                 quotaOwnerID: QuotaIdentity.account("claude-oauth",
                                     parts: [oauth["accountUuid"] as? String,
-                                            oauth["organizationUuid"] as? String]))
+                                            oauth["organizationUuid"] as? String]),
+                                plan: plan)
     }
 
     // The menu-bar app launched via LaunchAgent does not inherit shell

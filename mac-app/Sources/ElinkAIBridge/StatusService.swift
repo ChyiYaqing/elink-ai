@@ -64,7 +64,13 @@ final class StatusService {
 
     func snapshot() -> BridgeSnapshot {
         let local = localSnapshotForSync()
-        return cluster?.aggregate(local: local) ?? local
+        guard let cluster else { return local }
+        return cluster.aggregate(
+            local: local,
+            localEmailHints: usage.localEmailHints { identity in
+                cluster.protectedQuotaID(identity)
+            }
+        )
     }
 
     func localSnapshotForSync() -> BridgeSnapshot {

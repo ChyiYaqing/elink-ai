@@ -414,9 +414,11 @@ final class ClusterManager: ObservableObject {
         return ClusterCrypto.protectedQuotaID(identity, clusterKey: key)
     }
 
-    func aggregate(local: BridgeSnapshot, now: Date = Date()) -> BridgeSnapshot {
+    func aggregate(local: BridgeSnapshot, now: Date = Date(),
+                   localEmailHints: @autoclosure () -> [String: [String: String]] = [:]) -> BridgeSnapshot {
         let generation = lock.holding { credentialsGeneration }
         guard isClusteredNow, store.hasCurrentSyncIdentity() else { return local }
+        let emailHints = localEmailHints()
         store.upsertClusterNode(ClusterNodeRecord(
             nodeID: nodeID,
             name: nodeName,
@@ -440,9 +442,9 @@ final class ClusterManager: ObservableObject {
                 codex: local.codex,
                 gemini: local.gemini
             )]
-        result.claude = aggregateProvider("claude", rows: rows, live: live, now: now)
-        result.codex = aggregateProvider("codex", rows: rows, live: live, now: now)
-        result.gemini = aggregateProvider("gemini", rows: rows, live: live, now: now)
+        result.claude = aggregateProvider("claude", rows: rows, live: live, now: now, localEmailHints: emailHints)
+        result.codex = aggregateProvider("codex", rows: rows, live: live, now: now, localEmailHints: emailHints)
+        result.gemini = aggregateProvider("gemini", rows: rows, live: live, now: now, localEmailHints: emailHints)
         result.usageFetchedAt = StatusService.latestUsageFetchedAt(
             claude: result.claude.usageFetchedAt,
             codex: result.codex.usageFetchedAt,
@@ -470,7 +472,8 @@ final class ClusterManager: ObservableObject {
     }
 
     private func aggregateProvider(_ provider: String, rows: [DailyModelUsage],
-                                   live: [ClusterLiveStatus], now: Date) -> AgentStatus {
+                                   live: [ClusterLiveStatus], now: Date,
+                                   localEmailHints: [String: [String: String]] = [:]) -> AgentStatus {
         let statuses = Self.quotaObservations(provider, from: live)
         var models: [String: Int] = [:]
         for row in rows where row.provider == provider { models[row.model, default: 0] += row.tokens }
@@ -479,7 +482,9 @@ final class ClusterManager: ObservableObject {
         let online = statuses.filter { now.timeIntervalSince($0.0) < 90 }
         let preferred = Self.preferredUsageStatus(statuses, now: now)
         var value = preferred ?? AgentStatus()
-        if let accounts = Self.mergeAccounts(statuses, now: now, includesLocalLast: true), let first = accounts.first {
+        if let accounts = Self.mergeAccounts(statuses, now: now, includesLocalLast: true,
+                                             localEmailHints: localEmailHints[provider] ?? [:]),
+           let first = accounts.first {
             value.accounts = accounts
             value.quota = first.usage
         }
@@ -529,7 +534,8 @@ final class ClusterManager: ObservableObject {
     /// Called separately for each provider. Keep local configuration order (the local
     /// status is appended last), then deterministic order for remote-only accounts.
     static func mergeAccounts(_ statuses: [(Date, AgentStatus)], now: Date,
-                              includesLocalLast: Bool = false) -> [QuotaAccount]? {
+                              includesLocalLast: Bool = false,
+                              localEmailHints: [String: String] = [:]) -> [QuotaAccount]? {
         var candidates: [String: [(date: Date, isLocal: Bool, account: QuotaAccount)]] = [:]
         let lastIndex = statuses.count - 1
         for (index, entry) in statuses.enumerated() {
@@ -550,7 +556,7 @@ final class ClusterManager: ObservableObject {
                                                     now: now, errorFreeTolerance: 0) else { return nil }
             // Carry the name of the node that supplied the chosen observation,
             // preserving the newest observation time and deterministic tie-breaking.
-            var chosen = rows.filter { $0.account.status.quota == status.quota }
+            var chosen = rows.filter { $0.account.status.quota.ignoringPlan() == status.quota.ignoringPlan() }
                 .sorted { lhs, rhs in
                     let lhsTime = lhs.account.usage.fetchedAt ?? lhs.date
                     let rhsTime = rhs.account.usage.fetchedAt ?? rhs.date
@@ -565,11 +571,19 @@ final class ClusterManager: ObservableObject {
                     case (.none, .some): return false
                     default: break
                     }
+                    switch (lhs.account.plan, rhs.account.plan) {
+                    case let (l?, r?) where l != r: return l < r
+                    case (.some, .none): return true
+                    case (.none, .some): return false
+                    default: break
+                    }
                     return lhs.account.label < rhs.account.label
                 }
                 .first?.account
             if chosen?.unidentified == true {
                 chosen?.email = nil
+                chosen?.plan = nil
+                chosen?.usage.plan = nil
             } else {
                 if chosen?.email == nil {
                     let emailRows = rows.filter { $0.account.unidentified != true && $0.account.email != nil }
@@ -585,6 +599,60 @@ final class ClusterManager: ObservableObject {
                             if lhsNode != rhsNode { return lhsNode > rhsNode }
                             return (lhs.account.email ?? "") > (rhs.account.email ?? "")
                         }?.account.email
+                    }
+                }
+                if chosen?.email == nil, let hint = localEmailHints[id].flatMap(AccountCrypto.normalizedEmail) {
+                    chosen?.email = hint
+                }
+                let currentPlan = UsagePlan.normalize(chosen?.plan) ?? UsagePlan.normalize(chosen?.usage.plan)
+                if let currentPlan {
+                    chosen?.plan = currentPlan
+                    chosen?.usage.plan = currentPlan
+                } else {
+                    let planRows = rows.compactMap { row -> (date: Date, isLocal: Bool, account: QuotaAccount, plan: String)? in
+                        guard row.account.unidentified != true,
+                              let plan = UsagePlan.normalize(row.account.plan) ?? UsagePlan.normalize(row.account.usage.plan) else {
+                            return nil
+                        }
+                        return (row.date, row.isLocal, row.account, plan)
+                    }
+                    let inheritedPlan: String?
+                    if let localPlan = planRows.first(where: \.isLocal)?.plan {
+                        inheritedPlan = localPlan
+                    } else {
+                        inheritedPlan = planRows.max { lhs, rhs in
+                            let lhsTime = lhs.account.usage.fetchedAt ?? lhs.date
+                            let rhsTime = rhs.account.usage.fetchedAt ?? rhs.date
+                            if lhsTime != rhsTime { return lhsTime < rhsTime }
+                            let lhsNode = lhs.account.sourceNode ?? ""
+                            let rhsNode = rhs.account.sourceNode ?? ""
+                            if lhsNode != rhsNode { return lhsNode > rhsNode }
+                            return lhs.plan > rhs.plan
+                        }?.plan
+                    }
+                    if let inheritedPlan {
+                        chosen?.plan = inheritedPlan
+                        chosen?.usage.plan = inheritedPlan
+                    }
+                }
+                if chosen?.usage.primaryIsFiveHour == nil {
+                    let windowRows = rows.filter {
+                        $0.account.unidentified != true && $0.account.usage.primaryIsFiveHour != nil
+                    }
+                    if let localFlag = windowRows.first(where: \.isLocal)?.account.usage.primaryIsFiveHour {
+                        chosen?.usage.primaryIsFiveHour = localFlag
+                    } else {
+                        chosen?.usage.primaryIsFiveHour = windowRows.max { lhs, rhs in
+                            let lhsTime = lhs.account.usage.fetchedAt ?? lhs.date
+                            let rhsTime = rhs.account.usage.fetchedAt ?? rhs.date
+                            if lhsTime != rhsTime { return lhsTime < rhsTime }
+                            let lhsNode = lhs.account.sourceNode ?? ""
+                            let rhsNode = rhs.account.sourceNode ?? ""
+                            if lhsNode != rhsNode { return lhsNode > rhsNode }
+                            let lhsFlag = lhs.account.usage.primaryIsFiveHour == true ? 1 : 0
+                            let rhsFlag = rhs.account.usage.primaryIsFiveHour == true ? 1 : 0
+                            return lhsFlag > rhsFlag
+                        }?.account.usage.primaryIsFiveHour
                     }
                 }
                 // An older peer can supply fresher usage but only a generic label.

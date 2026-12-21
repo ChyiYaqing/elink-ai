@@ -422,6 +422,9 @@ fn apply_usage(status: &mut ProviderStatus, usage: &ProviderUsage, now: i64) {
             unit: extra.unit.code().to_string(),
         });
     status.credit_balance = usage.credit_balance;
+    if usage.primary_is_five_hour.is_some() {
+        status.primary_is_five_hour = usage.primary_is_five_hour;
+    }
     status.error = usage.error.clone();
     if usage.primary.percent.is_some() || usage.weekly.percent.is_some() {
         status.provider_usage_fetched_at = usage.fetched_at;

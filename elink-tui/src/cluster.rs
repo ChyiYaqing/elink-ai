@@ -152,6 +152,18 @@ struct ClusterQuota {
     scoped_limits: Vec<ClusterScopedLimit>,
     extra_usage: Option<ClusterExtraUsage>,
     credit_balance: Option<f64>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_optional_plan"
+    )]
+    plan: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_optional_bool"
+    )]
+    primary_is_five_hour: Option<bool>,
     error: Option<String>,
 }
 
@@ -180,6 +192,84 @@ struct ClusterQuotaAccount {
         deserialize_with = "decode_optional_email"
     )]
     email: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_optional_plan"
+    )]
+    plan: Option<String>,
+}
+
+fn normalize_plan(raw: &str) -> Option<String> {
+    const PREFIXES: &[&str] = &[
+        "google ai ",
+        "google_ai_",
+        "google-ai-",
+        "gemini code assist ",
+        "gemini_code_assist_",
+        "gemini-code-assist-",
+        "claude_",
+        "claude-",
+        "claude ",
+        "chatgpt_",
+        "chatgpt-",
+        "chatgpt ",
+        "g1-",
+        "g1_",
+    ];
+    const SUFFIXES: &[&str] = &["-tier", "_tier", " tier"];
+
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 48
+        || trimmed.contains('@')
+        || trimmed.chars().any(char::is_control)
+    {
+        return None;
+    }
+
+    let mut value = trimmed.to_lowercase();
+    for prefix in PREFIXES {
+        if let Some(rest) = value.strip_prefix(prefix) {
+            value = rest.trim().to_string();
+            break;
+        }
+    }
+    for suffix in SUFFIXES {
+        if let Some(rest) = value.strip_suffix(suffix) {
+            value = rest.trim().to_string();
+            break;
+        }
+    }
+
+    let normalized = match value.as_str() {
+        "prolite" | "pro_lite" | "pro-lite" | "pro lite" => "Pro Lite",
+        "ultra" => "Ultra",
+        "pro" => "Pro",
+        "plus" => "Plus",
+        "max" => "Max",
+        "max_20x" | "max-20x" | "max 20x" => "Max 20x",
+        "max_5x" | "max-5x" | "max 5x" => "Max 5x",
+        "team" => "Team",
+        "enterprise" => "Enterprise",
+        "business" => "Business",
+        "edu" => "Edu",
+        "go" => "Go",
+        "standard" => "Standard",
+        "free" => "Free",
+        _ => return None,
+    };
+    Some(normalized.to_string())
+}
+
+fn decode_optional_plan<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(normalize_plan))
 }
 
 fn decode_optional_email<'de, D: serde::Deserializer<'de>>(
@@ -190,6 +280,11 @@ fn decode_optional_email<'de, D: serde::Deserializer<'de>>(
         .as_ref()
         .and_then(serde_json::Value::as_str)
         .and_then(crate::account_crypto::normalize_email))
+}
+
+fn decode_optional_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.as_ref().and_then(serde_json::Value::as_bool))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -2040,9 +2135,9 @@ impl ClusterService {
             node_id: credentials.node_id.clone(),
             node_name: credentials.node_name.clone(),
             observed_at: now as f64,
-            claude: ClusterAgentStatus::from_provider(&local.claude, now),
-            codex: ClusterAgentStatus::from_provider(&local.codex, now),
-            gemini: Some(ClusterAgentStatus::from_provider(&local.gemini, now)),
+            claude: ClusterAgentStatus::from_provider(&local.claude, Some(true), now),
+            codex: ClusterAgentStatus::from_provider(&local.codex, Some(true), now),
+            gemini: Some(ClusterAgentStatus::from_provider(&local.gemini, None, now)),
         };
         state
             .live_statuses
@@ -2247,12 +2342,14 @@ impl ClusterService {
 }
 
 impl ClusterQuota {
+    #[allow(clippy::too_many_arguments)]
     fn from_fields(
         primary: (Option<f64>, Option<i64>),
         weekly: (Option<f64>, Option<i64>),
         scoped_limits: &[ScopedLimitStatus],
         extra: Option<&ExtraUsageStatus>,
         credit_balance: Option<f64>,
+        primary_is_five_hour: Option<bool>,
         error: Option<String>,
         now: i64,
     ) -> Self {
@@ -2280,6 +2377,8 @@ impl ClusterQuota {
                 unit: pool.unit.clone(),
             }),
             credit_balance,
+            plan: None,
+            primary_is_five_hour,
             error,
         }
     }
@@ -2297,7 +2396,11 @@ impl ClusterQuota {
 }
 
 impl ClusterAgentStatus {
-    fn from_provider(provider: &ProviderStatus, now: i64) -> Self {
+    fn from_provider(
+        provider: &ProviderStatus,
+        default_primary_is_five_hour: Option<bool>,
+        now: i64,
+    ) -> Self {
         let accounts = provider
             .accounts
             .iter()
@@ -2311,6 +2414,7 @@ impl ClusterAgentStatus {
                         &row.scoped_limits,
                         row.extra_usage.as_ref(),
                         row.credit_balance,
+                        default_primary_is_five_hour,
                         row.error.clone(),
                         now,
                     ),
@@ -2320,6 +2424,7 @@ impl ClusterAgentStatus {
                 unidentified: (row.identity_known == Some(false)).then_some(true),
                 source_node: None,
                 email: None,
+                plan: None,
             })
             .filter_map(ClusterQuotaAccount::sanitized)
             .take(ACCOUNT_CAP)
@@ -2342,6 +2447,9 @@ impl ClusterAgentStatus {
                 &provider.scoped_limits,
                 provider.extra_usage.as_ref(),
                 provider.credit_balance,
+                provider
+                    .primary_is_five_hour
+                    .or(default_primary_is_five_hour),
                 provider.error.clone(),
                 now,
             ),
@@ -2380,19 +2488,30 @@ impl ClusterQuotaAccount {
             self.label = format!("Account {:02X}{:02X}{:02X}", hash[0], hash[1], hash[2]);
         }
         self.source_node = self.source_node.filter(|name| valid_label(name));
-        self.email = if self.unidentified == Some(true) {
-            None
+        if self.unidentified == Some(true) {
+            self.email = None;
+            self.plan = None;
+            self.usage.quota.plan = None;
         } else {
-            self.email
+            self.email = self
+                .email
                 .as_deref()
-                .and_then(crate::account_crypto::normalize_email)
-        };
+                .and_then(crate::account_crypto::normalize_email);
+            let plan = self
+                .plan
+                .as_deref()
+                .and_then(normalize_plan)
+                .or_else(|| self.usage.quota.plan.as_deref().and_then(normalize_plan));
+            self.plan = plan.clone();
+            self.usage.quota.plan = plan;
+        }
         Some(self)
     }
 
     // Match Swift QuotaIdentity.node. Never infer a shared identity from a
     // hostname, a display label or an unattributed row's incoming ID.
-    fn unidentified(node: &ClusterLiveStatus, usage: ClusterAccountUsage) -> Self {
+    fn unidentified(node: &ClusterLiveStatus, mut usage: ClusterAccountUsage) -> Self {
+        usage.quota.plan = None;
         let fingerprint: String = sha256(node.node_id.as_bytes())[..12]
             .iter()
             .map(|byte| format!("{byte:02x}"))
@@ -2415,6 +2534,7 @@ impl ClusterQuotaAccount {
             unidentified: Some(true),
             source_node: None,
             email: None,
+            plan: None,
         }
     }
 
@@ -3437,5 +3557,222 @@ mod tests {
             .find(|snapshot| snapshot.key.origin_node_id == "node-b")
             .unwrap();
         assert_eq!(snapshot.models["opus"], 200);
+    }
+
+    #[test]
+    fn relay_preserves_normalized_plan_and_primary_window_flag_and_strips_invalid_or_unidentified()
+    {
+        let host = service("relay-plan");
+        host.create_cluster().unwrap();
+        let now = epoch_now();
+        let peer: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeID": "mac-plan",
+            "nodeName": "MacBook",
+            "observedAt": now,
+            "claude": {
+                "plan": "claude_max_20x",
+                "accounts": [
+                    {
+                        "id": "auto-claude1",
+                        "label": "Account CLAUDE1",
+                        "plan": "claude_max_20x",
+                        "usage": {"primary": {"percent": 20.0}, "fetchedAt": now}
+                    },
+                    {
+                        "id": "auto-badplan",
+                        "label": "Account BADPLAN",
+                        "plan": "leak@example.test",
+                        "usage": {"primary": {"percent": 15.0}, "plan": "unknown_tier", "fetchedAt": now}
+                    },
+                    {
+                        "id": "node-unid",
+                        "label": "Mac",
+                        "unidentified": true,
+                        "plan": "pro",
+                        "usage": {"primary": {"percent": 30.0}, "plan": "pro", "primaryIsFiveHour": false, "fetchedAt": now}
+                    }
+                ]
+            },
+            "codex": {
+                "accounts": [
+                    {
+                        "id": "auto-codex1",
+                        "label": "Account CODEX1",
+                        "usage": {"primary": {"percent": 40.0}, "plan": "chatgpt_pro_lite", "fetchedAt": now}
+                    }
+                ]
+            },
+            "gemini": {
+                "primaryIsFiveHour": false,
+                "plan": "g1-pro-tier",
+                "accounts": [
+                    {
+                        "id": "auto-agy1",
+                        "label": "Antigravity AGY1",
+                        "plan": "Google AI Ultra",
+                        "usage": {"primary": {"percent": 10.0}, "primaryIsFiveHour": true, "fetchedAt": now}
+                    },
+                    {
+                        "id": "work-cli",
+                        "label": "Work",
+                        "usage": {"primary": {"percent": 25.0}, "plan": "Gemini Code Assist Standard", "primaryIsFiveHour": false, "fetchedAt": now}
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        host.lock().live_statuses.insert(peer.node_id.clone(), peer);
+
+        let key = cluster_key(&host.lock().stored.credentials).unwrap();
+        let headers: HashMap<String, String> = signed_headers(
+            "GET",
+            "/v2/cluster/manifest",
+            &[],
+            "peer-client",
+            &key,
+            now,
+            "nonce-plan-relay",
+        )
+        .unwrap()
+        .into_iter()
+        .map(|(k, v)| (k.to_ascii_lowercase(), v))
+        .collect();
+        let mut req_headers = headers;
+        req_headers.insert(
+            "x-elink-providers".to_string(),
+            "claude,codex,gemini".to_string(),
+        );
+        let response = host.handle_manifest(ClusterHttpRequest {
+            method: "GET".to_string(),
+            path: "/v2/cluster/manifest".to_string(),
+            headers: req_headers,
+            body: Vec::new(),
+            peer_host: "127.0.0.1".to_string(),
+            local_port: 8765,
+        });
+        assert_eq!(response.status, 200);
+        let (_, manifest): (String, ClusterManifest) = open(&response.body, &key).unwrap();
+        let relayed = manifest
+            .live_statuses
+            .into_iter()
+            .find(|node| node.node_id == "mac-plan")
+            .unwrap();
+        let json = serde_json::to_value(&relayed).unwrap();
+
+        // Claude: valid plan normalized and synced on both account & usage; invalid and unidentified stripped.
+        let claude_rows = json["claude"]["accounts"].as_array().unwrap();
+        assert_eq!(claude_rows[0]["plan"], "Max 20x");
+        assert_eq!(claude_rows[0]["usage"]["plan"], "Max 20x");
+        assert!(claude_rows[1].get("plan").is_none());
+        assert!(claude_rows[1]["usage"].get("plan").is_none());
+        assert_eq!(claude_rows[2]["unidentified"], true);
+        assert!(claude_rows[2].get("plan").is_none());
+        assert!(claude_rows[2]["usage"].get("plan").is_none());
+        assert_eq!(claude_rows[2]["usage"]["primaryIsFiveHour"], false);
+        assert!(!json.to_string().contains("leak@example.test"));
+
+        // Codex: usage-only plan lifted and normalized to both account.plan and usage.plan.
+        let codex_rows = json["codex"]["accounts"].as_array().unwrap();
+        assert_eq!(codex_rows[0]["plan"], "Pro Lite");
+        assert_eq!(codex_rows[0]["usage"]["plan"], "Pro Lite");
+
+        // Gemini: plan and primaryIsFiveHour round-trip at provider and account levels.
+        assert_eq!(json["gemini"]["plan"], "Pro");
+        assert_eq!(json["gemini"]["primaryIsFiveHour"], false);
+        let gemini_rows = json["gemini"]["accounts"].as_array().unwrap();
+        assert_eq!(gemini_rows[0]["plan"], "Ultra");
+        assert_eq!(gemini_rows[0]["usage"]["plan"], "Ultra");
+        assert_eq!(gemini_rows[0]["usage"]["primaryIsFiveHour"], true);
+        assert_eq!(gemini_rows[1]["plan"], "Standard");
+        assert_eq!(gemini_rows[1]["usage"]["plan"], "Standard");
+        assert_eq!(gemini_rows[1]["usage"]["primaryIsFiveHour"], false);
+    }
+
+    #[test]
+    fn from_fields_and_provider_set_primary_is_five_hour_without_mislabeling_gemini_cli() {
+        let now = 1_800_000_000;
+        let gemini_cli_quota = ClusterQuota::from_fields(
+            (Some(42.0), Some(600)),
+            (None, None),
+            &[],
+            None,
+            None,
+            Some(false),
+            None,
+            now,
+        );
+        assert_eq!(gemini_cli_quota.primary_is_five_hour, Some(false));
+
+        let claude = ClusterAgentStatus::from_provider(
+            &ProviderStatus {
+                primary_pct: Some(20.0),
+                ..ProviderStatus::default()
+            },
+            Some(true),
+            now,
+        );
+        assert_eq!(claude.quota.primary_is_five_hour, Some(true));
+
+        let gemini_cli = ClusterAgentStatus::from_provider(
+            &ProviderStatus {
+                primary_pct: Some(42.0),
+                primary_is_five_hour: Some(false),
+                ..ProviderStatus::default()
+            },
+            None,
+            now,
+        );
+        assert_eq!(gemini_cli.quota.primary_is_five_hour, Some(false));
+
+        let gemini_unknown = ClusterAgentStatus::from_provider(
+            &ProviderStatus {
+                primary_pct: Some(15.0),
+                ..ProviderStatus::default()
+            },
+            None,
+            now,
+        );
+        assert_eq!(gemini_unknown.quota.primary_is_five_hour, None);
+    }
+
+    #[test]
+    fn malformed_primary_is_five_hour_decodes_as_none_without_failing_payload() {
+        let now = 1_800_000_000.0;
+        let peer: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeId": "mac-malformed",
+            "nodeName": "Malformed Mac",
+            "observedAt": now,
+            "claude": {},
+            "codex": {},
+            "gemini": {
+                "primary": {"percent": 25.0},
+                "plan": "Google AI Pro",
+                "primaryIsFiveHour": "true",
+                "accounts": [
+                    {
+                        "id": "work-cli",
+                        "label": "Work",
+                        "usage": {
+                            "primary": {"percent": 30.0},
+                            "plan": "Standard",
+                            "primaryIsFiveHour": 1,
+                            "fetchedAt": now
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let gemini = peer.gemini.unwrap();
+        assert_eq!(gemini.quota.primary.percent, Some(25.0));
+        assert_eq!(gemini.quota.plan.as_deref(), Some("Pro"));
+        assert_eq!(gemini.quota.primary_is_five_hour, None);
+
+        let account = &gemini.accounts.unwrap()[0];
+        assert_eq!(account.usage.quota.primary.percent, Some(30.0));
+        assert_eq!(account.usage.quota.plan.as_deref(), Some("Standard"));
+        assert_eq!(account.usage.quota.primary_is_five_hour, None);
     }
 }
