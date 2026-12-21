@@ -6,6 +6,31 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc7
+
+### Added
+
+- Account subscription plan badges (`Plus`, `Pro`, `Pro Lite`, `Max`, `Max 5x`,
+  `Max 20x`, `Ultra`, `Team`, `Enterprise`, `Standard`, `Free`, etc.) are now
+  detected from Claude, Codex, and Gemini sources, synced across encrypted
+  Elink Cloud Sync, paired LAN cluster sync, and Linux `elink-tui` relays, and
+  displayed as fixed-width capsule badges in the macOS menu-bar popover and
+  main workspace cards.
+- Built-in pixel mascot customization: Claude, Codex, and Gemini each include 4
+  pixel-art mascots (preserving Clawd, Froge, and Star as defaults) selectable
+  under **Settings → General → Appearance & Language**, updating the menu-bar
+  popover, main workspace overview and detail headers, Agent session rows, and
+  exported usage receipts live.
+
+### Changed
+
+- Antigravity Gemini primary quota rows now display as `5h` / `5 小时` in the
+  menu-bar popover and main workspace cards, while Gemini CLI daily quota
+  windows and unknown-source legacy device rows keep `主额度` / `Primary`.
+- Known local Antigravity and Claude login emails now resolve matching remote
+  account IDs per provider as soon as login status is observed, improving email
+  attribution when older cluster peers omit `email`.
+
 ## 0.2.1-rc6
 
 ### Changed
