@@ -415,9 +415,10 @@ final class ClusterManager: ObservableObject {
     }
 
     func aggregate(local: BridgeSnapshot, now: Date = Date(),
-                   localEmailHints: [String: String] = [:]) -> BridgeSnapshot {
+                   localEmailHints: @autoclosure () -> [String: String] = [:]) -> BridgeSnapshot {
         let generation = lock.holding { credentialsGeneration }
         guard isClusteredNow, store.hasCurrentSyncIdentity() else { return local }
+        let emailHints = localEmailHints()
         store.upsertClusterNode(ClusterNodeRecord(
             nodeID: nodeID,
             name: nodeName,
@@ -441,9 +442,9 @@ final class ClusterManager: ObservableObject {
                 codex: local.codex,
                 gemini: local.gemini
             )]
-        result.claude = aggregateProvider("claude", rows: rows, live: live, now: now, localEmailHints: localEmailHints)
-        result.codex = aggregateProvider("codex", rows: rows, live: live, now: now, localEmailHints: localEmailHints)
-        result.gemini = aggregateProvider("gemini", rows: rows, live: live, now: now, localEmailHints: localEmailHints)
+        result.claude = aggregateProvider("claude", rows: rows, live: live, now: now, localEmailHints: emailHints)
+        result.codex = aggregateProvider("codex", rows: rows, live: live, now: now, localEmailHints: emailHints)
+        result.gemini = aggregateProvider("gemini", rows: rows, live: live, now: now, localEmailHints: emailHints)
         result.usageFetchedAt = StatusService.latestUsageFetchedAt(
             claude: result.claude.usageFetchedAt,
             codex: result.codex.usageFetchedAt,
@@ -555,7 +556,7 @@ final class ClusterManager: ObservableObject {
                                                     now: now, errorFreeTolerance: 0) else { return nil }
             // Carry the name of the node that supplied the chosen observation,
             // preserving the newest observation time and deterministic tie-breaking.
-            var chosen = rows.filter { $0.account.status.quota == status.quota }
+            var chosen = rows.filter { $0.account.status.quota.ignoringPlan() == status.quota.ignoringPlan() }
                 .sorted { lhs, rhs in
                     let lhsTime = lhs.account.usage.fetchedAt ?? lhs.date
                     let rhsTime = rhs.account.usage.fetchedAt ?? rhs.date

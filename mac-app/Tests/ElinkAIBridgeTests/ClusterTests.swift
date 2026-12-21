@@ -880,4 +880,26 @@ final class ClusterTests: XCTestCase {
             ["node-a"]
         )
     }
+
+    func testAggregateSkipsLocalEmailHintsEvaluationWhenNotClustered() {
+        let (store, path) = store()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let manager = ClusterManager(
+            store: store,
+            credentials: ClusterCredentials(
+                nodeID: "node-solo",
+                nodeName: "Solo Mac",
+                clusterID: nil,
+                clusterSecret: nil,
+                timezone: nil
+            )
+        )
+        var evaluated = false
+        func computeHints() -> [String: String] {
+            evaluated = true
+            return ["id": "solo@example.test"]
+        }
+        _ = manager.aggregate(local: BridgeSnapshot(), localEmailHints: computeHints())
+        XCTAssertFalse(evaluated, "localEmailHints must not be evaluated when clustering is inactive")
+    }
 }

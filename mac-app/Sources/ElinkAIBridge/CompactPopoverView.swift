@@ -194,8 +194,12 @@ struct CompactPopoverView: View {
         .help(tr("刷新", "Refresh"))
     }
 
-    static func primaryWindowLabel(providerName: String, account: QuotaAccount? = nil) -> String {
+    static func primaryWindowLabel(providerName: String, account: QuotaAccount? = nil,
+                                   status: AgentStatus? = nil) -> String {
         guard providerName == "Gemini" else { return "5h" }
+        if let isFiveHour = account?.usage.primaryIsFiveHour ?? status?.quota.primaryIsFiveHour {
+            return isFiveHour ? "5h" : tr("主额度", "Primary")
+        }
         return account?.geminiProduct == "Gemini CLI" ? tr("主额度", "Primary") : "5h"
     }
 
@@ -243,7 +247,7 @@ struct CompactPopoverView: View {
                         status: account.status,
                         providerStatus: spec.status,
                         isFirstForProvider: index == 0,
-                        primaryLabel: Self.primaryWindowLabel(providerName: spec.name, account: account)
+                        primaryLabel: Self.primaryWindowLabel(providerName: spec.name, account: account, status: account.status)
                     ))
                 }
             } else {
@@ -261,7 +265,7 @@ struct CompactPopoverView: View {
                     status: spec.status,
                     providerStatus: spec.status,
                     isFirstForProvider: true,
-                    primaryLabel: Self.primaryWindowLabel(providerName: spec.name)
+                    primaryLabel: Self.primaryWindowLabel(providerName: spec.name, status: spec.status)
                 ))
             }
         }

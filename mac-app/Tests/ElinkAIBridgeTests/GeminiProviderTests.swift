@@ -850,4 +850,82 @@ final class GeminiProviderTests: XCTestCase {
             "Free"
         )
     }
+
+    func testGeminiCLIWithEnvProjectLoadsPlanAndDoesNotLeakAcrossProjects() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        var requestedProjects: [String?] = []
+        var loadResponse: (String?) -> String? = { project in
+            if project == "proj-a" {
+                return #"{"cloudaicompanionProject":"proj-a","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+            }
+            // Simulate backend returning proj-a's tier even though proj-b was requested.
+            return #"{"cloudaicompanionProject":"proj-a","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#
+        }
+        let fetcher = UsageFetcher(
+            claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "valid-token", refreshToken: nil,
+                               expiresAt: Date().addingTimeInterval(3600), quotaSubject: "sub-env"))
+            },
+            antigravityStatuslinePath: NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json",
+            antigravityUsageProvider: { nil },
+            requestHandler: { request in
+                let url = request.url?.absoluteString ?? ""
+                if url.hasSuffix(":loadCodeAssist") {
+                    let body = request.httpBody
+                        .flatMap { try? JSONSerialization.jsonObject(with: $0) as? [String: Any] }
+                    let project = body?["cloudaicompanionProject"] as? String
+                    requestedProjects.append(project)
+                    guard let json = loadResponse(project) else { return nil }
+                    return UsageFetcher.HTTPOutcome(data: Data(json.utf8), status: 200, retryAfter: nil)
+                }
+                let quota = """
+                {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.6,"resetTime":"\(futureReset)","window":"5h"}]}
+                """
+                return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+            }
+        )
+
+        func runRefresh() -> ProviderUsage {
+            let done = expectation(description: "env gemini refresh")
+            fetcher.refresh(force: true) { done.fulfill() }
+            wait(for: [done], timeout: 5)
+            return fetcher.gemini
+        }
+
+        // 1. GOOGLE_CLOUD_PROJECT=proj-a loads plan "Pro" and sets primaryIsFiveHour == false.
+        setenv("GOOGLE_CLOUD_PROJECT", "proj-a", 1)
+        let first = runRefresh()
+        XCTAssertEqual(first.plan, "Pro")
+        XCTAssertEqual(first.primaryIsFiveHour, false)
+        XCTAssertEqual(requestedProjects, ["proj-a"])
+
+        // 2. Switching to proj-b where server replies with proj-a must NOT attach proj-a's plan.
+        setenv("GOOGLE_CLOUD_PROJECT", "proj-b", 1)
+        let mismatched = runRefresh()
+        XCTAssertNil(mismatched.plan, "Must not leak proj-a plan onto proj-b")
+        XCTAssertEqual(requestedProjects, ["proj-a", "proj-b"])
+
+        // 3. Switching to proj-c where loadCodeAssist fails must NOT leak cached plan either.
+        loadResponse = { _ in nil }
+        setenv("GOOGLE_CLOUD_PROJECT", "proj-c", 1)
+        let failedLoad = runRefresh()
+        XCTAssertNil(failedLoad.plan)
+        XCTAssertEqual(failedLoad.primary.percent ?? -1, 40.0, accuracy: 0.01)
+    }
 }

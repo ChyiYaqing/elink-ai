@@ -398,7 +398,11 @@ struct ProviderCard: View {
     }
 
     func primaryIsFiveHour(for account: QuotaAccount?) -> Bool {
-        primaryIsFiveHour || account?.geminiProduct != "Gemini CLI"
+        if primaryIsFiveHour { return true }
+        if let explicit = account?.usage.primaryIsFiveHour ?? (account == nil ? status.quota.primaryIsFiveHour : nil) {
+            return explicit
+        }
+        return account?.geminiProduct != "Gemini CLI"
     }
 
     var body: some View {
@@ -427,7 +431,10 @@ struct ProviderCard: View {
                             accountHeading(owner.heading, caption: account.unidentified == true && localAccount != nil
                                            ? tr("额度归属未确认", "Quota owner unknown") : owner.identityCaption)
                             if let suffix = owner.headingSuffix {
-                                Text(suffix).foregroundStyle(theme.textSecondary).fixedSize()
+                                Text(suffix)
+                                    .foregroundStyle(theme.textSecondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
                             }
                             if let plan = account.plan ?? account.usage.plan {
                                 planBadge(plan)

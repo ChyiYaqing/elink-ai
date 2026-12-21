@@ -264,7 +264,10 @@ final class AccountPoller {
                 return unavailable
             }
             var usage = api.fetchClaude(token: credential.token)
-            if usage.plan == nil { usage.plan = credential.plan }
+            if usage.plan == nil,
+               usage.quotaOwnerID == nil || credential.quotaOwnerID == nil || usage.quotaOwnerID == credential.quotaOwnerID {
+                usage.plan = credential.plan
+            }
             return usage
         case "codex":
             guard let credentials = try? UsageFetcher.codexCredentials(fileData: data).get() else {
@@ -282,7 +285,10 @@ final class AccountPoller {
         let scope = [provider, profile.id, profile.source, profile.file ?? ""].joined(separator: "\0")
         let key = "account:" + ClusterCrypto.sha256(Data(scope.utf8) + data).base64EncodedString()
         if binding == key, let client { return client }
-        let cached = cache?.cachedUsage(provider: key) ?? ProviderUsage()
+        var cached = cache?.cachedUsage(provider: key) ?? ProviderUsage()
+        if provider == "gemini", profile.source == "oauth", cached.primaryIsFiveHour == nil {
+            cached.primaryIsFiveHour = false
+        }
         lock.holding { last = cached }
         binding = key
         let gemini = provider == "gemini" ? UsageFetcher.geminiCredentials(fileData: data) : nil

@@ -410,6 +410,82 @@ final class UsagePanelViewTests: XCTestCase {
             XCTAssertLessThanOrEqual(frame.maxX, 196.5)
         }
     }
+
+    @MainActor
+    func testProviderCardRespectsExplicitPrimaryIsFiveHourForNamedAndAnonymousGemini() {
+        let namedCLI = QuotaAccount(
+            id: "work-oauth",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 25), primaryIsFiveHour: false)
+        )
+        let namedAgy = QuotaAccount(
+            id: "agy-statusline",
+            label: "Agy",
+            usage: ProviderUsage(primary: .init(percent: 25), primaryIsFiveHour: true)
+        )
+        let namedCard = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: PanelTheme.geminiColor(dark: false),
+            status: AgentStatus(state: "idle", accounts: [namedCLI, namedAgy]),
+            theme: PanelTheme(.light),
+            primaryIsFiveHour: false
+        ) {}
+        XCTAssertFalse(namedCard.primaryIsFiveHour(for: namedCLI))
+        XCTAssertTrue(namedCard.primaryIsFiveHour(for: namedAgy))
+
+        let anonCLICard = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: PanelTheme.geminiColor(dark: false),
+            status: AgentStatus(state: "idle", primary: .init(percent: 30), primaryIsFiveHour: false),
+            theme: PanelTheme(.light),
+            primaryIsFiveHour: false
+        ) {}
+        XCTAssertFalse(anonCLICard.primaryIsFiveHour(for: nil))
+
+        let anonAgyCard = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: PanelTheme.geminiColor(dark: false),
+            status: AgentStatus(state: "idle", primary: .init(percent: 30), primaryIsFiveHour: true),
+            theme: PanelTheme(.light),
+            primaryIsFiveHour: false
+        ) {}
+        XCTAssertTrue(anonAgyCard.primaryIsFiveHour(for: nil))
+    }
+
+    @MainActor
+    func testProviderCardCollidingLongIDsWithPlanBadgeFitThreeColumnWidth() {
+        let eu = QuotaAccount(
+            id: "company-international-eu-account",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 20, resetMinutes: 120), weekly: .init(percent: 45, resetMinutes: 4_000)),
+            plan: "Enterprise"
+        )
+        let us = QuotaAccount(
+            id: "company-international-us-account",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 35, resetMinutes: 90), weekly: .init(percent: 60, resetMinutes: 3_000)),
+            plan: "Enterprise"
+        )
+        let card = ProviderCard(
+            name: "Claude",
+            pet: PixelPet.claude,
+            accent: PanelTheme.claudeColor(dark: false),
+            status: AgentStatus(state: "idle", accounts: [eu, us]),
+            theme: PanelTheme(.light)
+        ) {}
+        let host = NSHostingView(rootView: card.frame(width: 228, alignment: .leading))
+        host.frame = NSRect(x: 0, y: 0, width: 228, height: 1)
+        host.frame.size.height = host.fittingSize.height
+        host.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(host.fittingSize.width, 228.5)
+        for view in host.descendants {
+            let frame = host.convert(view.bounds, from: view)
+            XCTAssertLessThanOrEqual(frame.maxX, 228.5)
+        }
+    }
 }
 
 extension NSView {

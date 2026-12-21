@@ -917,6 +917,18 @@ final class PopOutRoutingTests: XCTestCase {
             label: QuotaIdentity.automaticLabel(cliID, product: "Gemini CLI"),
             usage: ProviderUsage(primary: .init(percent: 30))
         )
+        let namedCLIAccount = QuotaAccount(
+            id: "work-gemini",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 45), primaryIsFiveHour: false)
+        )
+        let namedAgyAccount = QuotaAccount(
+            id: "work-agy",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 45), primaryIsFiveHour: true)
+        )
+        let anonymousCLIStatus = AgentStatus(primary: .init(percent: 25), primaryIsFiveHour: false)
+        let anonymousAgyStatus = AgentStatus(primary: .init(percent: 25), primaryIsFiveHour: true)
 
         for language in [AppLanguage.chinese, .english] {
             AppLanguage.current = language
@@ -928,6 +940,16 @@ final class PopOutRoutingTests: XCTestCase {
                 CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: cliAccount),
                 tr("主额度", "Primary")
             )
+            XCTAssertEqual(
+                CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: namedCLIAccount),
+                tr("主额度", "Primary")
+            )
+            XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: namedAgyAccount), "5h")
+            XCTAssertEqual(
+                CompactPopoverView.primaryWindowLabel(providerName: "Gemini", status: anonymousCLIStatus),
+                tr("主额度", "Primary")
+            )
+            XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Gemini", status: anonymousAgyStatus), "5h")
         }
     }
 

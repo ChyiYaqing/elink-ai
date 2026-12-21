@@ -143,6 +143,7 @@ struct ProviderUsage: Codable, Equatable {
     /// 真的有积分池时才是非 nil——给每个 Plus 用户挂一行「余额 0」是噪声。
     var creditBalance: Double?
     var plan: String? = nil
+    var primaryIsFiveHour: Bool? = nil
     var error: String?
     var fetchedAt: Date?
     var isCached = false
@@ -156,13 +157,19 @@ struct ProviderUsage: Codable, Equatable {
     var accountEmail: String?
 
     enum CodingKeys: String, CodingKey {
-        case primary, weekly, scopedLimits, extraUsage, creditBalance, plan, error, fetchedAt, isCached
+        case primary, weekly, scopedLimits, extraUsage, creditBalance, plan, primaryIsFiveHour, error, fetchedAt, isCached
     }
 
     var hasWindows: Bool {
         primary.percent != nil || weekly.percent != nil
             || scopedLimits.contains { $0.window.percent != nil }
             || extraUsage != nil || creditBalance != nil
+    }
+
+    func ignoringPlan() -> ProviderUsage {
+        var copy = self
+        copy.plan = nil
+        return copy
     }
 }
 
@@ -176,6 +183,7 @@ extension ProviderUsage {
         creditBalance = try container.decodeIfPresent(Double.self, forKey: .creditBalance)
         let rawPlan = (try? container.decodeIfPresent(String.self, forKey: .plan)) ?? nil
         plan = UsagePlan.normalize(rawPlan)
+        primaryIsFiveHour = try container.decodeIfPresent(Bool.self, forKey: .primaryIsFiveHour)
         error = try container.decodeIfPresent(String.self, forKey: .error)
         fetchedAt = try container.decodeIfPresent(Date.self, forKey: .fetchedAt)
         isCached = try container.decodeIfPresent(Bool.self, forKey: .isCached) ?? false
@@ -213,6 +221,7 @@ struct AgentStatus: Codable, Equatable {
     var extraUsage: ExtraUsage?
     var creditBalance: Double?
     var plan: String? = nil
+    var primaryIsFiveHour: Bool? = nil
     /// 今日用量的 API 等价成本，nil 表示连一条分类明细都没有。
     /// 这不是账单：订阅额度内不按 token 收费，读者必须照这个口径措辞。
     var costToday: Double?
@@ -229,7 +238,8 @@ struct AgentStatus: Codable, Equatable {
     var quota: ProviderUsage {
         get {
             ProviderUsage(primary: primary, weekly: weekly, scopedLimits: scopedLimits,
-                          extraUsage: extraUsage, creditBalance: creditBalance, plan: plan, error: error,
+                          extraUsage: extraUsage, creditBalance: creditBalance, plan: plan,
+                          primaryIsFiveHour: primaryIsFiveHour, error: error,
                           fetchedAt: usageFetchedAt, isCached: usageCached)
         }
         set {
@@ -239,6 +249,7 @@ struct AgentStatus: Codable, Equatable {
             extraUsage = newValue.extraUsage
             creditBalance = newValue.creditBalance
             plan = newValue.plan
+            primaryIsFiveHour = newValue.primaryIsFiveHour
             error = newValue.error
             usageFetchedAt = newValue.fetchedAt
             usageCached = newValue.isCached
