@@ -444,6 +444,9 @@ final class SessionScanner {
                                     subagents: [String: AntigravitySubagentMeta])
     private var geminiCache: [String: (size: Int, mtime: Date, workspaceModified: Date?,
                                        pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
+    private var antigravitySubagentCache: [String: (size: Int, mtime: Date,
+                                                    subagents: [String: AntigravitySubagentMeta])] = [:]
+    private var touchedSubagents = Set<String>()
     /// Antigravity 纯文本回复没有独立结束时间戳：在步骤落盘于文件末尾时记下
     /// 其 `mtime`，后续用户继续对话追加 `USER_INPUT` 后仍能保留已测样本。
     /// 由 `stateLock` 保护，供后台轮询队列与独立的详情解析队列安全共享。
@@ -477,12 +480,14 @@ final class SessionScanner {
               pricing: [String: ModelPricing] = Pricing.table()) -> [AgentSession] {
         let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < self.recentInterval }
         touched = []
+        touchedSubagents = []
         var sessions = scanClaude(live: live, cwdCounts: claudeCwdCounts, pricing: pricing).filter(recent)
             + groupCodex(scanCodex(live: live, pricing: pricing).filter(recent))
             + scanGemini(live: live, cwdCounts: geminiCwdCounts,
                          antigravityLive: antigravityLive, pricing: pricing).filter(recent)
         tailCache = tailCache.filter { touched.contains($0.key) }
         geminiCache = geminiCache.filter { touched.contains($0.key) }
+        antigravitySubagentCache = antigravitySubagentCache.filter { touchedSubagents.contains($0.key) }
         stateLock.lock()
         antigravityStepEnds = antigravityStepEnds.filter { touched.contains($0.key) }
         stateLock.unlock()
@@ -513,21 +518,12 @@ final class SessionScanner {
             for (cwd, n) in cwdCounts { liveByDir[names[cwd] ?? Self.sha256Hex(cwd), default: 0] += n }
         }
 
-        var loadedAgyInfo: [String: GeminiInfo] = [:]
-        var loadedNonLiveAgyIDs: [String] = []
         var antigravityParents: [String: (parentID: String, meta: AntigravitySubagentMeta,
                                           parentMtime: Date, parentPath: String)] = [:]
         for (file, mtime) in files where Self.isAntigravityTranscript(file) {
-            let sessionID = Self.antigravitySessionID(for: file)
-            let isOpen = live.contains(file.path)
-            let isRecent = now.timeIntervalSince(mtime) < recentInterval
-            let isUnkilledSubagent = antigravityParents[sessionID]?.meta.killed == false
-            let discoveredRoots = loadedNonLiveAgyIDs.filter { antigravityParents[$0] == nil }.count
-            guard isOpen || isRecent || isUnkilledSubagent || discoveredRoots < antigravityLive else { continue }
-            let info = cachedGeminiInfo(of: file, mtime: mtime, antigravity: true, pricing: pricing)
-            loadedAgyInfo[file.path] = info
-            if !isOpen { loadedNonLiveAgyIDs.append(info.sessionID) }
-            for (childID, meta) in info.subagents where childID != info.sessionID {
+            let parentID = Self.antigravitySessionID(for: file)
+            let subagents = cachedAntigravitySubagents(of: file, mtime: mtime)
+            for (childID, meta) in subagents where childID != parentID {
                 let shouldReplace: Bool
                 if let existing = antigravityParents[childID] {
                     shouldReplace = mtime > existing.parentMtime
@@ -536,7 +532,7 @@ final class SessionScanner {
                     shouldReplace = true
                 }
                 if shouldReplace {
-                    antigravityParents[childID] = (info.sessionID, meta, mtime, file.path)
+                    antigravityParents[childID] = (parentID, meta, mtime, file.path)
                 }
             }
         }
@@ -597,8 +593,7 @@ final class SessionScanner {
                 let keepSubagent = rel != nil && !isKilledInChain(sessionID)
                     && liveAgyRootIDs.contains(rootAncestorID(of: sessionID))
                 guard isLive || now.timeIntervalSince(mtime) < recentInterval || keepSubagent else { continue }
-                let info = loadedAgyInfo[file.path]
-                    ?? cachedGeminiInfo(of: file, mtime: mtime, antigravity: true, pricing: pricing)
+                let info = cachedGeminiInfo(of: file, mtime: mtime, antigravity: true, pricing: pricing)
                 out.append(AgentSession(
                     id: file.path,
                     kind: .gemini,
@@ -729,59 +724,119 @@ final class SessionScanner {
         return geminiCLI + grouped
     }
 
+    private enum PendingAntigravityTool {
+        case invoke(nickname: String?)
+        case kill([String])
+        case killAll
+        case other
+    }
+
+    private static let invokeSubagentNeedle = Data("invoke_subagent".utf8)
+
+    private func cachedAntigravitySubagents(of file: URL, mtime: Date) -> [String: AntigravitySubagentMeta] {
+        let path = file.path
+        touchedSubagents.insert(path)
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
+        if let hit = antigravitySubagentCache[path], hit.size == size, hit.mtime == mtime {
+            return hit.subagents
+        }
+        if let hit = geminiCache[path], hit.size == size, hit.mtime == mtime {
+            antigravitySubagentCache[path] = (size, mtime, hit.info.subagents)
+            return hit.info.subagents
+        }
+        let subagents: [String: AntigravitySubagentMeta]
+        if let data = try? Data(contentsOf: file),
+           data.range(of: Self.invokeSubagentNeedle) != nil,
+           let text = String(data: data, encoding: .utf8) {
+            let records = text.split(separator: "\n").compactMap {
+                try? JSONSerialization.jsonObject(with: Data($0.utf8)) as? [String: Any]
+            }
+            subagents = Self.antigravitySubagents(from: records)
+        } else {
+            subagents = [:]
+        }
+        antigravitySubagentCache[path] = (size, mtime, subagents)
+        return subagents
+    }
+
     static func antigravitySubagents(from messages: [[String: Any]]) -> [String: AntigravitySubagentMeta] {
         let createdMarker = "Created the following subagent:"
-        var invokeSteps: [Int: String?] = [:]
-        var pendingUnindexedInvokes: [String?] = []
+        var pendingByStep: [Int: PendingAntigravityTool] = [:]
+        var pendingUnindexed: [PendingAntigravityTool] = []
         var subagents: [String: AntigravitySubagentMeta] = [:]
         for msg in messages {
             let type = msg["type"] as? String
-            let stepIndex = (msg["step_index"] as? NSNumber)?.intValue
+            let stepIndex: Int?
+            if let num = msg["step_index"] as? NSNumber {
+                let raw = num.intValue
+                stepIndex = raw >= 0 ? raw : nil
+            } else {
+                stepIndex = nil
+            }
             if type == "PLANNER_RESPONSE", let calls = msg["tool_calls"] as? [[String: Any]] {
                 for (k, call) in calls.enumerated() {
-                    guard let name = call["name"] as? String else { continue }
+                    let pending: PendingAntigravityTool
+                    let name = call["name"] as? String
                     let args = call["args"] as? [String: Any] ?? [:]
                     if name == "invoke_subagent" {
                         let nickname = decodeAntigravityString(args["Role"])
                             ?? decodeAntigravityString(args["TypeName"])
-                        if let stepIndex {
-                            invokeSteps[stepIndex + 1 + k] = nickname
-                        } else {
-                            pendingUnindexedInvokes.append(nickname)
-                        }
+                        pending = .invoke(nickname: nickname)
                     } else if name == "manage_subagents" {
                         let action = decodeAntigravityString(args["Action"])?.lowercased()
                         if action == "kill" {
-                            for id in decodeAntigravityStringArray(args["ConversationIds"]) {
-                                if let existing = subagents[id] {
-                                    subagents[id] = AntigravitySubagentMeta(nickname: existing.nickname, killed: true)
-                                }
-                            }
+                            pending = .kill(decodeAntigravityStringArray(args["ConversationIds"]))
                         } else if action == "kill_all" {
-                            for (id, existing) in subagents {
-                                subagents[id] = AntigravitySubagentMeta(nickname: existing.nickname, killed: true)
-                            }
+                            pending = .killAll
+                        } else {
+                            pending = .other
                         }
+                    } else {
+                        pending = .other
+                    }
+                    if let stepIndex {
+                        let (s1, o1) = stepIndex.addingReportingOverflow(1)
+                        let (s2, o2) = s1.addingReportingOverflow(k)
+                        if !o1, !o2, s2 >= 0 {
+                            pendingByStep[s2] = pending
+                        }
+                    } else if msg["step_index"] == nil {
+                        pendingUnindexed.append(pending)
                     }
                 }
-            } else if type == "GENERIC",
-                      (msg["status"] as? String)?.uppercased() != "ERROR",
-                      let content = geminiText(msg["content"], dropInjectedParts: false),
-                      let markerRange = content.range(of: createdMarker) {
-                let nickname: String?
+            } else if type == "GENERIC" {
+                let pending: PendingAntigravityTool?
                 if let stepIndex {
-                    guard let expected = invokeSteps.removeValue(forKey: stepIndex) else { continue }
-                    nickname = expected
+                    pending = pendingByStep.removeValue(forKey: stepIndex)
+                } else if msg["step_index"] == nil, !pendingUnindexed.isEmpty {
+                    pending = pendingUnindexed.removeFirst()
                 } else {
-                    guard !pendingUnindexedInvokes.isEmpty else { continue }
-                    nickname = pendingUnindexedInvokes.removeFirst()
+                    pending = nil
                 }
-                guard let jsonObject = extractBalancedJSONObject(from: content[markerRange.upperBound...]),
-                      let parsed = try? JSONSerialization.jsonObject(with: Data(jsonObject.utf8)) as? [String: Any],
-                      let rawID = parsed["conversationId"] as? String else { continue }
-                let childID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
-                guard !childID.isEmpty else { continue }
-                subagents[childID] = AntigravitySubagentMeta(nickname: nickname, killed: false)
+                guard let pending, (msg["status"] as? String)?.uppercased() != "ERROR" else { continue }
+                switch pending {
+                case .invoke(let nickname):
+                    guard let content = geminiText(msg["content"], dropInjectedParts: false),
+                          let markerRange = content.range(of: createdMarker),
+                          let jsonObject = extractBalancedJSONObject(from: content[markerRange.upperBound...]),
+                          let parsed = try? JSONSerialization.jsonObject(with: Data(jsonObject.utf8)) as? [String: Any],
+                          let rawID = parsed["conversationId"] as? String else { continue }
+                    let childID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+                    guard !childID.isEmpty else { continue }
+                    subagents[childID] = AntigravitySubagentMeta(nickname: nickname, killed: false)
+                case .kill(let ids):
+                    for id in ids {
+                        if let existing = subagents[id] {
+                            subagents[id] = AntigravitySubagentMeta(nickname: existing.nickname, killed: true)
+                        }
+                    }
+                case .killAll:
+                    for (id, existing) in subagents {
+                        subagents[id] = AntigravitySubagentMeta(nickname: existing.nickname, killed: true)
+                    }
+                case .other:
+                    break
+                }
             }
         }
         return subagents

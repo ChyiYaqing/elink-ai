@@ -809,6 +809,25 @@ final class AgentSessionMonitorTests: XCTestCase {
                     ]],
                 ],
             ],
+            [
+                "step_index": 21,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Successfully killed 1 subagent(s)",
+            ],
+            [
+                "step_index": 22,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "manage_subagents", "args": ["Action": "kill_all"]],
+                ],
+            ],
+            [
+                "step_index": 23,
+                "type": "GENERIC",
+                "status": "ERROR",
+                "content": "Failed to kill subagents",
+            ],
         ]
 
         let partial = SessionScanner.antigravitySubagents(from: messages)
@@ -827,6 +846,12 @@ final class AgentSessionMonitorTests: XCTestCase {
                 ],
             ],
             [
+                "step_index": 26,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Successfully killed all subagents",
+            ],
+            [
                 "step_index": 30,
                 "type": "PLANNER_RESPONSE",
                 "tool_calls": [
@@ -838,6 +863,13 @@ final class AgentSessionMonitorTests: XCTestCase {
                 "type": "GENERIC",
                 "content": "Created the following subagent:\n{\"conversationId\":\"sub-4\"}",
             ],
+            [
+                "step_index": NSNumber(value: Int.max),
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "invoke_subagent", "args": ["Role": "\"Overflow\""]],
+                ],
+            ],
         ]
         let afterKillAll = SessionScanner.antigravitySubagents(from: withKillAll)
         XCTAssertEqual(afterKillAll, [
@@ -845,6 +877,30 @@ final class AgentSessionMonitorTests: XCTestCase {
             "sub-2": AntigravitySubagentMeta(nickname: "code-reviewer", killed: true),
             "sub-3": AntigravitySubagentMeta(nickname: "Scout", killed: true),
             "sub-4": AntigravitySubagentMeta(nickname: "poteto-agent", killed: false),
+        ])
+
+        // Unindexed calls consume slots even on ERROR so later nicknames do not shift.
+        let unindexed: [[String: Any]] = [
+            [
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "invoke_subagent", "args": ["Role": "\"First\""]],
+                    ["name": "invoke_subagent", "args": ["Role": "\"Second\""]],
+                ],
+            ],
+            [
+                "type": "GENERIC",
+                "status": "ERROR",
+                "content": "Spawn failed",
+            ],
+            [
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Created the following subagent:\n{\"conversationId\":\"unindexed-2\"}",
+            ],
+        ]
+        XCTAssertEqual(SessionScanner.antigravitySubagents(from: unindexed), [
+            "unindexed-2": AntigravitySubagentMeta(nickname: "Second", killed: false),
         ])
     }
 
@@ -857,6 +913,7 @@ final class AgentSessionMonitorTests: XCTestCase {
             #"{"step_index":2,"source":"MODEL","type":"GENERIC","created_at":"\#(ts)","content":"Created the following subagent:\n{\"conversationId\":\"child-live\"}"}"#,
             #"{"step_index":3,"source":"MODEL","type":"GENERIC","created_at":"\#(ts)","content":"Created the following subagent:\n{\"conversationId\":\"child-killed\"}"}"#,
             #"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"\#(ts)","tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill\"","ConversationIds":"[\"child-killed\"]"}}]}"#,
+            #"{"step_index":5,"source":"MODEL","type":"GENERIC","status":"DONE","created_at":"\#(ts)","content":"Successfully killed 1 subagent(s)"}"#,
         ]
         let simple = [#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"\#(ts)","content":"hi"}"#]
 
@@ -894,14 +951,15 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertTrue(rootAViaChild.isLive)
         XCTAssertEqual(rootAViaChild.children.map(\.isLive), [true, false])
 
-        // Old root kept live via antigravityLive retains its old unkilled child, while dropping old killed child.
+        // Old root kept live via antigravityLive retains its old unkilled child even when
+        // both children have newer mtime than the expired parent, while dropping the old killed child.
         let oldMtime = now.addingTimeInterval(-8 * 3600)
         try write(rootALines, to: "root-a/.system_generated/logs/transcript.jsonl",
                   under: antigravityRoot, mtime: oldMtime)
         try write(simple, to: "child-live/.system_generated/logs/transcript.jsonl",
-                  under: antigravityRoot, mtime: oldMtime.addingTimeInterval(-60))
+                  under: antigravityRoot, mtime: oldMtime.addingTimeInterval(60))
         try write(simple, to: "child-killed/.system_generated/logs/transcript.jsonl",
-                  under: antigravityRoot, mtime: oldMtime.addingTimeInterval(-120))
+                  under: antigravityRoot, mtime: oldMtime.addingTimeInterval(120))
         try write(simple, to: "root-b/.system_generated/logs/transcript.jsonl",
                   under: antigravityRoot, mtime: oldMtime.addingTimeInterval(-180))
         try write(simple, to: "root-c/.system_generated/logs/transcript.jsonl",
@@ -909,6 +967,7 @@ final class AgentSessionMonitorTests: XCTestCase {
 
         let oldLiveSessions = scanner().scan(live: [], claudeCwdCounts: [:], antigravityLive: 1)
         XCTAssertEqual(oldLiveSessions.map(\.threadID), ["root-a"])
+        XCTAssertTrue(oldLiveSessions[0].isLive)
         XCTAssertEqual(oldLiveSessions[0].children.map(\.threadID), ["child-live"])
         XCTAssertTrue(oldLiveSessions[0].children[0].isLive)
     }
