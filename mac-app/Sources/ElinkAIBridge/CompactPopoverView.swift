@@ -50,11 +50,11 @@ struct CompactPopoverView: View {
                         model.onOpenSettings?(.accounts)
                     }
                 }
-                .padding(.horizontal, 14).padding(.bottom, 8)
+                .padding(.horizontal, 16).padding(.bottom, 8)
             }
             if case .failed = operations.phase(for: .usageRefresh) {
                 AsyncStatusBanner(operations: operations, scope: .usageRefresh, theme: theme, compact: true)
-                    .padding(.horizontal, 14)
+                    .padding(.horizontal, 16)
             }
             PanelDivider(theme: theme)
             ScrollView(.vertical, showsIndicators: false) {
@@ -84,30 +84,189 @@ struct CompactPopoverView: View {
         .environment(\.colorScheme, appearance.scheme ?? scheme)
     }
 
-    private func header(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            if let logo = AppLogo.image {
-                Image(nsImage: logo).resizable().frame(width: 22, height: 22)
-            }
-            Text("Elink AI").font(.system(size: 14, weight: .semibold))
-            Text(model.updatedText).foregroundStyle(theme.textTertiary).lineLimit(1)
-            Spacer(minLength: 0)
-            iconButton("arrow.clockwise", tr("刷新", "Refresh"), theme) { model.onRefreshAll?() }
-                .disabled(model.refreshingUsage)
+    static func weeklyPaceFraction(resetMinutes: Int?) -> Double? {
+        let weeklyMinutes = 10_080
+        guard let minutes = resetMinutes, minutes > 0, minutes < weeklyMinutes else { return nil }
+        return 1.0 - Double(minutes) / Double(weeklyMinutes)
+    }
+
+    static func isWeeklyScopedLimit(_ limit: ScopedLimit, providerKey: String) -> Bool {
+        let id = limit.id.lowercased()
+        let title = limit.title.lowercased()
+        if providerKey == "claude" {
+            return !id.contains("5h")
+                && !title.contains("5h")
+                && !title.contains("5 小时")
+                && !title.contains("5小时")
         }
-        .padding(.horizontal, 14).padding(.vertical, 10)
+        return id.hasPrefix("seven_day")
+            || id.contains("weekly")
+            || id.hasSuffix(":w")
+            || title.hasSuffix(" weekly")
+            || title.hasSuffix(" 周")
+            || title.hasSuffix(" 7d")
+            || title.hasSuffix(" 7 天")
+            || title.hasSuffix(" 7天")
+    }
+
+    static func formattedPercent(_ percent: Double) -> String {
+        let clamped = min(100, max(0, percent))
+        if clamped <= 0 { return "0%" }
+        if clamped >= 100 { return "100%" }
+        if clamped < 1 { return "<1%" }
+        if clamped >= 99.5 { return ">99%" }
+        return "\(Int(clamped.rounded()))%"
+    }
+
+    static func metricTooltip(percent: Double, resetMinutes: Int?) -> String {
+        let pct = formattedPercent(percent)
+        return tr("已用 \(pct)", "\(pct) used") + " · " + UsagePresentation.quotaResetText(resetMinutes)
+    }
+
+    static func metricAccessibilityLabel(label: String, percent: Double, resetMinutes: Int?) -> String {
+        "\(label), \(metricTooltip(percent: percent, resetMinutes: resetMinutes))"
+    }
+
+    static func extraUsageAccessibilityLabel(_ extra: ExtraUsage) -> String {
+        let pair = UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit)
+        let pct = formattedPercent(extra.percent)
+        return "\(tr("额外用量", "Extra")), \(tr("已用 \(pct)", "\(pct) used")) · \(pair)"
+    }
+
+    static func headerSubtitle(totalTokens: Int, updatedText: String) -> String {
+        if totalTokens > 0 {
+            return tr("今日 \(UsageFormat.tokens(totalTokens)) TOKENS",
+                      "\(UsageFormat.tokens(totalTokens)) TOKENS TODAY")
+        }
+        return updatedText
+    }
+
+    static func totalTokensToday(entries: [(AgentStatus, CostSummary?)]) -> Int {
+        entries.reduce(0) { sum, entry in
+            sum + max(0, entry.0.tokensToday, entry.1?.todayTokens ?? 0)
+        }
+    }
+
+    private var totalTokensToday: Int {
+        Self.totalTokensToday(entries: [
+            (model.claude, model.claudeCost),
+            (model.codex, model.codexCost),
+            (model.gemini, model.geminiCost),
+        ])
+    }
+
+    private func header(_ theme: PanelTheme) -> some View {
+        let subtitle = Self.headerSubtitle(totalTokens: totalTokensToday, updatedText: model.updatedText)
+        return HStack(spacing: 10) {
+            if let logo = AppLogo.image {
+                Image(nsImage: logo).resizable().frame(width: 26, height: 26)
+            }
+            VStack(alignment: .leading, spacing: 2) {
+                Text("Elink AI").font(.system(size: 14, weight: .semibold, design: .monospaced))
+                Text(subtitle)
+                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
+                    .help(model.updatedText)
+            }
+            Spacer(minLength: 0)
+            headerRefreshButton(theme)
+        }
+        .padding(.horizontal, 16).padding(.vertical, 11)
+    }
+
+    private func headerRefreshButton(_ theme: PanelTheme) -> some View {
+        Button { model.onRefreshAll?() } label: {
+            Image(systemName: "arrow.clockwise")
+                .font(.system(size: 12, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
+                .frame(width: 28, height: 28)
+                .background(theme.controlHoverFill, in: RoundedRectangle(cornerRadius: 7))
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7)
+                        .strokeBorder(theme.glassBorder, lineWidth: 1)
+                )
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(WorkspaceButtonStyle())
+        .disabled(model.refreshingUsage)
+        .accessibilityLabel(tr("刷新", "Refresh"))
+        .help(tr("刷新", "Refresh"))
+    }
+
+    private struct AccountBlock: Identifiable {
+        let id: String
+        let providerKey: String
+        let providerName: String
+        let pet: [String]
+        let accent: Color
+        let heading: String?
+        let unidentified: Bool
+        let loginNote: String?
+        let status: AgentStatus
+        let providerStatus: AgentStatus
+        let isFirstForProvider: Bool
+        let primaryLabel: String
+    }
+
+    private func accountBlocks(_ theme: PanelTheme) -> [AccountBlock] {
+        var specs: [(name: String, pet: [String], accent: Color, status: AgentStatus, localEmail: String?)] = [
+            ("Claude", PixelPet.claude, PanelTheme.claudeColor(dark: theme.dark),
+             model.claude, model.localAccounts.claude),
+            ("Codex", PixelPet.codex, PanelTheme.codexColor(dark: theme.dark), model.codex, nil),
+        ]
+        if model.showGeminiCard {
+            specs.append(("Gemini", PixelPet.gemini, PanelTheme.geminiColor(dark: theme.dark),
+                          model.gemini, model.localAccounts.antigravity))
+        }
+        var blocks: [AccountBlock] = []
+        for spec in specs {
+            let providerKey = spec.name.lowercased()
+            let primaryLabel = spec.name == "Gemini" ? tr("主额度", "Primary") : "5h"
+            if let accounts = spec.status.accounts, !accounts.isEmpty {
+                for (index, account) in accounts.enumerated() {
+                    blocks.append(AccountBlock(
+                        id: "\(providerKey):\(account.id)",
+                        providerKey: providerKey,
+                        providerName: spec.name,
+                        pet: spec.pet,
+                        accent: spec.accent,
+                        heading: Self.accountLabel(account, among: accounts),
+                        unidentified: account.unidentified == true,
+                        loginNote: nil,
+                        status: account.status,
+                        providerStatus: spec.status,
+                        isFirstForProvider: index == 0,
+                        primaryLabel: primaryLabel
+                    ))
+                }
+            } else {
+                let identity = Self.quotaIdentity(spec.status, localEmail: spec.localEmail)
+                blocks.append(AccountBlock(
+                    id: "\(providerKey):default",
+                    providerKey: providerKey,
+                    providerName: spec.name,
+                    pet: spec.pet,
+                    accent: spec.accent,
+                    heading: identity.heading,
+                    unidentified: false,
+                    loginNote: identity.loginNote,
+                    status: spec.status,
+                    providerStatus: spec.status,
+                    isFirstForProvider: true,
+                    primaryLabel: primaryLabel
+                ))
+            }
+        }
+        return blocks
     }
 
     func providers(_ theme: PanelTheme) -> some View {
-        VStack(spacing: 0) {
-            providerRow("Claude", PixelPet.claude, PanelTheme.claudeColor(dark: theme.dark),
-                        model.claude, theme, localEmail: model.localAccounts.claude)
-            PanelDivider(theme: theme).padding(.horizontal, 14)
-            providerRow("Codex", PixelPet.codex, PanelTheme.codexColor(dark: theme.dark), model.codex, theme)
-            if model.showGeminiCard {
-                PanelDivider(theme: theme).padding(.horizontal, 14)
-                providerRow("Gemini", PixelPet.gemini, PanelTheme.geminiColor(dark: theme.dark),
-                            model.gemini, theme, localEmail: model.localAccounts.antigravity)
+        let blocks = accountBlocks(theme)
+        return VStack(spacing: 0) {
+            ForEach(Array(blocks.enumerated()), id: \.element.id) { index, block in
+                if index > 0 { PanelDivider(theme: theme) }
+                accountBlockRow(block, theme)
             }
         }
         .font(.system(size: 11))
@@ -115,7 +274,7 @@ struct CompactPopoverView: View {
         .lineLimit(1)
     }
 
-    private static func accountLabel(_ account: QuotaAccount, among accounts: [QuotaAccount]) -> String {
+    static func accountLabel(_ account: QuotaAccount, among accounts: [QuotaAccount]) -> String {
         let owner = UsagePresentation.QuotaOwner(account, among: accounts)
         return [owner.identityCaption, owner.heading, owner.headingSuffix].compactMap { $0 }.joined(separator: " · ")
     }
@@ -128,160 +287,149 @@ struct CompactPopoverView: View {
         return (heading, localEmail.map { tr("本机登录：\($0)", "Local login: \($0)") })
     }
 
-    private func providerRow(_ name: String, _ pet: [String], _ accent: Color, _ status: AgentStatus,
-                             _ theme: PanelTheme, localEmail: String? = nil) -> some View {
-        let accounts = status.accounts ?? []
-        let primary = accounts.first?.status ?? status
-        let identity = Self.quotaIdentity(status, localEmail: localEmail)
-        return Button { open(.usage, provider: name.lowercased()) } label: {
+    private func accountBlockRow(_ block: AccountBlock, _ theme: PanelTheme) -> some View {
+        let hasMetrics = block.status.quota.hasWindows
+        return Button { open(.usage, provider: block.providerKey) } label: {
             VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 6) {
-                    PixelPetView(art: pet, color: accent).frame(width: 20, height: 14)
-                    Text(name).font(.system(size: 13, weight: .semibold)).fixedSize()
-                    LiveProviderStatus(status: status, theme: theme).fixedSize()
-                    Spacer(minLength: 0)
-                    if let heading = identity.heading {
-                        Text(verbatim: heading).foregroundStyle(theme.textTertiary)
-                            .truncationMode(accounts.first?.unidentified == true ? .tail : .middle).help(heading)
+                HStack(spacing: 7) {
+                    PixelPetView(art: block.pet, color: block.accent)
+                        .frame(width: 18, height: 13)
+                        .fixedSize()
+                    Text(block.providerName)
+                        .font(.system(size: 13, weight: .semibold, design: .monospaced))
+                        .fixedSize()
+                    if let heading = block.heading {
+                        Text(verbatim: heading)
+                            .font(.system(size: 11, design: .monospaced))
+                            .foregroundStyle(theme.textTertiary)
+                            .lineLimit(1)
+                            .truncationMode(block.unidentified ? .tail : .middle)
+                            .help(heading)
                     }
-                }
-                let primaryLabel = name == "Gemini" ? tr("主额度", "Primary") : "5h"
-                quotaMetrics(primary, primaryLabel, theme)
-                if let extra = primary.extraUsage {
-                    HStack(spacing: 7) {
-                        metricBar(tr("额外用量", "Extra"), percent: extra.percent, theme)
+                    Spacer(minLength: 4)
+                    if block.isFirstForProvider,
+                       block.providerStatus.needsInput || block.providerStatus.state == "working" {
+                        LiveProviderStatus(status: block.providerStatus, theme: theme).fixedSize()
                     }
-                    .help(UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit))
+                    Image(systemName: "chevron.right")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.textTertiary)
+                        .fixedSize()
                 }
-                if let balance = primary.creditBalance {
-                    HStack {
-                        Text(tr("积分余额", "Credits")).foregroundStyle(theme.textSecondary)
-                        Spacer()
-                        Text(UsageFormat.credits(balance)).font(.system(size: 12, weight: .semibold))
+                if hasMetrics {
+                    VStack(alignment: .leading, spacing: 7) {
+                        quotaMetrics(block.status, block.primaryLabel, theme, providerKey: block.providerKey)
+                        if let extra = block.status.extraUsage {
+                            extraUsageMetric(extra, theme)
+                        }
+                        if let balance = block.status.creditBalance {
+                            Text(tr("积分余额", "Credits") + " · " + UsageFormat.credits(balance))
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .foregroundStyle(theme.textTertiary)
+                                .lineLimit(1)
+                        }
                     }
+                    .padding(.top, 2)
                 }
-                if name == "Gemini", accounts.count > 1 {
-                    providerSummary(primary, [], theme, primaryLabel: primaryLabel)
-                    ForEach(accounts.dropFirst()) { account in
-                        PanelDivider(theme: theme)
-                        let label = Self.accountLabel(account, among: accounts)
-                        Text(verbatim: label).foregroundStyle(theme.textTertiary)
-                            .truncationMode(.middle).help(label)
-                            .frame(maxWidth: .infinity, alignment: .trailing)
-                        quotaMetrics(account.status, primaryLabel, theme)
-                        providerSummary(account.status, [], theme, primaryLabel: primaryLabel)
-                    }
-                } else {
-                    providerSummary(primary, accounts, theme, primaryLabel: primaryLabel)
-                }
-                if let note = identity.loginNote {
-                    Text(verbatim: note).foregroundStyle(theme.textTertiary).help(note)
+                providerSummary(block.status, theme)
+                if let note = block.loginNote {
+                    Text(verbatim: note)
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(theme.textTertiary)
+                        .lineLimit(1)
+                        .help(note)
                 }
             }
-            .padding(.horizontal, 14).padding(.vertical, 10)
+            .padding(.horizontal, 16).padding(.vertical, 12)
             .rowHighlight(theme, radius: 0)
         }
         .buttonStyle(.plain)
     }
 
     @ViewBuilder
-    private func quotaMetrics(_ status: AgentStatus, _ primaryLabel: String, _ theme: PanelTheme) -> some View {
+    private func quotaMetrics(_ status: AgentStatus, _ primaryLabel: String, _ theme: PanelTheme,
+                              providerKey: String) -> some View {
         metric(primaryLabel, status.primary, theme)
-        metric("7d", status.weekly, theme)
+        metric("7d", status.weekly, theme,
+               paceFraction: Self.weeklyPaceFraction(resetMinutes: status.weekly.resetMinutes))
         ForEach(status.scopedLimits, id: \.id) { limit in
-            metric(limit.title, limit.window, theme, scoped: true)
+            let pace = Self.isWeeklyScopedLimit(limit, providerKey: providerKey)
+                ? Self.weeklyPaceFraction(resetMinutes: limit.window.resetMinutes)
+                : nil
+            metric(limit.title, limit.window, theme, scoped: true, paceFraction: pace)
         }
     }
 
     @ViewBuilder
-    private func metric(_ label: String, _ window: UsageWindow, _ theme: PanelTheme, scoped: Bool = false) -> some View {
+    private func metric(_ label: String, _ window: UsageWindow, _ theme: PanelTheme,
+                        scoped: Bool = false, paceFraction: Double? = nil) -> some View {
         if let percent = window.percent {
-            HStack(spacing: 7) {
-                metricBar(label, percent: percent, theme, scoped: scoped)
+            HStack(spacing: 10) {
+                Text(label)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(width: scoped ? 124 : 50, alignment: .leading)
+                    .lineLimit(1)
+                UsageBar(percent: percent, theme: theme, paceFraction: paceFraction, showOriginDot: true)
                 Text(window.resetMinutes.map(MenuBarController.formatMinutes) ?? "—")
-                    .foregroundStyle(theme.textTertiary).frame(width: 54, alignment: .trailing)
-                    .help(UsagePresentation.quotaResetText(window.resetMinutes))
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(theme.textTertiary)
+                    .frame(width: 54, alignment: .trailing)
+                    .lineLimit(1)
             }
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.metricAccessibilityLabel(label: label, percent: percent, resetMinutes: window.resetMinutes))
+            .help("\(label) · \(Self.metricTooltip(percent: percent, resetMinutes: window.resetMinutes))")
         }
     }
 
-    @ViewBuilder
-    private func metricBar(_ label: String, percent: Double, _ theme: PanelTheme, scoped: Bool = false) -> some View {
-        Text(label).foregroundStyle(theme.textSecondary)
-            .frame(width: scoped ? 92 : 46, alignment: .leading).help(label)
-        UsageBar(percent: percent, theme: theme)
-        Text("\(Int(percent))%").font(.system(size: 12, weight: .semibold))
-            .monospacedDigit().frame(width: 38, alignment: .trailing)
+    private func extraUsageMetric(_ extra: ExtraUsage, _ theme: PanelTheme) -> some View {
+        let pair = UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit)
+        return HStack(spacing: 10) {
+            Text(tr("额外用量", "Extra"))
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(theme.textSecondary)
+                .frame(width: 50, alignment: .leading)
+                .lineLimit(1)
+            UsageBar(percent: extra.percent, theme: theme, showOriginDot: true)
+            Text(UsageFormat.amount(extra.used, unit: extra.unit, cents: true))
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
+                .frame(minWidth: 54, alignment: .trailing)
+                .fixedSize()
+        }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.extraUsageAccessibilityLabel(extra))
+        .help("\(tr("额外用量", "Extra")) · \(Self.formattedPercent(extra.percent)) · \(pair)")
     }
 
-    static func summary(_ primary: AgentStatus, accounts: [QuotaAccount], now: Date = Date(), primaryLabel: String = "5h")
+    static func summary(_ status: AgentStatus, now: Date = Date())
         -> (text: String, warning: Bool, tooltip: String) {
-        func notice(_ status: AgentStatus) -> UsagePresentation.Notice? {
+        let notice: UsagePresentation.Notice? = {
             if let notice = UsagePresentation.notice(status, now: now) { return notice }
             guard status.primary.percent == nil, status.weekly.percent == nil, status.error != nil else { return nil }
             return .init(kind: .failure, text: UsagePresentation.missingPrimaryText(status))
-        }
-
-        func cachedAge(_ status: AgentStatus) -> String? {
-            guard status.usageCached else { return nil }
-            return UsagePresentation.freshnessText(status, now: now) ?? tr("缓存", "Cached")
-        }
-
-        let extra = accounts.dropFirst()
-        let primaryNotice = notice(primary)
-        var kinds = Set<UsagePresentation.NoticeKind>()
-        var fullWindows: [String] = []
-        var details: [String] = []
-        for account in extra {
-            let status = account.status
-            let alert = notice(status)
-            if let alert { kinds.insert(alert.kind) }
-            var windows: [String] = []
-            if let percent = status.primary.percent, percent >= 100 {
-                windows.append("\(primaryLabel) \(Int(percent))%")
-            }
-            for limit in status.scopedLimits {
-                if let percent = limit.window.percent, percent >= 100 {
-                    windows.append("\(limit.title) \(Int(percent))%")
-                }
-            }
-            fullWindows += windows
-            let weekly = status.weekly.percent.map { "7d \(Int($0))%" }
-            let fields = [accountLabel(account, among: accounts), weekly] + windows + [cachedAge(status), alert?.text]
-            details.append(fields.compactMap { $0 }.joined(separator: " · "))
-        }
-        let oldestCache = extra.filter { $0.usage.isCached }.min {
-            ($0.usage.fetchedAt ?? .distantPast) < ($1.usage.fetchedAt ?? .distantPast)
-        }
-        let extraHighWeekly = extra.compactMap { $0.usage.weekly.percent }.max()
-        var peak: String?
-        if let high = extraHighWeekly, UsageLevel.level(usedPercent: high) != .healthy {
-            peak = tr("最高 7d \(Int(high))%", "peak 7d \(Int(high))%")
-        }
-        let warning = primary.usageCached || primaryNotice != nil || oldestCache != nil
-            || !kinds.isEmpty || !fullWindows.isEmpty || peak != nil
-        let count = tr("另有 \(extra.count) 个账号", extra.count == 1 ? "1 more account" : "\(extra.count) more accounts")
-        let summary = [
-            cachedAge(primary),
-            extra.isEmpty ? nil : count,
-            primary.usageCached ? nil : oldestCache.flatMap { cachedAge($0.status) },
-            fullWindows.count > 1 ? tr("有窗口已满", "Window full") : fullWindows.first,
-            peak,
-            primaryNotice?.text,
-            kinds.contains(.limit) ? tr("已达到用量上限", "Usage limit reached") : nil,
-            kinds.contains(.failure) ? tr("更新失败", "Update failed") : nil,
-            kinds.contains(.cachedRateLimit) ? tr("用量更新受限", "Usage updates limited") : nil,
-            !warning && !primary.quota.hasWindows ? UsagePresentation.missingPrimaryText(primary) : nil
+        }()
+        let cachedAge: String? = status.usageCached
+            ? (UsagePresentation.freshnessText(status, now: now) ?? tr("缓存", "Cached"))
+            : nil
+        let warning = status.usageCached || notice != nil
+        let text = [
+            cachedAge,
+            notice?.text,
+            !warning && !status.quota.hasWindows ? UsagePresentation.missingPrimaryText(status) : nil,
         ].compactMap { $0 }.joined(separator: " · ")
-        return (summary, warning, ([summary] + details).joined(separator: "\n"))
+        return (text, warning, text)
     }
 
     @ViewBuilder
-    private func providerSummary(_ primary: AgentStatus, _ accounts: [QuotaAccount], _ theme: PanelTheme,
-                                 primaryLabel: String) -> some View {
-        let summary = Self.summary(primary, accounts: accounts, primaryLabel: primaryLabel)
+    private func providerSummary(_ status: AgentStatus, _ theme: PanelTheme) -> some View {
+        let summary = Self.summary(status)
         if !summary.text.isEmpty {
-            Text(summary.text).lineLimit(1)
+            Text(summary.text)
+                .font(.system(size: 10.5))
+                .lineLimit(1)
                 .foregroundStyle(summary.warning ? theme.statusWarning : theme.textTertiary)
                 .help(summary.tooltip)
         }
@@ -332,8 +480,8 @@ struct CompactPopoverView: View {
         }
         .buttonStyle(.plain)
         .font(.system(size: 11, weight: .medium))
-        .padding(.horizontal, 14)
-        .padding(.vertical, 8)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 10)
     }
 
     static func meshHealth(configured: Bool, icmpAvailable: Bool, lighthouseReachable: Bool,
@@ -414,7 +562,7 @@ struct CompactPopoverView: View {
                 healthItem(tr("电子纸", "E-Paper"), model.deviceBadge, model.deviceHealthy, .screen, theme)
             }
         }
-        .padding(.horizontal, 10).padding(.vertical, 6)
+        .padding(.horizontal, 16).padding(.vertical, 7)
     }
 
     private func healthItem(_ title: String, _ value: String, _ healthy: Bool,
@@ -441,7 +589,7 @@ struct CompactPopoverView: View {
                 Text(error).font(.system(size: 11)).foregroundStyle(theme.statusWarning).lineLimit(2)
             }
         }
-        .padding(.horizontal, 14).padding(.bottom, 9)
+        .padding(.horizontal, 16).padding(.bottom, 10)
     }
 
     private func deviceControls(_ theme: PanelTheme) -> some View {
@@ -477,7 +625,7 @@ struct CompactPopoverView: View {
                 Label(title, systemImage: "macwindow")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 10).padding(.vertical, 6)
+                    .padding(.horizontal, 16).padding(.vertical, 7)
                     .background(Self.mainWindowButtonTint(theme), in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(WorkspaceButtonStyle())
@@ -486,7 +634,7 @@ struct CompactPopoverView: View {
             iconButton("gearshape", tr("设置", "Settings") + "  ⌘,", theme) { model.onOpenSettings?(nil) }
             iconButton("power", tr("退出 Elink AI", "Quit Elink AI"), theme) { model.onQuitApp?() }
         }
-        .padding(.horizontal, 14).padding(.vertical, 9)
+        .padding(.horizontal, 16).padding(.vertical, 10)
     }
 
     private func iconButton(_ icon: String, _ title: String, _ theme: PanelTheme,

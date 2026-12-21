@@ -35,7 +35,7 @@ final class StatusService {
     private var claudeAccumulatorKey = ""
     /// Codex 的解析器跨行有状态（从累计值算增量），不适合切成片段喂。这里只做
     /// 「文件没动过就不重解析」，随时间变化的 state 仍然每轮重算。
-    private var codexCache: (latest: Date?, status: AgentStatus)?
+    private var codexCache: (latest: Date?, day: String, timeZoneID: String, status: AgentStatus)?
     /// 逐文件的 Codex 解析结果，大小或 mtime 变了才整份重读该文件。
     ///
     /// 以前任一文件变化就把当天所有文件整批重读（实测 11 个文件 5.5MB），而通常
@@ -47,7 +47,7 @@ final class StatusService {
 
     private static let claudeRoot = URL(
         fileURLWithPath: ("~/.claude/projects" as NSString).expandingTildeInPath)
-    private static let codexRoot = URL(
+    static let codexRoot = URL(
         fileURLWithPath: ("~/.codex/sessions" as NSString).expandingTildeInPath)
     private static let geminiRoot = URL(
         fileURLWithPath: ("~/.gemini/tmp" as NSString).expandingTildeInPath)
@@ -344,22 +344,28 @@ final class StatusService {
         claudeOffsets[path] = from + UInt64(data.distance(from: data.startIndex, to: lastBreak)) + 1
     }
 
-    private func readCodex(in timeZone: TimeZone,
-                           prices: [String: ModelPricing]) -> AgentStatus {
-        let files = Self.jsonlFiles(at: Self.codexRoot) ?? []
+    func readCodex(in timeZone: TimeZone,
+                   prices: [String: ModelPricing],
+                   root: URL = StatusService.codexRoot,
+                   now: Date = Date()) -> AgentStatus {
+        let files = Self.jsonlFiles(at: root) ?? []
         let latest = latestModification(files)
+        let dayKey = Self.dayKeyMaker(timeZone)
+        let today = dayKey(now)
         // 文件一个字节都没动过，重解析一遍必然得到同样的数字。唯独 state 要重算：
         // 它是拿最后写入时间和此刻比出来的，同一份文件放着不动也会从「工作中」
         // 变成「空闲」。
-        if let cache = codexCache, cache.latest == latest {
+        if let cache = codexCache,
+           cache.latest == latest,
+           cache.day == today,
+           cache.timeZoneID == timeZone.identifier {
             var status = cache.status
             status.state = state(latest)
             return status
         }
         var calendar = Calendar(identifier: .gregorian)
         calendar.timeZone = timeZone
-        let start = calendar.startOfDay(for: Date())
-        let dayKey = Self.dayKeyMaker(timeZone)
+        let start = calendar.startOfDay(for: now)
         let hourKey = Self.hourKeyMaker(timeZone)
         var daily: [String: [String: Int]] = [:]
         var hourlyKeyed: [String: [String: Int]] = [:]
@@ -395,7 +401,6 @@ final class StatusService {
         }
         // 跨天后昨天的文件不再参与，缓存随之清掉
         codexFiles = codexFiles.filter { seen.contains($0.key) }
-        let today = dayKey(Date())
         let totals = daily[today] ?? [:]
         store?.record(
             day: today, provider: "codex", models: totals,
@@ -431,7 +436,7 @@ final class StatusService {
             usageFetchedAt: rateLimitDate,
             usageCached: windows != nil
         )
-        codexCache = (latest, status)
+        codexCache = (latest, today, timeZone.identifier, status)
         return status
     }
 

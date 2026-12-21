@@ -617,17 +617,48 @@ struct ProviderCard: View {
 struct UsageBar: View {
     let percent: Double
     let theme: PanelTheme
+    var paceFraction: Double? = nil
+    var showOriginDot: Bool = false
 
     var body: some View {
+        let clampedPercent = min(100, max(0, percent))
+        let enhanced = showOriginDot || paceFraction != nil
+        let trackHeight: CGFloat = enhanced ? 4.5 : 5
+        let barHeight: CGFloat = enhanced ? 11 : 5
         GeometryReader { geo in
+            let fillWidth: CGFloat = {
+                guard clampedPercent > 0 else { return 0 }
+                let raw = geo.size.width * clampedPercent / 100
+                return showOriginDot ? min(geo.size.width, max(trackHeight, raw)) : raw
+            }()
             ZStack(alignment: .leading) {
-                Capsule().fill(theme.progressTrack)
-                Capsule().fill(theme.progressGradient(usedPercent: percent))
-                    .frame(width: geo.size.width * min(100, max(0, percent)) / 100)
-                    .animation(.easeOut(duration: 0.2), value: percent)
+                Capsule()
+                    .fill(theme.progressTrack)
+                    .frame(height: trackHeight)
+                if showOriginDot && clampedPercent <= 0 {
+                    Circle()
+                        .fill(theme.progressGradient(usedPercent: 0))
+                        .frame(width: 5, height: 5)
+                } else {
+                    Capsule()
+                        .fill(theme.progressGradient(usedPercent: percent))
+                        .frame(width: fillWidth, height: trackHeight)
+                        .animation(.easeOut(duration: 0.2), value: percent)
+                }
+                if let rawPace = paceFraction {
+                    let pace = min(0.98, max(0.02, rawPace))
+                    let tickWidth: CGFloat = 2.5
+                    let x = max(0, min(geo.size.width - tickWidth, geo.size.width * pace - tickWidth / 2))
+                    Capsule()
+                        .fill(theme.progressGradient(usedPercent: percent))
+                        .overlay(Capsule().strokeBorder(theme.glassBackground.opacity(0.5), lineWidth: 0.5))
+                        .frame(width: tickWidth, height: 11)
+                        .offset(x: x)
+                }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .leading)
         }
-        .frame(height: 5)
+        .frame(height: barHeight)
     }
 }
 

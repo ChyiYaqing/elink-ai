@@ -289,65 +289,45 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
-    func testSecondaryWeeklyUsageWarnsAndIdentifiesPeakAccountInTooltip() {
-        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
-        let second = QuotaAccount(id: "b", label: "Work", usage: ProviderUsage(weekly: .init(percent: 100)))
-        let summary = CompactPopoverView.summary(first.status, accounts: [first, second])
-        XCTAssertTrue(summary.warning)
-        XCTAssertTrue(summary.text.contains("7d 100%"))
-        XCTAssertTrue(summary.tooltip.contains("Work · 7d 100%"))
-
-        var other = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(weekly: .init(percent: 50)))
-        let healthy = CompactPopoverView.summary(first.status, accounts: [first, other])
+    func testAccountSummaryReportsErrorsCachedAgeAndEmptyHealthyState() {
+        let now = Date(timeIntervalSince1970: 10_000)
+        let healthy = CompactPopoverView.summary(AgentStatus(weekly: .init(percent: 50)), now: now)
         XCTAssertFalse(healthy.warning)
-        XCTAssertTrue(healthy.tooltip.contains("Other · 7d 50%"))
-        other.usage.weekly.percent = 51
-        XCTAssertTrue(CompactPopoverView.summary(first.status, accounts: [first, other]).warning)
-        other.usage.error = "HTTP 500"
-        let mixed = CompactPopoverView.summary(first.status, accounts: [first, other, second])
-        XCTAssertTrue(mixed.text.contains("7d 100%"))
-        XCTAssertTrue(mixed.text.contains(tr("更新失败", "Update failed")))
-        XCTAssertTrue(mixed.tooltip.contains("Other · 7d 51% · " + tr("更新失败", "Update failed") + " · HTTP 500"))
-    }
+        XCTAssertTrue(healthy.text.isEmpty)
 
-    @MainActor
-    func testSecondaryCachedPeakShowsAgeInSummaryAndAccountDetail() {
-        let now = Date(timeIntervalSince1970: 10_000)
-        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
-        let cached = ProviderUsage(weekly: .init(percent: 95), fetchedAt: now.addingTimeInterval(-7200), isCached: true)
-        let second = QuotaAccount(id: "b", label: "Work", usage: cached)
-        let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
+        let failed = AgentStatus(weekly: .init(percent: 51), error: "HTTP 500")
+        let failedSummary = CompactPopoverView.summary(failed, now: now)
+        XCTAssertTrue(failedSummary.warning)
+        XCTAssertTrue(failedSummary.text.contains(tr("更新失败", "Update failed")))
+        XCTAssertTrue(failedSummary.text.contains("HTTP 500"))
+
+        let cached = AgentStatus(weekly: .init(percent: 95), usageFetchedAt: now.addingTimeInterval(-7200), usageCached: true)
+        let cachedSummary = CompactPopoverView.summary(cached, now: now)
         let age = tr("缓存 · 2小时前", "Cached · 2h ago")
-        XCTAssertTrue(summary.warning)
-        XCTAssertTrue(summary.text.contains(age))
-        XCTAssertTrue(summary.text.contains("7d 95%"))
-        XCTAssertEqual(summary.tooltip.components(separatedBy: "\n").last, "Work · 7d 95% · " + age)
+        XCTAssertTrue(cachedSummary.warning)
+        XCTAssertEqual(cachedSummary.text, age)
+        XCTAssertEqual(cachedSummary.tooltip, age)
     }
 
     @MainActor
-    func testSecondaryRateLimitShowsExceededQuotaAndReset() throws {
+    func testAccountSummaryRateLimitShowsExceededQuotaAndReset() throws {
         let now = Date(timeIntervalSince1970: 10_000)
-        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
-        let usage = ProviderUsage(weekly: .init(percent: 100, resetMinutes: 30), error: "HTTP 429")
-        let second = QuotaAccount(id: "b", label: "Work", usage: usage)
-        let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
-        let notice = try XCTUnwrap(UsagePresentation.notice(second.status, now: now))
+        let status = AgentStatus(weekly: .init(percent: 100, resetMinutes: 30), error: "HTTP 429")
+        let summary = CompactPopoverView.summary(status, now: now)
+        let notice = try XCTUnwrap(UsagePresentation.notice(status, now: now))
         XCTAssertTrue(summary.warning)
-        XCTAssertTrue(summary.text.contains(tr("已达到用量上限", "Usage limit reached")))
-        XCTAssertTrue(summary.tooltip.contains("Work · 7d 100% · " + notice.text))
+        XCTAssertEqual(summary.text, notice.text)
         XCTAssertFalse(summary.tooltip.contains(tr("更新失败", "Update failed")))
         XCTAssertFalse(summary.tooltip.contains("HTTP 429"))
     }
 
     @MainActor
-    func testSecondaryCachedRateLimitSuppressesNoticeOnlyWhileFresh() {
+    func testAccountSummaryCachedRateLimitSuppressesNoticeOnlyWhileFresh() {
         let now = Date(timeIntervalSince1970: 10_000)
-        let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 20)))
         for minutes in [5, 20] {
-            let usage = ProviderUsage(weekly: .init(percent: 30), error: "HTTP 429",
-                                      fetchedAt: now.addingTimeInterval(-Double(minutes * 60)), isCached: true)
-            let second = QuotaAccount(id: "b", label: "Work", usage: usage)
-            let summary = CompactPopoverView.summary(first.status, accounts: [first, second], now: now)
+            let status = AgentStatus(weekly: .init(percent: 30), error: "HTTP 429",
+                                     usageFetchedAt: now.addingTimeInterval(-Double(minutes * 60)), usageCached: true)
+            let summary = CompactPopoverView.summary(status, now: now)
             XCTAssertTrue(summary.warning)
             XCTAssertTrue(summary.text.contains(tr("缓存", "Cached")))
             XCTAssertEqual(summary.text.contains(tr("用量更新受限", "Usage updates limited")), minutes == 20)
@@ -357,32 +337,14 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
-    func testSecondaryExhaustedWindowsWarnDespiteLowWeeklyUsage() {
-        let usage = ProviderUsage(primary: .init(percent: 10), weekly: .init(percent: 20))
-        let first = QuotaAccount(id: "a", label: "Primary", usage: usage)
-        for window in ["5h", "Opus"] {
-            var second = QuotaAccount(id: "b", label: "Work", usage: usage)
-            if window == "5h" {
-                second.usage.primary.percent = 100
-            } else {
-                second.usage.scopedLimits = [ScopedLimit(id: "opus", title: window, window: .init(percent: 100))]
-            }
-            let summary = CompactPopoverView.summary(first.status, accounts: [first, second])
-            XCTAssertTrue(summary.warning)
-            XCTAssertTrue(summary.text.contains("\(window) 100%"))
-            XCTAssertTrue(summary.tooltip.contains("Work · 7d 20% · \(window) 100%"))
-        }
-    }
-
-    @MainActor
-    func testDuplicateQuotaNamesUseDistinctSuffixesInHeadingAndTooltip() {
+    func testDuplicateQuotaNamesUseDistinctSuffixesInAccountLabels() {
         let first = QuotaAccount(id: "auto-abc123", label: "Work", usage: ProviderUsage())
         let second = QuotaAccount(id: "auto-def456", label: "Work", usage: ProviderUsage())
         let accounts = [first, second]
         let identity = CompactPopoverView.quotaIdentity(AgentStatus(accounts: accounts), localEmail: nil)
-        let summary = CompactPopoverView.summary(first.status, accounts: accounts)
         XCTAssertEqual(identity.heading, "Work · ABC123")
-        XCTAssertEqual(summary.tooltip.split(separator: "\n").last, "Work · DEF456")
+        XCTAssertEqual(CompactPopoverView.accountLabel(first, among: accounts), "Work · ABC123")
+        XCTAssertEqual(CompactPopoverView.accountLabel(second, among: accounts), "Work · DEF456")
     }
 
     @MainActor
@@ -393,9 +355,8 @@ final class PopOutRoutingTests: XCTestCase {
             let accounts = [first, second]
             XCTAssertEqual(UsagePresentation.QuotaOwner(first, among: accounts).headingSuffix, first.id)
             let identity = CompactPopoverView.quotaIdentity(AgentStatus(accounts: accounts), localEmail: nil)
-            let summary = CompactPopoverView.summary(first.status, accounts: accounts)
             XCTAssertEqual(identity.heading, "Claude · \(first.id)")
-            XCTAssertEqual(summary.tooltip.components(separatedBy: "\n").last, "Claude · \(second.id)")
+            XCTAssertEqual(CompactPopoverView.accountLabel(second, among: accounts), "Claude · \(second.id)")
         }
     }
 
@@ -406,7 +367,7 @@ final class PopOutRoutingTests: XCTestCase {
             let status = AgentStatus(primary: .init(percent: 30), error: error,
                                      usageFetchedAt: now.addingTimeInterval(-Double(minutes * 60)), usageCached: true)
             if error == nil || minutes < 10 { XCTAssertNil(UsagePresentation.notice(status, now: now)) }
-            let summary = CompactPopoverView.summary(status, accounts: [], now: now)
+            let summary = CompactPopoverView.summary(status, now: now)
             let freshness = try XCTUnwrap(UsagePresentation.freshnessText(status, now: now))
             XCTAssertTrue(summary.text.hasPrefix(freshness))
             XCTAssertTrue(summary.warning)
@@ -446,12 +407,15 @@ final class PopOutRoutingTests: XCTestCase {
         }
         let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 75)))
         let second = QuotaAccount(id: "b", label: "Work", usage: ProviderUsage(primary: .init(percent: 20)))
-        let failed = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(error: String(repeating: "Error ", count: 60)))
+        let shortFailed = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(error: "HTTP 500"))
+        let longFailed = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(error: String(repeating: "Error ", count: 60)))
         let single = height([first])
         let two = height([first, second])
+        let threeShort = height([first, second, shortFailed])
+        let threeLong = height([first, second, longFailed])
         XCTAssertGreaterThan(two, single)
-        XCTAssertLessThan(two - single, 26)
-        XCTAssertEqual(height([first, second, failed]), two, accuracy: 1)
+        XCTAssertGreaterThan(threeShort, two)
+        XCTAssertEqual(threeLong, threeShort, accuracy: 1)
     }
 
     @MainActor
@@ -467,6 +431,7 @@ final class PopOutRoutingTests: XCTestCase {
         model.claude.primary.percent = 100
         model.claude.weekly = UsageWindow(percent: 99, resetMinutes: 10_020)
         model.claude.scopedLimits = [ScopedLimit(id: "opus", title: "Claude/GPT 7d", window: model.claude.weekly)]
+        model.claude.extraUsage = ExtraUsage(used: 123.76, limit: 200.0, percent: 62, unit: "USD")
         model.codex = model.claude
         model.claude.accounts = [
             QuotaAccount(id: "primary", label: "a.long.account.name@example.com", usage: model.claude.quota),
@@ -513,22 +478,35 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
-    func testSecondaryGeminiAccountHeadingIsRightAligned() throws {
+    func testUniformAccountBlocksAlignHeadingsAndRenderWeeklyPaceTicks() throws {
         let runtime = makeWindowRuntime(defaults: defaults)
+        let claudeFirst = QuotaAccount(
+            id: "claude-1",
+            label: "Personal",
+            usage: ProviderUsage(primary: .init(percent: 0, resetMinutes: 120), weekly: .init(percent: 30, resetMinutes: 5_040)),
+            email: "personal@example.test"
+        )
+        let claudeSecond = QuotaAccount(
+            id: "claude-2",
+            label: "Team",
+            usage: ProviderUsage(primary: .init(percent: 40, resetMinutes: 60), weekly: .init(percent: 60, resetMinutes: 2_520)),
+            email: "team@example.test"
+        )
         let firstID = "auto-111111"
         let secondID = "auto-222222"
         let firstAccount = QuotaAccount(
             id: firstID,
             label: QuotaIdentity.automaticLabel(firstID, product: "Antigravity"),
-            usage: ProviderUsage(weekly: UsageWindow(percent: 25)),
+            usage: ProviderUsage(weekly: UsageWindow(percent: 25, resetMinutes: 5_040)),
             email: "first@example.test"
         )
         let secondAccount = QuotaAccount(
             id: secondID,
             label: QuotaIdentity.automaticLabel(secondID, product: "Antigravity"),
-            usage: ProviderUsage(weekly: UsageWindow(percent: 40)),
+            usage: ProviderUsage(weekly: UsageWindow(percent: 40, resetMinutes: 2_520)),
             email: "second@example.test"
         )
+        runtime.model.claude.accounts = [claudeFirst, claudeSecond]
         runtime.model.gemini.accounts = [firstAccount, secondAccount]
 
         let firstHeading = "Antigravity · first@example.test"
@@ -542,7 +520,7 @@ final class PopOutRoutingTests: XCTestCase {
         let view = CompactPopoverView(model: runtime.model, operations: runtime.operations,
                                       cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
         let host = NSHostingView(rootView: view.providers(PanelTheme(.light)).frame(width: width))
-        let size = NSSize(width: width, height: max(host.fittingSize.height, 200))
+        let size = NSSize(width: width, height: max(host.fittingSize.height, 260))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
                               backing: .buffered, defer: false)
         defer { window.contentView = nil }
@@ -551,44 +529,374 @@ final class PopOutRoutingTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         host.displayIfNeeded()
 
-        func headingWidth(_ text: String) -> CGFloat {
-            NSHostingView(rootView: Text(verbatim: text).font(.system(size: 11)).monospacedDigit().lineLimit(1))
-                .fittingSize.width
-        }
-
         let sublayers = try XCTUnwrap(host.layer?.sublayers)
         let dividers = sublayers
-            .filter { $0.frame.height <= 1.5 && $0.frame.width >= width - 32 }
+            .filter { $0.frame.height <= 1.5 && $0.frame.width >= width - 4 }
             .sorted { $0.frame.minY < $1.frame.minY }
-        guard dividers.count == 3 else {
-            XCTFail("Expected 3 dividers between Claude/Codex, Codex/Gemini, and Gemini accounts, got \(dividers.count)")
+        guard dividers.count == 4 else {
+            XCTFail("Expected 4 full-width dividers between 5 uniform account blocks, got \(dividers.count)")
             return
         }
 
-        let geminiTop = dividers[1].frame.maxY
-        let secondaryDivider = dividers[2].frame
-        let firstWidth = headingWidth(firstHeading)
-        let secondWidth = headingWidth(secondHeading)
+        func headingFrame(minY: CGFloat, maxY: CGFloat, label: String) throws -> CGRect {
+            let blockLayers = sublayers
+                .filter { $0.frame.minY >= minY && $0.frame.maxY <= maxY && $0.frame.height >= 10 }
+                .map(\.frame)
+            let pet = try XCTUnwrap(
+                blockLayers.first { abs($0.minX - 16) <= 1 && abs($0.width - 18) <= 1 && abs($0.height - 13) <= 1 },
+                "Missing pet icon in block \(label) (layers: \(blockLayers))"
+            )
+            let headerRow = blockLayers
+                .filter { abs($0.midY - pet.midY) <= 4 && $0.minX > pet.maxX + 20 && $0.width >= 40 }
+                .sorted { $0.minX < $1.minX }
+            return try XCTUnwrap(
+                headerRow.last,
+                "Missing heading layer in block \(label) (layers: \(blockLayers))"
+            )
+        }
 
-        let firstFrame = try XCTUnwrap(
-            sublayers.first {
-                $0.frame.minY > geminiTop && $0.frame.maxY < secondaryDivider.minY
-                    && $0.frame.height >= 10 && abs($0.frame.width - firstWidth) <= 2
-            }?.frame,
-            "Missing rendered primary Gemini heading: \(firstHeading)"
-        )
-        let secondFrame = try XCTUnwrap(
-            sublayers.first {
-                $0.frame.minY > secondaryDivider.maxY
-                    && $0.frame.height >= 10 && abs($0.frame.width - secondWidth) <= 2
-            }?.frame,
-            "Missing rendered secondary Gemini heading: \(secondHeading)"
-        )
+        let claudeFirstFrame = try headingFrame(minY: 0, maxY: dividers[0].frame.minY, label: "Claude #1")
+        let claudeSecondFrame = try headingFrame(minY: dividers[0].frame.maxY, maxY: dividers[1].frame.minY, label: "Claude #2")
+        XCTAssertEqual(claudeFirstFrame.minX, claudeSecondFrame.minX, accuracy: 2,
+                       "Claude account headings should align on the same leading column")
 
-        XCTAssertGreaterThan(firstFrame.minX, 100)
-        XCTAssertEqual(secondFrame.maxX, firstFrame.maxX, accuracy: 2,
-                       "Secondary Gemini heading should share trailing edge with primary heading (first: \(firstFrame), second: \(secondFrame))")
-        XCTAssertGreaterThan(secondFrame.minX, 100,
-                             "Secondary Gemini heading should be right-aligned, not flush left (second: \(secondFrame))")
+        let firstFrame = try headingFrame(minY: dividers[2].frame.maxY, maxY: dividers[3].frame.minY, label: "Gemini #1")
+        let secondFrame = try headingFrame(minY: dividers[3].frame.maxY, maxY: size.height, label: "Gemini #2")
+        XCTAssertEqual(secondFrame.minX, firstFrame.minX, accuracy: 2,
+                       "Secondary Gemini heading should share leading column with primary heading (first: \(firstFrame), second: \(secondFrame))")
+
+        let firstTick = try XCTUnwrap(
+            sublayers.first {
+                $0.frame.minY > dividers[2].frame.maxY && $0.frame.maxY < dividers[3].frame.minY
+                    && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
+            }?.frame,
+            "Missing weekly pace tick in Gemini #1"
+        )
+        let secondTick = try XCTUnwrap(
+            sublayers.first {
+                $0.frame.minY > dividers[3].frame.maxY
+                    && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
+            }?.frame,
+            "Missing weekly pace tick in Gemini #2"
+        )
+        XCTAssertGreaterThan(secondTick.minX, firstTick.minX,
+                             "75% elapsed pace tick should render further right than 50% elapsed pace tick")
+    }
+
+    func testWeeklyPaceFractionTooltipAndHeaderSubtitleHelpers() throws {
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: nil))
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: 0))
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: -60))
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: 10_080))
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: 12_000))
+        XCTAssertEqual(try XCTUnwrap(CompactPopoverView.weeklyPaceFraction(resetMinutes: 5_040)), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(CompactPopoverView.weeklyPaceFraction(resetMinutes: 2_520)), 0.75, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(CompactPopoverView.weeklyPaceFraction(resetMinutes: 7_560)), 0.25, accuracy: 0.0001)
+
+        let tooltipWithReset = CompactPopoverView.metricTooltip(percent: 42.6, resetMinutes: 120)
+        XCTAssertTrue(tooltipWithReset.contains("43%"))
+        XCTAssertTrue(tooltipWithReset.contains(UsagePresentation.quotaResetText(120)))
+
+        let tooltipWithoutReset = CompactPopoverView.metricTooltip(percent: 0, resetMinutes: nil)
+        XCTAssertTrue(tooltipWithoutReset.contains("0%"))
+        XCTAssertTrue(tooltipWithoutReset.contains(UsagePresentation.quotaResetText(nil)))
+
+        let fallback = "Updated 1m ago"
+        XCTAssertEqual(CompactPopoverView.headerSubtitle(totalTokens: 0, updatedText: fallback), fallback)
+        XCTAssertEqual(CompactPopoverView.headerSubtitle(totalTokens: -10, updatedText: fallback), fallback)
+        let activeSubtitle = CompactPopoverView.headerSubtitle(totalTokens: 1_500_000, updatedText: fallback)
+        XCTAssertTrue(activeSubtitle.contains("1.5M"))
+        XCTAssertTrue(activeSubtitle.contains("TOKENS"))
+    }
+
+    func testTotalTokensTodayPreservesUncategorizedAndHigherCloudTotals() {
+        let uncategorizedToday = (
+            AgentStatus(tokensToday: 2_050),
+            CostSummary(todayTokens: 0, monthTokens: 5_000) as CostSummary?
+        )
+        XCTAssertEqual(CompactPopoverView.totalTokensToday(entries: [uncategorizedToday]), 2_050)
+
+        let partialToday = (
+            AgentStatus(tokensToday: 2_050),
+            CostSummary(todayTokens: 800, monthTokens: 5_000) as CostSummary?
+        )
+        XCTAssertEqual(CompactPopoverView.totalTokensToday(entries: [partialToday]), 2_050)
+
+        let higherCloud = (
+            AgentStatus(tokensToday: 1_000),
+            CostSummary(todayTokens: 3_000, monthTokens: 8_000) as CostSummary?
+        )
+        XCTAssertEqual(CompactPopoverView.totalTokensToday(entries: [higherCloud]), 3_000)
+
+        let negative = (
+            AgentStatus(tokensToday: -100),
+            CostSummary(todayTokens: -50, monthTokens: 100) as CostSummary?
+        )
+        XCTAssertEqual(
+            CompactPopoverView.totalTokensToday(entries: [uncategorizedToday, higherCloud, negative]),
+            5_050
+        )
+    }
+
+    @MainActor
+    func testRenderedAccessibilityLabelsExposePercentagesAndExtraUsageCents() throws {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let extra = ExtraUsage(used: 123.76, limit: 200.0, percent: 62, unit: "USD")
+        runtime.model.claude = AgentStatus(
+            primary: .init(percent: 27, resetMinutes: 193),
+            weekly: .init(percent: 45, resetMinutes: 5_040),
+            extraUsage: extra
+        )
+        let metricLabel = CompactPopoverView.metricAccessibilityLabel(label: "5h", percent: 27, resetMinutes: 193)
+        let weeklyLabel = CompactPopoverView.metricAccessibilityLabel(label: "7d", percent: 45, resetMinutes: 5_040)
+        XCTAssertTrue(metricLabel.contains("5h"))
+        XCTAssertTrue(metricLabel.contains("27%"))
+        let extraLabel = CompactPopoverView.extraUsageAccessibilityLabel(extra)
+        XCTAssertTrue(extraLabel.contains("62%"))
+        XCTAssertTrue(extraLabel.contains("$123.76"))
+        XCTAssertTrue(extraLabel.contains("$200.00"))
+        XCTAssertFalse(extraLabel.contains("$124"))
+
+        let enhancedAttr = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previousEnhanced = NSApplication.shared.accessibilityAttributeValue(enhancedAttr)
+        NSApplication.shared.accessibilitySetValue(kCFBooleanTrue, forAttribute: enhancedAttr)
+        defer {
+            NSApplication.shared.accessibilitySetValue(previousEnhanced ?? kCFBooleanFalse, forAttribute: enhancedAttr)
+        }
+        let view = CompactPopoverView(model: runtime.model, operations: runtime.operations,
+                                      cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
+        let width: CGFloat = 372
+        let host = NSHostingView(rootView: view.providers(PanelTheme(.light)).frame(width: width))
+        let size = NSSize(width: width, height: max(host.fittingSize.height, 260))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        var labels: [String] = []
+        var visited = Set<ObjectIdentifier>()
+        func stringValue(_ obj: NSObject, _ selector: Selector) -> String? {
+            guard obj.responds(to: selector) else { return nil }
+            return obj.perform(selector)?.takeUnretainedValue() as? String
+        }
+        func collect(_ element: AnyObject) {
+            let id = ObjectIdentifier(element)
+            guard visited.insert(id).inserted else { return }
+            if let obj = element as? NSObject {
+                for sel in [
+                    #selector(NSAccessibilityProtocol.accessibilityLabel),
+                    #selector(NSAccessibilityProtocol.accessibilityTitle),
+                    #selector(NSAccessibilityProtocol.accessibilityValue),
+                ] {
+                    if let text = stringValue(obj, sel), !text.isEmpty { labels.append(text) }
+                }
+                let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+                if obj.responds(to: childrenSel),
+                   let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in children { collect(child as AnyObject) }
+                }
+            }
+            if let view = element as? NSView {
+                for subview in view.subviews { collect(subview) }
+            }
+        }
+        collect(host)
+        let combined = labels.joined(separator: "\n")
+        XCTAssertTrue(combined.contains(metricLabel), "Expected \(metricLabel) in accessibility tree: \(combined)")
+        XCTAssertTrue(combined.contains(weeklyLabel), "Expected \(weeklyLabel) in accessibility tree: \(combined)")
+        XCTAssertTrue(combined.contains(extraLabel), "Expected \(extraLabel) in accessibility tree: \(combined)")
+        XCTAssertFalse(combined.contains("$124"), "Unexpected rounded $124 in accessibility tree: \(combined)")
+    }
+
+    @MainActor
+    func testWeeklyScopedLimitsRenderPaceTickAndExcludeNonWeeklyLimits() throws {
+        let weeklyLimits = [
+            ScopedLimit(id: "3p-weekly", title: "Claude/GPT 7 天", window: .init(percent: 40, resetMinutes: 2_520)),
+            ScopedLimit(id: "3p-weekly", title: "Claude/GPT 7d", window: .init(percent: 40, resetMinutes: 2_520)),
+            ScopedLimit(id: "seven_day_opus", title: "Opus", window: .init(percent: 40)),
+            ScopedLimit(id: "seven_day_sonnet", title: "Sonnet", window: .init(percent: 40)),
+            ScopedLimit(id: "codex-spark", title: "Codex Spark 周", window: .init(percent: 40)),
+            ScopedLimit(id: "codex-spark", title: "Codex Spark weekly", window: .init(percent: 40)),
+            ScopedLimit(id: "pro:w", title: "Pro", window: .init(percent: 40)),
+            ScopedLimit(id: "custom", title: "Model 7天", window: .init(percent: 40)),
+        ]
+        for limit in weeklyLimits {
+            XCTAssertTrue(CompactPopoverView.isWeeklyScopedLimit(limit, providerKey: "gemini"),
+                          "Expected weekly match for \(limit.id) / \(limit.title)")
+        }
+
+        let nonWeeklyLimits = [
+            ScopedLimit(id: "3p-5h", title: "Claude/GPT 5 小时", window: .init(percent: 40, resetMinutes: 120)),
+            ScopedLimit(id: "3p-5h", title: "Claude/GPT 5h", window: .init(percent: 40, resetMinutes: 120)),
+            ScopedLimit(id: "gemini-pro:p", title: "Gemini Pro", window: .init(percent: 40)),
+            ScopedLimit(id: "codex-spark", title: "Codex Spark", window: .init(percent: 40)),
+        ]
+        for limit in nonWeeklyLimits {
+            XCTAssertFalse(CompactPopoverView.isWeeklyScopedLimit(limit, providerKey: "gemini"),
+                           "Expected non-weekly for \(limit.id) / \(limit.title)")
+        }
+
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let resetISO = ISO8601DateFormatter().string(from: now.addingTimeInterval(42 * 3600))
+        let claudePayload: [String: Any] = [
+            "limits": [
+                [
+                    "group": "weekly",
+                    "percent": 40,
+                    "resets_at": resetISO,
+                    "scope": ["model": ["id": "claude-opus-5", "display_name": "Opus"]],
+                ]
+            ]
+        ]
+        let parsedClaude = UsageFetcher.claudeScopedLimits(claudePayload, now: now)
+        let opusLimit = try XCTUnwrap(parsedClaude.first)
+        XCTAssertEqual(opusLimit.id, "claude-opus-5")
+        XCTAssertEqual(opusLimit.title, "Opus")
+        XCTAssertEqual(opusLimit.window.resetMinutes, 2_520)
+        XCTAssertTrue(CompactPopoverView.isWeeklyScopedLimit(opusLimit, providerKey: "claude"))
+        XCTAssertFalse(CompactPopoverView.isWeeklyScopedLimit(
+            ScopedLimit(id: "claude-5h", title: "Opus 5h", window: .init(percent: 40, resetMinutes: 120)),
+            providerKey: "claude"
+        ))
+
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let claudeOpusAccount = QuotaAccount(
+            id: "claude-opus",
+            label: "Claude",
+            usage: ProviderUsage(scopedLimits: [opusLimit])
+        )
+        let weeklyAccount = QuotaAccount(
+            id: "weekly-only",
+            label: "Weekly",
+            usage: ProviderUsage(scopedLimits: [
+                ScopedLimit(id: "3p-weekly", title: "Claude/GPT 7d", window: .init(percent: 40, resetMinutes: 2_520))
+            ])
+        )
+        let fiveHourAccount = QuotaAccount(
+            id: "five-hour-only",
+            label: "FiveHour",
+            usage: ProviderUsage(scopedLimits: [
+                ScopedLimit(id: "3p-5h", title: "Claude/GPT 5h", window: .init(percent: 40, resetMinutes: 120))
+            ])
+        )
+        runtime.model.claude.accounts = [claudeOpusAccount]
+        runtime.model.gemini.accounts = [weeklyAccount, fiveHourAccount]
+
+        let width: CGFloat = 372
+        let view = CompactPopoverView(model: runtime.model, operations: runtime.operations,
+                                      cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
+        let host = NSHostingView(rootView: view.providers(PanelTheme(.light)).frame(width: width))
+        let size = NSSize(width: width, height: max(host.fittingSize.height, 260))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+
+        let sublayers = try XCTUnwrap(host.layer?.sublayers)
+        let dividers = sublayers
+            .filter { $0.frame.height <= 1.5 && $0.frame.width >= width - 4 }
+            .sorted { $0.frame.minY < $1.frame.minY }
+        guard dividers.count == 3 else {
+            XCTFail("Expected 3 dividers between 4 blocks (Claude, Codex, Gemini #1, Gemini #2), got \(dividers.count)")
+            return
+        }
+
+        let claudeOpusTicks = sublayers.filter {
+            $0.frame.maxY < dividers[0].frame.minY
+                && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
+        }
+        let weeklyTicks = sublayers.filter {
+            $0.frame.minY > dividers[1].frame.maxY && $0.frame.maxY < dividers[2].frame.minY
+                && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
+        }
+        let fiveHourTicks = sublayers.filter {
+            $0.frame.minY > dividers[2].frame.maxY
+                && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
+        }
+        XCTAssertFalse(claudeOpusTicks.isEmpty, "Claude Opus scoped limit should render a weekly pace tick")
+        XCTAssertEqual(Set(claudeOpusTicks.map { Int($0.frame.minX.rounded()) }).count, 1,
+                       "Claude Opus should render one pace tick position")
+        XCTAssertFalse(weeklyTicks.isEmpty, "3p-weekly scoped limit should render a weekly pace tick")
+        XCTAssertEqual(Set(weeklyTicks.map { Int($0.frame.minX.rounded()) }).count, 1,
+                       "3p-weekly should render one pace tick position")
+        XCTAssertTrue(fiveHourTicks.isEmpty, "3p-5h scoped limit should not render a weekly pace tick")
+    }
+
+    func testFormattedPercentPreservesNonZeroAndNonExhaustedBoundaries() {
+        let cases: [(Double, String)] = [
+            (0, "0%"),
+            (-5, "0%"),
+            (0.01, "<1%"),
+            (0.4, "<1%"),
+            (1, "1%"),
+            (42.6, "43%"),
+            (99.4, "99%"),
+            (99.6, ">99%"),
+            (99.99, ">99%"),
+            (100, "100%"),
+            (105, "100%"),
+        ]
+        for (input, expected) in cases {
+            XCTAssertEqual(CompactPopoverView.formattedPercent(input), expected, "Input \(input)")
+        }
+
+        let nearFullTooltip = CompactPopoverView.metricTooltip(percent: 99.6, resetMinutes: 60)
+        XCTAssertTrue(nearFullTooltip.contains(">99%"))
+        XCTAssertFalse(nearFullTooltip.contains("100%"))
+
+        let nearZeroTooltip = CompactPopoverView.metricTooltip(percent: 0.4, resetMinutes: 60)
+        XCTAssertTrue(nearZeroTooltip.contains("<1%"))
+        XCTAssertFalse(nearZeroTooltip.contains("0%"))
+
+        let extraLabel = CompactPopoverView.extraUsageAccessibilityLabel(
+            ExtraUsage(used: 99.6, limit: 100, percent: 99.6, unit: "USD")
+        )
+        XCTAssertTrue(extraLabel.contains(">99%"))
+        XCTAssertFalse(extraLabel.contains("100%"))
+    }
+
+    func testReadCodexInvalidatesCacheOnDayAndTimeZoneChanges() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("codex-cache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let eventDate = try XCTUnwrap(StatusService.timestamp("2026-07-22T01:00:00Z"))
+        let sameDayDate = try XCTUnwrap(StatusService.timestamp("2026-07-22T10:00:00Z"))
+        let nextDayDate = try XCTUnwrap(StatusService.timestamp("2026-07-23T10:00:00Z"))
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let utcMinus8 = try XCTUnwrap(TimeZone(secondsFromGMT: -8 * 3600))
+
+        let lines = [
+            #"{"timestamp":"2026-07-22T01:00:00Z","payload":{"type":"turn_context","model":"gpt-5.4"}}"#,
+            #"{"timestamp":"2026-07-22T01:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":350000,"input_tokens":300000,"cached_input_tokens":0,"output_tokens":50000,"reasoning_output_tokens":0}}}}"#,
+        ]
+        let fileURL = tempDir.appendingPathComponent("session.jsonl")
+        try (lines.joined(separator: "\n") + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: eventDate], ofItemAtPath: fileURL.path)
+
+        let service = StatusService(usage: UsageFetcher())
+        let first = service.readCodex(in: utc, prices: [:], root: tempDir, now: sameDayDate)
+        XCTAssertEqual(first.tokensToday, 350_000)
+
+        let shiftedTimeZone = service.readCodex(in: utcMinus8, prices: [:], root: tempDir, now: sameDayDate)
+        XCTAssertEqual(shiftedTimeZone.tokensToday, 0)
+
+        let restoredUTC = service.readCodex(in: utc, prices: [:], root: tempDir, now: sameDayDate)
+        XCTAssertEqual(restoredUTC.tokensToday, 350_000)
+
+        let nextDay = service.readCodex(in: utc, prices: [:], root: tempDir, now: nextDayDate)
+        XCTAssertEqual(nextDay.tokensToday, 0)
     }
 }
