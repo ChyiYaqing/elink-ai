@@ -518,11 +518,38 @@ final class SessionScanner {
             for (cwd, n) in cwdCounts { liveByDir[names[cwd] ?? Self.sha256Hex(cwd), default: 0] += n }
         }
 
+        // Deduplicate Antigravity transcripts that share the same conversation ID across brain roots.
+        var bestAgyByID: [String: (url: URL, mtime: Date, isOpen: Bool)] = [:]
+        for (file, mtime) in files where Self.isAntigravityTranscript(file) {
+            let sid = Self.antigravitySessionID(for: file)
+            let isOpen = live.contains(file.path)
+            if let existing = bestAgyByID[sid] {
+                let replace = (isOpen && !existing.isOpen)
+                    || (isOpen == existing.isOpen && (mtime > existing.mtime
+                        || (mtime == existing.mtime && file.path < existing.url.path)))
+                if replace { bestAgyByID[sid] = (file, mtime, isOpen) }
+            } else {
+                bestAgyByID[sid] = (file, mtime, isOpen)
+            }
+        }
+        let agyFiles: [(url: URL, mtime: Date)] = files.filter { file, _ in
+            guard Self.isAntigravityTranscript(file) else { return false }
+            return bestAgyByID[Self.antigravitySessionID(for: file)]?.url.path == file.path
+        }
+
+        var loadedAgyInfo: [String: GeminiInfo] = [:]
         var antigravityParents: [String: (parentID: String, meta: AntigravitySubagentMeta,
                                           parentMtime: Date, parentPath: String)] = [:]
-        for (file, mtime) in files where Self.isAntigravityTranscript(file) {
+        for (file, mtime) in agyFiles {
             let parentID = Self.antigravitySessionID(for: file)
-            let subagents = cachedAntigravitySubagents(of: file, mtime: mtime)
+            let subagents: [String: AntigravitySubagentMeta]
+            if live.contains(file.path) || now.timeIntervalSince(mtime) < recentInterval {
+                let info = cachedGeminiInfo(of: file, mtime: mtime, antigravity: true, pricing: pricing)
+                loadedAgyInfo[file.path] = info
+                subagents = info.subagents
+            } else {
+                subagents = cachedAntigravitySubagents(of: file, mtime: mtime)
+            }
             for (childID, meta) in subagents where childID != parentID {
                 let shouldReplace: Bool
                 if let existing = antigravityParents[childID] {
@@ -540,11 +567,9 @@ final class SessionScanner {
         func rootAncestorID(of sessionID: String) -> String {
             var cur = sessionID
             var visited: Set<String> = [cur]
-            var hops = 0
-            while let rel = antigravityParents[cur], hops < 10 {
+            while let rel = antigravityParents[cur] {
                 guard visited.insert(rel.parentID).inserted else { break }
                 cur = rel.parentID
-                hops += 1
             }
             return cur
         }
@@ -552,12 +577,10 @@ final class SessionScanner {
         func isKilledInChain(_ sessionID: String) -> Bool {
             var cur = sessionID
             var visited: Set<String> = [cur]
-            var hops = 0
-            while let rel = antigravityParents[cur], hops < 10 {
+            while let rel = antigravityParents[cur] {
                 if rel.meta.killed { return true }
                 guard visited.insert(rel.parentID).inserted else { break }
                 cur = rel.parentID
-                hops += 1
             }
             return false
         }
@@ -565,7 +588,7 @@ final class SessionScanner {
         var agySeen = 0
         var liveAgyPaths = Set<String>()
         var liveAgyRootIDs = Set<String>()
-        for (file, _) in files where Self.isAntigravityTranscript(file) {
+        for (file, _) in agyFiles {
             let sessionID = Self.antigravitySessionID(for: file)
             let rel = antigravityParents[sessionID]
             if live.contains(file.path) {
@@ -588,12 +611,15 @@ final class SessionScanner {
             let antigravity = Self.isAntigravityTranscript(file)
             if antigravity {
                 let sessionID = Self.antigravitySessionID(for: file)
+                guard bestAgyByID[sessionID]?.url.path == file.path else { continue }
                 let rel = antigravityParents[sessionID]
                 let isLive = liveAgyPaths.contains(file.path)
                 let keepSubagent = rel != nil && !isKilledInChain(sessionID)
                     && liveAgyRootIDs.contains(rootAncestorID(of: sessionID))
-                guard isLive || now.timeIntervalSince(mtime) < recentInterval || keepSubagent else { continue }
-                let info = cachedGeminiInfo(of: file, mtime: mtime, antigravity: true, pricing: pricing)
+                let keepRoot = rel == nil && liveAgyRootIDs.contains(sessionID)
+                guard isLive || now.timeIntervalSince(mtime) < recentInterval || keepSubagent || keepRoot else { continue }
+                let info = loadedAgyInfo[file.path]
+                    ?? cachedGeminiInfo(of: file, mtime: mtime, antigravity: true, pricing: pricing)
                 out.append(AgentSession(
                     id: file.path,
                     kind: .gemini,
@@ -655,35 +681,33 @@ final class SessionScanner {
         func isKilled(_ n: AgentSession) -> Bool {
             var cur = n
             var visited: Set<String> = [cur.threadID]
-            var hops = 0
             while true {
                 if subagentMeta[cur.threadID]?.killed == true { return true }
-                guard let p = cur.parentID, hops < 10, let parent = byID[p],
+                guard let p = cur.parentID, let parent = byID[p],
                       visited.insert(parent.threadID).inserted else { return false }
                 cur = parent
-                hops += 1
             }
         }
         func rootKey(_ n: AgentSession) -> String {
+            guard n.parentID != nil else { return n.id }
             var cur = n
             var path: [String] = [cur.threadID]
             var indexByID: [String: Int] = [cur.threadID: 0]
-            var hops = 0
-            while let p = cur.parentID, hops < 10, let parent = byID[p] {
+            while let p = cur.parentID, let parent = byID[p] {
                 if let cycleStart = indexByID[parent.threadID] {
                     let cycleIDs = path[cycleStart...]
-                    return cycleIDs.min { lhs, rhs in
+                    let canonical = cycleIDs.min { lhs, rhs in
                         guard let a = byID[lhs], let b = byID[rhs] else { return lhs < rhs }
                         if a.lastModified != b.lastModified { return a.lastModified > b.lastModified }
                         return a.id < b.id
                     } ?? cur.threadID
+                    return byID[canonical]?.id ?? canonical
                 }
                 indexByID[parent.threadID] = path.count
                 path.append(parent.threadID)
                 cur = parent
-                hops += 1
             }
-            return cur.threadID
+            return cur.id
         }
 
         var groupOrder: [String] = []
@@ -701,7 +725,7 @@ final class SessionScanner {
                 if $0.lastModified != $1.lastModified { return $0.lastModified > $1.lastModified }
                 return $0.id < $1.id
             }
-            var parent = ordered.first { $0.threadID == key } ?? ordered[0]
+            var parent = ordered.first { $0.id == key } ?? ordered[0]
             var kids = ordered.filter { $0.id != parent.id }
             if isKilled(parent) {
                 parent.isLive = false
@@ -773,7 +797,10 @@ final class SessionScanner {
             } else {
                 stepIndex = nil
             }
-            if type == "PLANNER_RESPONSE", let calls = msg["tool_calls"] as? [[String: Any]] {
+            if type == "USER_INPUT" {
+                pendingUnindexed.removeAll()
+            } else if type == "PLANNER_RESPONSE", let calls = msg["tool_calls"] as? [[String: Any]] {
+                pendingUnindexed.removeAll()
                 for (k, call) in calls.enumerated() {
                     let pending: PendingAntigravityTool
                     let name = call["name"] as? String
@@ -805,6 +832,10 @@ final class SessionScanner {
                     }
                 }
             } else if type == "GENERIC" {
+                let status = (msg["status"] as? String)?.uppercased()
+                let isSuccess = status == nil || status == "DONE" || status == "SUCCESS" || status == "COMPLETED"
+                let isFailure = status == "ERROR" || status == "FAILED" || status == "CANCELLED" || status == "CANCELED"
+                guard isSuccess || isFailure else { continue }
                 let pending: PendingAntigravityTool?
                 if let stepIndex {
                     pending = pendingByStep.removeValue(forKey: stepIndex)
@@ -813,7 +844,7 @@ final class SessionScanner {
                 } else {
                     pending = nil
                 }
-                guard let pending, (msg["status"] as? String)?.uppercased() != "ERROR" else { continue }
+                guard let pending, isSuccess else { continue }
                 switch pending {
                 case .invoke(let nickname):
                     guard let content = geminiText(msg["content"], dropInjectedParts: false),

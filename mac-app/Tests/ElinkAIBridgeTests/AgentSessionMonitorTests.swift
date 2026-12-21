@@ -879,8 +879,18 @@ final class AgentSessionMonitorTests: XCTestCase {
             "sub-4": AntigravitySubagentMeta(nickname: "poteto-agent", killed: false),
         ])
 
-        // Unindexed calls consume slots even on ERROR so later nicknames do not shift.
+        // Unindexed calls consume slots even on ERROR, and new turns clear stale unindexed calls.
         let unindexed: [[String: Any]] = [
+            [
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "read_file", "args": ["Path": "\"/repo/a.swift\""]],
+                ],
+            ],
+            [
+                "type": "USER_INPUT",
+                "content": "next turn",
+            ],
             [
                 "type": "PLANNER_RESPONSE",
                 "tool_calls": [
@@ -895,12 +905,62 @@ final class AgentSessionMonitorTests: XCTestCase {
             ],
             [
                 "type": "GENERIC",
+                "status": "RUNNING",
+                "content": "Launching subagent...",
+            ],
+            [
+                "type": "GENERIC",
                 "status": "DONE",
                 "content": "Created the following subagent:\n{\"conversationId\":\"unindexed-2\"}",
             ],
         ]
         XCTAssertEqual(SessionScanner.antigravitySubagents(from: unindexed), [
             "unindexed-2": AntigravitySubagentMeta(nickname: "Second", killed: false),
+        ])
+
+        // Intermediate RUNNING status must not consume step_index or apply premature kill_all.
+        let withRunning: [[String: Any]] = [
+            [
+                "step_index": 1,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "invoke_subagent", "args": ["Role": "\"Runner\""]],
+                ],
+            ],
+            [
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": "Starting...",
+            ],
+            [
+                "step_index": 2,
+                "type": "GENERIC",
+                "status": "DONE",
+                "content": "Created the following subagent:\n{\"conversationId\":\"run-1\"}",
+            ],
+            [
+                "step_index": 5,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "manage_subagents", "args": ["Action": "kill_all"]],
+                ],
+            ],
+            [
+                "step_index": 6,
+                "type": "GENERIC",
+                "status": "RUNNING",
+                "content": "Killing...",
+            ],
+            [
+                "step_index": 6,
+                "type": "GENERIC",
+                "status": "ERROR",
+                "content": "Permission denied",
+            ],
+        ]
+        XCTAssertEqual(SessionScanner.antigravitySubagents(from: withRunning), [
+            "run-1": AntigravitySubagentMeta(nickname: "Runner", killed: false),
         ])
     }
 
@@ -970,6 +1030,15 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertTrue(oldLiveSessions[0].isLive)
         XCTAssertEqual(oldLiveSessions[0].children.map(\.threadID), ["child-live"])
         XCTAssertTrue(oldLiveSessions[0].children[0].isLive)
+
+        // When only an unkilled subagent has an open fd and its root is older than recentInterval
+        // with antigravityLive == 0, the expired root must still be kept and revived.
+        let oldChildRevivesRoot = scanner().scan(live: [try canonicalPath(childLiveFile)],
+                                                 claudeCwdCounts: [:], antigravityLive: 0)
+        XCTAssertEqual(oldChildRevivesRoot.map(\.threadID), ["root-a"])
+        XCTAssertTrue(oldChildRevivesRoot[0].isLive)
+        XCTAssertEqual(oldChildRevivesRoot[0].children.map(\.threadID), ["child-live"])
+        XCTAssertTrue(oldChildRevivesRoot[0].children[0].isLive)
     }
 
     func testAntigravitySubagentsMultiLevelCyclesSelfRefAndOrphans() throws {
@@ -1071,6 +1140,34 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(groupedOrphans.map(\.threadID), ["orphan-a", "orphan-b"])
         XCTAssertEqual(groupedOrphans.map(\.nickname), ["Orphan A", "Orphan B"])
         XCTAssertTrue(groupedOrphans.allSatisfy { $0.children.isEmpty })
+
+        // Deep acyclic chain (>10 hops) folds completely into its single root.
+        var deepChain: [AgentSession] = [
+            AgentSession(id: "/d0", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                         lastModified: now, threadID: "d0", isLive: true, isAntigravity: true),
+        ]
+        for depth in 1...12 {
+            deepChain.append(AgentSession(
+                id: "/d\(depth)", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                lastModified: now.addingTimeInterval(Double(-depth)), threadID: "d\(depth)",
+                parentID: "d\(depth - 1)", nickname: "N\(depth)", isLive: false, isAntigravity: true
+            ))
+        }
+        let groupedDeep = SessionScanner.groupAntigravity(deepChain)
+        XCTAssertEqual(groupedDeep.count, 1)
+        XCTAssertEqual(groupedDeep[0].threadID, "d0")
+        XCTAssertEqual(groupedDeep[0].children.count, 12)
+        XCTAssertTrue(groupedDeep[0].children.allSatisfy(\.isLive))
+
+        // Duplicate root threadID without parentID must not turn one root into the other's child.
+        let dupRootA = AgentSession(id: "/cli/dup", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                                    lastModified: now, threadID: "dup", isLive: true, isAntigravity: true)
+        let dupRootB = AgentSession(id: "/ide/dup", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                                    lastModified: now.addingTimeInterval(-10), threadID: "dup", isLive: false,
+                                    isAntigravity: true)
+        let groupedDup = SessionScanner.groupAntigravity([dupRootA, dupRootB])
+        XCTAssertEqual(groupedDup.count, 2)
+        XCTAssertTrue(groupedDup.allSatisfy { $0.children.isEmpty })
     }
 
     func testGeminiJSONLReplayFollowsSetPatchAndRewind() throws {
