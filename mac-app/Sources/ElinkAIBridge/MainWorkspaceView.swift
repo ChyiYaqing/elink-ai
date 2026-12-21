@@ -185,8 +185,7 @@ struct MainWorkspaceView: View {
                 : activeProvider == "codex" ? PanelTheme.codexColor(dark: theme.dark)
                 : PanelTheme.claudeColor(dark: theme.dark)
             UsageStatsView(provider: activeProvider, title: activeProvider.capitalized,
-                           pet: activeProvider == "gemini" ? PixelPet.gemini
-                               : activeProvider == "codex" ? PixelPet.codex : PixelPet.claude,
+                           pet: model.mascots.art(forProviderKey: activeProvider),
                            accent: providerAccent, theme: theme,
                            clusterNodes: cluster.enabled ? cluster.nodes : [], store: cluster.store,
                            layout: .regular, language: model.language,

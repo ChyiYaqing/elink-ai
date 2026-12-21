@@ -25,6 +25,9 @@ struct SessionDetailView: View {
     let isVisible: Bool
     let onBack: () -> Void
 
+    @AppStorage(MascotProvider.claude.defaultsKey) private var claudeMascot = PixelPet.defaultOption(for: .claude).id
+    @AppStorage(MascotProvider.codex.defaultsKey) private var codexMascot = PixelPet.defaultOption(for: .codex).id
+    @AppStorage(MascotProvider.gemini.defaultsKey) private var geminiMascot = PixelPet.defaultOption(for: .gemini).id
     @State private var inspection: SessionInspection?
     @State private var onlyAnomalies = false
     @State private var tab: DetailTab
@@ -43,7 +46,9 @@ struct SessionDetailView: View {
         _tab = State(initialValue: Self.defaultTab(for: session))
     }
 
-    private var pet: [String] { session.kind.pet }
+    private var pet: [String] {
+        PixelPetSelection(claude: claudeMascot, codex: codexMascot, gemini: geminiMascot).art(for: session.kind)
+    }
     private var accent: Color { session.kind.accentColor(dark: theme.dark) }
 
     private var activeMetrics: SessionMetrics {

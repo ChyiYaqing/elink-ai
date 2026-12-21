@@ -26,14 +26,14 @@ struct OverviewWorkspaceView: View {
             VStack(spacing: 14) {
                 LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
                                          count: columns)) {
-                    ProviderCard(name: "Claude", pet: PixelPet.claude, accent: PanelTheme.claudeColor(dark: theme.dark),
+                    ProviderCard(name: "Claude", pet: model.mascots.art(for: MascotProvider.claude), accent: PanelTheme.claudeColor(dark: theme.dark),
                                  status: model.claude, theme: theme, localAccount: model.localAccounts.claude.map {
                                      (tr("本机 Claude Code 配置", "Local Claude Code profile"), $0)
                                  }, cost: model.claudeCost) { selectProvider("claude") }
-                    ProviderCard(name: "Codex", pet: PixelPet.codex, accent: PanelTheme.codexColor(dark: theme.dark),
+                    ProviderCard(name: "Codex", pet: model.mascots.art(for: MascotProvider.codex), accent: PanelTheme.codexColor(dark: theme.dark),
                                  status: model.codex, theme: theme, cost: model.codexCost) { selectProvider("codex") }
                     if model.showGeminiCard {
-                        ProviderCard(name: "Gemini", pet: PixelPet.gemini,
+                        ProviderCard(name: "Gemini", pet: model.mascots.art(for: MascotProvider.gemini),
                                      accent: PanelTheme.geminiColor(dark: theme.dark), status: model.gemini,
                                      theme: theme, localAccount: model.localAccounts.antigravity.map {
                                          (tr("本机 Antigravity 登录", "Local Antigravity login"), $0)

@@ -5,6 +5,7 @@ import SwiftUI
 struct ReceiptPaper: View {
     let receipt: UsageReceipt
     var language: AppLanguage = AppLanguage.current
+    var mascots: PixelPetSelection = PixelPetSelection()
     /// 开了集群时费用与 token 是全集群的，会话数却只能数本机的 transcript
     var sessionsLocalOnly = false
     /// 顶边已沿切刀撕开的比例（0 = 还整条连在出纸口上，1 = 已撕下），
@@ -20,7 +21,7 @@ struct ReceiptPaper: View {
     static let faint = Color(red: 0.42, green: 0.42, blue: 0.40)
 
     var body: some View {
-        ReceiptContent(receipt: receipt, sessionsLocalOnly: sessionsLocalOnly, language: language)
+        ReceiptContent(receipt: receipt, sessionsLocalOnly: sessionsLocalOnly, language: language, mascots: mascots)
             .equatable()
             .clipShape(ReceiptEdge(torn: torn, fromRight: tearFromRight, seed: tearSeed))
     }
@@ -76,6 +77,7 @@ private struct ReceiptContent: View, Equatable {
     let receipt: UsageReceipt
     let sessionsLocalOnly: Bool
     let language: AppLanguage
+    let mascots: PixelPetSelection
 
     var body: some View {
         VStack(spacing: 10) {
@@ -123,9 +125,7 @@ private struct ReceiptContent: View, Equatable {
                 ForEach(receipt.clients, id: \.provider) { client in
                     VStack(spacing: 3) {
                         HStack(spacing: 6) {
-                            PixelPetView(art: client.provider == "claude" ? PixelPet.claude
-                                              : client.provider == "gemini" ? PixelPet.gemini
-                                              : PixelPet.codex,
+                            PixelPetView(art: mascots.art(forProviderKey: client.provider),
                                          color: ReceiptPaper.ink)
                                 .frame(width: 16, height: 12)
                             Text(client.name.uppercased())
@@ -348,6 +348,9 @@ struct ReceiptView: View {
     private enum Phase { case printing, ready, detached, settled }
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @AppStorage(MascotProvider.claude.defaultsKey) private var claudeMascot = PixelPet.defaultOption(for: .claude).id
+    @AppStorage(MascotProvider.codex.defaultsKey) private var codexMascot = PixelPet.defaultOption(for: .codex).id
+    @AppStorage(MascotProvider.gemini.defaultsKey) private var geminiMascot = PixelPet.defaultOption(for: .gemini).id
     @State private var range: StatsRange = .day
     @State private var receipt: UsageReceipt?
     @State private var loadGeneration: UInt64 = 0
@@ -381,6 +384,10 @@ struct ReceiptView: View {
         (fromRight ? 1 : -1) * Double(progress) * maxTearAngle
     }
 
+    private var mascots: PixelPetSelection {
+        PixelPetSelection(claude: claudeMascot, codex: codexMascot, gemini: geminiMascot)
+    }
+
     var body: some View {
         Group {
             if layout == .regular {
@@ -411,6 +418,7 @@ struct ReceiptView: View {
         }
         .onChange(of: clusterEnabled) { _ in load() }
         .onChange(of: language) { _ in handleLanguageChange() }
+        .onChange(of: mascots) { _ in handleLanguageChange() }
         .onChange(of: range) { value in
             Log.user("change receipt range to \(value.rawValue)")
             load()
@@ -547,7 +555,7 @@ struct ReceiptView: View {
     // MARK: 出纸与撕拉
 
     private func stage(size: CGSize) -> some View {
-        ReceiptTearStage(receipt: receipt, language: language, sessionsLocalOnly: clusterEnabled, state: tear,
+        ReceiptTearStage(receipt: receipt, language: language, mascots: mascots, sessionsLocalOnly: clusterEnabled, state: tear,
                          attached: phase == .printing || phase == .ready,
                          showStub: receipt != nil, size: size,
                          paperHeight: $paperHeight, gesture: tearGesture) { inside in
@@ -650,7 +658,7 @@ struct ReceiptView: View {
     /// 出纸完成就先渲染好：撕断那一下只剩写剪贴板和落盘，不会卡住手势
     private func prepareImage() {
         guard let receipt else { return }
-        let paper = ReceiptPaper(receipt: receipt, sessionsLocalOnly: clusterEnabled, torn: 1,
+        let paper = ReceiptPaper(receipt: receipt, mascots: mascots, sessionsLocalOnly: clusterEnabled, torn: 1,
                                  tearSeed: tear.seed)
             .padding(24)
         let renderer = ImageRenderer(content: paper)
@@ -814,6 +822,7 @@ struct TearState: Equatable {
 struct ReceiptTearStage<G: Gesture>: View {
     let receipt: UsageReceipt?
     let language: AppLanguage
+    var mascots: PixelPetSelection = PixelPetSelection()
     let sessionsLocalOnly: Bool
     let state: TearState
     /// 还连在出纸口上（出纸中或待撕）
@@ -899,7 +908,7 @@ struct ReceiptTearStage<G: Gesture>: View {
                                      angle: angle, stage: stage, paperSize: paperSize,
                                      fromRight: state.fromRight)
         }
-        return ReceiptPaper(receipt: receipt, language: language, sessionsLocalOnly: sessionsLocalOnly,
+        return ReceiptPaper(receipt: receipt, language: language, mascots: mascots, sessionsLocalOnly: sessionsLocalOnly,
                             torn: progress, tearFromRight: state.fromRight, tearSeed: state.seed)
             .fixedSize(horizontal: false, vertical: true)
             .background(GeometryReader { paper in

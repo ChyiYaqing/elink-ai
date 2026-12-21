@@ -47,6 +47,7 @@ final class PanelModel: ObservableObject {
     @Published var claudeCredentialValidating = false
     @Published var language: AppLanguage = AppLanguage.current
     @Published var theme: AppTheme = AppTheme.current
+    @Published var mascots = PixelPetSelection()
     @Published var panelMaxHeight: CGFloat = 700
     @Published var globalHotKeyDisplay: String?
 

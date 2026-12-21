@@ -545,6 +545,9 @@ struct UsageStatsView: View {
     private var header: some View {
         if layout == .regular {
             HStack(spacing: 8) {
+                PixelPetView(art: pet, color: accent)
+                    .frame(width: 24, height: 17)
+                    .fixedSize()
                 providerPicker
                 rangePicker
                 if clusterNodes.count > 1 { nodePicker.frame(width: 112) }
@@ -563,7 +566,7 @@ struct UsageStatsView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(minWidth: 210)
+        .frame(minWidth: 180)
     }
 
     private var rangePicker: some View {

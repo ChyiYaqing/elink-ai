@@ -162,6 +162,13 @@ struct SessionsWorkspaceView: View {
 struct SessionSummaryRow: View {
     let session: AgentSession
     let theme: PanelTheme
+    @AppStorage(MascotProvider.claude.defaultsKey) private var claudeMascot = PixelPet.defaultOption(for: .claude).id
+    @AppStorage(MascotProvider.codex.defaultsKey) private var codexMascot = PixelPet.defaultOption(for: .codex).id
+    @AppStorage(MascotProvider.gemini.defaultsKey) private var geminiMascot = PixelPet.defaultOption(for: .gemini).id
+
+    private var pet: [String] {
+        PixelPetSelection(claude: claudeMascot, codex: codexMascot, gemini: geminiMascot).art(for: session.kind)
+    }
 
     private var modelLabel: String {
         let model = session.kind == .gemini ? StatusService.normalizedGeminiModel(session.model) : session.model
@@ -188,7 +195,7 @@ struct SessionSummaryRow: View {
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
-                    PixelPetView(art: session.kind.pet, color: session.kind.accentColor(dark: theme.dark))
+                    PixelPetView(art: pet, color: session.kind.accentColor(dark: theme.dark))
                         .frame(width: 14, height: 10)
                         .fixedSize()
                     Text(CompactPopoverView.sessionTitle(session))
