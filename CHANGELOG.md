@@ -6,6 +6,31 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc6
+
+### Changed
+
+- Redesigned the macOS menu-bar popover (`CompactPopoverView`) with a
+  minimalist header showing today's total tokens across Claude, Codex, and
+  Gemini (falling back to the last updated time when zero) and a
+  rounded-square refresh button.
+- All Claude, Codex, and Gemini accounts now render as uniform,
+  divider-separated account blocks with left-aligned account headings instead
+  of folding additional accounts into a single summary line.
+- Quota rows in the menu-bar popover now display the window label, progress
+  bar (with a leading origin dot at `0%` and a vertical time-pace tick on
+  weekly bars including Claude, Codex, and Gemini weekly scoped limits), and
+  reset countdown, moving exact percentages (with `<1%` and `>99%` boundary
+  markers) to hover tooltips and VoiceOver accessibility labels.
+
+### Fixed
+
+- `StatusService.readCodex` now validates the aggregation date and time zone
+  on `codexCache`, preventing previous-day Codex token totals from appearing
+  in today's summary after midnight or a time-zone change.
+- Extra usage amounts in the menu-bar popover now preserve cent precision
+  (e.g. `$123.76`) to match hover tooltips and the main window.
+
 ## 0.2.1-rc5
 
 ### Added
