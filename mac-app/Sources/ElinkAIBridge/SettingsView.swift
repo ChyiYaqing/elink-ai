@@ -151,6 +151,8 @@ struct SettingsView: View {
                 languageSettings(theme)
                 Divider()
                 themeSettings(theme)
+                Divider()
+                mascotSettings(theme)
             }
             formGroup(tr("窗口与快捷键", "Windows & Shortcuts"), theme) {
                 launchSettings(theme)
@@ -343,6 +345,62 @@ struct SettingsView: View {
                 .labelsHidden()
                 .tint(theme.segmentedTint)
                 .frame(width: 206, alignment: .trailing)
+            }
+        }
+    }
+
+    private func mascotSettings(_ theme: PanelTheme) -> some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                settingsHeader(theme, title: tr("模型吉祥物", "Model Mascots"),
+                               subtitle: tr("为各模型选择菜单栏与面板中显示的像素图标",
+                                            "Choose the pixel mascot shown for each model"))
+                Button(tr("恢复默认", "Reset Default")) {
+                    for provider in MascotProvider.allCases {
+                        PixelPet.setSelectedID(PixelPet.defaultOption(for: provider).id, for: provider)
+                    }
+                    model.mascots.resetToDefaults()
+                    Log.user("reset model mascots to defaults")
+                }
+                .disabled(model.mascots.isDefault)
+                .fixedSize()
+            }
+            ForEach(MascotProvider.allCases) { provider in
+                let accent = provider.accentColor(dark: theme.dark)
+                HStack(spacing: 8) {
+                    Text(provider.displayName)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textPrimary)
+                    Spacer()
+                    HStack(spacing: 6) {
+                        ForEach(PixelPet.options(for: provider)) { option in
+                            let selected = model.mascots[provider] == option.id
+                            Button {
+                                PixelPet.setSelectedID(option.id, for: provider)
+                                model.mascots[provider] = option.id
+                                Log.user("switch \(provider.rawValue) mascot to \(option.id)")
+                            } label: {
+                                PixelPetView(art: option.art, color: accent)
+                                    .frame(width: 22, height: 16)
+                                    .frame(width: 44, height: 32)
+                                    .background(
+                                        selected ? accent.opacity(theme.dark ? 0.22 : 0.14) : theme.controlHoverFill,
+                                        in: RoundedRectangle(cornerRadius: 7)
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 7)
+                                            .strokeBorder(selected ? accent : theme.glassBorder,
+                                                          lineWidth: selected ? 1.5 : 1)
+                                    )
+                                    .contentShape(RoundedRectangle(cornerRadius: 7))
+                            }
+                            .buttonStyle(WorkspaceButtonStyle())
+                            .accessibilityLabel("\(provider.displayName) · \(option.label)")
+                            .accessibilityAddTraits(selected ? .isSelected : [])
+                            .help(option.label)
+                        }
+                    }
+                }
             }
         }
     }

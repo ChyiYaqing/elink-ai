@@ -226,12 +226,12 @@ struct CompactPopoverView: View {
 
     private func accountBlocks(_ theme: PanelTheme) -> [AccountBlock] {
         var specs: [(name: String, pet: [String], accent: Color, status: AgentStatus, localEmail: String?)] = [
-            ("Claude", PixelPet.claude, PanelTheme.claudeColor(dark: theme.dark),
+            ("Claude", model.mascots.art(for: MascotProvider.claude), PanelTheme.claudeColor(dark: theme.dark),
              model.claude, model.localAccounts.claude),
-            ("Codex", PixelPet.codex, PanelTheme.codexColor(dark: theme.dark), model.codex, nil),
+            ("Codex", model.mascots.art(for: MascotProvider.codex), PanelTheme.codexColor(dark: theme.dark), model.codex, nil),
         ]
         if model.showGeminiCard {
-            specs.append(("Gemini", PixelPet.gemini, PanelTheme.geminiColor(dark: theme.dark),
+            specs.append(("Gemini", model.mascots.art(for: MascotProvider.gemini), PanelTheme.geminiColor(dark: theme.dark),
                           model.gemini, model.localAccounts.antigravity))
         }
         var blocks: [AccountBlock] = []
@@ -486,7 +486,7 @@ struct CompactPopoverView: View {
                     HStack(spacing: 6) {
                         Circle().fill(session.isLive ? theme.statusHealthy : theme.textTertiary)
                             .frame(width: 5, height: 5)
-                        PixelPetView(art: session.kind.pet, color: session.kind.accentColor(dark: theme.dark))
+                        PixelPetView(art: model.mascots.art(for: session.kind), color: session.kind.accentColor(dark: theme.dark))
                             .frame(width: 12, height: 9)
                             .fixedSize()
                         Text(Self.sessionTitle(session)).font(.system(size: 12, weight: .medium))
