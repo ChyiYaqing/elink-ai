@@ -414,6 +414,11 @@ private final class Reaped {
 
 // MARK: - 会话扫描
 
+struct AntigravitySubagentMeta: Equatable {
+    let nickname: String?
+    let killed: Bool
+}
+
 final class SessionScanner {
     var recentInterval: TimeInterval = 6 * 3600
     private let fm = FileManager.default
@@ -435,7 +440,8 @@ final class SessionScanner {
     /// 会话是整份对话，长会话可达数 MB，不能每轮 poll 都整份重读。
     private typealias GeminiInfo = (title: String, sessionID: String, model: String,
                                     snippet: String, activity: Date?, rate: Double?,
-                                    metrics: SessionMetrics, transcript: [TranscriptEntry], directory: String?)
+                                    metrics: SessionMetrics, transcript: [TranscriptEntry], directory: String?,
+                                    subagents: [String: AntigravitySubagentMeta])
     private var geminiCache: [String: (size: Int, mtime: Date, workspaceModified: Date?,
                                        pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
     /// Antigravity 纯文本回复没有独立结束时间戳：在步骤落盘于文件末尾时记下
@@ -487,55 +493,357 @@ final class SessionScanner {
     private func scanGemini(live: Set<String>, cwdCounts: [String: Int],
                             antigravityLive: Int,
                             pricing: [String: ModelPricing]) -> [AgentSession] {
+        let now = Date()
         let files: [(url: URL, mtime: Date)] = (StatusService.geminiChatFiles(
             at: geminiRoot, antigravityRoots: antigravityRoots) ?? []).compactMap { f in
             guard let m = (try? f.resourceValues(forKeys: [.contentModificationDateKey]))?.contentModificationDate else {
                 return nil
             }
             return (f, m)
-        }.sorted { $0.mtime > $1.mtime }
+        }.sorted {
+            if $0.mtime != $1.mtime { return $0.mtime > $1.mtime }
+            return $0.url.path < $1.url.path
+        }
         // cwd 回退：Gemini CLI 的项目目录名是新版 ~/.gemini/projects.json 里登记的
         // 短名，未登记时是 cwd 的 sha256；该目录下有 N 个进程，则最新 N 个会话判活。
-        // Antigravity 的进程与会话不能一一对应，有 N 个 agy 进程就判最新 N 个 transcript。
+        // Antigravity 的进程与会话不能一一对应，有 N 个 agy 进程就判最新 N 个根会话。
         var liveByDir: [String: Int] = [:]
         if !cwdCounts.isEmpty {
             let names = geminiProjectNames()
             for (cwd, n) in cwdCounts { liveByDir[names[cwd] ?? Self.sha256Hex(cwd), default: 0] += n }
         }
+
+        var loadedAgyInfo: [String: GeminiInfo] = [:]
+        var loadedNonLiveAgyIDs: [String] = []
+        var antigravityParents: [String: (parentID: String, meta: AntigravitySubagentMeta,
+                                          parentMtime: Date, parentPath: String)] = [:]
+        for (file, mtime) in files where Self.isAntigravityTranscript(file) {
+            let sessionID = Self.antigravitySessionID(for: file)
+            let isOpen = live.contains(file.path)
+            let isRecent = now.timeIntervalSince(mtime) < recentInterval
+            let isUnkilledSubagent = antigravityParents[sessionID]?.meta.killed == false
+            let discoveredRoots = loadedNonLiveAgyIDs.filter { antigravityParents[$0] == nil }.count
+            guard isOpen || isRecent || isUnkilledSubagent || discoveredRoots < antigravityLive else { continue }
+            let info = cachedGeminiInfo(of: file, mtime: mtime, antigravity: true, pricing: pricing)
+            loadedAgyInfo[file.path] = info
+            if !isOpen { loadedNonLiveAgyIDs.append(info.sessionID) }
+            for (childID, meta) in info.subagents where childID != info.sessionID {
+                let shouldReplace: Bool
+                if let existing = antigravityParents[childID] {
+                    shouldReplace = mtime > existing.parentMtime
+                        || (mtime == existing.parentMtime && file.path < existing.parentPath)
+                } else {
+                    shouldReplace = true
+                }
+                if shouldReplace {
+                    antigravityParents[childID] = (info.sessionID, meta, mtime, file.path)
+                }
+            }
+        }
+
+        func rootAncestorID(of sessionID: String) -> String {
+            var cur = sessionID
+            var visited: Set<String> = [cur]
+            var hops = 0
+            while let rel = antigravityParents[cur], hops < 10 {
+                guard visited.insert(rel.parentID).inserted else { break }
+                cur = rel.parentID
+                hops += 1
+            }
+            return cur
+        }
+
+        func isKilledInChain(_ sessionID: String) -> Bool {
+            var cur = sessionID
+            var visited: Set<String> = [cur]
+            var hops = 0
+            while let rel = antigravityParents[cur], hops < 10 {
+                if rel.meta.killed { return true }
+                guard visited.insert(rel.parentID).inserted else { break }
+                cur = rel.parentID
+                hops += 1
+            }
+            return false
+        }
+
         var agySeen = 0
+        var liveAgyPaths = Set<String>()
+        var liveAgyRootIDs = Set<String>()
+        for (file, _) in files where Self.isAntigravityTranscript(file) {
+            let sessionID = Self.antigravitySessionID(for: file)
+            let rel = antigravityParents[sessionID]
+            if live.contains(file.path) {
+                liveAgyPaths.insert(file.path)
+                if !isKilledInChain(sessionID) {
+                    liveAgyRootIDs.insert(rootAncestorID(of: sessionID))
+                }
+            } else if rel == nil {
+                if agySeen < antigravityLive {
+                    liveAgyPaths.insert(file.path)
+                    liveAgyRootIDs.insert(sessionID)
+                }
+                agySeen += 1
+            }
+        }
+
         var dirSeen: [String: Int] = [:]
         var out: [AgentSession] = []
         for (file, mtime) in files {
             let antigravity = Self.isAntigravityTranscript(file)
-            // 已按打开的文件精确判活的会话不占兜底名额，名额只分给未匹配的会话
-            var isLive = live.contains(file.path)
-            if !isLive && antigravity {
-                isLive = agySeen < antigravityLive
-                agySeen += 1
-            } else if !isLive {
-                let dir = file.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
-                let idx = dirSeen[dir, default: 0]
-                dirSeen[dir] = idx + 1
-                isLive = idx < liveByDir[dir, default: 0]
+            if antigravity {
+                let sessionID = Self.antigravitySessionID(for: file)
+                let rel = antigravityParents[sessionID]
+                let isLive = liveAgyPaths.contains(file.path)
+                let keepSubagent = rel != nil && !isKilledInChain(sessionID)
+                    && liveAgyRootIDs.contains(rootAncestorID(of: sessionID))
+                guard isLive || now.timeIntervalSince(mtime) < recentInterval || keepSubagent else { continue }
+                let info = loadedAgyInfo[file.path]
+                    ?? cachedGeminiInfo(of: file, mtime: mtime, antigravity: true, pricing: pricing)
+                out.append(AgentSession(
+                    id: file.path,
+                    kind: .gemini,
+                    title: info.title,
+                    snippet: info.snippet,
+                    model: info.model,
+                    lastModified: mtime,
+                    transcript: info.transcript,
+                    threadID: info.sessionID,
+                    parentID: rel?.parentID,
+                    nickname: rel?.meta.nickname,
+                    isLive: isLive,
+                    lastActivity: info.activity ?? mtime,
+                    tokensPerSecond: info.rate,
+                    metrics: info.metrics, projectDirectory: info.directory, isAntigravity: true
+                ))
+            } else {
+                // 已按打开的文件精确判活的会话不占兜底名额，名额只分给未匹配的会话
+                var isLive = live.contains(file.path)
+                if !isLive {
+                    let dir = file.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
+                    let idx = dirSeen[dir, default: 0]
+                    dirSeen[dir] = idx + 1
+                    isLive = idx < liveByDir[dir, default: 0]
+                }
+                guard isLive || now.timeIntervalSince(mtime) < recentInterval else { continue }
+                let info = cachedGeminiInfo(of: file, mtime: mtime, antigravity: false, pricing: pricing)
+                out.append(AgentSession(
+                    id: file.path,
+                    kind: .gemini,
+                    title: info.title,
+                    snippet: info.snippet,
+                    model: info.model,
+                    lastModified: mtime,
+                    transcript: info.transcript,
+                    threadID: info.sessionID,
+                    isLive: isLive,
+                    lastActivity: info.activity ?? mtime,
+                    tokensPerSecond: info.rate,
+                    metrics: info.metrics, projectDirectory: info.directory, isAntigravity: false
+                ))
             }
-            guard isLive || Date().timeIntervalSince(mtime) < recentInterval else { continue }
-            let info = cachedGeminiInfo(of: file, mtime: mtime, antigravity: antigravity, pricing: pricing)
-            out.append(AgentSession(
-                id: file.path,
-                kind: .gemini,
-                title: info.title,
-                snippet: info.snippet,
-                model: info.model,
-                lastModified: mtime,
-                transcript: info.transcript,
-                threadID: info.sessionID,
-                isLive: isLive,
-                lastActivity: info.activity ?? mtime,
-                tokensPerSecond: info.rate,
-                metrics: info.metrics, projectDirectory: info.directory, isAntigravity: antigravity
-            ))
         }
-        return out
+
+        let subagentMeta = antigravityParents.mapValues(\.meta)
+        return Self.groupAntigravity(out, subagentMeta: subagentMeta)
+    }
+
+    static func groupAntigravity(_ sessions: [AgentSession],
+                                 subagentMeta: [String: AntigravitySubagentMeta] = [:]) -> [AgentSession] {
+        var geminiCLI: [AgentSession] = []
+        var agyNodes: [AgentSession] = []
+        for s in sessions {
+            if s.isAntigravity { agyNodes.append(s) } else { geminiCLI.append(s) }
+        }
+        guard !agyNodes.isEmpty else { return geminiCLI }
+
+        let byID = Dictionary(agyNodes.map { ($0.threadID, $0) }, uniquingKeysWith: { first, _ in first })
+        func isKilled(_ n: AgentSession) -> Bool {
+            var cur = n
+            var visited: Set<String> = [cur.threadID]
+            var hops = 0
+            while true {
+                if subagentMeta[cur.threadID]?.killed == true { return true }
+                guard let p = cur.parentID, hops < 10, let parent = byID[p],
+                      visited.insert(parent.threadID).inserted else { return false }
+                cur = parent
+                hops += 1
+            }
+        }
+        func rootKey(_ n: AgentSession) -> String {
+            var cur = n
+            var path: [String] = [cur.threadID]
+            var indexByID: [String: Int] = [cur.threadID: 0]
+            var hops = 0
+            while let p = cur.parentID, hops < 10, let parent = byID[p] {
+                if let cycleStart = indexByID[parent.threadID] {
+                    let cycleIDs = path[cycleStart...]
+                    return cycleIDs.min { lhs, rhs in
+                        guard let a = byID[lhs], let b = byID[rhs] else { return lhs < rhs }
+                        if a.lastModified != b.lastModified { return a.lastModified > b.lastModified }
+                        return a.id < b.id
+                    } ?? cur.threadID
+                }
+                indexByID[parent.threadID] = path.count
+                path.append(parent.threadID)
+                cur = parent
+                hops += 1
+            }
+            return cur.threadID
+        }
+
+        var groupOrder: [String] = []
+        var groups: [String: [AgentSession]] = [:]
+        for n in agyNodes {
+            let key = rootKey(n)
+            if groups[key] == nil { groupOrder.append(key) }
+            groups[key, default: []].append(n)
+        }
+
+        var grouped: [AgentSession] = []
+        for key in groupOrder {
+            guard let members = groups[key], !members.isEmpty else { continue }
+            let ordered = members.sorted {
+                if $0.lastModified != $1.lastModified { return $0.lastModified > $1.lastModified }
+                return $0.id < $1.id
+            }
+            var parent = ordered.first { $0.threadID == key } ?? ordered[0]
+            var kids = ordered.filter { $0.id != parent.id }
+            if isKilled(parent) {
+                parent.isLive = false
+            }
+            for i in kids.indices {
+                if isKilled(kids[i]) {
+                    kids[i].isLive = false
+                } else if kids[i].isLive {
+                    parent.isLive = true
+                }
+            }
+            if parent.isLive {
+                for i in kids.indices where !isKilled(kids[i]) {
+                    kids[i].isLive = true
+                }
+            }
+            parent.children = kids
+            grouped.append(parent)
+        }
+        return geminiCLI + grouped
+    }
+
+    static func antigravitySubagents(from messages: [[String: Any]]) -> [String: AntigravitySubagentMeta] {
+        let createdMarker = "Created the following subagent:"
+        var invokeSteps: [Int: String?] = [:]
+        var pendingUnindexedInvokes: [String?] = []
+        var subagents: [String: AntigravitySubagentMeta] = [:]
+        for msg in messages {
+            let type = msg["type"] as? String
+            let stepIndex = (msg["step_index"] as? NSNumber)?.intValue
+            if type == "PLANNER_RESPONSE", let calls = msg["tool_calls"] as? [[String: Any]] {
+                for (k, call) in calls.enumerated() {
+                    guard let name = call["name"] as? String else { continue }
+                    let args = call["args"] as? [String: Any] ?? [:]
+                    if name == "invoke_subagent" {
+                        let nickname = decodeAntigravityString(args["Role"])
+                            ?? decodeAntigravityString(args["TypeName"])
+                        if let stepIndex {
+                            invokeSteps[stepIndex + 1 + k] = nickname
+                        } else {
+                            pendingUnindexedInvokes.append(nickname)
+                        }
+                    } else if name == "manage_subagents" {
+                        let action = decodeAntigravityString(args["Action"])?.lowercased()
+                        if action == "kill" {
+                            for id in decodeAntigravityStringArray(args["ConversationIds"]) {
+                                if let existing = subagents[id] {
+                                    subagents[id] = AntigravitySubagentMeta(nickname: existing.nickname, killed: true)
+                                }
+                            }
+                        } else if action == "kill_all" {
+                            for (id, existing) in subagents {
+                                subagents[id] = AntigravitySubagentMeta(nickname: existing.nickname, killed: true)
+                            }
+                        }
+                    }
+                }
+            } else if type == "GENERIC",
+                      (msg["status"] as? String)?.uppercased() != "ERROR",
+                      let content = geminiText(msg["content"], dropInjectedParts: false),
+                      let markerRange = content.range(of: createdMarker) {
+                let nickname: String?
+                if let stepIndex {
+                    guard let expected = invokeSteps.removeValue(forKey: stepIndex) else { continue }
+                    nickname = expected
+                } else {
+                    guard !pendingUnindexedInvokes.isEmpty else { continue }
+                    nickname = pendingUnindexedInvokes.removeFirst()
+                }
+                guard let jsonObject = extractBalancedJSONObject(from: content[markerRange.upperBound...]),
+                      let parsed = try? JSONSerialization.jsonObject(with: Data(jsonObject.utf8)) as? [String: Any],
+                      let rawID = parsed["conversationId"] as? String else { continue }
+                let childID = rawID.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !childID.isEmpty else { continue }
+                subagents[childID] = AntigravitySubagentMeta(nickname: nickname, killed: false)
+            }
+        }
+        return subagents
+    }
+
+    private static func decodeAntigravityString(_ value: Any?) -> String? {
+        guard let raw = value as? String else { return nil }
+        let decoded: String
+        if raw.hasPrefix("\""),
+           let parsed = try? JSONSerialization.jsonObject(
+               with: Data(raw.utf8), options: .fragmentsAllowed) as? String {
+            decoded = parsed
+        } else {
+            decoded = raw
+        }
+        let trimmed = decoded.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private static func decodeAntigravityStringArray(_ value: Any?) -> [String] {
+        if let array = value as? [String] {
+            return array.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        if let raw = value as? String,
+           let parsed = try? JSONSerialization.jsonObject(
+               with: Data(raw.utf8), options: .fragmentsAllowed) as? [String] {
+            return parsed.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        }
+        return []
+    }
+
+    private static func extractBalancedJSONObject(from text: Substring) -> String? {
+        guard let start = text.firstIndex(of: "{") else { return nil }
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var i = start
+        while i < text.endIndex {
+            let ch = text[i]
+            if inString {
+                if escaped {
+                    escaped = false
+                } else if ch == "\\" {
+                    escaped = true
+                } else if ch == "\"" {
+                    inString = false
+                }
+            } else {
+                if ch == "\"" {
+                    inString = true
+                } else if ch == "{" {
+                    depth += 1
+                } else if ch == "}" {
+                    depth -= 1
+                    if depth == 0 {
+                        return String(text[start...i])
+                    }
+                }
+            }
+            i = text.index(after: i)
+        }
+        return nil
     }
 
     /// Antigravity 把用户输入包在 `<USER_REQUEST>` 里，取出正文；其余已知的
@@ -693,6 +1001,11 @@ final class SessionScanner {
         file.lastPathComponent == "transcript.jsonl" && file.path.contains("/.system_generated/logs/")
     }
 
+    private static func antigravitySessionID(for file: URL) -> String {
+        file.deletingLastPathComponent().deletingLastPathComponent()
+            .deletingLastPathComponent().lastPathComponent
+    }
+
     private static func sha256Hex(_ s: String) -> String {
         SHA256.hash(data: Data(s.utf8)).map { String(format: "%02x", $0) }.joined()
     }
@@ -726,11 +1039,10 @@ final class SessionScanner {
             ? "Antigravity"
             : file.deletingLastPathComponent().deletingLastPathComponent().lastPathComponent
         var sessionID = antigravity
-            ? file.deletingLastPathComponent().deletingLastPathComponent()
-                .deletingLastPathComponent().lastPathComponent
+            ? Self.antigravitySessionID(for: file)
             : file.deletingPathExtension().lastPathComponent
         guard let data = try? Data(contentsOf: file) else {
-            return (projectName, sessionID, "", "", nil, nil, SessionMetrics(), [], nil)
+            return (projectName, sessionID, "", "", nil, nil, SessionMetrics(), [], nil, [:])
         }
         // 读取后核对文件版本（新建 URL 绕过 Foundation 的 resourceValues 缓存），
         // 避免 stat 之后、读取之前落盘导致旧 mtime 被误缓存为新回复的结束时间
@@ -817,8 +1129,9 @@ final class SessionScanner {
                                             currentContextOverride: activeParsed.steps.last?.contextTokens,
                                             currentModelOverride: activeParsed.steps.last(where: { !$0.model.isEmpty })?.model,
                                             hasCurrentContextOverride: !antigravity)
+        let subagents = antigravity ? Self.antigravitySubagents(from: messages) : [:]
         return (projectName, sessionID, model, snippet, lastActivity, rate, metrics,
-                geminiTranscript(messages, antigravity: antigravity), directory)
+                geminiTranscript(messages, antigravity: antigravity), directory, subagents)
     }
 
     /// 展开区条目：Gemini CLI 的 `user` / `gemini`（含 `toolCalls`）与 Antigravity 的

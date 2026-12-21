@@ -749,6 +749,271 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(liveIDs, [try canonicalPath(newest)])
     }
 
+    func testAntigravitySubagentsExtractsRoleTypeNameKillsAndIgnoresMalformedJSON() {
+        let messages: [[String: Any]] = [
+            [
+                "step_index": 10,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "read_file", "args": ["Path": "\"/repo/a.swift\""]],
+                    ["name": "invoke_subagent", "args": ["Role": "\"Comment Auditor\"", "TypeName": "\"comment-sicko\""]],
+                    ["name": "invoke_subagent", "args": ["Role": "\"   \"", "TypeName": "\"code-reviewer\""]],
+                    ["name": "invoke_subagent", "args": ["Role": "Scout"]],
+                ],
+            ],
+            [
+                "step_index": 11,
+                "type": "GENERIC",
+                "content": "Created the following subagent:\n{\"conversationId\":\"hijacked-from-read-file\"}",
+            ],
+            [
+                "step_index": 12,
+                "type": "GENERIC",
+                "content": """
+                Created the following subagent:
+                {
+                  "conversationId": "sub-1",
+                  "logAbsoluteUri": "file:///tmp/{nested}/transcript.jsonl",
+                  "workspaceUris": ["file:///repo"]
+                }
+                trailing note
+                """,
+            ],
+            [
+                "step_index": 13,
+                "type": "GENERIC",
+                "content": "Created the following subagent:\n{\"conversationId\":\"sub-2\"}",
+            ],
+            [
+                "step_index": 14,
+                "type": "GENERIC",
+                "content": "Created the following subagent:\n{\"conversationId\":\"sub-3\"}",
+            ],
+            [
+                "step_index": 15,
+                "type": "GENERIC",
+                "content": "Created the following subagent:\n{not valid json",
+            ],
+            [
+                "step_index": 16,
+                "type": "GENERIC",
+                "content": "Created the following subagent:\n{\"conversationId\": \"   \"}",
+            ],
+            [
+                "step_index": 20,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "manage_subagents", "args": [
+                        "Action": "\"kill\"",
+                        "ConversationIds": "[\"sub-2\"]",
+                    ]],
+                ],
+            ],
+        ]
+
+        let partial = SessionScanner.antigravitySubagents(from: messages)
+        XCTAssertEqual(partial, [
+            "sub-1": AntigravitySubagentMeta(nickname: "Comment Auditor", killed: false),
+            "sub-2": AntigravitySubagentMeta(nickname: "code-reviewer", killed: true),
+            "sub-3": AntigravitySubagentMeta(nickname: "Scout", killed: false),
+        ])
+
+        let withKillAll = messages + [
+            [
+                "step_index": 25,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "manage_subagents", "args": ["Action": "kill_all"]],
+                ],
+            ],
+            [
+                "step_index": 30,
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    ["name": "invoke_subagent", "args": ["TypeName": "poteto-agent"]],
+                ],
+            ],
+            [
+                "step_index": 31,
+                "type": "GENERIC",
+                "content": "Created the following subagent:\n{\"conversationId\":\"sub-4\"}",
+            ],
+        ]
+        let afterKillAll = SessionScanner.antigravitySubagents(from: withKillAll)
+        XCTAssertEqual(afterKillAll, [
+            "sub-1": AntigravitySubagentMeta(nickname: "Comment Auditor", killed: true),
+            "sub-2": AntigravitySubagentMeta(nickname: "code-reviewer", killed: true),
+            "sub-3": AntigravitySubagentMeta(nickname: "Scout", killed: true),
+            "sub-4": AntigravitySubagentMeta(nickname: "poteto-agent", killed: false),
+        ])
+    }
+
+    func testAntigravitySubagentsFoldIntoParentAndDoNotConsumeLiveSlots() throws {
+        let now = Date()
+        let ts = ISO8601DateFormatter().string(from: now)
+        let rootALines = [
+            #"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"\#(ts)","content":"Run checks"}"#,
+            #"{"step_index":1,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"\#(ts)","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"Scout\"","TypeName":"\"general\""}},{"name":"invoke_subagent","args":{"Role":"\"Auditor\""}}]}"#,
+            #"{"step_index":2,"source":"MODEL","type":"GENERIC","created_at":"\#(ts)","content":"Created the following subagent:\n{\"conversationId\":\"child-live\"}"}"#,
+            #"{"step_index":3,"source":"MODEL","type":"GENERIC","created_at":"\#(ts)","content":"Created the following subagent:\n{\"conversationId\":\"child-killed\"}"}"#,
+            #"{"step_index":4,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"\#(ts)","tool_calls":[{"name":"manage_subagents","args":{"Action":"\"kill\"","ConversationIds":"[\"child-killed\"]"}}]}"#,
+        ]
+        let simple = [#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"\#(ts)","content":"hi"}"#]
+
+        // Subagents have newer mtime than parent root-a; root-b is older than root-a.
+        let childLiveFile = try write(simple, to: "child-live/.system_generated/logs/transcript.jsonl",
+                                      under: antigravityRoot, mtime: now.addingTimeInterval(-5))
+        try write(simple, to: "child-killed/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: now.addingTimeInterval(-10))
+        try write(rootALines, to: "root-a/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: now.addingTimeInterval(-20))
+        try write(simple, to: "root-b/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: now.addingTimeInterval(-60))
+        try write(simple, to: "root-c/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: now.addingTimeInterval(-120))
+
+        let sessions = scanner().scan(live: [], claudeCwdCounts: [:], antigravityLive: 2)
+        XCTAssertEqual(sessions.count, 3)
+        let byThread = Dictionary(uniqueKeysWithValues: sessions.map { ($0.threadID, $0) })
+        let rootA = try XCTUnwrap(byThread["root-a"])
+        let rootB = try XCTUnwrap(byThread["root-b"])
+        let rootC = try XCTUnwrap(byThread["root-c"])
+        XCTAssertTrue(rootA.isLive)
+        XCTAssertTrue(rootB.isLive, "Subagents must not steal antigravityLive slots from other roots")
+        XCTAssertFalse(rootC.isLive)
+
+        XCTAssertEqual(rootA.children.map(\.threadID), ["child-live", "child-killed"])
+        XCTAssertEqual(rootA.children[0].nickname, "Scout")
+        XCTAssertTrue(rootA.children[0].isLive)
+        XCTAssertEqual(rootA.children[1].nickname, "Auditor")
+        XCTAssertFalse(rootA.children[1].isLive, "Killed subagent must remain not live even when parent is live")
+
+        // When only an unkilled child has an open fd, parent becomes live while killed sibling stays not live.
+        let viaChildLive = scanner().scan(live: [try canonicalPath(childLiveFile)], claudeCwdCounts: [:], antigravityLive: 0)
+        let rootAViaChild = try XCTUnwrap(viaChildLive.first { $0.threadID == "root-a" })
+        XCTAssertTrue(rootAViaChild.isLive)
+        XCTAssertEqual(rootAViaChild.children.map(\.isLive), [true, false])
+
+        // Old root kept live via antigravityLive retains its old unkilled child, while dropping old killed child.
+        let oldMtime = now.addingTimeInterval(-8 * 3600)
+        try write(rootALines, to: "root-a/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: oldMtime)
+        try write(simple, to: "child-live/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: oldMtime.addingTimeInterval(-60))
+        try write(simple, to: "child-killed/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: oldMtime.addingTimeInterval(-120))
+        try write(simple, to: "root-b/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: oldMtime.addingTimeInterval(-180))
+        try write(simple, to: "root-c/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: oldMtime.addingTimeInterval(-240))
+
+        let oldLiveSessions = scanner().scan(live: [], claudeCwdCounts: [:], antigravityLive: 1)
+        XCTAssertEqual(oldLiveSessions.map(\.threadID), ["root-a"])
+        XCTAssertEqual(oldLiveSessions[0].children.map(\.threadID), ["child-live"])
+        XCTAssertTrue(oldLiveSessions[0].children[0].isLive)
+    }
+
+    func testAntigravitySubagentsMultiLevelCyclesSelfRefAndOrphans() throws {
+        let now = Date()
+        let ts = ISO8601DateFormatter().string(from: now)
+        func spawnLines(childID: String, role: String) -> [String] {
+            [
+                #"{"step_index":0,"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"\#(ts)","tool_calls":[{"name":"invoke_subagent","args":{"Role":"\"\#(role)\""}}]}"#,
+                #"{"step_index":1,"source":"MODEL","type":"GENERIC","created_at":"\#(ts)","content":"Created the following subagent:\n{\"conversationId\":\"\#(childID)\"}"}"#,
+            ]
+        }
+        let leafLines = [#"{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","created_at":"\#(ts)","content":"work"}"#]
+
+        // Multi-level: root -> mid -> leaf
+        try write(spawnLines(childID: "mid", role: "Lead"),
+                  to: "root/.system_generated/logs/transcript.jsonl", under: antigravityRoot,
+                  mtime: now.addingTimeInterval(-30))
+        try write(spawnLines(childID: "leaf", role: "Worker"),
+                  to: "mid/.system_generated/logs/transcript.jsonl", under: antigravityRoot,
+                  mtime: now.addingTimeInterval(-20))
+        try write(leafLines, to: "leaf/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: now.addingTimeInterval(-10))
+
+        // Cycle: cyc-a <-> cyc-b
+        try write(spawnLines(childID: "cyc-b", role: "B"),
+                  to: "cyc-a/.system_generated/logs/transcript.jsonl", under: antigravityRoot,
+                  mtime: now.addingTimeInterval(-40))
+        try write(spawnLines(childID: "cyc-a", role: "A"),
+                  to: "cyc-b/.system_generated/logs/transcript.jsonl", under: antigravityRoot,
+                  mtime: now.addingTimeInterval(-50))
+
+        // Self-reference: self-1 -> self-1
+        try write(spawnLines(childID: "self-1", role: "Self"),
+                  to: "self-1/.system_generated/logs/transcript.jsonl", under: antigravityRoot,
+                  mtime: now.addingTimeInterval(-60))
+
+        // Duplicate parent claim: newer parent wins
+        try write(spawnLines(childID: "shared", role: "OldClaim"),
+                  to: "claim-old/.system_generated/logs/transcript.jsonl", under: antigravityRoot,
+                  mtime: now.addingTimeInterval(-80))
+        try write(spawnLines(childID: "shared", role: "NewClaim"),
+                  to: "claim-new/.system_generated/logs/transcript.jsonl", under: antigravityRoot,
+                  mtime: now.addingTimeInterval(-70))
+        try write(leafLines, to: "shared/.system_generated/logs/transcript.jsonl",
+                  under: antigravityRoot, mtime: now.addingTimeInterval(-90))
+
+        let sessions = scanner().scan(live: [], claudeCwdCounts: [:], antigravityLive: 0)
+        let byThread = Dictionary(uniqueKeysWithValues: sessions.map { ($0.threadID, $0) })
+
+        // Grandchild folds into root with children sorted by lastModified desc.
+        let root = try XCTUnwrap(byThread["root"])
+        XCTAssertEqual(root.children.map(\.threadID), ["leaf", "mid"])
+        XCTAssertEqual(root.children.map(\.nickname), ["Worker", "Lead"])
+
+        // Killing an intermediate subagent also keeps its descendant non-live when root is live.
+        let killedTreeRoot = AgentSession(id: "/r", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                                          lastModified: now, threadID: "r", isLive: true, isAntigravity: true)
+        let killedMid = AgentSession(id: "/m", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                                     lastModified: now, threadID: "m", parentID: "r", nickname: "Mid",
+                                     isLive: true, isAntigravity: true)
+        let descendantLeaf = AgentSession(id: "/l", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                                          lastModified: now, threadID: "l", parentID: "m", nickname: "Leaf",
+                                          isLive: true, isAntigravity: true)
+        let groupedKilledTree = SessionScanner.groupAntigravity(
+            [killedTreeRoot, killedMid, descendantLeaf],
+            subagentMeta: [
+                "m": AntigravitySubagentMeta(nickname: "Mid", killed: true),
+                "l": AntigravitySubagentMeta(nickname: "Leaf", killed: false),
+            ]
+        )
+        XCTAssertEqual(groupedKilledTree.first?.isLive, true)
+        XCTAssertTrue(groupedKilledTree.first?.children.allSatisfy { !$0.isLive } == true)
+
+        // Cycle does not hang or duplicate sessions.
+        let cycleRoot = try XCTUnwrap(byThread["cyc-a"])
+        XCTAssertNil(byThread["cyc-b"])
+        XCTAssertEqual(cycleRoot.children.map(\.threadID), ["cyc-b"])
+
+        // Self-reference ignored.
+        let selfSess = try XCTUnwrap(byThread["self-1"])
+        XCTAssertTrue(selfSess.children.isEmpty)
+        XCTAssertNil(selfSess.nickname)
+
+        // Newer parent wins duplicate claim.
+        let claimNew = try XCTUnwrap(byThread["claim-new"])
+        let claimOld = try XCTUnwrap(byThread["claim-old"])
+        XCTAssertEqual(claimNew.children.map(\.threadID), ["shared"])
+        XCTAssertEqual(claimNew.children.first?.nickname, "NewClaim")
+        XCTAssertTrue(claimOld.children.isEmpty)
+
+        // Orphan subagents stay standalone and keep their nicknames.
+        let orphanA = AgentSession(id: "/a", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                                   lastModified: now, threadID: "orphan-a", parentID: "missing",
+                                   nickname: "Orphan A", isAntigravity: true)
+        let orphanB = AgentSession(id: "/b", kind: .gemini, title: "Antigravity", snippet: "", model: "",
+                                   lastModified: now.addingTimeInterval(-10), threadID: "orphan-b",
+                                   parentID: "missing", nickname: "Orphan B", isAntigravity: true)
+        let groupedOrphans = SessionScanner.groupAntigravity([orphanA, orphanB])
+        XCTAssertEqual(groupedOrphans.map(\.threadID), ["orphan-a", "orphan-b"])
+        XCTAssertEqual(groupedOrphans.map(\.nickname), ["Orphan A", "Orphan B"])
+        XCTAssertTrue(groupedOrphans.allSatisfy { $0.children.isEmpty })
+    }
+
     func testGeminiJSONLReplayFollowsSetPatchAndRewind() throws {
         let ts = Self.iso.string(from: Date().addingTimeInterval(-30))
         func msg(_ id: String, _ type: String, _ content: String) -> String {
