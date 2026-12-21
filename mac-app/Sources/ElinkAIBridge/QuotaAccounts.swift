@@ -29,8 +29,8 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
         usage = try container.decode(ProviderUsage.self, forKey: .usage)
         unidentified = try container.decodeIfPresent(Bool.self, forKey: .unidentified)
         sourceNode = try container.decodeIfPresent(String.self, forKey: .sourceNode)
-        email = unidentified == true
-            ? nil : try container.decodeIfPresent(String.self, forKey: .email).flatMap(AccountCrypto.normalizedEmail)
+        let rawEmail = (try? container.decodeIfPresent(String.self, forKey: .email)) ?? nil
+        email = unidentified == true ? nil : rawEmail.flatMap(AccountCrypto.normalizedEmail)
     }
 
     var displayName: String { email ?? label }

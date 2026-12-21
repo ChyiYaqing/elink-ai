@@ -977,6 +977,104 @@ final class QuotaAccountTests: XCTestCase {
             let decoded = try ClusterCrypto.decoder.decode(QuotaAccount.self, from: payload)
             XCTAssertNil(decoded.email, "Malformed email \(malformed) must decode to nil")
         }
+
+        let baseLive = CloudSync.Payload.live(status: ClusterLiveStatus(
+            nodeID: "peer-a",
+            nodeName: "Peer A",
+            observedAt: Date(timeIntervalSince1970: 1_797_150_000),
+            claude: AgentStatus(accounts: [QuotaAccount(id: "auto-abc123", label: "Account ABC123",
+                                                        usage: ProviderUsage(), email: "ok@example.test")]),
+            codex: AgentStatus()
+        ))
+        let baseLiveJSON = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: try ClusterCrypto.encoder.encode(baseLive)
+        ) as? [String: Any])
+        let nonStringValues: [Any] = [42, true, ["a@example.test"], ["nested": "a@example.test"]]
+        for badValue in nonStringValues {
+            let accountObj: [String: Any] = [
+                "id": "auto-abc123", "label": "Account ABC123", "usage": baseUsage, "email": badValue,
+            ]
+            let payload = try JSONSerialization.data(withJSONObject: accountObj)
+            let decoded = try ClusterCrypto.decoder.decode(QuotaAccount.self, from: payload)
+            XCTAssertNil(decoded.email)
+
+            var mutatedLive = baseLiveJSON
+            var liveBody = try XCTUnwrap(mutatedLive["live"] as? [String: Any])
+            var statusObj = try XCTUnwrap(liveBody["status"] as? [String: Any])
+            var claudeObj = try XCTUnwrap(statusObj["claude"] as? [String: Any])
+            claudeObj["accounts"] = [accountObj]
+            statusObj["claude"] = claudeObj
+            liveBody["status"] = statusObj
+            mutatedLive["live"] = liveBody
+            let livePayload = try JSONSerialization.data(withJSONObject: mutatedLive)
+            let decodedLive = try ClusterCrypto.decoder.decode(CloudSync.Payload.self, from: livePayload)
+            guard case let .live(live) = decodedLive else {
+                XCTFail("Expected CloudSync.Payload.live")
+                return
+            }
+            XCTAssertEqual(live.claude.accounts?.count, 1)
+            XCTAssertNil(live.claude.accounts?.first?.email)
+        }
+    }
+
+    func testMergeAccountsNeverAttachesEmailToUnidentifiedAndUsesDeterministicFallbackOrder() throws {
+        let now = Date()
+        func account(id: String = "auto-same", label: String = "Account SAME", pct: Double,
+                     age: Double, unidentified: Bool? = nil, sourceNode: String? = nil, email: String?) -> AgentStatus {
+            let usage = ProviderUsage(primary: UsageWindow(percent: pct), fetchedAt: now.addingTimeInterval(-age))
+            var status = AgentStatus()
+            status.accounts = [QuotaAccount(id: id, label: label, usage: usage,
+                                            unidentified: unidentified, sourceNode: sourceNode, email: email)]
+            status.quota = usage
+            return status
+        }
+
+        // Unidentified row with same ID must not steal or attach an identified account's email.
+        let collided = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, account(pct: 20, age: 60, sourceNode: "PeerA", email: "known@example.test")),
+            (now, account(pct: 80, age: 5, unidentified: true, sourceNode: "PeerB", email: nil)),
+        ], now: now))
+        XCTAssertEqual(collided.count, 1)
+        XCTAssertNil(collided.first?.unidentified)
+        XCTAssertEqual(collided.first?.usage.primary.percent, 20)
+        XCTAssertEqual(collided.first?.email, "known@example.test")
+
+        // Via quotaObservations, an unidentified row is isolated under its own node ID without email.
+        let peerA = ClusterLiveStatus(nodeID: "node-a", nodeName: "PeerA", observedAt: now,
+                                      claude: account(pct: 20, age: 60, email: "known@example.test"),
+                                      codex: AgentStatus())
+        let peerB = ClusterLiveStatus(nodeID: "node-b", nodeName: "PeerB", observedAt: now,
+                                      claude: account(pct: 80, age: 5, unidentified: true, email: nil),
+                                      codex: AgentStatus())
+        let separated = try XCTUnwrap(ClusterManager.mergeAccounts(
+            ClusterManager.quotaObservations("claude", from: [peerA, peerB]), now: now))
+        XCTAssertEqual(separated.count, 2)
+        let unidentifiedRow = try XCTUnwrap(separated.first { $0.unidentified == true })
+        XCTAssertNil(unidentifiedRow.email)
+        XCTAssertEqual(unidentifiedRow.usage.primary.percent, 80)
+
+        // Swapping remote peers picks the newest valid email deterministically.
+        let legacy = (now, account(pct: 90, age: 5, sourceNode: "Legacy", email: nil))
+        let olderPeer = (now, account(pct: 40, age: 60, sourceNode: "PeerOld", email: "old@example.test"))
+        let newerPeer = (now, account(pct: 50, age: 20, sourceNode: "PeerNew", email: "new@example.test"))
+        let order1 = try XCTUnwrap(ClusterManager.mergeAccounts([legacy, olderPeer, newerPeer], now: now)?.first)
+        let order2 = try XCTUnwrap(ClusterManager.mergeAccounts([legacy, newerPeer, olderPeer], now: now)?.first)
+        XCTAssertEqual(order1.email, "new@example.test")
+        XCTAssertEqual(order2.email, "new@example.test")
+
+        // Equal timestamps break ties deterministically by sourceNode then email.
+        let tieA = (now, account(pct: 40, age: 20, sourceNode: "Alpha", email: "b@example.test"))
+        let tieB = (now, account(pct: 50, age: 20, sourceNode: "Beta", email: "a@example.test"))
+        let tie1 = try XCTUnwrap(ClusterManager.mergeAccounts([legacy, tieA, tieB], now: now)?.first)
+        let tie2 = try XCTUnwrap(ClusterManager.mergeAccounts([legacy, tieB, tieA], now: now)?.first)
+        XCTAssertEqual(tie1.email, "b@example.test")
+        XCTAssertEqual(tie2.email, "b@example.test")
+
+        // Local Mac's email wins when includesLocalLast is true.
+        let localRow = (now, account(pct: 30, age: 90, sourceNode: "Local", email: "local@example.test"))
+        let withLocal = try XCTUnwrap(ClusterManager.mergeAccounts(
+            [legacy, newerPeer, localRow], now: now, includesLocalLast: true)?.first)
+        XCTAssertEqual(withLocal.email, "local@example.test")
     }
 
     func testRemoteOnlyAccountShowsSyncedEmailAndFallsBackToLabelForOlderPeer() throws {

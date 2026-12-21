@@ -174,8 +174,22 @@ struct ClusterQuotaAccount {
     unidentified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_node: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_optional_email"
+    )]
     email: Option<String>,
+}
+
+fn decode_optional_email<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::account_crypto::normalize_email))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -2584,6 +2598,7 @@ fn merge_quota_accounts(
 ) -> Vec<ClusterQuotaAccount> {
     let mut local = Vec::new();
     let mut best = BTreeMap::<String, (f64, ClusterQuotaAccount)>::new();
+    let mut best_email = BTreeMap::<String, (bool, f64, String, String)>::new();
     for &(node, status) in statuses {
         let mut rows = status.accounts.clone().unwrap_or_default();
         if rows.is_empty() && status.quota.has_windows() {
@@ -2603,11 +2618,25 @@ fn merge_quota_accounts(
             }
         }
         for mut row in rows {
-            if node.node_id == local_id {
+            let is_local = node.node_id == local_id;
+            if is_local {
                 local.push(row.id.clone());
             }
             row.usage.advance(now, node.observed_at);
             let fetched = row.usage.fetched_at.unwrap_or(node.observed_at);
+            if row.unidentified != Some(true) {
+                if let Some(email) = row.email.as_ref() {
+                    let candidate = (is_local, fetched, node.node_id.clone(), email.clone());
+                    let replace = best_email.get(&row.id).is_none_or(|old| {
+                        (candidate.0, candidate.1) > (old.0, old.1)
+                            || ((candidate.0, candidate.1) == (old.0, old.1)
+                                && (&candidate.2, &candidate.3) < (&old.2, &old.3))
+                    });
+                    if replace {
+                        best_email.insert(row.id.clone(), candidate);
+                    }
+                }
+            }
             // Compare whole observations, never individual windows. A failed
             // poll without usable quota cannot evict another node's good data.
             let rank = |time: f64, value: &ClusterQuotaAccount| {
@@ -2617,22 +2646,19 @@ fn merge_quota_accounts(
                     value.usage.quota.error.is_none(),
                 )
             };
-            match best.get_mut(&row.id) {
-                Some((time, current)) => {
-                    if rank(fetched, &row) > rank(*time, current) {
-                        if row.email.is_none() {
-                            row.email = current.email.take();
-                        }
-                        *time = fetched;
-                        *current = row;
-                    } else if current.email.is_none() {
-                        current.email = row.email;
-                    }
-                }
-                None => {
-                    best.insert(row.id.clone(), (fetched, row));
-                }
+            if best
+                .get(&row.id)
+                .is_none_or(|(time, old)| rank(fetched, &row) > rank(*time, old))
+            {
+                best.insert(row.id.clone(), (fetched, row));
             }
+        }
+    }
+    for (id, (_, row)) in &mut best {
+        if row.unidentified == Some(true) {
+            row.email = None;
+        } else if row.email.is_none() {
+            row.email = best_email.get(id).map(|(_, _, _, email)| email.clone());
         }
     }
     let mut ordered = Vec::new();
@@ -3237,6 +3263,12 @@ mod tests {
                 }},
                 {"id": "auto-bad", "label": "Account BAD", "email": "not valid@example.test", "usage": {
                     "primary": {"percent": 15.0}, "fetchedAt": now - 10
+                }},
+                {"id": "auto-num", "label": "Account NUM", "email": 42, "usage": {
+                    "primary": {"percent": 20.0}, "fetchedAt": now - 12
+                }},
+                {"id": "auto-obj", "label": "Account OBJ", "email": {"nested": "a@b.c"}, "usage": {
+                    "primary": {"percent": 25.0}, "fetchedAt": now - 14
                 }}
             ]},
             "codex": {}
@@ -3246,8 +3278,13 @@ mod tests {
         let relayed_rows = relayed["claude"]["accounts"].as_array().unwrap();
         assert_eq!(relayed_rows[0]["email"], "team@example.test");
         assert!(relayed_rows[1].get("email").is_none());
+        assert!(relayed_rows[2].get("email").is_none());
+        assert!(relayed_rows[3].get("email").is_none());
 
-        let statuses = [(&older_peer, &older_peer.claude), (&newer_peer, &newer_peer.claude)];
+        let statuses = [
+            (&older_peer, &older_peer.claude),
+            (&newer_peer, &newer_peer.claude),
+        ];
         let merged = merge_quota_accounts(&statuses, "local", now);
         let shared = merged.iter().find(|row| row.id == "auto-shared").unwrap();
         assert_eq!(shared.usage.quota.primary.percent, Some(60.0));
