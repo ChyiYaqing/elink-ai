@@ -1120,14 +1120,14 @@ final class PopOutRoutingTests: XCTestCase {
                 id: proID,
                 label: QuotaIdentity.automaticLabel(proID, product: "Antigravity"),
                 usage: ProviderUsage(primary: .init(percent: 18, resetMinutes: 180), weekly: .init(percent: 42, resetMinutes: 5_040)),
-                email: "chyiyaqing@gmail.com",
+                email: "alpha.1@example.test",
                 plan: "Pro"
             ),
             QuotaAccount(
                 id: ultraID,
                 label: QuotaIdentity.automaticLabel(ultraID, product: "Antigravity"),
                 usage: ProviderUsage(primary: .init(percent: 32, resetMinutes: 120), weekly: .init(percent: 64, resetMinutes: 2_520)),
-                email: "chyiopenai@gmail.com",
+                email: "bravo.2@example.test",
                 plan: "Ultra"
             ),
         ]
@@ -1194,8 +1194,8 @@ final class PopOutRoutingTests: XCTestCase {
         }
         collect(host)
         let combined = labels.joined(separator: "\n")
-        XCTAssertTrue(combined.contains("chyiyaqing@gmail.com"), "Missing first email in accessibility tree: \(combined)")
-        XCTAssertTrue(combined.contains("chyiopenai@gmail.com"), "Missing second email in accessibility tree: \(combined)")
+        XCTAssertTrue(combined.contains("alpha.1@example.test"), "Missing first email in accessibility tree: \(combined)")
+        XCTAssertTrue(combined.contains("bravo.2@example.test"), "Missing second email in accessibility tree: \(combined)")
         XCTAssertTrue(combined.contains("Pro"), "Missing Pro badge in accessibility tree: \(combined)")
         XCTAssertTrue(combined.contains("Ultra"), "Missing Ultra badge in accessibility tree: \(combined)")
         XCTAssertFalse(combined.contains("Antigravity ·"), "Unexpected Antigravity prefix in compact popover: \(combined)")
