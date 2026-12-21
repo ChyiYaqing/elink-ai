@@ -126,6 +126,53 @@ final class UsagePanelViewTests: XCTestCase {
         XCTAssertEqual(heading(AgentStatus(error: "HTTP 500", accounts: [])), "Quota owner unknown")
     }
 
+    @MainActor
+    func testGeminiCLIEmailDoesNotHideAntigravityLocalLoginHeading() {
+        let email = "both@example.test"
+        let cliID = "auto-ebddba"
+        let agyID = "auto-332f10"
+        let cliAccount = QuotaAccount(
+            id: cliID,
+            label: QuotaIdentity.automaticLabel(cliID, product: "Gemini CLI"),
+            usage: ProviderUsage(primary: UsageWindow(percent: 40)),
+            email: email
+        )
+        let unidentifiedAgy = QuotaAccount(
+            id: "node-local",
+            label: "Antigravity",
+            usage: ProviderUsage(weekly: UsageWindow(percent: 30)),
+            unidentified: true
+        )
+        let identifiedAgy = QuotaAccount(
+            id: agyID,
+            label: QuotaIdentity.automaticLabel(agyID, product: "Antigravity"),
+            usage: ProviderUsage(weekly: UsageWindow(percent: 30)),
+            email: email
+        )
+
+        let cardWithCLIOnly = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: .blue,
+            status: AgentStatus(accounts: [unidentifiedAgy, cliAccount]),
+            theme: PanelTheme(.light),
+            localAccount: ("Local Antigravity login", email),
+            localAccountProduct: "Antigravity"
+        ) {}
+        XCTAssertTrue(cardWithCLIOnly.showsLocalAccountHeading)
+
+        let cardWithIdentifiedAgy = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: .blue,
+            status: AgentStatus(accounts: [identifiedAgy, cliAccount]),
+            theme: PanelTheme(.light),
+            localAccount: ("Local Antigravity login", email),
+            localAccountProduct: "Antigravity"
+        ) {}
+        XCTAssertFalse(cardWithIdentifiedAgy.showsLocalAccountHeading)
+    }
+
     func testQuotaOwnerUsesAliasesAndDisambiguatesDuplicatesWithoutGuessing() {
         let work = QuotaAccount(id: "work", label: "Pro", usage: ProviderUsage())
         let personal = QuotaAccount(id: "personal", label: "Pro", usage: ProviderUsage())

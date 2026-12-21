@@ -1075,6 +1075,30 @@ final class QuotaAccountTests: XCTestCase {
         let withLocal = try XCTUnwrap(ClusterManager.mergeAccounts(
             [legacy, newerPeer, localRow], now: now, includesLocalLast: true)?.first)
         XCTAssertEqual(withLocal.email, "local@example.test")
+
+        // Identical error observations with fetchedAt == nil must keep the newer observedAt's email,
+        // and completely tied same-name nodes must break ties deterministically regardless of input order.
+        func errorRow(observedAt: Date, sourceNode: String, email: String?) -> (Date, AgentStatus) {
+            let usage = ProviderUsage(error: "429")
+            var status = AgentStatus()
+            status.accounts = [QuotaAccount(id: "auto-err", label: "Account ERR", usage: usage,
+                                            sourceNode: sourceNode, email: email)]
+            status.quota = usage
+            return (observedAt, status)
+        }
+        let olderErr = errorRow(observedAt: now.addingTimeInterval(-60), sourceNode: "Alpha", email: "old@example.test")
+        let newerErr = errorRow(observedAt: now.addingTimeInterval(-5), sourceNode: "Beta", email: "new@example.test")
+        let errOrder1 = try XCTUnwrap(ClusterManager.mergeAccounts([olderErr, newerErr], now: now)?.first)
+        let errOrder2 = try XCTUnwrap(ClusterManager.mergeAccounts([newerErr, olderErr], now: now)?.first)
+        XCTAssertEqual(errOrder1.email, "new@example.test")
+        XCTAssertEqual(errOrder2.email, "new@example.test")
+
+        let tiedErr1 = errorRow(observedAt: now, sourceNode: "Same", email: "a@example.test")
+        let tiedErr2 = errorRow(observedAt: now, sourceNode: "Same", email: "b@example.test")
+        let tiedOrder1 = try XCTUnwrap(ClusterManager.mergeAccounts([tiedErr1, tiedErr2], now: now)?.first)
+        let tiedOrder2 = try XCTUnwrap(ClusterManager.mergeAccounts([tiedErr2, tiedErr1], now: now)?.first)
+        XCTAssertEqual(tiedOrder1.email, "a@example.test")
+        XCTAssertEqual(tiedOrder2.email, "a@example.test")
     }
 
     func testRemoteOnlyAccountShowsSyncedEmailAndFallsBackToLabelForOlderPeer() throws {

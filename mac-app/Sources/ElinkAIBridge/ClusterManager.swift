@@ -548,9 +548,25 @@ final class ClusterManager: ObservableObject {
             let rows = identifiedRows.isEmpty ? allRows : identifiedRows
             guard let status = preferredUsageStatus(rows.map { ($0.date, $0.account.status) },
                                                     now: now, errorFreeTolerance: 0) else { return nil }
-            // Carry the name of the node that supplied the chosen observation.
+            // Carry the name of the node that supplied the chosen observation,
+            // preserving the newest observation time and deterministic tie-breaking.
             var chosen = rows.filter { $0.account.status.quota == status.quota }
-                .sorted { ($0.account.sourceNode ?? "") < ($1.account.sourceNode ?? "") }
+                .sorted { lhs, rhs in
+                    let lhsTime = lhs.account.usage.fetchedAt ?? lhs.date
+                    let rhsTime = rhs.account.usage.fetchedAt ?? rhs.date
+                    if lhsTime != rhsTime { return lhsTime > rhsTime }
+                    if lhs.isLocal != rhs.isLocal { return lhs.isLocal }
+                    let lhsNode = lhs.account.sourceNode ?? ""
+                    let rhsNode = rhs.account.sourceNode ?? ""
+                    if lhsNode != rhsNode { return lhsNode < rhsNode }
+                    switch (lhs.account.email, rhs.account.email) {
+                    case let (l?, r?) where l != r: return l < r
+                    case (.some, .none): return true
+                    case (.none, .some): return false
+                    default: break
+                    }
+                    return lhs.account.label < rhs.account.label
+                }
                 .first?.account
             if chosen?.unidentified == true {
                 chosen?.email = nil
