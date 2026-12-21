@@ -43,21 +43,8 @@ struct SessionDetailView: View {
         _tab = State(initialValue: Self.defaultTab(for: session))
     }
 
-    private var pet: [String] {
-        switch session.kind {
-        case .claude: return PixelPet.claude
-        case .gemini: return PixelPet.gemini
-        case .codex: return PixelPet.codex
-        }
-    }
-
-    private var accent: Color {
-        switch session.kind {
-        case .claude: return PanelTheme.claudeColor(dark: theme.dark)
-        case .gemini: return PanelTheme.geminiColor(dark: theme.dark)
-        case .codex: return PanelTheme.codexColor(dark: theme.dark)
-        }
-    }
+    private var pet: [String] { session.kind.pet }
+    private var accent: Color { session.kind.accentColor(dark: theme.dark) }
 
     private var activeMetrics: SessionMetrics {
         inspection?.metrics ?? session.metrics

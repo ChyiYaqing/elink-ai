@@ -188,6 +188,9 @@ struct SessionSummaryRow: View {
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
+                    PixelPetView(art: session.kind.pet, color: session.kind.accentColor(dark: theme.dark))
+                        .frame(width: 14, height: 10)
+                        .fixedSize()
                     Text(CompactPopoverView.sessionTitle(session))
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
