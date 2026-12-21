@@ -7,30 +7,41 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
     var unidentified: Bool? = nil
     var sourceNode: String? = nil
     var email: String? = nil
+    var plan: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, label, usage, unidentified, sourceNode, email
+        case id, label, usage, unidentified, sourceNode, email, plan
     }
 
     init(id: String, label: String, usage: ProviderUsage,
-         unidentified: Bool? = nil, sourceNode: String? = nil, email: String? = nil) {
+         unidentified: Bool? = nil, sourceNode: String? = nil, email: String? = nil,
+         plan: String? = nil) {
         self.id = id
         self.label = label
-        self.usage = usage
+        let resolvedPlan = unidentified == true ? nil : UsagePlan.normalize(plan ?? usage.plan)
+        var normalizedUsage = usage
+        normalizedUsage.plan = resolvedPlan
+        self.usage = normalizedUsage
         self.unidentified = unidentified
         self.sourceNode = sourceNode
         self.email = unidentified == true ? nil : email.flatMap(AccountCrypto.normalizedEmail)
+        self.plan = resolvedPlan
     }
 
     init(from decoder: Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
         id = try container.decode(String.self, forKey: .id)
         label = try container.decode(String.self, forKey: .label)
-        usage = try container.decode(ProviderUsage.self, forKey: .usage)
+        var decodedUsage = try container.decode(ProviderUsage.self, forKey: .usage)
         unidentified = try container.decodeIfPresent(Bool.self, forKey: .unidentified)
         sourceNode = try container.decodeIfPresent(String.self, forKey: .sourceNode)
         let rawEmail = (try? container.decodeIfPresent(String.self, forKey: .email)) ?? nil
         email = unidentified == true ? nil : rawEmail.flatMap(AccountCrypto.normalizedEmail)
+        let rawPlan = (try? container.decodeIfPresent(String.self, forKey: .plan)) ?? nil
+        let resolvedPlan = unidentified == true ? nil : UsagePlan.normalize(rawPlan ?? decodedUsage.plan)
+        decodedUsage.plan = resolvedPlan
+        usage = decodedUsage
+        plan = resolvedPlan
     }
 
     var displayName: String { email ?? label }
@@ -44,6 +55,7 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
     var status: AgentStatus {
         var value = AgentStatus()
         value.quota = usage
+        if value.quota.plan == nil { value.quota.plan = plan }
         return value
     }
 
@@ -121,7 +133,7 @@ enum QuotaIdentity {
         default: product = nil
         }
         let label = automaticLabel(id, product: product)
-        return QuotaAccount(id: id, label: label, usage: usage, email: usage.accountEmail)
+        return QuotaAccount(id: id, label: label, usage: usage, email: usage.accountEmail, plan: usage.plan)
     }
 
     static func nodeLabel(_ nodeID: String, name: String) -> String {
@@ -251,7 +263,9 @@ final class AccountPoller {
             guard let credential = UsageFetcher.claudeCredential(data), credential.isValid() else {
                 return unavailable
             }
-            return api.fetchClaude(token: credential.token)
+            var usage = api.fetchClaude(token: credential.token)
+            if usage.plan == nil { usage.plan = credential.plan }
+            return usage
         case "codex":
             guard let credentials = try? UsageFetcher.codexCredentials(fileData: data).get() else {
                 return unavailable

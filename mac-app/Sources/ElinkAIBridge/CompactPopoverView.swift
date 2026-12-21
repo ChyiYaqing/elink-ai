@@ -194,6 +194,11 @@ struct CompactPopoverView: View {
         .help(tr("刷新", "Refresh"))
     }
 
+    static func primaryWindowLabel(providerName: String, account: QuotaAccount? = nil) -> String {
+        guard providerName == "Gemini" else { return "5h" }
+        return account?.geminiProduct == "Gemini CLI" ? tr("主额度", "Primary") : "5h"
+    }
+
     private struct AccountBlock: Identifiable {
         let id: String
         let providerKey: String
@@ -201,6 +206,7 @@ struct CompactPopoverView: View {
         let pet: [String]
         let accent: Color
         let heading: String?
+        let plan: String?
         let unidentified: Bool
         let loginNote: String?
         let status: AgentStatus
@@ -222,7 +228,6 @@ struct CompactPopoverView: View {
         var blocks: [AccountBlock] = []
         for spec in specs {
             let providerKey = spec.name.lowercased()
-            let primaryLabel = spec.name == "Gemini" ? tr("主额度", "Primary") : "5h"
             if let accounts = spec.status.accounts, !accounts.isEmpty {
                 for (index, account) in accounts.enumerated() {
                     blocks.append(AccountBlock(
@@ -232,12 +237,13 @@ struct CompactPopoverView: View {
                         pet: spec.pet,
                         accent: spec.accent,
                         heading: Self.accountLabel(account, among: accounts),
+                        plan: account.plan ?? account.usage.plan,
                         unidentified: account.unidentified == true,
                         loginNote: nil,
                         status: account.status,
                         providerStatus: spec.status,
                         isFirstForProvider: index == 0,
-                        primaryLabel: primaryLabel
+                        primaryLabel: Self.primaryWindowLabel(providerName: spec.name, account: account)
                     ))
                 }
             } else {
@@ -249,12 +255,13 @@ struct CompactPopoverView: View {
                     pet: spec.pet,
                     accent: spec.accent,
                     heading: identity.heading,
+                    plan: spec.status.quota.plan,
                     unidentified: false,
                     loginNote: identity.loginNote,
                     status: spec.status,
                     providerStatus: spec.status,
                     isFirstForProvider: true,
-                    primaryLabel: primaryLabel
+                    primaryLabel: Self.primaryWindowLabel(providerName: spec.name)
                 ))
             }
         }
@@ -305,6 +312,15 @@ struct CompactPopoverView: View {
                             .lineLimit(1)
                             .truncationMode(block.unidentified ? .tail : .middle)
                             .help(heading)
+                    }
+                    if let plan = block.plan {
+                        Text(verbatim: plan)
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(block.accent)
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1.5)
+                            .background(block.accent.opacity(theme.dark ? 0.16 : 0.12), in: Capsule())
+                            .fixedSize()
                     }
                     Spacer(minLength: 4)
                     if block.isFirstForProvider,

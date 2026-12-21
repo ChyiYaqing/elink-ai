@@ -793,4 +793,61 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertEqual(quotaCalls.last?.auth, "Bearer refreshed-b")
         XCTAssertEqual(quotaCalls.last?.project, "project-b")
     }
+
+    func testGeminiCLILoadCodeAssistExtractsPaidAndCurrentTierPlan() throws {
+        let envKeys = ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"]
+        var savedEnv: [String: String] = [:]
+        for key in envKeys {
+            if let value = ProcessInfo.processInfo.environment[key] {
+                savedEnv[key] = value
+                unsetenv(key)
+            }
+        }
+        defer {
+            for key in envKeys {
+                if let value = savedEnv[key] { setenv(key, value, 1) } else { unsetenv(key) }
+            }
+        }
+
+        let futureReset = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3 * 3600))
+        func fetchPlan(loadCodeAssistJSON: String) -> String? {
+            let fetcher = UsageFetcher(
+                claudeTokenProvider: { .failure(.claudeKeychainUnavailable) },
+                codexCredentialsProvider: { .failure(.missingCodexFile) },
+                geminiCredentialsProvider: {
+                    .success(.init(accessToken: "valid-token", refreshToken: nil,
+                                   expiresAt: Date().addingTimeInterval(3600), quotaSubject: "sub-plan"))
+                },
+                antigravityStatuslinePath: NSTemporaryDirectory() + "elink-missing-\(UUID().uuidString).json",
+                antigravityUsageProvider: { nil },
+                requestHandler: { request in
+                    let url = request.url?.absoluteString ?? ""
+                    if url.hasSuffix(":loadCodeAssist") {
+                        return UsageFetcher.HTTPOutcome(data: Data(loadCodeAssistJSON.utf8), status: 200, retryAfter: nil)
+                    }
+                    let quota = """
+                    {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.6,"resetTime":"\(futureReset)","window":"5h"}]}
+                    """
+                    return UsageFetcher.HTTPOutcome(data: Data(quota.utf8), status: 200, retryAfter: nil)
+                }
+            )
+            let done = expectation(description: "gemini plan refresh")
+            fetcher.refresh(force: true) { done.fulfill() }
+            wait(for: [done], timeout: 5)
+            return fetcher.gemini.plan
+        }
+
+        XCTAssertEqual(
+            fetchPlan(loadCodeAssistJSON: #"{"cloudaicompanionProject":"proj-1","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"},"currentTier":{"id":"free-tier","name":"Free"}}"#),
+            "Pro"
+        )
+        XCTAssertEqual(
+            fetchPlan(loadCodeAssistJSON: #"{"cloudaicompanionProject":"proj-2","currentTier":{"id":"standard-tier","name":"Gemini Code Assist Standard"}}"#),
+            "Standard"
+        )
+        XCTAssertEqual(
+            fetchPlan(loadCodeAssistJSON: #"{"cloudaicompanionProject":"proj-3","currentTier":{"id":"free-tier"}}"#),
+            "Free"
+        )
+    }
 }

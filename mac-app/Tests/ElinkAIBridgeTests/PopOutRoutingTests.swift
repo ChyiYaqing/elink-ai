@@ -899,4 +899,98 @@ final class PopOutRoutingTests: XCTestCase {
         let nextDay = service.readCodex(in: utc, prices: [:], root: tempDir, now: nextDayDate)
         XCTAssertEqual(nextDay.tokensToday, 0)
     }
+
+    @MainActor
+    func testGeminiPrimaryLabelUsesFiveHourForAntigravityAndPrimaryForGeminiCLI() {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
+
+        let agyID = "auto-111111"
+        let cliID = "auto-222222"
+        let agyAccount = QuotaAccount(
+            id: agyID,
+            label: QuotaIdentity.automaticLabel(agyID, product: "Antigravity"),
+            usage: ProviderUsage(primary: .init(percent: 20))
+        )
+        let cliAccount = QuotaAccount(
+            id: cliID,
+            label: QuotaIdentity.automaticLabel(cliID, product: "Gemini CLI"),
+            usage: ProviderUsage(primary: .init(percent: 30))
+        )
+
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Claude"), "5h")
+            XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Codex"), "5h")
+            XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Gemini"), "5h")
+            XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: agyAccount), "5h")
+            XCTAssertEqual(
+                CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: cliAccount),
+                tr("主额度", "Primary")
+            )
+        }
+    }
+
+    @MainActor
+    func testPlanBadgesFitCompactPopoverWithLongEmailsInChineseAndEnglish() throws {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
+
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let model = runtime.model
+        let longEmail = "very.long.enterprise.engineering.account.name@subdomain.example.org"
+        model.claude.accounts = [
+            QuotaAccount(
+                id: "auto-claude1",
+                label: "Account CLAUDE1",
+                usage: ProviderUsage(primary: .init(percent: 34, resetMinutes: 120), weekly: .init(percent: 58, resetMinutes: 4_320)),
+                email: longEmail,
+                plan: "Max 20x"
+            )
+        ]
+        model.claude.needsInput = true
+        model.codex.accounts = [
+            QuotaAccount(
+                id: "auto-codex1",
+                label: "Account CODEX1",
+                usage: ProviderUsage(primary: .init(percent: 20, resetMinutes: 90), weekly: .init(percent: 40, resetMinutes: 5_000)),
+                email: longEmail,
+                plan: "Pro Lite"
+            )
+        ]
+        let agyID = "auto-332f10"
+        let cliID = "auto-ebddba"
+        model.gemini.accounts = [
+            QuotaAccount(
+                id: agyID,
+                label: QuotaIdentity.automaticLabel(agyID, product: "Antigravity"),
+                usage: ProviderUsage(primary: .init(percent: 15, resetMinutes: 180), weekly: .init(percent: 50, resetMinutes: 6_000)),
+                email: longEmail,
+                plan: "Ultra"
+            ),
+            QuotaAccount(
+                id: cliID,
+                label: QuotaIdentity.automaticLabel(cliID, product: "Gemini CLI"),
+                usage: ProviderUsage(primary: .init(percent: 10, resetMinutes: 240)),
+                email: longEmail,
+                plan: "Standard"
+            ),
+        ]
+
+        let width: CGFloat = 372
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            model.language = language
+            let view = CompactPopoverView(
+                model: model, operations: runtime.operations,
+                cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi
+            )
+            let row = NSHostingController(rootView: view.providers(PanelTheme(.light)))
+            let compactSize = row.sizeThatFits(in: NSSize(width: width, height: 900))
+            let wideSize = row.sizeThatFits(in: NSSize(width: 900, height: 900))
+            XCTAssertLessThanOrEqual(compactSize.width, width + 0.5)
+            XCTAssertEqual(compactSize.height, wideSize.height, accuracy: 1.0,
+                           "Plan badge alongside long email must not wrap or inflate popover row height")
+        }
+    }
 }

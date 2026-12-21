@@ -369,6 +369,47 @@ final class UsagePanelViewTests: XCTestCase {
             clusterNodes: 2, filteredToOneHost: false, devicesWithUsage: 0
         ))
     }
+
+    @MainActor
+    func testProviderCardGeminiPrimaryLabelAndPlanBadgeFitNarrowCard() {
+        let agyID = "auto-332f10"
+        let cliID = "auto-ebddba"
+        let agy = QuotaAccount(
+            id: agyID,
+            label: QuotaIdentity.automaticLabel(agyID, product: "Antigravity"),
+            usage: ProviderUsage(primary: .init(percent: 25, resetMinutes: 180), weekly: .init(percent: 45, resetMinutes: 4_000)),
+            email: "very.long.antigravity.user.name@example.org",
+            plan: "Ultra"
+        )
+        let cli = QuotaAccount(
+            id: cliID,
+            label: QuotaIdentity.automaticLabel(cliID, product: "Gemini CLI"),
+            usage: ProviderUsage(primary: .init(percent: 35, resetMinutes: 200)),
+            email: "very.long.gemini.cli.user.name@example.org",
+            plan: "Standard"
+        )
+        let card = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: PanelTheme.geminiColor(dark: false),
+            status: AgentStatus(state: "idle", accounts: [agy, cli]),
+            theme: PanelTheme(.light),
+            primaryIsFiveHour: false
+        ) {}
+        XCTAssertTrue(card.primaryIsFiveHour(for: agy))
+        XCTAssertTrue(card.primaryIsFiveHour(for: nil))
+        XCTAssertFalse(card.primaryIsFiveHour(for: cli))
+
+        let host = NSHostingView(rootView: card.frame(width: 196, alignment: .leading))
+        host.frame = NSRect(x: 0, y: 0, width: 196, height: 1)
+        host.frame.size.height = host.fittingSize.height
+        host.layoutSubtreeIfNeeded()
+        XCTAssertLessThanOrEqual(host.fittingSize.width, 196.5)
+        for view in host.descendants {
+            let frame = host.convert(view.bounds, from: view)
+            XCTAssertLessThanOrEqual(frame.maxX, 196.5)
+        }
+    }
 }
 
 extension NSView {
