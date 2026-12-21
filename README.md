@@ -149,15 +149,18 @@ source. The same account on multiple Macs shows its newest usable observation,
 not a sum. When Elink cannot identify the account (including older bridges),
 it keeps that Mac's quota separate and labels it as unrecognized.
 
-The cluster uses opaque account IDs derived with its own key. Credentials,
-emails, raw account IDs and profile paths are never included in quota
-snapshots. Daily tokens and API-equivalent costs are still provider totals,
-not account-level billing figures. Claude or Gemini sources that omit safe
-identity information still work as machine-specific quota rows.
+The cluster uses opaque account IDs derived with its own key. Raw credentials,
+tokens, provider account IDs, and profile paths never leave the Mac. Account
+emails travel only inside encrypted Elink-account and paired-cluster sync
+payloads so each device can show real account emails for synced accounts. The
+unauthenticated LAN `/v1/status` JSON continues to emit only opaque labels.
+Daily tokens and API-equivalent costs are still provider totals, not
+account-level billing figures. Claude or Gemini sources that omit safe identity
+information still work as machine-specific quota rows.
 
-The menu-bar panel labels this Mac's own accounts with their email address.
-The email stays in that panel: accounts signed in only on another Mac, the LAN
-JSON and cluster sync keep the opaque label.
+The menu-bar panel labels identified accounts with their email address across
+paired Macs and Elink-account devices, falling back to the opaque label when an
+older bridge omits the email.
 
 When a quota has no confirmed owner, the panel can show this Mac's Claude
 Code profile (even if its credentials have expired) or the most recent
