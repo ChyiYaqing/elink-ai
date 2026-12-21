@@ -165,8 +165,9 @@ struct CompactPopoverView: View {
                     ForEach(accounts.dropFirst()) { account in
                         PanelDivider(theme: theme)
                         let label = Self.accountLabel(account, among: accounts)
-                        Text(verbatim: label).foregroundStyle(theme.textSecondary)
-                            .truncationMode(.middle).help(label)
+                        Text(verbatim: label).foregroundStyle(theme.textTertiary)
+                            .truncationMode(account.unidentified == true ? .tail : .middle).help(label)
+                            .frame(maxWidth: .infinity, alignment: .trailing)
                         quotaMetrics(account.status, primaryLabel, theme)
                         providerSummary(account.status, [], theme, primaryLabel: primaryLabel)
                     }
