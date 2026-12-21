@@ -253,4 +253,71 @@ final class PixelPetTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testRegularUsageStatsViewRendersSelectedMascotAndChangesOnSwitch() throws {
+        let previousLanguage = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        addTeardownBlock { UserDefaults.standard.set(previousLanguage, forKey: AppLanguage.defaultsKey) }
+        AppLanguage.current = .english
+
+        let store = UsageStore(path: ":memory:")
+        let theme = PanelTheme(.light)
+        let accent = PanelTheme.claudeColor(dark: false)
+        let nodes = ["local", "remote"].map { ClusterNodeRecord(nodeID: $0, name: $0) }
+
+        func renderPNG(art: [String], size: NSSize) throws -> Data {
+            let view = UsageStatsView(
+                provider: "claude",
+                title: "Claude",
+                pet: art,
+                accent: accent,
+                theme: theme,
+                clusterNodes: nodes,
+                store: store,
+                layout: .regular,
+                language: .english,
+                onBack: {}
+            )
+            let host = NSHostingView(rootView: view)
+            let window = NSWindow(
+                contentRect: NSRect(origin: .zero, size: size),
+                styleMask: .borderless,
+                backing: .buffered,
+                defer: false
+            )
+            defer { window.contentView = nil }
+            window.contentView = host
+            host.frame = NSRect(origin: .zero, size: size)
+            host.layoutSubtreeIfNeeded()
+            host.displayIfNeeded()
+
+            XCTAssertLessThanOrEqual(host.fittingSize.width, size.width, "Regular usage view overflowed \(size)")
+            for control in host.descendants where control is NSControl || control is NSScrollView {
+                let frame = host.convert(control.bounds, from: control)
+                XCTAssertGreaterThanOrEqual(frame.minX, -0.5, "Control clipped on leading edge at \(size)")
+                XCTAssertLessThanOrEqual(frame.maxX, size.width + 0.5, "Control overflowed trailing edge at \(size)")
+            }
+
+            let rep = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
+            host.cacheDisplay(in: host.bounds, to: rep)
+            XCTAssertGreaterThan(rep.pixelsWide, 0)
+            XCTAssertGreaterThan(rep.pixelsHigh, 0)
+            let png = try XCTUnwrap(rep.representation(using: .png, properties: [:]))
+            XCTAssertFalse(png.isEmpty)
+            return png
+        }
+
+        let clawdArt = PixelPet.option(for: .claude, id: "clawd").art
+        let catArt = PixelPet.option(for: .claude, id: "cat").art
+
+        for size in [NSSize(width: 586, height: 480), NSSize(width: 640, height: 480)] {
+            let clawdBaseline = try renderPNG(art: clawdArt, size: size)
+            let clawdRepeat = try renderPNG(art: clawdArt, size: size)
+            let catRendered = try renderPNG(art: catArt, size: size)
+
+            XCTAssertEqual(clawdBaseline, clawdRepeat, "Same mascot should render deterministically at \(size)")
+            XCTAssertNotEqual(clawdBaseline, catRendered,
+                              "Switching mascot in regular UsageStatsView must change rendered pixels at \(size)")
+        }
+    }
 }
