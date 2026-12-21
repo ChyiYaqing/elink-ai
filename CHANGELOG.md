@@ -6,6 +6,30 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc5
+
+### Added
+
+- Synced Claude, Codex, and Gemini (Antigravity and Gemini CLI) quota accounts
+  now carry their normalized account email inside encrypted Elink-account and
+  paired-cluster sync payloads so macOS displays real account emails across
+  your devices. Unauthenticated LAN `/v1/status` JSON continues to emit opaque
+  labels.
+- Antigravity subagent sessions now fold under their parent session with their
+  role or agent name as the label, and no longer consume root live-session
+  fallback slots.
+- Session rows in the macOS Sessions sidebar, Overview card, and menu-bar
+  popover now display provider pixel icons to distinguish Claude Code, Codex,
+  and Antigravity sessions sharing the same repository directory.
+
+### Fixed
+
+- Gemini CLI now extracts verified Google `id_token` emails for account
+  attribution without hiding a separate Antigravity local login heading when
+  both products use the same Google account.
+- Terminated Antigravity subagents (`manage_subagents` `kill` and `kill_all`)
+  stay marked offline instead of inheriting a live indicator from their parent.
+
 ## 0.2.1-rc4
 
 ### Added
