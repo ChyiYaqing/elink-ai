@@ -446,12 +446,15 @@ final class PopOutRoutingTests: XCTestCase {
         }
         let first = QuotaAccount(id: "a", label: "Primary", usage: ProviderUsage(weekly: .init(percent: 75)))
         let second = QuotaAccount(id: "b", label: "Work", usage: ProviderUsage(primary: .init(percent: 20)))
-        let failed = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(error: String(repeating: "Error ", count: 60)))
+        let shortFailed = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(error: "HTTP 500"))
+        let longFailed = QuotaAccount(id: "c", label: "Other", usage: ProviderUsage(error: String(repeating: "Error ", count: 60)))
         let single = height([first])
         let two = height([first, second])
+        let threeShort = height([first, second, shortFailed])
+        let threeLong = height([first, second, longFailed])
         XCTAssertGreaterThan(two, single)
-        XCTAssertLessThan(two - single, 26)
-        XCTAssertEqual(height([first, second, failed]), two, accuracy: 1)
+        XCTAssertGreaterThan(threeShort, two)
+        XCTAssertEqual(threeLong, threeShort, accuracy: 1)
     }
 
     @MainActor
@@ -513,22 +516,35 @@ final class PopOutRoutingTests: XCTestCase {
     }
 
     @MainActor
-    func testSecondaryGeminiAccountHeadingIsRightAligned() throws {
+    func testUniformAccountBlocksAlignHeadingsAndRenderWeeklyPaceTicks() throws {
         let runtime = makeWindowRuntime(defaults: defaults)
+        let claudeFirst = QuotaAccount(
+            id: "claude-1",
+            label: "Personal",
+            usage: ProviderUsage(primary: .init(percent: 0, resetMinutes: 120), weekly: .init(percent: 30, resetMinutes: 5_040)),
+            email: "personal@example.test"
+        )
+        let claudeSecond = QuotaAccount(
+            id: "claude-2",
+            label: "Team",
+            usage: ProviderUsage(primary: .init(percent: 40, resetMinutes: 60), weekly: .init(percent: 60, resetMinutes: 2_520)),
+            email: "team@example.test"
+        )
         let firstID = "auto-111111"
         let secondID = "auto-222222"
         let firstAccount = QuotaAccount(
             id: firstID,
             label: QuotaIdentity.automaticLabel(firstID, product: "Antigravity"),
-            usage: ProviderUsage(weekly: UsageWindow(percent: 25)),
+            usage: ProviderUsage(weekly: UsageWindow(percent: 25, resetMinutes: 5_040)),
             email: "first@example.test"
         )
         let secondAccount = QuotaAccount(
             id: secondID,
             label: QuotaIdentity.automaticLabel(secondID, product: "Antigravity"),
-            usage: ProviderUsage(weekly: UsageWindow(percent: 40)),
+            usage: ProviderUsage(weekly: UsageWindow(percent: 40, resetMinutes: 2_520)),
             email: "second@example.test"
         )
+        runtime.model.claude.accounts = [claudeFirst, claudeSecond]
         runtime.model.gemini.accounts = [firstAccount, secondAccount]
 
         let firstHeading = "Antigravity · first@example.test"
@@ -542,7 +558,7 @@ final class PopOutRoutingTests: XCTestCase {
         let view = CompactPopoverView(model: runtime.model, operations: runtime.operations,
                                       cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
         let host = NSHostingView(rootView: view.providers(PanelTheme(.light)).frame(width: width))
-        let size = NSSize(width: width, height: max(host.fittingSize.height, 200))
+        let size = NSSize(width: width, height: max(host.fittingSize.height, 260))
         let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
                               backing: .buffered, defer: false)
         defer { window.contentView = nil }
@@ -551,44 +567,83 @@ final class PopOutRoutingTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         host.displayIfNeeded()
 
-        func headingWidth(_ text: String) -> CGFloat {
-            NSHostingView(rootView: Text(verbatim: text).font(.system(size: 11)).monospacedDigit().lineLimit(1))
-                .fittingSize.width
-        }
-
         let sublayers = try XCTUnwrap(host.layer?.sublayers)
         let dividers = sublayers
-            .filter { $0.frame.height <= 1.5 && $0.frame.width >= width - 32 }
+            .filter { $0.frame.height <= 1.5 && $0.frame.width >= width - 4 }
             .sorted { $0.frame.minY < $1.frame.minY }
-        guard dividers.count == 3 else {
-            XCTFail("Expected 3 dividers between Claude/Codex, Codex/Gemini, and Gemini accounts, got \(dividers.count)")
+        guard dividers.count == 4 else {
+            XCTFail("Expected 4 full-width dividers between 5 uniform account blocks, got \(dividers.count)")
             return
         }
 
-        let geminiTop = dividers[1].frame.maxY
-        let secondaryDivider = dividers[2].frame
-        let firstWidth = headingWidth(firstHeading)
-        let secondWidth = headingWidth(secondHeading)
+        func headingFrame(minY: CGFloat, maxY: CGFloat, label: String) throws -> CGRect {
+            let blockLayers = sublayers
+                .filter { $0.frame.minY >= minY && $0.frame.maxY <= maxY && $0.frame.height >= 10 }
+                .map(\.frame)
+            let pet = try XCTUnwrap(
+                blockLayers.first { abs($0.minX - 16) <= 1 && abs($0.width - 18) <= 1 && abs($0.height - 13) <= 1 },
+                "Missing pet icon in block \(label) (layers: \(blockLayers))"
+            )
+            let headerRow = blockLayers
+                .filter { abs($0.midY - pet.midY) <= 4 && $0.minX > pet.maxX + 20 && $0.width >= 40 }
+                .sorted { $0.minX < $1.minX }
+            return try XCTUnwrap(
+                headerRow.last,
+                "Missing heading layer in block \(label) (layers: \(blockLayers))"
+            )
+        }
 
-        let firstFrame = try XCTUnwrap(
-            sublayers.first {
-                $0.frame.minY > geminiTop && $0.frame.maxY < secondaryDivider.minY
-                    && $0.frame.height >= 10 && abs($0.frame.width - firstWidth) <= 2
-            }?.frame,
-            "Missing rendered primary Gemini heading: \(firstHeading)"
-        )
-        let secondFrame = try XCTUnwrap(
-            sublayers.first {
-                $0.frame.minY > secondaryDivider.maxY
-                    && $0.frame.height >= 10 && abs($0.frame.width - secondWidth) <= 2
-            }?.frame,
-            "Missing rendered secondary Gemini heading: \(secondHeading)"
-        )
+        let claudeFirstFrame = try headingFrame(minY: 0, maxY: dividers[0].frame.minY, label: "Claude #1")
+        let claudeSecondFrame = try headingFrame(minY: dividers[0].frame.maxY, maxY: dividers[1].frame.minY, label: "Claude #2")
+        XCTAssertEqual(claudeFirstFrame.minX, claudeSecondFrame.minX, accuracy: 2,
+                       "Claude account headings should align on the same leading column")
 
-        XCTAssertGreaterThan(firstFrame.minX, 100)
-        XCTAssertEqual(secondFrame.maxX, firstFrame.maxX, accuracy: 2,
-                       "Secondary Gemini heading should share trailing edge with primary heading (first: \(firstFrame), second: \(secondFrame))")
-        XCTAssertGreaterThan(secondFrame.minX, 100,
-                             "Secondary Gemini heading should be right-aligned, not flush left (second: \(secondFrame))")
+        let firstFrame = try headingFrame(minY: dividers[2].frame.maxY, maxY: dividers[3].frame.minY, label: "Gemini #1")
+        let secondFrame = try headingFrame(minY: dividers[3].frame.maxY, maxY: size.height, label: "Gemini #2")
+        XCTAssertEqual(secondFrame.minX, firstFrame.minX, accuracy: 2,
+                       "Secondary Gemini heading should share leading column with primary heading (first: \(firstFrame), second: \(secondFrame))")
+
+        let firstTick = try XCTUnwrap(
+            sublayers.first {
+                $0.frame.minY > dividers[2].frame.maxY && $0.frame.maxY < dividers[3].frame.minY
+                    && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
+            }?.frame,
+            "Missing weekly pace tick in Gemini #1"
+        )
+        let secondTick = try XCTUnwrap(
+            sublayers.first {
+                $0.frame.minY > dividers[3].frame.maxY
+                    && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
+            }?.frame,
+            "Missing weekly pace tick in Gemini #2"
+        )
+        XCTAssertGreaterThan(secondTick.minX, firstTick.minX,
+                             "75% elapsed pace tick should render further right than 50% elapsed pace tick")
+    }
+
+    func testWeeklyPaceFractionTooltipAndHeaderSubtitleHelpers() throws {
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: nil))
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: 0))
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: -60))
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: 10_080))
+        XCTAssertNil(CompactPopoverView.weeklyPaceFraction(resetMinutes: 12_000))
+        XCTAssertEqual(try XCTUnwrap(CompactPopoverView.weeklyPaceFraction(resetMinutes: 5_040)), 0.5, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(CompactPopoverView.weeklyPaceFraction(resetMinutes: 2_520)), 0.75, accuracy: 0.0001)
+        XCTAssertEqual(try XCTUnwrap(CompactPopoverView.weeklyPaceFraction(resetMinutes: 7_560)), 0.25, accuracy: 0.0001)
+
+        let tooltipWithReset = CompactPopoverView.metricTooltip(percent: 42.6, resetMinutes: 120)
+        XCTAssertTrue(tooltipWithReset.contains("43%"))
+        XCTAssertTrue(tooltipWithReset.contains(UsagePresentation.quotaResetText(120)))
+
+        let tooltipWithoutReset = CompactPopoverView.metricTooltip(percent: 0, resetMinutes: nil)
+        XCTAssertTrue(tooltipWithoutReset.contains("0%"))
+        XCTAssertTrue(tooltipWithoutReset.contains(UsagePresentation.quotaResetText(nil)))
+
+        let fallback = "Updated 1m ago"
+        XCTAssertEqual(CompactPopoverView.headerSubtitle(totalTokens: 0, updatedText: fallback), fallback)
+        XCTAssertEqual(CompactPopoverView.headerSubtitle(totalTokens: -10, updatedText: fallback), fallback)
+        let activeSubtitle = CompactPopoverView.headerSubtitle(totalTokens: 1_500_000, updatedText: fallback)
+        XCTAssertTrue(activeSubtitle.contains("1.5M"))
+        XCTAssertTrue(activeSubtitle.contains("TOKENS"))
     }
 }
