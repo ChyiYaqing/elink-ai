@@ -313,8 +313,9 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertTrue(accounts.first?.label.contains("Antigravity") == true)
         XCTAssertTrue(accounts.last?.label.contains("Gemini CLI") == true)
         let heading = CompactPopoverView.quotaIdentity(local, localEmail: nil).heading
-        XCTAssertTrue(heading?.contains("Antigravity") == true)
-        XCTAssertTrue(heading?.contains("agy@example.test") == true)
+        XCTAssertEqual(heading, "agy@example.test")
+        XCTAssertEqual(UsagePresentation.QuotaOwner(accounts.first, among: accounts).identityCaption, "Antigravity")
+        XCTAssertEqual(CompactPopoverView.accountLabel(accounts.last!, among: accounts), "Gemini CLI · cli@example.test")
         let publicJSON = String(decoding: BridgeSnapshot(gemini: local).jsonData(), as: UTF8.self)
         for secret in ["@example.test", "private-sub", "secret-one"] {
             XCTAssertFalse(publicJSON.contains(secret), "LAN JSON must not expose \(secret)")
@@ -1141,7 +1142,9 @@ final class QuotaAccountTests: XCTestCase {
         var geminiStatus = AgentStatus()
         geminiStatus.accounts = mergedGemini
         XCTAssertEqual(CompactPopoverView.quotaIdentity(geminiStatus, localEmail: nil).heading,
-                       "Antigravity · remote@example.test")
+                       "remote@example.test")
+        XCTAssertEqual(CompactPopoverView.accountLabel(mergedGemini.last!, among: mergedGemini),
+                       "Gemini CLI · local@example.test")
 
         let mergedLegacy = try XCTUnwrap(ClusterManager.mergeAccounts([
             (now, AgentStatus(accounts: [legacyPeer])),

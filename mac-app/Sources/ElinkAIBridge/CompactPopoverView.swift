@@ -292,7 +292,8 @@ struct CompactPopoverView: View {
 
     static func accountLabel(_ account: QuotaAccount, among accounts: [QuotaAccount]) -> String {
         let owner = UsagePresentation.QuotaOwner(account, among: accounts)
-        return [owner.identityCaption, owner.heading, owner.headingSuffix].compactMap { $0 }.joined(separator: " · ")
+        let caption = owner.identityCaption == "Antigravity" ? nil : owner.identityCaption
+        return [caption, owner.heading, owner.headingSuffix].compactMap { $0 }.joined(separator: " · ")
     }
 
     static func quotaIdentity(_ status: AgentStatus, localEmail: String?) -> (heading: String?, loginNote: String?) {
