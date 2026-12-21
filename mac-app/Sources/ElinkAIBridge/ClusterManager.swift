@@ -479,7 +479,7 @@ final class ClusterManager: ObservableObject {
         let online = statuses.filter { now.timeIntervalSince($0.0) < 90 }
         let preferred = Self.preferredUsageStatus(statuses, now: now)
         var value = preferred ?? AgentStatus()
-        if let accounts = Self.mergeAccounts(statuses, now: now), let first = accounts.first {
+        if let accounts = Self.mergeAccounts(statuses, now: now, includesLocalLast: true), let first = accounts.first {
             value.accounts = accounts
             value.quota = first.usage
         }
@@ -510,7 +510,13 @@ final class ClusterManager: ObservableObject {
                 status.accounts = [QuotaIdentity.node(node.nodeID, name: node.nodeName, usage: status.quota)]
             } else {
                 let source = QuotaIdentity.nodeLabel(node.nodeID, name: node.nodeName)
+                let nodeAccountID = "node-" + QuotaIdentity.fingerprint([node.nodeID])
                 status.accounts = status.accounts?.map {
+                    if $0.unidentified == true {
+                        let label = $0.id == nodeAccountID ? $0.label : source
+                        return QuotaAccount(id: nodeAccountID, label: label, usage: $0.usage,
+                                            unidentified: true, sourceNode: source, email: nil)
+                    }
                     var row = $0
                     row.sourceNode = source
                     return row
@@ -522,29 +528,69 @@ final class ClusterManager: ObservableObject {
 
     /// Called separately for each provider. Keep local configuration order (the local
     /// status is appended last), then deterministic order for remote-only accounts.
-    static func mergeAccounts(_ statuses: [(Date, AgentStatus)], now: Date) -> [QuotaAccount]? {
-        var candidates: [String: [(date: Date, account: QuotaAccount)]] = [:]
-        for (date, status) in statuses {
+    static func mergeAccounts(_ statuses: [(Date, AgentStatus)], now: Date,
+                              includesLocalLast: Bool = false) -> [QuotaAccount]? {
+        var candidates: [String: [(date: Date, isLocal: Bool, account: QuotaAccount)]] = [:]
+        let lastIndex = statuses.count - 1
+        for (index, entry) in statuses.enumerated() {
+            let (date, status) = entry
+            let isLocal = includesLocalLast && index == lastIndex
             for account in status.accounts ?? [] where QuotaAccount.valid(id: account.id, label: account.label) {
-                candidates[account.id, default: []].append((date, account.current(at: now)))
+                candidates[account.id, default: []].append((date, isLocal, account.current(at: now)))
             }
         }
         guard !candidates.isEmpty else { return nil }
         let local = statuses.last?.1.accounts?.map(\.id) ?? []
         let ids = local + candidates.keys.filter { !local.contains($0) }.sorted()
         var merged = ids.prefix(32).compactMap { id -> QuotaAccount? in
-            guard let rows = candidates[id],
-                  let status = preferredUsageStatus(rows.map { ($0.date, $0.account.status) },
+            guard let allRows = candidates[id] else { return nil }
+            let identifiedRows = allRows.filter { $0.account.unidentified != true }
+            let rows = identifiedRows.isEmpty ? allRows : identifiedRows
+            guard let status = preferredUsageStatus(rows.map { ($0.date, $0.account.status) },
                                                     now: now, errorFreeTolerance: 0) else { return nil }
-            // Carry the name of the node that supplied the chosen observation.
+            // Carry the name of the node that supplied the chosen observation,
+            // preserving the newest observation time and deterministic tie-breaking.
             var chosen = rows.filter { $0.account.status.quota == status.quota }
-                .sorted { ($0.account.sourceNode ?? "") < ($1.account.sourceNode ?? "") }
+                .sorted { lhs, rhs in
+                    let lhsTime = lhs.account.usage.fetchedAt ?? lhs.date
+                    let rhsTime = rhs.account.usage.fetchedAt ?? rhs.date
+                    if lhsTime != rhsTime { return lhsTime > rhsTime }
+                    if lhs.isLocal != rhs.isLocal { return lhs.isLocal }
+                    let lhsNode = lhs.account.sourceNode ?? ""
+                    let rhsNode = rhs.account.sourceNode ?? ""
+                    if lhsNode != rhsNode { return lhsNode < rhsNode }
+                    switch (lhs.account.email, rhs.account.email) {
+                    case let (l?, r?) where l != r: return l < r
+                    case (.some, .none): return true
+                    case (.none, .some): return false
+                    default: break
+                    }
+                    return lhs.account.label < rhs.account.label
+                }
                 .first?.account
-            // Peers never send the email; keep this Mac's own when theirs is newer.
-            chosen?.email = rows.compactMap(\.account.email).first
-            // An older peer can supply fresher usage but only a generic label.
-            if let labeled = rows.first(where: { $0.account.geminiProduct != nil }) {
-                chosen?.label = labeled.account.label
+            if chosen?.unidentified == true {
+                chosen?.email = nil
+            } else {
+                if chosen?.email == nil {
+                    let emailRows = rows.filter { $0.account.unidentified != true && $0.account.email != nil }
+                    if let localEmail = emailRows.first(where: \.isLocal)?.account.email {
+                        chosen?.email = localEmail
+                    } else {
+                        chosen?.email = emailRows.max { lhs, rhs in
+                            let lhsTime = lhs.account.usage.fetchedAt ?? lhs.date
+                            let rhsTime = rhs.account.usage.fetchedAt ?? rhs.date
+                            if lhsTime != rhsTime { return lhsTime < rhsTime }
+                            let lhsNode = lhs.account.sourceNode ?? ""
+                            let rhsNode = rhs.account.sourceNode ?? ""
+                            if lhsNode != rhsNode { return lhsNode > rhsNode }
+                            return (lhs.account.email ?? "") > (rhs.account.email ?? "")
+                        }?.account.email
+                    }
+                }
+                // An older peer can supply fresher usage but only a generic label.
+                if let labeled = rows.first(where: { $0.account.geminiProduct != nil }) {
+                    chosen?.label = labeled.account.label
+                }
             }
             return chosen
         }

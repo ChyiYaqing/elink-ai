@@ -377,11 +377,20 @@ struct ProviderCard: View {
     let status: AgentStatus
     let theme: PanelTheme
     var localAccount: (caption: String, email: String)?
+    var localAccountProduct: String? = nil
     var cost: CostSummary?
     // Code Assist may report a daily quota while Antigravity reports a 5h pool.
     var primaryIsFiveHour = true
     let onOpenStats: () -> Void
     @State private var hovering = false
+
+    var showsLocalAccountHeading: Bool {
+        guard let localAccount else { return false }
+        return status.accounts?.contains { account in
+            account.email == localAccount.email
+                && (localAccountProduct == nil || account.geminiProduct == localAccountProduct)
+        } != true
+    }
 
     var anonymousQuotaHeading: String? {
         guard localAccount != nil, status.quota.hasWindows || status.error != nil else { return nil }
@@ -400,7 +409,7 @@ struct ProviderCard: View {
                         .foregroundStyle(theme.textTertiary)
                         .opacity(hovering ? 1 : 0)
                 }
-                if let localAccount, status.accounts?.contains(where: { $0.email == localAccount.email }) != true {
+                if let localAccount, showsLocalAccountHeading {
                     accountHeading(localAccount.email, caption: localAccount.caption)
                 }
                 if let accounts = status.accounts, !accounts.isEmpty {

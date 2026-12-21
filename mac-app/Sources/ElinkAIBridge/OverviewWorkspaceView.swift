@@ -37,7 +37,8 @@ struct OverviewWorkspaceView: View {
                                      accent: PanelTheme.geminiColor(dark: theme.dark), status: model.gemini,
                                      theme: theme, localAccount: model.localAccounts.antigravity.map {
                                          (tr("本机 Antigravity 登录", "Local Antigravity login"), $0)
-                                     }, cost: model.geminiCost, primaryIsFiveHour: false) { selectProvider("gemini") }
+                                     }, localAccountProduct: "Antigravity", cost: model.geminiCost,
+                                     primaryIsFiveHour: false) { selectProvider("gemini") }
                     }
                 }
                 HStack(alignment: .top, spacing: 12) {

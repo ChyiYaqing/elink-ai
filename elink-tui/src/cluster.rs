@@ -174,6 +174,22 @@ struct ClusterQuotaAccount {
     unidentified: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     source_node: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_optional_email"
+    )]
+    email: Option<String>,
+}
+
+fn decode_optional_email<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .and_then(crate::account_crypto::normalize_email))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -2303,6 +2319,7 @@ impl ClusterAgentStatus {
                 },
                 unidentified: (row.identity_known == Some(false)).then_some(true),
                 source_node: None,
+                email: None,
             })
             .filter_map(ClusterQuotaAccount::sanitized)
             .take(ACCOUNT_CAP)
@@ -2363,6 +2380,13 @@ impl ClusterQuotaAccount {
             self.label = format!("Account {:02X}{:02X}{:02X}", hash[0], hash[1], hash[2]);
         }
         self.source_node = self.source_node.filter(|name| valid_label(name));
+        self.email = if self.unidentified == Some(true) {
+            None
+        } else {
+            self.email
+                .as_deref()
+                .and_then(crate::account_crypto::normalize_email)
+        };
         Some(self)
     }
 
@@ -2390,6 +2414,7 @@ impl ClusterQuotaAccount {
             usage,
             unidentified: Some(true),
             source_node: None,
+            email: None,
         }
     }
 
@@ -2566,13 +2591,14 @@ fn aggregate_provider(
     result
 }
 
-fn aggregate_quota(
+fn merge_quota_accounts(
     statuses: &[(&ClusterLiveStatus, &ClusterAgentStatus)],
     local_id: &str,
     now: i64,
-) -> ProviderStatus {
+) -> Vec<ClusterQuotaAccount> {
     let mut local = Vec::new();
     let mut best = BTreeMap::<String, (f64, ClusterQuotaAccount)>::new();
+    let mut best_email = BTreeMap::<String, (bool, f64, String, String)>::new();
     for &(node, status) in statuses {
         let mut rows = status.accounts.clone().unwrap_or_default();
         if rows.is_empty() && status.quota.has_windows() {
@@ -2592,11 +2618,25 @@ fn aggregate_quota(
             }
         }
         for mut row in rows {
-            if node.node_id == local_id {
+            let is_local = node.node_id == local_id;
+            if is_local {
                 local.push(row.id.clone());
             }
             row.usage.advance(now, node.observed_at);
             let fetched = row.usage.fetched_at.unwrap_or(node.observed_at);
+            if row.unidentified != Some(true) {
+                if let Some(email) = row.email.as_ref() {
+                    let candidate = (is_local, fetched, node.node_id.clone(), email.clone());
+                    let replace = best_email.get(&row.id).is_none_or(|old| {
+                        (candidate.0, candidate.1) > (old.0, old.1)
+                            || ((candidate.0, candidate.1) == (old.0, old.1)
+                                && (&candidate.2, &candidate.3) < (&old.2, &old.3))
+                    });
+                    if replace {
+                        best_email.insert(row.id.clone(), candidate);
+                    }
+                }
+            }
             // Compare whole observations, never individual windows. A failed
             // poll without usable quota cannot evict another node's good data.
             let rank = |time: f64, value: &ClusterQuotaAccount| {
@@ -2614,17 +2654,32 @@ fn aggregate_quota(
             }
         }
     }
-    let mut ordered = Vec::new();
-    for id in local {
-        if let Some(entry) = best.remove(&id) {
-            ordered.push(entry);
+    for (id, (_, row)) in &mut best {
+        if row.unidentified == Some(true) {
+            row.email = None;
+        } else if row.email.is_none() {
+            row.email = best_email.get(id).map(|(_, _, _, email)| email.clone());
         }
     }
-    ordered.extend(best.into_values());
-    let accounts: Vec<_> = ordered
+    let mut ordered = Vec::new();
+    for id in local {
+        if let Some((_, row)) = best.remove(&id) {
+            ordered.push(row);
+        }
+    }
+    ordered.extend(best.into_values().map(|(_, row)| row));
+    ordered.truncate(ACCOUNT_CAP);
+    ordered
+}
+
+fn aggregate_quota(
+    statuses: &[(&ClusterLiveStatus, &ClusterAgentStatus)],
+    local_id: &str,
+    now: i64,
+) -> ProviderStatus {
+    let accounts: Vec<_> = merge_quota_accounts(statuses, local_id, now)
         .into_iter()
-        .take(ACCOUNT_CAP)
-        .map(|(_, row)| row.into_public())
+        .map(ClusterQuotaAccount::into_public)
         .collect();
     if let Some(first) = accounts.first() {
         return ProviderStatus {
@@ -3144,7 +3199,7 @@ mod tests {
             "codex": {
                 "primary": {"percent": 25.0},
                 "accounts": [
-                    {"id": "auto-1111", "label": "Mac A", "sourceNode": "MacBook", "usage": {
+                    {"id": "auto-1111", "label": "Mac A", "sourceNode": "MacBook", "email": " User@Example.Test ", "usage": {
                         "primary": {"percent": 25.0, "resetMinutes": 50, "resetAt": 1797153000.0},
                         "weekly": {"percent": 42.0, "resetMinutes": 120, "resetAt": 1797157200.0},
                         "scopedLimits": [{"id":"opus", "title":"Opus", "window": {
@@ -3154,6 +3209,7 @@ mod tests {
                         "creditBalance": 0.0, "fetchedAt": 1797149999.5, "isCached": true, "error": "429"
                     }},
                     {"id": "node-2", "label": "Mac B", "unidentified": true,
+                     "email": "ignored-unidentified@example.test",
                      "path": "/private/file", "usage": {"primary": {"percent": 95.0},
                         "quotaSource":"private-token", "quotaOwnerID":"private-user"}},
                     {"id":"auto-3333", "label":"private@example.com", "sourceNode":"private@host", "usage":{}},
@@ -3168,15 +3224,81 @@ mod tests {
         assert_eq!(rows.len(), 3);
         assert_eq!(rows[2]["id"], "auto-3333");
         assert!(rows[2]["label"].as_str().unwrap().starts_with("Account "));
-        assert_eq!(rows[0], value["codex"]["accounts"][0]);
+        assert!(rows[2].get("sourceNode").is_none());
+        let mut expected_first = value["codex"]["accounts"][0].clone();
+        expected_first["email"] = serde_json::json!("user@example.test");
+        assert_eq!(rows[0], expected_first);
         assert_eq!(rows[1]["unidentified"], true);
+        assert!(rows[1].get("email").is_none());
+        assert!(rows[1].get("path").is_none());
         assert_eq!(rows[1]["usage"]["primary"]["percent"], 95.0);
+        assert!(rows[1]["usage"].get("quotaSource").is_none());
+        assert!(rows[1]["usage"].get("quotaOwnerID").is_none());
         assert!(!relayed.to_string().contains("private"));
         // Old Linux agents omit accounts and the arrays Swift requires.
         assert!(relayed["claude"].get("accounts").is_none());
         assert_eq!(relayed["claude"]["weekly"]["percent"], 72.0);
         assert_eq!(relayed["claude"]["scopedLimits"], serde_json::json!([]));
         assert_eq!(relayed["claude"]["unpricedModels"], serde_json::json!([]));
+    }
+
+    #[test]
+    fn relay_normalizes_emails_merges_across_nodes_and_keeps_public_status_opaque() {
+        let now = 1_797_150_000;
+        let older_peer: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeID": "older", "nodeName": "OldMac", "observedAt": now,
+            "claude": {"accounts": [
+                {"id": "auto-shared", "label": "Account SHARED", "usage": {
+                    "primary": {"percent": 60.0}, "fetchedAt": now - 5
+                }}
+            ]},
+            "codex": {}
+        }))
+        .unwrap();
+        let newer_peer: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeID": "newer", "nodeName": "NewMac", "observedAt": now - 10,
+            "claude": {"accounts": [
+                {"id": "auto-shared", "label": "Account SHARED", "email": " Team@Example.Test ", "usage": {
+                    "primary": {"percent": 40.0}, "fetchedAt": now - 30
+                }},
+                {"id": "auto-bad", "label": "Account BAD", "email": "not valid@example.test", "usage": {
+                    "primary": {"percent": 15.0}, "fetchedAt": now - 10
+                }},
+                {"id": "auto-num", "label": "Account NUM", "email": 42, "usage": {
+                    "primary": {"percent": 20.0}, "fetchedAt": now - 12
+                }},
+                {"id": "auto-obj", "label": "Account OBJ", "email": {"nested": "a@b.c"}, "usage": {
+                    "primary": {"percent": 25.0}, "fetchedAt": now - 14
+                }}
+            ]},
+            "codex": {}
+        }))
+        .unwrap();
+        let relayed = serde_json::to_value(&newer_peer).unwrap();
+        let relayed_rows = relayed["claude"]["accounts"].as_array().unwrap();
+        assert_eq!(relayed_rows[0]["email"], "team@example.test");
+        assert!(relayed_rows[1].get("email").is_none());
+        assert!(relayed_rows[2].get("email").is_none());
+        assert!(relayed_rows[3].get("email").is_none());
+
+        let statuses = [
+            (&older_peer, &older_peer.claude),
+            (&newer_peer, &newer_peer.claude),
+        ];
+        let merged = merge_quota_accounts(&statuses, "local", now);
+        let shared = merged.iter().find(|row| row.id == "auto-shared").unwrap();
+        assert_eq!(shared.usage.quota.primary.percent, Some(60.0));
+        assert_eq!(shared.email.as_deref(), Some("team@example.test"));
+
+        let public_account = shared.clone().into_public();
+        let public_json = serde_json::to_string(&public_account).unwrap();
+        assert!(!public_json.contains("email"));
+        assert!(!public_json.contains("team@example.test"));
+
+        let public_status = aggregate_quota(&statuses, "local", now);
+        let status_json = serde_json::to_string(&public_status.accounts).unwrap();
+        assert!(!status_json.contains("email"));
+        assert!(!status_json.contains("team@example.test"));
     }
 
     #[test]
