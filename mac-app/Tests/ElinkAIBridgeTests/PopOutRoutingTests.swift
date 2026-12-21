@@ -511,4 +511,84 @@ final class PopOutRoutingTests: XCTestCase {
             }
         }
     }
+
+    @MainActor
+    func testSecondaryGeminiAccountHeadingIsRightAligned() throws {
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let firstID = "auto-111111"
+        let secondID = "auto-222222"
+        let firstAccount = QuotaAccount(
+            id: firstID,
+            label: QuotaIdentity.automaticLabel(firstID, product: "Antigravity"),
+            usage: ProviderUsage(weekly: UsageWindow(percent: 25)),
+            email: "first@example.test"
+        )
+        let secondAccount = QuotaAccount(
+            id: secondID,
+            label: QuotaIdentity.automaticLabel(secondID, product: "Antigravity"),
+            usage: ProviderUsage(weekly: UsageWindow(percent: 40)),
+            email: "second@example.test"
+        )
+        runtime.model.gemini.accounts = [firstAccount, secondAccount]
+
+        let firstHeading = "Antigravity · first@example.test"
+        let secondHeading = "Antigravity · second@example.test"
+        XCTAssertEqual(CompactPopoverView.quotaIdentity(runtime.model.gemini, localEmail: nil).heading, firstHeading)
+        let secondOwner = UsagePresentation.QuotaOwner(secondAccount, among: [firstAccount, secondAccount])
+        XCTAssertEqual([secondOwner.identityCaption, secondOwner.heading, secondOwner.headingSuffix]
+            .compactMap { $0 }.joined(separator: " · "), secondHeading)
+
+        let width: CGFloat = 372
+        let view = CompactPopoverView(model: runtime.model, operations: runtime.operations,
+                                      cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
+        let host = NSHostingView(rootView: view.providers(PanelTheme(.light)).frame(width: width))
+        let size = NSSize(width: width, height: max(host.fittingSize.height, 200))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer { window.contentView = nil }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+
+        func headingWidth(_ text: String) -> CGFloat {
+            NSHostingView(rootView: Text(verbatim: text).font(.system(size: 11)).monospacedDigit().lineLimit(1))
+                .fittingSize.width
+        }
+
+        let sublayers = try XCTUnwrap(host.layer?.sublayers)
+        let dividers = sublayers
+            .filter { $0.frame.height <= 1.5 && $0.frame.width >= width - 32 }
+            .sorted { $0.frame.minY < $1.frame.minY }
+        guard dividers.count == 3 else {
+            XCTFail("Expected 3 dividers between Claude/Codex, Codex/Gemini, and Gemini accounts, got \(dividers.count)")
+            return
+        }
+
+        let geminiTop = dividers[1].frame.maxY
+        let secondaryDivider = dividers[2].frame
+        let firstWidth = headingWidth(firstHeading)
+        let secondWidth = headingWidth(secondHeading)
+
+        let firstFrame = try XCTUnwrap(
+            sublayers.first {
+                $0.frame.minY > geminiTop && $0.frame.maxY < secondaryDivider.minY
+                    && $0.frame.height >= 10 && abs($0.frame.width - firstWidth) <= 2
+            }?.frame,
+            "Missing rendered primary Gemini heading: \(firstHeading)"
+        )
+        let secondFrame = try XCTUnwrap(
+            sublayers.first {
+                $0.frame.minY > secondaryDivider.maxY
+                    && $0.frame.height >= 10 && abs($0.frame.width - secondWidth) <= 2
+            }?.frame,
+            "Missing rendered secondary Gemini heading: \(secondHeading)"
+        )
+
+        XCTAssertGreaterThan(firstFrame.minX, 100)
+        XCTAssertEqual(secondFrame.maxX, firstFrame.maxX, accuracy: 2,
+                       "Secondary Gemini heading should share trailing edge with primary heading (first: \(firstFrame), second: \(secondFrame))")
+        XCTAssertGreaterThan(secondFrame.minX, 100,
+                             "Secondary Gemini heading should be right-aligned, not flush left (second: \(secondFrame))")
+    }
 }
