@@ -1,18 +1,36 @@
 import Foundation
 
-/// Deliberately separate the cluster/wire type from the local input configuration.
-/// Only a safe label and opaque ID travel with quota, never an email, path or login.
 struct QuotaAccount: Codable, Equatable, Identifiable {
     let id: String
     var label: String
     var usage: ProviderUsage
     var unidentified: Bool? = nil
     var sourceNode: String? = nil
-    /// Local display only; deliberately absent from CodingKeys.
     var email: String? = nil
 
     enum CodingKeys: String, CodingKey {
-        case id, label, usage, unidentified, sourceNode
+        case id, label, usage, unidentified, sourceNode, email
+    }
+
+    init(id: String, label: String, usage: ProviderUsage,
+         unidentified: Bool? = nil, sourceNode: String? = nil, email: String? = nil) {
+        self.id = id
+        self.label = label
+        self.usage = usage
+        self.unidentified = unidentified
+        self.sourceNode = sourceNode
+        self.email = unidentified == true ? nil : email.flatMap(AccountCrypto.normalizedEmail)
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        id = try container.decode(String.self, forKey: .id)
+        label = try container.decode(String.self, forKey: .label)
+        usage = try container.decode(ProviderUsage.self, forKey: .usage)
+        unidentified = try container.decodeIfPresent(Bool.self, forKey: .unidentified)
+        sourceNode = try container.decodeIfPresent(String.self, forKey: .sourceNode)
+        email = unidentified == true
+            ? nil : try container.decodeIfPresent(String.self, forKey: .email).flatMap(AccountCrypto.normalizedEmail)
     }
 
     var displayName: String { email ?? label }

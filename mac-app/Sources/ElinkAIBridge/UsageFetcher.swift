@@ -432,7 +432,7 @@ final class UsageFetcher {
               QuotaIdentity.account("claude-oauth", parts: [account["accountUuid"] as? String,
                                                             account["organizationUuid"] as? String]) == ownerID
         else { return nil }
-        return account["emailAddress"] as? String
+        return (account["emailAddress"] as? String).flatMap(AccountCrypto.normalizedEmail)
     }
 
     /// Explicit profiles must not fall back to the global statusline.
@@ -724,7 +724,7 @@ final class UsageFetcher {
                                    localOwner: owner, requestScope: credentials.account)
         if value.quotaOwnerID == owner {
             let profile = Self.jwtClaims(credentials.token)?["https://api.openai.com/profile"] as? [String: Any]
-            value.accountEmail = profile?["email"] as? String
+            value.accountEmail = (profile?["email"] as? String).flatMap(AccountCrypto.normalizedEmail)
         }
         return value
     }
@@ -1031,6 +1031,7 @@ final class UsageFetcher {
         let refreshToken: String?
         let expiresAt: Date?
         var quotaSubject: String? = nil
+        var email: String? = nil
 
         var cacheIdentity: String {
             if let refreshToken, !refreshToken.isEmpty { return "refresh:\(refreshToken)" }
@@ -1061,13 +1062,18 @@ final class UsageFetcher {
         }
         let claims = (json["id_token"] as? String).flatMap(jwtClaims)
         let issuer = claims?["iss"] as? String
-        let subject = (issuer == "https://accounts.google.com" || issuer == "accounts.google.com")
-            ? claims?["sub"] as? String : nil
+        let isGoogleIssuer = issuer == "https://accounts.google.com" || issuer == "accounts.google.com"
+        let subject = isGoogleIssuer ? claims?["sub"] as? String : nil
+        let emailUnverified = (claims?["email_verified"] as? Bool) == false
+            || (claims?["email_verified"] as? String)?.lowercased() == "false"
+        let email = (isGoogleIssuer && !emailUnverified)
+            ? (claims?["email"] as? String).flatMap(AccountCrypto.normalizedEmail) : nil
         return .success(GeminiCredentials(
             accessToken: accessToken,
             refreshToken: refreshToken,
             expiresAt: expiresAt,
-            quotaSubject: subject
+            quotaSubject: subject,
+            email: email
         ))
     }
 
@@ -1381,8 +1387,12 @@ final class UsageFetcher {
         var owner: String? { QuotaIdentity.account("gemini-code-assist", parts: [creds.quotaSubject, projectID]) }
         func attributed(_ usage: ProviderUsage) -> ProviderUsage {
             guard useEnvironment else { return usage } // Explicit file profiles retain their own binding.
-            return automaticUsage(usage, source: "gemini-code-assist", credential: identity,
-                                  localOwner: owner, requestScope: projectID)
+            var value = automaticUsage(usage, source: "gemini-code-assist", credential: identity,
+                                       localOwner: owner, requestScope: projectID)
+            if let owner, value.quotaOwnerID == owner {
+                value.accountEmail = creds.email
+            }
+            return value
         }
         guard let token = resolveGeminiAccessToken(creds, forceRefresh: forceRefresh) else {
             return attributed(ProviderUsage(error: CredentialError.expiredGeminiCredentials.localizedDescription))
@@ -1441,7 +1451,7 @@ final class UsageFetcher {
         let hasReset = usage.primary.resetAt != nil || usage.weekly.resetAt != nil
         let age = now.timeIntervalSince(modified)
         if !hasReset && age > 6 * 3600 { return nil }
-        let email = json["email"] as? String
+        let email = (json["email"] as? String).flatMap(AccountCrypto.normalizedEmail)
         var value = QuotaIdentity.bound(usage, source: "antigravity-statusline",
                                         ownerID: QuotaIdentity.antigravity(email: email))
         if value.quotaOwnerID != nil { value.accountEmail = email }

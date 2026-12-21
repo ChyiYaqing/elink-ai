@@ -540,8 +540,9 @@ final class ClusterManager: ObservableObject {
             var chosen = rows.filter { $0.account.status.quota == status.quota }
                 .sorted { ($0.account.sourceNode ?? "") < ($1.account.sourceNode ?? "") }
                 .first?.account
-            // Peers never send the email; keep this Mac's own when theirs is newer.
-            chosen?.email = rows.compactMap(\.account.email).first
+            if chosen?.email == nil {
+                chosen?.email = rows.reversed().compactMap(\.account.email).first
+            }
             // An older peer can supply fresher usage but only a generic label.
             if let labeled = rows.first(where: { $0.account.geminiProduct != nil }) {
                 chosen?.label = labeled.account.label

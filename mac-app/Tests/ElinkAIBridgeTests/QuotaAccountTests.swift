@@ -248,11 +248,18 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertNil(fetcher.localAccounts.claude)
         XCTAssertNil(fetcher.localAccounts.antigravity)
         let publicJSON = String(decoding: snapshot.jsonData(), as: UTF8.self)
-        let wire = String(decoding: try ClusterCrypto.encoder.encode(snapshot), as: UTF8.self)
-        for forbidden in ["private", "quotaSource", "quotaOwnerID", "test-codex-user", token] {
+        let wireData = try ClusterCrypto.encoder.encode(snapshot)
+        let wire = String(decoding: wireData, as: UTF8.self)
+        for forbidden in ["private", "@example.test", "quotaSource", "quotaOwnerID", "test-codex-user", token] {
             XCTAssertFalse(publicJSON.contains(forbidden), "LAN JSON must not expose \(forbidden)")
+        }
+        for forbidden in ["quotaSource", "quotaOwnerID", "test-codex-user", "private-token",
+                          "private-account", "private-org", "private-workspace", token] {
             XCTAssertFalse(wire.contains(forbidden), "Cluster wire must not expose unprotected account material")
         }
+        let decoded = try ClusterCrypto.decoder.decode(BridgeSnapshot.self, from: wireData)
+        XCTAssertEqual([decoded.claude, decoded.codex, decoded.gemini].map { $0.accounts?.first?.email },
+                       ["private-claude@example.test", "private-codex@example.test", "private@example.test"])
         let rawGemini = try XCTUnwrap(QuotaIdentity.antigravity(email: "private@example.test"))
         XCTAssertNotEqual(rawGemini, snapshot.gemini.accounts?.first?.id)
         XCTAssertEqual(snapshot.gemini.accounts?.first?.id, ClusterCrypto.protectedQuotaID(rawGemini))
@@ -308,11 +315,16 @@ final class QuotaAccountTests: XCTestCase {
         let heading = CompactPopoverView.quotaIdentity(local, localEmail: nil).heading
         XCTAssertTrue(heading?.contains("Antigravity") == true)
         XCTAssertTrue(heading?.contains("agy@example.test") == true)
-        let wire = try ClusterCrypto.encoder.encode(local)
+        let publicJSON = String(decoding: BridgeSnapshot(gemini: local).jsonData(), as: UTF8.self)
         for secret in ["@example.test", "private-sub", "secret-one"] {
+            XCTAssertFalse(publicJSON.contains(secret), "LAN JSON must not expose \(secret)")
+        }
+        let wire = try ClusterCrypto.encoder.encode(local)
+        for secret in ["private-sub", "secret-one", "quotaSource", "quotaOwnerID"] {
             XCTAssertFalse(String(decoding: wire, as: UTF8.self).contains(secret))
         }
         let remote = try ClusterCrypto.decoder.decode(AgentStatus.self, from: wire)
+        XCTAssertEqual(remote.accounts?.map(\.email), ["agy@example.test", "cli@example.test"])
         var cli = refresh(try geminiDevice(agy: false, project: "one")).gemini
         XCTAssertEqual(cli.accounts?.count, 1)
         XCTAssertEqual(cli.primary.percent, 50)
@@ -597,9 +609,10 @@ final class QuotaAccountTests: XCTestCase {
         func mergedWithPeer() throws -> [QuotaAccount] {
             var peer = refresh(fetcher).gemini
             peer.accounts?[0].usage.fetchedAt = now
+            XCTAssertFalse(String(decoding: BridgeSnapshot(gemini: peer).jsonData(), as: UTF8.self).contains("@example.test"))
             let wire = try ClusterCrypto.encoder.encode(peer)
-            XCTAssertFalse(String(decoding: wire, as: UTF8.self).contains("@example.test"))
             let remote = try ClusterCrypto.decoder.decode(AgentStatus.self, from: wire)
+            XCTAssertEqual(remote.accounts?.first?.email, email.lowercased())
             let nodes = [("mini", remote), ("air", local)].map { node, status in
                 ClusterLiveStatus(nodeID: node, nodeName: node, observedAt: now,
                                   claude: AgentStatus(), codex: AgentStatus(), gemini: status)
@@ -929,6 +942,154 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(gemini.count, 2)
         XCTAssertEqual(Set(gemini.map(\.id)).count, 2)
         XCTAssertTrue(gemini.allSatisfy { $0.unidentified == true })
+    }
+
+    func testQuotaAccountNormalizesAndDropsMalformedEmailsOnInitAndDecode() throws {
+        let initialized = QuotaAccount(id: "auto-abc123", label: "Account ABC123",
+                                       usage: ProviderUsage(), email: "  User@Example.Test \n")
+        XCTAssertEqual(initialized.email, "user@example.test")
+        let invalidInit = QuotaAccount(id: "auto-abc123", label: "Account ABC123",
+                                       usage: ProviderUsage(), email: "not-an-email")
+        XCTAssertNil(invalidInit.email)
+        let unidentifiedInit = QuotaAccount(id: "node-abc123", label: "Mac",
+                                            usage: ProviderUsage(), unidentified: true, email: "user@example.test")
+        XCTAssertNil(unidentifiedInit.email)
+
+        let baseUsage = try XCTUnwrap(JSONSerialization.jsonObject(
+            with: try ClusterCrypto.encoder.encode(ProviderUsage())
+        ) as? [String: Any])
+        let validPayload = try JSONSerialization.data(withJSONObject: [
+            "id": "auto-abc123", "label": "Account ABC123", "usage": baseUsage, "email": "  Upper@Example.Test ",
+        ])
+        let decodedValid = try ClusterCrypto.decoder.decode(QuotaAccount.self, from: validPayload)
+        XCTAssertEqual(decodedValid.email, "upper@example.test")
+
+        let unidentifiedPayload = try JSONSerialization.data(withJSONObject: [
+            "id": "node-abc123", "label": "Mac", "unidentified": true, "usage": baseUsage, "email": "user@example.test",
+        ])
+        let decodedUnidentified = try ClusterCrypto.decoder.decode(QuotaAccount.self, from: unidentifiedPayload)
+        XCTAssertNil(decodedUnidentified.email)
+
+        for malformed in ["bad@", "no-at", "a@b@c", "with space@example.test", ""] {
+            let payload = try JSONSerialization.data(withJSONObject: [
+                "id": "auto-abc123", "label": "Account ABC123", "usage": baseUsage, "email": malformed,
+            ])
+            let decoded = try ClusterCrypto.decoder.decode(QuotaAccount.self, from: payload)
+            XCTAssertNil(decoded.email, "Malformed email \(malformed) must decode to nil")
+        }
+    }
+
+    func testRemoteOnlyAccountShowsSyncedEmailAndFallsBackToLabelForOlderPeer() throws {
+        let now = Date()
+        let remoteAgyID = "auto-111111"
+        let legacyPeerID = "auto-222222"
+        let localCLIID = "auto-333333"
+
+        let remoteAgy = QuotaAccount(
+            id: remoteAgyID,
+            label: QuotaIdentity.automaticLabel(remoteAgyID, product: "Antigravity"),
+            usage: ProviderUsage(weekly: UsageWindow(percent: 45), fetchedAt: now),
+            email: " Remote@Example.Test "
+        )
+        let legacyPeer = QuotaAccount(
+            id: legacyPeerID,
+            label: QuotaIdentity.automaticLabel(legacyPeerID),
+            usage: ProviderUsage(primary: UsageWindow(percent: 60), fetchedAt: now),
+            email: nil
+        )
+        let localCLI = QuotaAccount(
+            id: localCLIID,
+            label: QuotaIdentity.automaticLabel(localCLIID, product: "Gemini CLI"),
+            usage: ProviderUsage(primary: UsageWindow(percent: 25), fetchedAt: now),
+            email: "local@example.test"
+        )
+
+        let remoteWire = try ClusterCrypto.encoder.encode(AgentStatus(accounts: [remoteAgy]))
+        let remoteDecoded = try ClusterCrypto.decoder.decode(AgentStatus.self, from: remoteWire)
+        let mergedGemini = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, remoteDecoded),
+            (now, AgentStatus(accounts: [localCLI])),
+        ], now: now))
+        XCTAssertEqual(mergedGemini.first?.id, remoteAgyID)
+        XCTAssertEqual(mergedGemini.first?.displayName, "remote@example.test")
+
+        let owner = UsagePresentation.QuotaOwner(mergedGemini.first, among: mergedGemini)
+        XCTAssertEqual(owner.heading, "remote@example.test")
+        XCTAssertEqual(owner.identityCaption, "Antigravity")
+        var geminiStatus = AgentStatus()
+        geminiStatus.accounts = mergedGemini
+        XCTAssertEqual(CompactPopoverView.quotaIdentity(geminiStatus, localEmail: nil).heading,
+                       "Antigravity · remote@example.test")
+
+        let mergedLegacy = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [legacyPeer])),
+        ], now: now))
+        XCTAssertNil(mergedLegacy.first?.email)
+        XCTAssertEqual(mergedLegacy.first?.displayName, QuotaIdentity.automaticLabel(legacyPeerID))
+        let legacyOwner = UsagePresentation.QuotaOwner(mergedLegacy.first, among: mergedLegacy)
+        XCTAssertEqual(legacyOwner.heading, QuotaIdentity.automaticLabel(legacyPeerID))
+    }
+
+    func testGeminiCLIExtractsVerifiedGoogleEmailAndIgnoresUnverifiedOrForeignIssuer() throws {
+        func fetchEmail(claims: [String: Any]) throws -> (credEmail: String?, accountEmail: String?) {
+            let credsData = try JSONSerialization.data(withJSONObject: [
+                "access_token": "gemini-secret-token",
+                "id_token": try jwt(claims),
+            ])
+            let parsed = try UsageFetcher.geminiCredentials(fileData: credsData).get()
+            let fetcher = UsageFetcher(
+                claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+                codexCredentialsProvider: { .failure(.missingCodexFile) },
+                claudeConfigProvider: { nil },
+                claudeStatuslinePath: root.appendingPathComponent("missing").path,
+                geminiCredentialsProvider: { .success(parsed) },
+                antigravityStatuslinePath: root.appendingPathComponent("missing-agy").path,
+                antigravityUsageProvider: { nil },
+                requestHandler: { [self] request in
+                    if request.url?.path.hasSuffix(":loadCodeAssist") == true {
+                        return outcome(#"{"cloudaicompanionProject":"proj-1"}"#)
+                    }
+                    return outcome(#"{"buckets":[{"modelId":"gemini-pro","remainingFraction":0.6}]}"#)
+                }
+            )
+            let snapshot = refresh(fetcher)
+            return (parsed.email, snapshot.gemini.accounts?.first?.email)
+        }
+
+        let valid = try fetchEmail(claims: [
+            "iss": "https://accounts.google.com",
+            "sub": "sub-1",
+            "email": " Gemini.CLI@Example.Test ",
+            "email_verified": true,
+        ])
+        XCTAssertEqual(valid.credEmail, "gemini.cli@example.test")
+        XCTAssertEqual(valid.accountEmail, "gemini.cli@example.test")
+
+        let bareIssuer = try fetchEmail(claims: [
+            "iss": "accounts.google.com",
+            "sub": "sub-2",
+            "email": "bare@example.test",
+        ])
+        XCTAssertEqual(bareIssuer.credEmail, "bare@example.test")
+        XCTAssertEqual(bareIssuer.accountEmail, "bare@example.test")
+
+        let unverified = try fetchEmail(claims: [
+            "iss": "https://accounts.google.com",
+            "sub": "sub-3",
+            "email": "unverified@example.test",
+            "email_verified": false,
+        ])
+        XCTAssertNil(unverified.credEmail)
+        XCTAssertNil(unverified.accountEmail)
+
+        let foreign = try fetchEmail(claims: [
+            "iss": "https://evil.example.test",
+            "sub": "sub-4",
+            "email": "foreign@example.test",
+            "email_verified": true,
+        ])
+        XCTAssertNil(foreign.credEmail)
+        XCTAssertNil(foreign.accountEmail)
     }
 
 }
