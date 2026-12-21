@@ -24,9 +24,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- Gemini CLI now extracts verified Google `id_token` emails for account
-  attribution without hiding a separate Antigravity local login heading when
-  both products use the same Google account.
+- Gemini CLI now extracts Google `id_token` emails (excluding addresses marked
+  unverified) for account attribution without hiding a separate Antigravity
+  local login heading when both products use the same Google account.
 - Terminated Antigravity subagents (`manage_subagents` `kill` and `kill_all`)
   stay marked offline instead of inheriting a live indicator from their parent.
 
