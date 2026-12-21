@@ -201,7 +201,8 @@ struct CompactPopoverView: View {
             return isFiveHour ? "5h" : tr("主额度", "Primary")
         }
         if account?.geminiProduct == "Antigravity" { return "5h" }
-        if account?.geminiProduct == "Gemini CLI" || account?.unidentified == true {
+        if account != nil { return tr("主额度", "Primary") }
+        if let reset = status?.primary.resetMinutes, reset > 300 {
             return tr("主额度", "Primary")
         }
         return "5h"

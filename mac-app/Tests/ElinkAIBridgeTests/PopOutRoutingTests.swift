@@ -929,6 +929,13 @@ final class PopOutRoutingTests: XCTestCase {
         )
         let anonymousCLIStatus = AgentStatus(primary: .init(percent: 25), primaryIsFiveHour: false)
         let anonymousAgyStatus = AgentStatus(primary: .init(percent: 25), primaryIsFiveHour: true)
+        let legacyNamedAccount = QuotaAccount(
+            id: "legacy-work",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 35))
+        )
+        let anonymousLongResetStatus = AgentStatus(primary: .init(percent: 25, resetMinutes: 600))
+        let anonymousShortResetStatus = AgentStatus(primary: .init(percent: 25, resetMinutes: 240))
         let unidentifiedDeviceAccount = QuotaAccount(
             id: "node-abcdef123456",
             label: "LinuxBox",
@@ -952,6 +959,10 @@ final class PopOutRoutingTests: XCTestCase {
             )
             XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: namedAgyAccount), "5h")
             XCTAssertEqual(
+                CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: legacyNamedAccount),
+                tr("主额度", "Primary")
+            )
+            XCTAssertEqual(
                 CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: unidentifiedDeviceAccount),
                 tr("主额度", "Primary")
             )
@@ -960,6 +971,11 @@ final class PopOutRoutingTests: XCTestCase {
                 tr("主额度", "Primary")
             )
             XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Gemini", status: anonymousAgyStatus), "5h")
+            XCTAssertEqual(
+                CompactPopoverView.primaryWindowLabel(providerName: "Gemini", status: anonymousLongResetStatus),
+                tr("主额度", "Primary")
+            )
+            XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Gemini", status: anonymousShortResetStatus), "5h")
         }
     }
 

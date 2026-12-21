@@ -403,7 +403,8 @@ struct ProviderCard: View {
             return explicit
         }
         if account?.geminiProduct == "Antigravity" { return true }
-        if account?.geminiProduct == "Gemini CLI" || account?.unidentified == true { return false }
+        if account != nil { return false }
+        if let reset = status.primary.resetMinutes, reset > 300 { return false }
         return true
     }
 

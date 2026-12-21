@@ -895,11 +895,45 @@ final class ClusterTests: XCTestCase {
             )
         )
         var evaluated = false
-        func computeHints() -> [String: String] {
+        func computeHints() -> [String: [String: String]] {
             evaluated = true
-            return ["id": "solo@example.test"]
+            return ["claude": ["id": "solo@example.test"]]
         }
         _ = manager.aggregate(local: BridgeSnapshot(), localEmailHints: computeHints())
         XCTAssertFalse(evaluated, "localEmailHints must not be evaluated when clustering is inactive")
+    }
+
+    func testAggregateScopesLocalEmailHintsPerProvider() throws {
+        let (store, path) = store()
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let creds = credentials(node: "node-a")
+        store.configureClusterStorage(nodeID: creds.nodeID, nodeName: creds.nodeName, aggregationEnabled: true)
+        let manager = ClusterManager(store: store, credentials: creds)
+        let now = Date()
+        var local = BridgeSnapshot()
+        local.claude = AgentStatus(accounts: [
+            QuotaAccount(
+                id: "shared-id",
+                label: "Shared",
+                usage: ProviderUsage(primary: .init(percent: 15), fetchedAt: now),
+                email: nil
+            ),
+        ])
+        local.codex = AgentStatus(accounts: [
+            QuotaAccount(
+                id: "shared-id",
+                label: "Shared",
+                usage: ProviderUsage(primary: .init(percent: 25), fetchedAt: now),
+                email: nil
+            ),
+        ])
+
+        let aggregated = manager.aggregate(
+            local: local,
+            now: now,
+            localEmailHints: ["claude": ["shared-id": "claude-only@example.test"]]
+        )
+        XCTAssertEqual(aggregated.claude.accounts?.first?.email, "claude-only@example.test")
+        XCTAssertNil(aggregated.codex.accounts?.first?.email, "Claude email hint must never apply to Codex")
     }
 }

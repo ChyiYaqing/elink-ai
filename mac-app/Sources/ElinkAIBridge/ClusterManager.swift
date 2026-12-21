@@ -415,7 +415,7 @@ final class ClusterManager: ObservableObject {
     }
 
     func aggregate(local: BridgeSnapshot, now: Date = Date(),
-                   localEmailHints: @autoclosure () -> [String: String] = [:]) -> BridgeSnapshot {
+                   localEmailHints: @autoclosure () -> [String: [String: String]] = [:]) -> BridgeSnapshot {
         let generation = lock.holding { credentialsGeneration }
         guard isClusteredNow, store.hasCurrentSyncIdentity() else { return local }
         let emailHints = localEmailHints()
@@ -473,7 +473,7 @@ final class ClusterManager: ObservableObject {
 
     private func aggregateProvider(_ provider: String, rows: [DailyModelUsage],
                                    live: [ClusterLiveStatus], now: Date,
-                                   localEmailHints: [String: String] = [:]) -> AgentStatus {
+                                   localEmailHints: [String: [String: String]] = [:]) -> AgentStatus {
         let statuses = Self.quotaObservations(provider, from: live)
         var models: [String: Int] = [:]
         for row in rows where row.provider == provider { models[row.model, default: 0] += row.tokens }
@@ -483,7 +483,7 @@ final class ClusterManager: ObservableObject {
         let preferred = Self.preferredUsageStatus(statuses, now: now)
         var value = preferred ?? AgentStatus()
         if let accounts = Self.mergeAccounts(statuses, now: now, includesLocalLast: true,
-                                             localEmailHints: localEmailHints),
+                                             localEmailHints: localEmailHints[provider] ?? [:]),
            let first = accounts.first {
             value.accounts = accounts
             value.quota = first.usage

@@ -158,7 +158,11 @@ struct ClusterQuota {
         deserialize_with = "decode_optional_plan"
     )]
     plan: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "decode_optional_bool"
+    )]
     primary_is_five_hour: Option<bool>,
     error: Option<String>,
 }
@@ -276,6 +280,11 @@ fn decode_optional_email<'de, D: serde::Deserializer<'de>>(
         .as_ref()
         .and_then(serde_json::Value::as_str)
         .and_then(crate::account_crypto::normalize_email))
+}
+
+fn decode_optional_bool<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<bool>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(d)?;
+    Ok(value.as_ref().and_then(serde_json::Value::as_bool))
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
@@ -3725,5 +3734,45 @@ mod tests {
             now,
         );
         assert_eq!(gemini_unknown.quota.primary_is_five_hour, None);
+    }
+
+    #[test]
+    fn malformed_primary_is_five_hour_decodes_as_none_without_failing_payload() {
+        let now = 1_800_000_000.0;
+        let peer: ClusterLiveStatus = serde_json::from_value(serde_json::json!({
+            "nodeId": "mac-malformed",
+            "nodeName": "Malformed Mac",
+            "observedAt": now,
+            "claude": {},
+            "codex": {},
+            "gemini": {
+                "primary": {"percent": 25.0},
+                "plan": "Google AI Pro",
+                "primaryIsFiveHour": "true",
+                "accounts": [
+                    {
+                        "id": "work-cli",
+                        "label": "Work",
+                        "usage": {
+                            "primary": {"percent": 30.0},
+                            "plan": "Standard",
+                            "primaryIsFiveHour": 1,
+                            "fetchedAt": now
+                        }
+                    }
+                ]
+            }
+        }))
+        .unwrap();
+
+        let gemini = peer.gemini.unwrap();
+        assert_eq!(gemini.quota.primary.percent, Some(25.0));
+        assert_eq!(gemini.quota.plan.as_deref(), Some("Pro"));
+        assert_eq!(gemini.quota.primary_is_five_hour, None);
+
+        let account = &gemini.accounts.unwrap()[0];
+        assert_eq!(account.usage.quota.primary.percent, Some(30.0));
+        assert_eq!(account.usage.quota.plan.as_deref(), Some("Standard"));
+        assert_eq!(account.usage.quota.primary_is_five_hour, None);
     }
 }

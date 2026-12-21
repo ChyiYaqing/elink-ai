@@ -21,8 +21,8 @@ final class UsageFetcher {
     private var observedAntigravityLoginEmail: String?
     private var storedGeminiCLI = ProviderUsage()
     private var geminiAccessTokenCache: (identity: String, token: String, expiresAt: Date)?
-    private var geminiCodeAssistCache: (identity: String, projectID: String?, plan: String?, fetchedAt: Date)?
-    private var geminiCodeAssistBlockedUntil: Date?
+    private var geminiCodeAssistCache: (identity: String, fromEnvironment: Bool, projectID: String?, plan: String?, fetchedAt: Date)?
+    private var geminiCodeAssistBlockedUntil: [String: Date] = [:]
     private static let geminiCodeAssistTTL: TimeInterval = 3600
     private var fetching = false
     private var pendingForcedRefresh = false
@@ -99,7 +99,7 @@ final class UsageFetcher {
         accountPollers[provider]?.compactMap { $0.snapshot }
     }
 
-    func localEmailHints(protect: (String) -> String) -> [String: String] {
+    func localEmailHints(protect: (String) -> String) -> [String: [String: String]] {
         let state = lock.holding { () -> (invalid: Bool, explicitClaude: Bool, explicitGemini: Bool, agyEmails: [String?]) in
             (
                 accountsInvalid,
@@ -109,13 +109,15 @@ final class UsageFetcher {
             )
         }
         guard !state.invalid else { return [:] }
-        var hints: [String: String] = [:]
+        var hints: [String: [String: String]] = [:]
         if !state.explicitGemini {
+            var geminiHints: [String: String] = [:]
             for email in state.agyEmails.compactMap({ $0.flatMap(AccountCrypto.normalizedEmail) }) {
                 if let owner = QuotaIdentity.antigravity(email: email) {
-                    hints[protect(owner)] = email
+                    geminiHints[protect(owner)] = email
                 }
             }
+            if !geminiHints.isEmpty { hints["gemini"] = geminiHints }
         }
         if !state.explicitClaude,
            let account = Self.claudeConfigAccount(claudeConfigProvider()),
@@ -124,7 +126,7 @@ final class UsageFetcher {
                account["accountUuid"] as? String,
                account["organizationUuid"] as? String,
            ]) {
-            hints[protect(owner)] = email
+            hints["claude"] = [protect(owner): email]
         }
         return hints
     }
@@ -451,10 +453,13 @@ final class UsageFetcher {
         if usage.quotaOwnerID != nil {
             usage.accountEmail = Self.claudeEmail(ownerID: usage.quotaOwnerID, config: config)
         }
-        usage.plan = usage.plan
-            ?? Self.claudePlan(ownerID: usage.quotaOwnerID, config: config)
-            ?? ((usage.quotaOwnerID == nil || credential.quotaOwnerID == nil || usage.quotaOwnerID == credential.quotaOwnerID)
-                ? credential.plan : nil)
+        let configPlan = Self.claudePlan(ownerID: usage.quotaOwnerID, config: config)
+        let credentialPlan = (usage.quotaOwnerID == nil || credential.quotaOwnerID == nil || usage.quotaOwnerID == credential.quotaOwnerID)
+            ? credential.plan : nil
+        usage.plan = Self.preferredClaudePlan(
+            Self.preferredClaudePlan(usage.plan, fallback: configPlan),
+            fallback: credentialPlan
+        )
         if !usage.hasWindows, let error = usage.error, let cached = cachedClaudeUsage() {
             // The fallback may come from a different shell login. It is a
             // separate observation, not an authenticated substitute.
@@ -479,6 +484,13 @@ final class UsageFetcher {
                                                             account["organizationUuid"] as? String]) == ownerID
         else { return nil }
         return (account["emailAddress"] as? String).flatMap(AccountCrypto.normalizedEmail)
+    }
+
+    static func preferredClaudePlan(_ primary: String?, fallback: String?) -> String? {
+        if primary == "Max", let fallback, fallback.hasPrefix("Max ") {
+            return fallback
+        }
+        return primary ?? fallback
     }
 
     static func claudePlan(ownerID: String?, config: Data?) -> String? {
@@ -792,6 +804,14 @@ final class UsageFetcher {
             let claims = Self.jwtClaims(credentials.token)
             let profile = claims?["https://api.openai.com/profile"] as? [String: Any]
             value.accountEmail = (profile?["email"] as? String).flatMap(AccountCrypto.normalizedEmail)
+            if value.plan == nil, owner != nil {
+                value.plan = Self.codexJWTPlan(
+                    token: credentials.token,
+                    requestAccount: credentials.account,
+                    responseUserID: nil,
+                    responseAccountID: nil
+                )
+            }
         }
         return value
     }
@@ -1231,8 +1251,13 @@ final class UsageFetcher {
         return nil
     }
 
-    private func loadGeminiCodeAssist(token: String, requestedProjectID: String?, now: Date) -> (projectID: String?, plan: String?)? {
-        if let blockedUntil = geminiCodeAssistBlockedUntil, now < blockedUntil {
+    private func loadGeminiCodeAssist(
+        token: String,
+        identity: String,
+        requestedProjectID: String?,
+        now: Date
+    ) -> (projectID: String?, plan: String?)? {
+        if let blockedUntil = geminiCodeAssistBlockedUntil[identity], now < blockedUntil {
             return nil
         }
         var request = URLRequest(url: URL(string: "\(Self.geminiCodeAssistBaseURL):loadCodeAssist")!)
@@ -1257,14 +1282,14 @@ final class UsageFetcher {
         }
         if outcome.status == 429 || outcome.status == 503 {
             let delay = outcome.retryAfter.map { min(max($0, 60), 3600) } ?? 300
-            geminiCodeAssistBlockedUntil = now.addingTimeInterval(delay)
+            geminiCodeAssistBlockedUntil[identity] = now.addingTimeInterval(delay)
             return nil
         }
         guard outcome.status == 200,
               let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any] else {
             return nil
         }
-        geminiCodeAssistBlockedUntil = nil
+        geminiCodeAssistBlockedUntil.removeValue(forKey: identity)
         let project: String?
         if let value = json["cloudaicompanionProject"] as? String, !value.isEmpty {
             project = value
@@ -1344,6 +1369,12 @@ final class UsageFetcher {
             readLogin = { Self.runAntigravityCLI(binary: binary, arguments: ["login", "--status"], timeout: 5) }
         }
         let before = readLogin()
+        if let before {
+            let earlyLogin = AntigravityLogin(before: before, after: before)
+            lock.holding {
+                observedAntigravityLoginEmail = earlyLogin.signedOut ? nil : earlyLogin.email
+            }
+        }
         let data = readUsage()
         let login = AntigravityLogin(before: before, after: readLogin())
         lock.holding {
@@ -1503,7 +1534,7 @@ final class UsageFetcher {
         guard case let .success(creds) = result else {
             geminiAccessTokenCache = nil
             geminiCodeAssistCache = nil
-            geminiCodeAssistBlockedUntil = nil
+            geminiCodeAssistBlockedUntil.removeAll()
             if case let .failure(error) = result {
                 return QuotaIdentity.bound(ProviderUsage(error: error.localizedDescription), source: "gemini-unavailable")
             }
@@ -1511,12 +1542,15 @@ final class UsageFetcher {
         }
         let identity = creds.cacheIdentity
         let envProject = environmentGeminiProjectID(useEnvironment: useEnvironment)
+        let fromEnvironment = envProject != nil
         let now = pollTime()
-        let matchingCache: (identity: String, projectID: String?, plan: String?, fetchedAt: Date)? = {
-            guard let cached = geminiCodeAssistCache, cached.identity == identity else { return nil }
+        let matchingCache: (identity: String, fromEnvironment: Bool, projectID: String?, plan: String?, fetchedAt: Date)? = {
+            guard let cached = geminiCodeAssistCache,
+                  cached.identity == identity,
+                  cached.fromEnvironment == fromEnvironment else { return nil }
             return cached
         }()
-        let freshCache: (identity: String, projectID: String?, plan: String?, fetchedAt: Date)? = {
+        let freshCache: (identity: String, fromEnvironment: Bool, projectID: String?, plan: String?, fetchedAt: Date)? = {
             guard let cached = matchingCache, !forceRefresh else { return nil }
             let age = now.timeIntervalSince(cached.fetchedAt)
             guard age >= 0, age < Self.geminiCodeAssistTTL else { return nil }
@@ -1547,17 +1581,33 @@ final class UsageFetcher {
         }
         if let envProject {
             if freshCache?.projectID != envProject {
-                if let resp = loadGeminiCodeAssist(token: token, requestedProjectID: envProject, now: now) {
+                if let resp = loadGeminiCodeAssist(token: token, identity: identity, requestedProjectID: envProject, now: now) {
                     let acceptedPlan = (resp.projectID == nil || resp.projectID == envProject) ? resp.plan : nil
                     resolvedPlan = acceptedPlan
-                    geminiCodeAssistCache = (identity: identity, projectID: envProject, plan: acceptedPlan, fetchedAt: now)
+                    geminiCodeAssistCache = (
+                        identity: identity,
+                        fromEnvironment: true,
+                        projectID: envProject,
+                        plan: acceptedPlan,
+                        fetchedAt: now
+                    )
                 }
             }
         } else if freshCache == nil {
-            if let resp = loadGeminiCodeAssist(token: token, requestedProjectID: nil, now: now) {
+            if let resp = loadGeminiCodeAssist(token: token, identity: identity, requestedProjectID: nil, now: now) {
                 projectID = resp.projectID
                 resolvedPlan = resp.plan
-                geminiCodeAssistCache = (identity: identity, projectID: resp.projectID, plan: resp.plan, fetchedAt: now)
+                if resp.projectID != nil || resp.plan != nil {
+                    geminiCodeAssistCache = (
+                        identity: identity,
+                        fromEnvironment: false,
+                        projectID: resp.projectID,
+                        plan: resp.plan,
+                        fetchedAt: now
+                    )
+                } else if geminiCodeAssistCache?.identity == identity {
+                    geminiCodeAssistCache = nil
+                }
             }
         }
         let outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))

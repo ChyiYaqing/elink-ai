@@ -268,9 +268,8 @@ final class AccountPoller {
                 return unavailable
             }
             var usage = api.fetchClaude(token: credential.token)
-            if usage.plan == nil,
-               usage.quotaOwnerID == nil || credential.quotaOwnerID == nil || usage.quotaOwnerID == credential.quotaOwnerID {
-                usage.plan = credential.plan
+            if usage.quotaOwnerID == nil || credential.quotaOwnerID == nil || usage.quotaOwnerID == credential.quotaOwnerID {
+                usage.plan = UsageFetcher.preferredClaudePlan(usage.plan, fallback: credential.plan)
             }
             return usage
         case "codex":

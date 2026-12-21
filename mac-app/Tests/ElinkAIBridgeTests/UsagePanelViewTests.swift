@@ -475,6 +475,33 @@ final class UsagePanelViewTests: XCTestCase {
         ) {}
         XCTAssertTrue(mixedCard.primaryIsFiveHour(for: agyRow))
         XCTAssertFalse(mixedCard.primaryIsFiveHour(for: unidentifiedDevice))
+
+        let legacyNamed = QuotaAccount(
+            id: "legacy-work",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 35))
+        )
+        XCTAssertFalse(mixedCard.primaryIsFiveHour(for: legacyNamed))
+
+        let longResetAnonCard = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: PanelTheme.geminiColor(dark: false),
+            status: AgentStatus(state: "idle", primary: .init(percent: 30, resetMinutes: 600)),
+            theme: PanelTheme(.light),
+            primaryIsFiveHour: false
+        ) {}
+        XCTAssertFalse(longResetAnonCard.primaryIsFiveHour(for: nil))
+
+        let shortResetAnonCard = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: PanelTheme.geminiColor(dark: false),
+            status: AgentStatus(state: "idle", primary: .init(percent: 30, resetMinutes: 240)),
+            theme: PanelTheme(.light),
+            primaryIsFiveHour: false
+        ) {}
+        XCTAssertTrue(shortResetAnonCard.primaryIsFiveHour(for: nil))
     }
 
     @MainActor

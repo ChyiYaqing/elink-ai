@@ -185,7 +185,7 @@ extension ProviderUsage {
         creditBalance = try container.decodeIfPresent(Double.self, forKey: .creditBalance)
         let rawPlan = (try? container.decodeIfPresent(String.self, forKey: .plan)) ?? nil
         plan = UsagePlan.normalize(rawPlan)
-        primaryIsFiveHour = try container.decodeIfPresent(Bool.self, forKey: .primaryIsFiveHour)
+        primaryIsFiveHour = (try? container.decodeIfPresent(Bool.self, forKey: .primaryIsFiveHour)) ?? nil
         error = try container.decodeIfPresent(String.self, forKey: .error)
         fetchedAt = try container.decodeIfPresent(Date.self, forKey: .fetchedAt)
         isCached = try container.decodeIfPresent(Bool.self, forKey: .isCached) ?? false
