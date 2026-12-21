@@ -509,12 +509,12 @@ final class PopOutRoutingTests: XCTestCase {
         runtime.model.claude.accounts = [claudeFirst, claudeSecond]
         runtime.model.gemini.accounts = [firstAccount, secondAccount]
 
-        let firstHeading = "Antigravity · first@example.test"
-        let secondHeading = "Antigravity · second@example.test"
-        XCTAssertEqual(CompactPopoverView.quotaIdentity(runtime.model.gemini, localEmail: nil).heading, firstHeading)
+        XCTAssertEqual(CompactPopoverView.quotaIdentity(runtime.model.gemini, localEmail: nil).heading, "first@example.test")
+        XCTAssertEqual(CompactPopoverView.accountLabel(secondAccount, among: [firstAccount, secondAccount]), "second@example.test")
         let secondOwner = UsagePresentation.QuotaOwner(secondAccount, among: [firstAccount, secondAccount])
+        XCTAssertEqual(secondOwner.identityCaption, "Antigravity")
         XCTAssertEqual([secondOwner.identityCaption, secondOwner.heading, secondOwner.headingSuffix]
-            .compactMap { $0 }.joined(separator: " · "), secondHeading)
+            .compactMap { $0 }.joined(separator: " · "), "Antigravity · second@example.test")
 
         let width: CGFloat = 372
         let view = CompactPopoverView(model: runtime.model, operations: runtime.operations,
@@ -1040,5 +1040,164 @@ final class PopOutRoutingTests: XCTestCase {
             XCTAssertEqual(compactSize.height, wideSize.height, accuracy: 1.0,
                            "Plan badge alongside long email must not wrap or inflate popover row height")
         }
+    }
+
+    @MainActor
+    func testCompactPopoverOmitsAntigravityPrefixButPreservesGeminiCLIAndUnidentifiedCaptions() throws {
+        // 1. Two Antigravity accounts with emails omit the "Antigravity" prefix.
+        let agyFirstID = "auto-111111"
+        let agySecondID = "auto-222222"
+        let agyFirst = QuotaAccount(
+            id: agyFirstID,
+            label: QuotaIdentity.automaticLabel(agyFirstID, product: "Antigravity"),
+            usage: ProviderUsage(primary: .init(percent: 15, resetMinutes: 180), weekly: .init(percent: 30, resetMinutes: 5_040)),
+            email: "first@example.test"
+        )
+        let agySecond = QuotaAccount(
+            id: agySecondID,
+            label: QuotaIdentity.automaticLabel(agySecondID, product: "Antigravity"),
+            usage: ProviderUsage(primary: .init(percent: 25, resetMinutes: 120), weekly: .init(percent: 45, resetMinutes: 2_520)),
+            email: "second@example.test"
+        )
+        let twoAgy = [agyFirst, agySecond]
+        XCTAssertEqual(CompactPopoverView.accountLabel(agyFirst, among: twoAgy), "first@example.test")
+        XCTAssertEqual(CompactPopoverView.accountLabel(agySecond, among: twoAgy), "second@example.test")
+
+        // 2. Mixed Antigravity + Gemini CLI accounts: Antigravity omits prefix, Gemini CLI keeps it.
+        let cliID = "auto-333333"
+        let cliAccount = QuotaAccount(
+            id: cliID,
+            label: QuotaIdentity.automaticLabel(cliID, product: "Gemini CLI"),
+            usage: ProviderUsage(primary: .init(percent: 20, resetMinutes: 240)),
+            email: "cli@example.test"
+        )
+        let mixed = [agyFirst, cliAccount]
+        XCTAssertEqual(CompactPopoverView.accountLabel(agyFirst, among: mixed), "first@example.test")
+        XCTAssertEqual(CompactPopoverView.accountLabel(cliAccount, among: mixed), "Gemini CLI · cli@example.test")
+
+        // 3. Same-email Antigravity + Gemini CLI accounts remain disambiguated without colliding headings.
+        let sameAgyID = "auto-aaaa11"
+        let sameCLIID = "auto-bbbb22"
+        let sameAgy = QuotaAccount(
+            id: sameAgyID,
+            label: QuotaIdentity.automaticLabel(sameAgyID, product: "Antigravity"),
+            usage: ProviderUsage(primary: .init(percent: 10, resetMinutes: 180)),
+            email: "user@example.test"
+        )
+        let sameCLI = QuotaAccount(
+            id: sameCLIID,
+            label: QuotaIdentity.automaticLabel(sameCLIID, product: "Gemini CLI"),
+            usage: ProviderUsage(primary: .init(percent: 20, resetMinutes: 240)),
+            email: "user@example.test"
+        )
+        let sameEmailPool = [sameAgy, sameCLI]
+        let sameAgyHeading = CompactPopoverView.accountLabel(sameAgy, among: sameEmailPool)
+        let sameCLIHeading = CompactPopoverView.accountLabel(sameCLI, among: sameEmailPool)
+        XCTAssertEqual(sameAgyHeading, "user@example.test · AAAA11")
+        XCTAssertEqual(sameCLIHeading, "Gemini CLI · user@example.test · BBBB22")
+        XCTAssertNotEqual(sameAgyHeading, sameCLIHeading)
+
+        // 4. Unidentified account preserves the "Account unknown" / "账号未识别" caption.
+        let unknownID = "auto-999999"
+        let unknownAccount = QuotaAccount(
+            id: unknownID,
+            label: QuotaIdentity.automaticLabel(unknownID, product: "Antigravity"),
+            usage: ProviderUsage(primary: .init(percent: 5, resetMinutes: 120)),
+            unidentified: true
+        )
+        let unknownHeading = CompactPopoverView.accountLabel(unknownAccount, among: [agyFirst, unknownAccount])
+        XCTAssertTrue(unknownHeading.hasPrefix("\(tr("账号未识别", "Account unknown")) · "),
+                      "Expected unidentified caption prefix, got: \(unknownHeading)")
+
+        // 5. Rendering CompactPopoverView.providers at 372pt with 2 Antigravity accounts + Pro/Ultra badges + working state.
+        let runtime = makeWindowRuntime(defaults: defaults)
+        let model = runtime.model
+        let proID = "auto-pro111"
+        let ultraID = "auto-ult222"
+        model.gemini.state = "working"
+        model.gemini.accounts = [
+            QuotaAccount(
+                id: proID,
+                label: QuotaIdentity.automaticLabel(proID, product: "Antigravity"),
+                usage: ProviderUsage(primary: .init(percent: 18, resetMinutes: 180), weekly: .init(percent: 42, resetMinutes: 5_040)),
+                email: "chyiyaqing@gmail.com",
+                plan: "Pro"
+            ),
+            QuotaAccount(
+                id: ultraID,
+                label: QuotaIdentity.automaticLabel(ultraID, product: "Antigravity"),
+                usage: ProviderUsage(primary: .init(percent: 32, resetMinutes: 120), weekly: .init(percent: 64, resetMinutes: 2_520)),
+                email: "chyiopenai@gmail.com",
+                plan: "Ultra"
+            ),
+        ]
+
+        let width: CGFloat = 372
+        let view = CompactPopoverView(
+            model: model, operations: runtime.operations,
+            cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi
+        )
+        let row = NSHostingController(rootView: view.providers(PanelTheme(.light)))
+        let compactSize = row.sizeThatFits(in: NSSize(width: width, height: 900))
+        let wideSize = row.sizeThatFits(in: NSSize(width: 900, height: 900))
+        XCTAssertLessThanOrEqual(compactSize.width, width + 0.5)
+        XCTAssertEqual(compactSize.height, wideSize.height, accuracy: 1.0,
+                       "Gemini account headings with Pro/Ultra badges and working state must not wrap at 372pt")
+
+        let enhancedAttr = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previousEnhanced = NSApplication.shared.accessibilityAttributeValue(enhancedAttr)
+        NSApplication.shared.accessibilitySetValue(kCFBooleanTrue, forAttribute: enhancedAttr)
+        defer {
+            NSApplication.shared.accessibilitySetValue(previousEnhanced ?? kCFBooleanFalse, forAttribute: enhancedAttr)
+        }
+        let host = NSHostingView(rootView: view.providers(PanelTheme(.light)).frame(width: width))
+        let size = NSSize(width: width, height: max(host.fittingSize.height, 260))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        var labels: [String] = []
+        var visited = Set<ObjectIdentifier>()
+        func stringValue(_ obj: NSObject, _ selector: Selector) -> String? {
+            guard obj.responds(to: selector) else { return nil }
+            return obj.perform(selector)?.takeUnretainedValue() as? String
+        }
+        func collect(_ element: AnyObject) {
+            let id = ObjectIdentifier(element)
+            guard visited.insert(id).inserted else { return }
+            if let obj = element as? NSObject {
+                for sel in [
+                    #selector(NSAccessibilityProtocol.accessibilityLabel),
+                    #selector(NSAccessibilityProtocol.accessibilityTitle),
+                    #selector(NSAccessibilityProtocol.accessibilityValue),
+                ] {
+                    if let text = stringValue(obj, sel), !text.isEmpty { labels.append(text) }
+                }
+                let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+                if obj.responds(to: childrenSel),
+                   let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in children { collect(child as AnyObject) }
+                }
+            }
+            if let view = element as? NSView {
+                for subview in view.subviews { collect(subview) }
+            }
+        }
+        collect(host)
+        let combined = labels.joined(separator: "\n")
+        XCTAssertTrue(combined.contains("chyiyaqing@gmail.com"), "Missing first email in accessibility tree: \(combined)")
+        XCTAssertTrue(combined.contains("chyiopenai@gmail.com"), "Missing second email in accessibility tree: \(combined)")
+        XCTAssertTrue(combined.contains("Pro"), "Missing Pro badge in accessibility tree: \(combined)")
+        XCTAssertTrue(combined.contains("Ultra"), "Missing Ultra badge in accessibility tree: \(combined)")
+        XCTAssertFalse(combined.contains("Antigravity ·"), "Unexpected Antigravity prefix in compact popover: \(combined)")
     }
 }
