@@ -1583,6 +1583,10 @@ final class QuotaAccountTests: XCTestCase {
             "Must reject mismatched request workspace"
         )
         XCTAssertNil(
+            UsageFetcher.codexJWTPlan(token: token, requestAccount: "ws-b", responseUserID: nil, responseAccountID: "ws-a"),
+            "Must reject mismatched request workspace even when response workspace matches JWT"
+        )
+        XCTAssertNil(
             UsageFetcher.codexJWTPlan(token: token, requestAccount: "ws-a", responseUserID: "user-a", responseAccountID: "ws-b"),
             "Must reject mismatched response workspace"
         )
@@ -1598,10 +1602,23 @@ final class QuotaAccountTests: XCTestCase {
             "codex": [profile("match", "codex-match"), profile("mismatch", "codex-mismatch")],
         ]))
         XCTAssertFalse(accounts.invalid)
-        let fetcher = UsageFetcher(accounts: accounts, requestHandler: { [self] request in
-            let acct = request.value(forHTTPHeaderField: "ChatGPT-Account-Id") ?? ""
-            return outcome(#"{"user_id":"user-a","account_id":"\#(acct)","rate_limit":{"primary_window":{"used_percent":20}}}"#)
-        })
+        let missing = root.appendingPathComponent("missing-codex-test").path
+        let fetcher = UsageFetcher(
+            accounts: accounts,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeRefresher: { _ in false },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: missing,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { nil },
+            requestHandler: { [self] request in
+                let acct = request.value(forHTTPHeaderField: "ChatGPT-Account-Id") ?? ""
+                return outcome(#"{"user_id":"user-a","account_id":"\#(acct)","rate_limit":{"primary_window":{"used_percent":20}}}"#)
+            }
+        )
         let snapshot = refresh(fetcher)
         let rows = try XCTUnwrap(snapshot.codex.accounts)
         XCTAssertEqual(rows.count, 2)
@@ -1628,9 +1645,22 @@ final class QuotaAccountTests: XCTestCase {
             "claude": [profile("match", "claude-match"), profile("mismatch", "claude-mismatch")],
         ]))
         XCTAssertFalse(accounts.invalid)
-        let fetcher = UsageFetcher(accounts: accounts, requestHandler: { [self] _ in
-            outcome(#"{"five_hour":{"utilization":15},"account":{"uuid":"u1"},"organization":{"uuid":"o1"}}"#)
-        })
+        let missing = root.appendingPathComponent("missing-claude-test").path
+        let fetcher = UsageFetcher(
+            accounts: accounts,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeRefresher: { _ in false },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: missing,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { nil },
+            requestHandler: { [self] _ in
+                outcome(#"{"five_hour":{"utilization":15},"account":{"uuid":"u1"},"organization":{"uuid":"o1"}}"#)
+            }
+        )
         let rows = try XCTUnwrap(refresh(fetcher).claude.accounts)
         XCTAssertEqual(rows.count, 2)
         XCTAssertEqual(rows[0].plan, "Max 20x")
@@ -1673,6 +1703,115 @@ final class QuotaAccountTests: XCTestCase {
 
         try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(60)], ofItemAtPath: file.path)
         XCTAssertNil(UsageFetcher.cachedAntigravityPlan(forOwnerID: owner, path: file.path, now: now))
+    }
+
+    func testAgentStatusDecodeValidatesPlanAndPrimaryIsFiveHour() throws {
+        let leaked = try JSONDecoder().decode(
+            AgentStatus.self,
+            from: Data(#"{"state":"idle","plan":"leak@example.test","primaryIsFiveHour":false}"#.utf8)
+        )
+        XCTAssertNil(leaked.plan)
+        XCTAssertEqual(leaked.primaryIsFiveHour, false)
+
+        let nonStringPlan = try JSONDecoder().decode(
+            AgentStatus.self,
+            from: Data(#"{"state":"idle","plan":123,"primaryIsFiveHour":"invalid"}"#.utf8)
+        )
+        XCTAssertNil(nonStringPlan.plan)
+        XCTAssertNil(nonStringPlan.primaryIsFiveHour)
+
+        let valid = try JSONDecoder().decode(
+            AgentStatus.self,
+            from: Data(#"{"state":"working","plan":"Ultra","primaryIsFiveHour":true}"#.utf8)
+        )
+        XCTAssertEqual(valid.plan, "Ultra")
+        XCTAssertEqual(valid.primaryIsFiveHour, true)
+
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        var original = AgentStatus(
+            state: "working",
+            tokensToday: 4200,
+            modelUsageToday: [ModelUsage(model: "claude-opus-4", tokens: 4200)],
+            primary: UsageWindow(percent: 33, resetMinutes: 120, resetAt: now.addingTimeInterval(7200)),
+            weekly: UsageWindow(percent: 55, resetMinutes: 5000, resetAt: now.addingTimeInterval(300_000)),
+            scopedLimits: [ScopedLimit(id: "opus", title: "Opus", window: UsageWindow(percent: 60))],
+            extraUsage: ExtraUsage(used: 12.5, limit: 100, percent: 12.5, unit: "USD"),
+            creditBalance: 9.5,
+            plan: "Max 20x",
+            primaryIsFiveHour: true,
+            costToday: 1.25,
+            unpricedModels: ["custom-model"],
+            needsInput: true,
+            error: "temporary",
+            usageFetchedAt: now,
+            usageCached: true,
+            accounts: [QuotaAccount(id: "work", label: "Work", usage: ProviderUsage(primary: .init(percent: 33)), plan: "Max 20x")]
+        )
+        let encoded = try ClusterCrypto.encoder.encode(original)
+        let decoded = try ClusterCrypto.decoder.decode(AgentStatus.self, from: encoded)
+        XCTAssertEqual(decoded, original)
+        original.plan = nil
+        XCTAssertNotEqual(decoded, original)
+    }
+
+    func testMergeAccountsPreservesPrimaryIsFiveHourAcrossMixedVersionPeers() throws {
+        let now = Date()
+        let olderLocal = QuotaAccount(
+            id: "work-cli",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 20), primaryIsFiveHour: false, fetchedAt: now.addingTimeInterval(-120)),
+            sourceNode: "LocalMac"
+        )
+        let newerOldPeer = QuotaAccount(
+            id: "work-cli",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 35), primaryIsFiveHour: nil, fetchedAt: now.addingTimeInterval(-10)),
+            sourceNode: "OlderPeer"
+        )
+
+        let merged = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [newerOldPeer])),
+            (now, AgentStatus(accounts: [olderLocal])),
+        ], now: now, includesLocalLast: true)?.first)
+        XCTAssertEqual(merged.usage.primary.percent, 35)
+        XCTAssertEqual(merged.usage.primaryIsFiveHour, false)
+
+        // Also works deterministically when both rows come from remote peers.
+        let remoteOnlyAB = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [newerOldPeer])),
+            (now, AgentStatus(accounts: [olderLocal])),
+        ], now: now, includesLocalLast: false)?.first)
+        let remoteOnlyBA = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [olderLocal])),
+            (now, AgentStatus(accounts: [newerOldPeer])),
+        ], now: now, includesLocalLast: false)?.first)
+        XCTAssertEqual(remoteOnlyAB.usage.primaryIsFiveHour, false)
+        XCTAssertEqual(remoteOnlyBA.usage.primaryIsFiveHour, false)
+    }
+
+    func testUsagePlanRateLimitTierUsesExactTokens() {
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_25x"), "Max")
+        XCTAssertNil(UsagePlan.normalize(nil, rateLimitTier: "default_claude_max_25x"))
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_120x"), "Max")
+        XCTAssertNil(UsagePlan.normalize(nil, rateLimitTier: "default_claude_max_120x"))
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_5x"), "Max 5x")
+        XCTAssertEqual(UsagePlan.normalize("claude_max", rateLimitTier: "default_claude_max_20x"), "Max 20x")
+    }
+
+    func testQuotaAccountNormalizesOuterAndInnerPlanIndependently() throws {
+        let fromInit = QuotaAccount(
+            id: "work-gemini",
+            label: "Work",
+            usage: ProviderUsage(primary: .init(percent: 10), plan: "Ultra"),
+            plan: "unknown_tier"
+        )
+        XCTAssertEqual(fromInit.plan, "Ultra")
+        XCTAssertEqual(fromInit.usage.plan, "Ultra")
+
+        let json = Data(#"{"id":"work-gemini","label":"Work","plan":"unknown_tier","usage":{"primary":{"percent":10},"plan":"Ultra"}}"#.utf8)
+        let fromJSON = try JSONDecoder().decode(QuotaAccount.self, from: json)
+        XCTAssertEqual(fromJSON.plan, "Ultra")
+        XCTAssertEqual(fromJSON.usage.plan, "Ultra")
     }
 
 }

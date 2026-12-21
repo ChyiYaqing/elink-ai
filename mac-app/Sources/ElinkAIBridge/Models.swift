@@ -127,9 +127,11 @@ enum UsagePlan {
               !trimmed.unicodeScalars.contains(where: { CharacterSet.controlCharacters.contains($0) }) else {
             return nil
         }
-        let lower = trimmed.lowercased()
-        if lower.contains("max_20x") || lower.contains("20x") { return "Max 20x" }
-        if lower.contains("max_5x") || lower.contains("5x") { return "Max 5x" }
+        let tokens = trimmed.lowercased()
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        if tokens.contains("20x") { return "Max 20x" }
+        if tokens.contains("5x") { return "Max 5x" }
         return nil
     }
 }
@@ -235,6 +237,12 @@ struct AgentStatus: Codable, Equatable {
     /// nil keeps pre-account cluster peers and single-provider clients compatible.
     var accounts: [QuotaAccount]?
 
+    enum CodingKeys: String, CodingKey {
+        case state, tokensToday, modelUsageToday, primary, weekly, scopedLimits
+        case extraUsage, creditBalance, plan, primaryIsFiveHour, costToday
+        case unpricedModels, needsInput, error, usageFetchedAt, usageCached, accounts
+    }
+
     var quota: ProviderUsage {
         get {
             ProviderUsage(primary: primary, weekly: weekly, scopedLimits: scopedLimits,
@@ -258,6 +266,30 @@ struct AgentStatus: Codable, Equatable {
 
     var highestWeeklyPercent: Double? {
         accounts?.compactMap { $0.usage.weekly.percent }.max() ?? weekly.percent
+    }
+}
+
+extension AgentStatus {
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        state = try container.decodeIfPresent(String.self, forKey: .state) ?? "offline"
+        tokensToday = try container.decodeIfPresent(Int.self, forKey: .tokensToday) ?? 0
+        modelUsageToday = try container.decodeIfPresent([ModelUsage].self, forKey: .modelUsageToday) ?? []
+        primary = try container.decodeIfPresent(UsageWindow.self, forKey: .primary) ?? UsageWindow()
+        weekly = try container.decodeIfPresent(UsageWindow.self, forKey: .weekly) ?? UsageWindow()
+        scopedLimits = try container.decodeIfPresent([ScopedLimit].self, forKey: .scopedLimits) ?? []
+        extraUsage = try container.decodeIfPresent(ExtraUsage.self, forKey: .extraUsage)
+        creditBalance = try container.decodeIfPresent(Double.self, forKey: .creditBalance)
+        let rawPlan = (try? container.decodeIfPresent(String.self, forKey: .plan)) ?? nil
+        plan = UsagePlan.normalize(rawPlan)
+        primaryIsFiveHour = (try? container.decodeIfPresent(Bool.self, forKey: .primaryIsFiveHour)) ?? nil
+        costToday = try container.decodeIfPresent(Double.self, forKey: .costToday)
+        unpricedModels = try container.decodeIfPresent([String].self, forKey: .unpricedModels) ?? []
+        needsInput = try container.decodeIfPresent(Bool.self, forKey: .needsInput) ?? false
+        error = try container.decodeIfPresent(String.self, forKey: .error)
+        usageFetchedAt = try container.decodeIfPresent(Date.self, forKey: .usageFetchedAt)
+        usageCached = try container.decodeIfPresent(Bool.self, forKey: .usageCached) ?? false
+        accounts = try container.decodeIfPresent([QuotaAccount].self, forKey: .accounts)
     }
 }
 

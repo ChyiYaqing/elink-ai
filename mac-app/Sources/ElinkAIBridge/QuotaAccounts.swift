@@ -18,7 +18,9 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
          plan: String? = nil) {
         self.id = id
         self.label = label
-        let resolvedPlan = unidentified == true ? nil : UsagePlan.normalize(plan ?? usage.plan)
+        let resolvedPlan = unidentified == true
+            ? nil
+            : (UsagePlan.normalize(plan) ?? UsagePlan.normalize(usage.plan))
         var normalizedUsage = usage
         normalizedUsage.plan = resolvedPlan
         self.usage = normalizedUsage
@@ -38,7 +40,9 @@ struct QuotaAccount: Codable, Equatable, Identifiable {
         let rawEmail = (try? container.decodeIfPresent(String.self, forKey: .email)) ?? nil
         email = unidentified == true ? nil : rawEmail.flatMap(AccountCrypto.normalizedEmail)
         let rawPlan = (try? container.decodeIfPresent(String.self, forKey: .plan)) ?? nil
-        let resolvedPlan = unidentified == true ? nil : UsagePlan.normalize(rawPlan ?? decodedUsage.plan)
+        let resolvedPlan = unidentified == true
+            ? nil
+            : (UsagePlan.normalize(rawPlan) ?? UsagePlan.normalize(decodedUsage.plan))
         decodedUsage.plan = resolvedPlan
         usage = decodedUsage
         plan = resolvedPlan

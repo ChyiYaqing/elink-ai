@@ -402,7 +402,9 @@ struct ProviderCard: View {
         if let explicit = account?.usage.primaryIsFiveHour ?? (account == nil ? status.quota.primaryIsFiveHour : nil) {
             return explicit
         }
-        return account?.geminiProduct != "Gemini CLI"
+        if account?.geminiProduct == "Antigravity" { return true }
+        if account?.geminiProduct == "Gemini CLI" || account?.unidentified == true { return false }
+        return true
     }
 
     var body: some View {

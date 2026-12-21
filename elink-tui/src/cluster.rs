@@ -2126,9 +2126,9 @@ impl ClusterService {
             node_id: credentials.node_id.clone(),
             node_name: credentials.node_name.clone(),
             observed_at: now as f64,
-            claude: ClusterAgentStatus::from_provider(&local.claude, now),
-            codex: ClusterAgentStatus::from_provider(&local.codex, now),
-            gemini: Some(ClusterAgentStatus::from_provider(&local.gemini, now)),
+            claude: ClusterAgentStatus::from_provider(&local.claude, Some(true), now),
+            codex: ClusterAgentStatus::from_provider(&local.codex, Some(true), now),
+            gemini: Some(ClusterAgentStatus::from_provider(&local.gemini, None, now)),
         };
         state
             .live_statuses
@@ -2333,12 +2333,14 @@ impl ClusterService {
 }
 
 impl ClusterQuota {
+    #[allow(clippy::too_many_arguments)]
     fn from_fields(
         primary: (Option<f64>, Option<i64>),
         weekly: (Option<f64>, Option<i64>),
         scoped_limits: &[ScopedLimitStatus],
         extra: Option<&ExtraUsageStatus>,
         credit_balance: Option<f64>,
+        primary_is_five_hour: Option<bool>,
         error: Option<String>,
         now: i64,
     ) -> Self {
@@ -2367,7 +2369,7 @@ impl ClusterQuota {
             }),
             credit_balance,
             plan: None,
-            primary_is_five_hour: None,
+            primary_is_five_hour,
             error,
         }
     }
@@ -2385,7 +2387,11 @@ impl ClusterQuota {
 }
 
 impl ClusterAgentStatus {
-    fn from_provider(provider: &ProviderStatus, now: i64) -> Self {
+    fn from_provider(
+        provider: &ProviderStatus,
+        default_primary_is_five_hour: Option<bool>,
+        now: i64,
+    ) -> Self {
         let accounts = provider
             .accounts
             .iter()
@@ -2399,6 +2405,7 @@ impl ClusterAgentStatus {
                         &row.scoped_limits,
                         row.extra_usage.as_ref(),
                         row.credit_balance,
+                        default_primary_is_five_hour,
                         row.error.clone(),
                         now,
                     ),
@@ -2431,6 +2438,9 @@ impl ClusterAgentStatus {
                 &provider.scoped_limits,
                 provider.extra_usage.as_ref(),
                 provider.credit_balance,
+                provider
+                    .primary_is_five_hour
+                    .or(default_primary_is_five_hour),
                 provider.error.clone(),
                 now,
             ),
@@ -2481,8 +2491,8 @@ impl ClusterQuotaAccount {
             let plan = self
                 .plan
                 .as_deref()
-                .or(self.usage.quota.plan.as_deref())
-                .and_then(normalize_plan);
+                .and_then(normalize_plan)
+                .or_else(|| self.usage.quota.plan.as_deref().and_then(normalize_plan));
             self.plan = plan.clone();
             self.usage.quota.plan = plan;
         }
@@ -3541,7 +3551,8 @@ mod tests {
     }
 
     #[test]
-    fn relay_preserves_normalized_plan_and_primary_window_flag_and_strips_invalid_or_unidentified() {
+    fn relay_preserves_normalized_plan_and_primary_window_flag_and_strips_invalid_or_unidentified()
+    {
         let host = service("relay-plan");
         host.create_cluster().unwrap();
         let now = epoch_now();
@@ -3602,9 +3613,7 @@ mod tests {
         }))
         .unwrap();
 
-        host.lock()
-            .live_statuses
-            .insert(peer.node_id.clone(), peer);
+        host.lock().live_statuses.insert(peer.node_id.clone(), peer);
 
         let key = cluster_key(&host.lock().stored.credentials).unwrap();
         let headers: HashMap<String, String> = signed_headers(
@@ -3621,7 +3630,10 @@ mod tests {
         .map(|(k, v)| (k.to_ascii_lowercase(), v))
         .collect();
         let mut req_headers = headers;
-        req_headers.insert("x-elink-providers".to_string(), "claude,codex,gemini".to_string());
+        req_headers.insert(
+            "x-elink-providers".to_string(),
+            "claude,codex,gemini".to_string(),
+        );
         let response = host.handle_manifest(ClusterHttpRequest {
             method: "GET".to_string(),
             path: "/v2/cluster/manifest".to_string(),
@@ -3666,5 +3678,52 @@ mod tests {
         assert_eq!(gemini_rows[1]["plan"], "Standard");
         assert_eq!(gemini_rows[1]["usage"]["plan"], "Standard");
         assert_eq!(gemini_rows[1]["usage"]["primaryIsFiveHour"], false);
+    }
+
+    #[test]
+    fn from_fields_and_provider_set_primary_is_five_hour_without_mislabeling_gemini_cli() {
+        let now = 1_800_000_000;
+        let gemini_cli_quota = ClusterQuota::from_fields(
+            (Some(42.0), Some(600)),
+            (None, None),
+            &[],
+            None,
+            None,
+            Some(false),
+            None,
+            now,
+        );
+        assert_eq!(gemini_cli_quota.primary_is_five_hour, Some(false));
+
+        let claude = ClusterAgentStatus::from_provider(
+            &ProviderStatus {
+                primary_pct: Some(20.0),
+                ..ProviderStatus::default()
+            },
+            Some(true),
+            now,
+        );
+        assert_eq!(claude.quota.primary_is_five_hour, Some(true));
+
+        let gemini_cli = ClusterAgentStatus::from_provider(
+            &ProviderStatus {
+                primary_pct: Some(42.0),
+                primary_is_five_hour: Some(false),
+                ..ProviderStatus::default()
+            },
+            None,
+            now,
+        );
+        assert_eq!(gemini_cli.quota.primary_is_five_hour, Some(false));
+
+        let gemini_unknown = ClusterAgentStatus::from_provider(
+            &ProviderStatus {
+                primary_pct: Some(15.0),
+                ..ProviderStatus::default()
+            },
+            None,
+            now,
+        );
+        assert_eq!(gemini_unknown.quota.primary_is_five_hour, None);
     }
 }

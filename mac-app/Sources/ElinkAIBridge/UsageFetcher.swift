@@ -22,6 +22,7 @@ final class UsageFetcher {
     private var storedGeminiCLI = ProviderUsage()
     private var geminiAccessTokenCache: (identity: String, token: String, expiresAt: Date)?
     private var geminiCodeAssistCache: (identity: String, projectID: String?, plan: String?, fetchedAt: Date)?
+    private var geminiCodeAssistBlockedUntil: Date?
     private static let geminiCodeAssistTTL: TimeInterval = 3600
     private var fetching = false
     private var pendingForcedRefresh = false
@@ -801,13 +802,9 @@ final class UsageFetcher {
         let auth = claims?["https://api.openai.com/auth"] as? [String: Any]
         let jwtUser = auth?["chatgpt_user_id"] as? String ?? auth?["user_id"] as? String ?? claims?["sub"] as? String
         let jwtAccount = auth?["chatgpt_account_id"] as? String
-        let targetAccount = (responseAccountID?.isEmpty == false ? responseAccountID : nil) ?? requestAccount
-        if let targetAccount, !targetAccount.isEmpty {
-            guard jwtAccount == targetAccount else { return nil }
-        }
-        if let responseUserID, !responseUserID.isEmpty {
-            guard jwtUser == responseUserID else { return nil }
-        }
+        if let requestAccount, !requestAccount.isEmpty, jwtAccount != requestAccount { return nil }
+        if let responseAccountID, !responseAccountID.isEmpty, jwtAccount != responseAccountID { return nil }
+        if let responseUserID, !responseUserID.isEmpty, jwtUser != responseUserID { return nil }
         return UsagePlan.normalize(auth?["chatgpt_plan_type"] as? String)
     }
 
@@ -1234,7 +1231,10 @@ final class UsageFetcher {
         return nil
     }
 
-    private func loadGeminiCodeAssist(token: String, requestedProjectID: String?) -> (projectID: String?, plan: String?)? {
+    private func loadGeminiCodeAssist(token: String, requestedProjectID: String?, now: Date) -> (projectID: String?, plan: String?)? {
+        if let blockedUntil = geminiCodeAssistBlockedUntil, now < blockedUntil {
+            return nil
+        }
         var request = URLRequest(url: URL(string: "\(Self.geminiCodeAssistBaseURL):loadCodeAssist")!)
         request.httpMethod = "POST"
         request.timeoutInterval = 20
@@ -1252,10 +1252,19 @@ final class UsageFetcher {
             body["cloudaicompanionProject"] = requestedProjectID
         }
         request.httpBody = try? JSONSerialization.data(withJSONObject: body)
-        guard let outcome = requestHandler(request), outcome.status == 200,
+        guard let outcome = requestHandler(request) else {
+            return nil
+        }
+        if outcome.status == 429 || outcome.status == 503 {
+            let delay = outcome.retryAfter.map { min(max($0, 60), 3600) } ?? 300
+            geminiCodeAssistBlockedUntil = now.addingTimeInterval(delay)
+            return nil
+        }
+        guard outcome.status == 200,
               let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any] else {
             return nil
         }
+        geminiCodeAssistBlockedUntil = nil
         let project: String?
         if let value = json["cloudaicompanionProject"] as? String, !value.isEmpty {
             project = value
@@ -1494,6 +1503,7 @@ final class UsageFetcher {
         guard case let .success(creds) = result else {
             geminiAccessTokenCache = nil
             geminiCodeAssistCache = nil
+            geminiCodeAssistBlockedUntil = nil
             if case let .failure(error) = result {
                 return QuotaIdentity.bound(ProviderUsage(error: error.localizedDescription), source: "gemini-unavailable")
             }
@@ -1518,8 +1528,8 @@ final class UsageFetcher {
             if let freshCache, freshCache.projectID == envProject {
                 resolvedPlan = freshCache.plan
             }
-        } else if let freshCache, let cachedProject = freshCache.projectID, !cachedProject.isEmpty {
-            projectID = cachedProject
+        } else if let freshCache {
+            projectID = freshCache.projectID
             resolvedPlan = freshCache.plan
         }
         var owner: String? { QuotaIdentity.account("gemini-code-assist", parts: [creds.quotaSubject, projectID]) }
@@ -1537,19 +1547,17 @@ final class UsageFetcher {
         }
         if let envProject {
             if freshCache?.projectID != envProject {
-                if let resp = loadGeminiCodeAssist(token: token, requestedProjectID: envProject) {
+                if let resp = loadGeminiCodeAssist(token: token, requestedProjectID: envProject, now: now) {
                     let acceptedPlan = (resp.projectID == nil || resp.projectID == envProject) ? resp.plan : nil
                     resolvedPlan = acceptedPlan
                     geminiCodeAssistCache = (identity: identity, projectID: envProject, plan: acceptedPlan, fetchedAt: now)
                 }
             }
-        } else if freshCache?.projectID == nil || freshCache?.projectID?.isEmpty == true {
-            if let resp = loadGeminiCodeAssist(token: token, requestedProjectID: nil) {
-                projectID = resp.projectID ?? projectID
+        } else if freshCache == nil {
+            if let resp = loadGeminiCodeAssist(token: token, requestedProjectID: nil, now: now) {
+                projectID = resp.projectID
                 resolvedPlan = resp.plan
-                if resp.projectID != nil || resp.plan != nil {
-                    geminiCodeAssistCache = (identity: identity, projectID: resp.projectID, plan: resp.plan, fetchedAt: now)
-                }
+                geminiCodeAssistCache = (identity: identity, projectID: resp.projectID, plan: resp.plan, fetchedAt: now)
             }
         }
         let outcome = requestHandler(Self.geminiQuotaRequest(token: token, projectID: projectID))

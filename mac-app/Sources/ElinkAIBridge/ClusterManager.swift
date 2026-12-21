@@ -604,14 +604,14 @@ final class ClusterManager: ObservableObject {
                 if chosen?.email == nil, let hint = localEmailHints[id].flatMap(AccountCrypto.normalizedEmail) {
                     chosen?.email = hint
                 }
-                let currentPlan = UsagePlan.normalize(chosen?.plan ?? chosen?.usage.plan)
+                let currentPlan = UsagePlan.normalize(chosen?.plan) ?? UsagePlan.normalize(chosen?.usage.plan)
                 if let currentPlan {
                     chosen?.plan = currentPlan
                     chosen?.usage.plan = currentPlan
                 } else {
                     let planRows = rows.compactMap { row -> (date: Date, isLocal: Bool, account: QuotaAccount, plan: String)? in
                         guard row.account.unidentified != true,
-                              let plan = UsagePlan.normalize(row.account.plan ?? row.account.usage.plan) else {
+                              let plan = UsagePlan.normalize(row.account.plan) ?? UsagePlan.normalize(row.account.usage.plan) else {
                             return nil
                         }
                         return (row.date, row.isLocal, row.account, plan)
@@ -633,6 +633,26 @@ final class ClusterManager: ObservableObject {
                     if let inheritedPlan {
                         chosen?.plan = inheritedPlan
                         chosen?.usage.plan = inheritedPlan
+                    }
+                }
+                if chosen?.usage.primaryIsFiveHour == nil {
+                    let windowRows = rows.filter {
+                        $0.account.unidentified != true && $0.account.usage.primaryIsFiveHour != nil
+                    }
+                    if let localFlag = windowRows.first(where: \.isLocal)?.account.usage.primaryIsFiveHour {
+                        chosen?.usage.primaryIsFiveHour = localFlag
+                    } else {
+                        chosen?.usage.primaryIsFiveHour = windowRows.max { lhs, rhs in
+                            let lhsTime = lhs.account.usage.fetchedAt ?? lhs.date
+                            let rhsTime = rhs.account.usage.fetchedAt ?? rhs.date
+                            if lhsTime != rhsTime { return lhsTime < rhsTime }
+                            let lhsNode = lhs.account.sourceNode ?? ""
+                            let rhsNode = rhs.account.sourceNode ?? ""
+                            if lhsNode != rhsNode { return lhsNode > rhsNode }
+                            let lhsFlag = lhs.account.usage.primaryIsFiveHour == true ? 1 : 0
+                            let rhsFlag = rhs.account.usage.primaryIsFiveHour == true ? 1 : 0
+                            return lhsFlag > rhsFlag
+                        }?.account.usage.primaryIsFiveHour
                     }
                 }
                 // An older peer can supply fresher usage but only a generic label.

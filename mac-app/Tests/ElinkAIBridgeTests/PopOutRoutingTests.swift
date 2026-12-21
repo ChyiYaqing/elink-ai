@@ -929,6 +929,12 @@ final class PopOutRoutingTests: XCTestCase {
         )
         let anonymousCLIStatus = AgentStatus(primary: .init(percent: 25), primaryIsFiveHour: false)
         let anonymousAgyStatus = AgentStatus(primary: .init(percent: 25), primaryIsFiveHour: true)
+        let unidentifiedDeviceAccount = QuotaAccount(
+            id: "node-abcdef123456",
+            label: "LinuxBox",
+            usage: ProviderUsage(primary: .init(percent: 40)),
+            unidentified: true
+        )
 
         for language in [AppLanguage.chinese, .english] {
             AppLanguage.current = language
@@ -945,6 +951,10 @@ final class PopOutRoutingTests: XCTestCase {
                 tr("主额度", "Primary")
             )
             XCTAssertEqual(CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: namedAgyAccount), "5h")
+            XCTAssertEqual(
+                CompactPopoverView.primaryWindowLabel(providerName: "Gemini", account: unidentifiedDeviceAccount),
+                tr("主额度", "Primary")
+            )
             XCTAssertEqual(
                 CompactPopoverView.primaryWindowLabel(providerName: "Gemini", status: anonymousCLIStatus),
                 tr("主额度", "Primary")

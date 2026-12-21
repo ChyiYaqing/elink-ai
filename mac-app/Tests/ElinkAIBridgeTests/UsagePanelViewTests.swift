@@ -453,6 +453,28 @@ final class UsagePanelViewTests: XCTestCase {
             primaryIsFiveHour: false
         ) {}
         XCTAssertTrue(anonAgyCard.primaryIsFiveHour(for: nil))
+
+        let unidentifiedDevice = QuotaAccount(
+            id: "node-linux1",
+            label: "LinuxBox",
+            usage: ProviderUsage(primary: .init(percent: 40)),
+            unidentified: true
+        )
+        let agyRow = QuotaAccount(
+            id: "auto-111111",
+            label: QuotaIdentity.automaticLabel("auto-111111", product: "Antigravity"),
+            usage: ProviderUsage(primary: .init(percent: 20))
+        )
+        let mixedCard = ProviderCard(
+            name: "Gemini",
+            pet: PixelPet.gemini,
+            accent: PanelTheme.geminiColor(dark: false),
+            status: AgentStatus(state: "idle", accounts: [agyRow, unidentifiedDevice]),
+            theme: PanelTheme(.light),
+            primaryIsFiveHour: false
+        ) {}
+        XCTAssertTrue(mixedCard.primaryIsFiveHour(for: agyRow))
+        XCTAssertFalse(mixedCard.primaryIsFiveHour(for: unidentifiedDevice))
     }
 
     @MainActor
