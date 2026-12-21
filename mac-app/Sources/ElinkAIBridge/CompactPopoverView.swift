@@ -90,9 +90,32 @@ struct CompactPopoverView: View {
         return 1.0 - Double(minutes) / Double(weeklyMinutes)
     }
 
+    static func isWeeklyScopedLimit(_ limit: ScopedLimit) -> Bool {
+        let id = limit.id.lowercased()
+        let title = limit.title.lowercased()
+        return id.hasPrefix("seven_day")
+            || id.contains("weekly")
+            || id.hasSuffix(":w")
+            || title.hasSuffix(" weekly")
+            || title.hasSuffix(" 周")
+            || title.hasSuffix(" 7d")
+            || title.hasSuffix(" 7 天")
+            || title.hasSuffix(" 7天")
+    }
+
     static func metricTooltip(percent: Double, resetMinutes: Int?) -> String {
         let rounded = Int(percent.rounded())
         return tr("已用 \(rounded)%", "\(rounded)% used") + " · " + UsagePresentation.quotaResetText(resetMinutes)
+    }
+
+    static func metricAccessibilityLabel(label: String, percent: Double, resetMinutes: Int?) -> String {
+        "\(label), \(metricTooltip(percent: percent, resetMinutes: resetMinutes))"
+    }
+
+    static func extraUsageAccessibilityLabel(_ extra: ExtraUsage) -> String {
+        let pair = UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit)
+        let rounded = Int(extra.percent.rounded())
+        return "\(tr("额外用量", "Extra")), \(tr("已用 \(rounded)%", "\(rounded)% used")) · \(pair)"
     }
 
     static func headerSubtitle(totalTokens: Int, updatedText: String) -> String {
@@ -103,17 +126,18 @@ struct CompactPopoverView: View {
         return updatedText
     }
 
+    static func totalTokensToday(entries: [(AgentStatus, CostSummary?)]) -> Int {
+        entries.reduce(0) { sum, entry in
+            sum + max(0, entry.0.tokensToday, entry.1?.todayTokens ?? 0)
+        }
+    }
+
     private var totalTokensToday: Int {
-        let entries: [(AgentStatus, CostSummary?)] = [
+        Self.totalTokensToday(entries: [
             (model.claude, model.claudeCost),
             (model.codex, model.codexCost),
             (model.gemini, model.geminiCost),
-        ]
-        return entries.reduce(0) { sum, entry in
-            let (status, cost) = entry
-            let tokens = (cost.flatMap { $0.isEmpty ? nil : $0.todayTokens }) ?? status.tokensToday
-            return sum + max(0, tokens)
-        }
+        ])
     }
 
     private func header(_ theme: PanelTheme) -> some View {
@@ -235,7 +259,7 @@ struct CompactPopoverView: View {
         .lineLimit(1)
     }
 
-    private static func accountLabel(_ account: QuotaAccount, among accounts: [QuotaAccount]) -> String {
+    static func accountLabel(_ account: QuotaAccount, among accounts: [QuotaAccount]) -> String {
         let owner = UsagePresentation.QuotaOwner(account, among: accounts)
         return [owner.identityCaption, owner.heading, owner.headingSuffix].compactMap { $0 }.joined(separator: " · ")
     }
@@ -292,7 +316,7 @@ struct CompactPopoverView: View {
                     }
                     .padding(.top, 2)
                 }
-                providerSummary(block.status, [], theme, primaryLabel: block.primaryLabel)
+                providerSummary(block.status, theme)
                 if let note = block.loginNote {
                     Text(verbatim: note)
                         .font(.system(size: 10.5))
@@ -313,7 +337,10 @@ struct CompactPopoverView: View {
         metric("7d", status.weekly, theme,
                paceFraction: Self.weeklyPaceFraction(resetMinutes: status.weekly.resetMinutes))
         ForEach(status.scopedLimits, id: \.id) { limit in
-            metric(limit.title, limit.window, theme, scoped: true)
+            let pace = Self.isWeeklyScopedLimit(limit)
+                ? Self.weeklyPaceFraction(resetMinutes: limit.window.resetMinutes)
+                : nil
+            metric(limit.title, limit.window, theme, scoped: true, paceFraction: pace)
         }
     }
 
@@ -327,7 +354,6 @@ struct CompactPopoverView: View {
                     .foregroundStyle(theme.textSecondary)
                     .frame(width: scoped ? 124 : 50, alignment: .leading)
                     .lineLimit(1)
-                    .help(label)
                 UsageBar(percent: percent, theme: theme, paceFraction: paceFraction, showOriginDot: true)
                 Text(window.resetMinutes.map(MenuBarController.formatMinutes) ?? "—")
                     .font(.system(size: 11.5, design: .monospaced))
@@ -335,7 +361,9 @@ struct CompactPopoverView: View {
                     .frame(width: 54, alignment: .trailing)
                     .lineLimit(1)
             }
-            .help(Self.metricTooltip(percent: percent, resetMinutes: window.resetMinutes))
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(Self.metricAccessibilityLabel(label: label, percent: percent, resetMinutes: window.resetMinutes))
+            .help("\(label) · \(Self.metricTooltip(percent: percent, resetMinutes: window.resetMinutes))")
         }
     }
 
@@ -348,81 +376,40 @@ struct CompactPopoverView: View {
                 .frame(width: 50, alignment: .leading)
                 .lineLimit(1)
             UsageBar(percent: extra.percent, theme: theme, showOriginDot: true)
-            Text(UsageFormat.amount(extra.used, unit: extra.unit))
+            Text(UsageFormat.amount(extra.used, unit: extra.unit, cents: true))
                 .font(.system(size: 11.5, design: .monospaced))
                 .foregroundStyle(theme.textTertiary)
-                .frame(width: 54, alignment: .trailing)
                 .lineLimit(1)
+                .frame(minWidth: 54, alignment: .trailing)
+                .fixedSize()
         }
-        .help("\(Int(extra.percent.rounded()))% · \(pair)")
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.extraUsageAccessibilityLabel(extra))
+        .help("\(tr("额外用量", "Extra")) · \(Int(extra.percent.rounded()))% · \(pair)")
     }
 
-    static func summary(_ primary: AgentStatus, accounts: [QuotaAccount], now: Date = Date(), primaryLabel: String = "5h")
+    static func summary(_ status: AgentStatus, now: Date = Date())
         -> (text: String, warning: Bool, tooltip: String) {
-        func notice(_ status: AgentStatus) -> UsagePresentation.Notice? {
+        let notice: UsagePresentation.Notice? = {
             if let notice = UsagePresentation.notice(status, now: now) { return notice }
             guard status.primary.percent == nil, status.weekly.percent == nil, status.error != nil else { return nil }
             return .init(kind: .failure, text: UsagePresentation.missingPrimaryText(status))
-        }
-
-        func cachedAge(_ status: AgentStatus) -> String? {
-            guard status.usageCached else { return nil }
-            return UsagePresentation.freshnessText(status, now: now) ?? tr("缓存", "Cached")
-        }
-
-        let extra = accounts.dropFirst()
-        let primaryNotice = notice(primary)
-        var kinds = Set<UsagePresentation.NoticeKind>()
-        var fullWindows: [String] = []
-        var details: [String] = []
-        for account in extra {
-            let status = account.status
-            let alert = notice(status)
-            if let alert { kinds.insert(alert.kind) }
-            var windows: [String] = []
-            if let percent = status.primary.percent, percent >= 100 {
-                windows.append("\(primaryLabel) \(Int(percent))%")
-            }
-            for limit in status.scopedLimits {
-                if let percent = limit.window.percent, percent >= 100 {
-                    windows.append("\(limit.title) \(Int(percent))%")
-                }
-            }
-            fullWindows += windows
-            let weekly = status.weekly.percent.map { "7d \(Int($0))%" }
-            let fields = [accountLabel(account, among: accounts), weekly] + windows + [cachedAge(status), alert?.text]
-            details.append(fields.compactMap { $0 }.joined(separator: " · "))
-        }
-        let oldestCache = extra.filter { $0.usage.isCached }.min {
-            ($0.usage.fetchedAt ?? .distantPast) < ($1.usage.fetchedAt ?? .distantPast)
-        }
-        let extraHighWeekly = extra.compactMap { $0.usage.weekly.percent }.max()
-        var peak: String?
-        if let high = extraHighWeekly, UsageLevel.level(usedPercent: high) != .healthy {
-            peak = tr("最高 7d \(Int(high))%", "peak 7d \(Int(high))%")
-        }
-        let warning = primary.usageCached || primaryNotice != nil || oldestCache != nil
-            || !kinds.isEmpty || !fullWindows.isEmpty || peak != nil
-        let count = tr("另有 \(extra.count) 个账号", extra.count == 1 ? "1 more account" : "\(extra.count) more accounts")
-        let summary = [
-            cachedAge(primary),
-            extra.isEmpty ? nil : count,
-            primary.usageCached ? nil : oldestCache.flatMap { cachedAge($0.status) },
-            fullWindows.count > 1 ? tr("有窗口已满", "Window full") : fullWindows.first,
-            peak,
-            primaryNotice?.text,
-            kinds.contains(.limit) ? tr("已达到用量上限", "Usage limit reached") : nil,
-            kinds.contains(.failure) ? tr("更新失败", "Update failed") : nil,
-            kinds.contains(.cachedRateLimit) ? tr("用量更新受限", "Usage updates limited") : nil,
-            !warning && !primary.quota.hasWindows ? UsagePresentation.missingPrimaryText(primary) : nil
+        }()
+        let cachedAge: String? = status.usageCached
+            ? (UsagePresentation.freshnessText(status, now: now) ?? tr("缓存", "Cached"))
+            : nil
+        let warning = status.usageCached || notice != nil
+        let text = [
+            cachedAge,
+            notice?.text,
+            !warning && !status.quota.hasWindows ? UsagePresentation.missingPrimaryText(status) : nil,
         ].compactMap { $0 }.joined(separator: " · ")
-        return (summary, warning, ([summary] + details).joined(separator: "\n"))
+        return (text, warning, text)
     }
 
     @ViewBuilder
-    private func providerSummary(_ primary: AgentStatus, _ accounts: [QuotaAccount], _ theme: PanelTheme,
-                                 primaryLabel: String) -> some View {
-        let summary = Self.summary(primary, accounts: accounts, primaryLabel: primaryLabel)
+    private func providerSummary(_ status: AgentStatus, _ theme: PanelTheme) -> some View {
+        let summary = Self.summary(status)
         if !summary.text.isEmpty {
             Text(summary.text)
                 .font(.system(size: 10.5))
