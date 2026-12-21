@@ -560,7 +560,10 @@ final class PopOutRoutingTests: XCTestCase {
         let dividers = sublayers
             .filter { $0.frame.height <= 1.5 && $0.frame.width >= width - 32 }
             .sorted { $0.frame.minY < $1.frame.minY }
-        XCTAssertEqual(dividers.count, 3, "Expected dividers between Claude/Codex, Codex/Gemini, and Gemini accounts")
+        guard dividers.count == 3 else {
+            XCTFail("Expected 3 dividers between Claude/Codex, Codex/Gemini, and Gemini accounts, got \(dividers.count)")
+            return
+        }
 
         let geminiTop = dividers[1].frame.maxY
         let secondaryDivider = dividers[2].frame
