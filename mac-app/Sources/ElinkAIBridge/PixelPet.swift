@@ -42,6 +42,24 @@ enum PixelPet {
     ]
 }
 
+extension AgentKind {
+    var pet: [String] {
+        switch self {
+        case .claude: return PixelPet.claude
+        case .codex: return PixelPet.codex
+        case .gemini: return PixelPet.gemini
+        }
+    }
+
+    func accentColor(dark: Bool) -> Color {
+        switch self {
+        case .claude: return PanelTheme.claudeColor(dark: dark)
+        case .codex: return PanelTheme.codexColor(dark: dark)
+        case .gemini: return PanelTheme.geminiColor(dark: dark)
+        }
+    }
+}
+
 struct PixelPetView: View {
     let art: [String]
     let color: Color

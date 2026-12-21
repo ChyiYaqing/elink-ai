@@ -312,6 +312,9 @@ struct CompactPopoverView: View {
                     HStack(spacing: 6) {
                         Circle().fill(session.isLive ? theme.statusHealthy : theme.textTertiary)
                             .frame(width: 5, height: 5)
+                        PixelPetView(art: session.kind.pet, color: session.kind.accentColor(dark: theme.dark))
+                            .frame(width: 12, height: 9)
+                            .fixedSize()
                         Text(Self.sessionTitle(session)).font(.system(size: 12, weight: .medium))
                         Spacer()
                         Text(verbatim: session.deviceLabel).foregroundStyle(theme.textSecondary)

@@ -80,6 +80,38 @@ final class MainWorkspaceTests: XCTestCase {
         XCTAssertEqual(CompactPopoverView.sessionTitle(live), "Reviewer")
     }
 
+    @MainActor
+    func testSessionSummaryRowAndPopoverFitAllProviderIconsInSameDirectory() throws {
+        let runtime = try makeRuntime()
+        let dir = "/Users/example/elink-ai"
+        let now = Date()
+        let sessions = [
+            AgentSession(id: "claude-1", kind: .claude, title: "elink-ai", snippet: "Reviewing diff",
+                         model: "opus-4", lastModified: now, isLive: true, projectDirectory: dir),
+            AgentSession(id: "codex-1", kind: .codex, title: "elink-ai", snippet: "Running tests",
+                         model: "gpt-6-astra", lastModified: now.addingTimeInterval(-10), isLive: true,
+                         projectDirectory: dir),
+            AgentSession(id: "agy-1", kind: .gemini, title: "elink-ai", snippet: "Folding subagents",
+                         model: "gemini-4-neon", lastModified: now.addingTimeInterval(-20), isLive: true,
+                         projectDirectory: dir, isAntigravity: true),
+        ]
+        runtime.model.agentSessions = sessions
+        for session in sessions {
+            XCTAssertFalse(session.kind.pet.isEmpty)
+            for scheme in [ColorScheme.light, .dark] {
+                let palette = PanelTheme(scheme, .graphite)
+                let row = SessionSummaryRow(session: session, theme: palette)
+                    .padding(8).frame(width: 218).fixedSize(horizontal: false, vertical: true)
+                let host = NSHostingView(rootView: row)
+                XCTAssertEqual(host.fittingSize.width, 218, accuracy: 1)
+                XCTAssertLessThan(host.fittingSize.height, 105)
+            }
+        }
+        let popover = CompactPopoverView(model: runtime.model, operations: runtime.operations,
+                                         cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi)
+        render(popover, size: NSSize(width: 372, height: 600), "compact popover with provider icons")
+    }
+
     func testSessionPreviewUsesFirstDistinctNonemptyText() {
         var live = session("live", snippet: " Answer\n")
         live.prompt = "\n Question "
