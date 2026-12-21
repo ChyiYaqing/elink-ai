@@ -729,7 +729,8 @@ final class PopOutRoutingTests: XCTestCase {
             ScopedLimit(id: "custom", title: "Model 7天", window: .init(percent: 40)),
         ]
         for limit in weeklyLimits {
-            XCTAssertTrue(CompactPopoverView.isWeeklyScopedLimit(limit), "Expected weekly match for \(limit.id) / \(limit.title)")
+            XCTAssertTrue(CompactPopoverView.isWeeklyScopedLimit(limit, providerKey: "gemini"),
+                          "Expected weekly match for \(limit.id) / \(limit.title)")
         }
 
         let nonWeeklyLimits = [
@@ -739,10 +740,39 @@ final class PopOutRoutingTests: XCTestCase {
             ScopedLimit(id: "codex-spark", title: "Codex Spark", window: .init(percent: 40)),
         ]
         for limit in nonWeeklyLimits {
-            XCTAssertFalse(CompactPopoverView.isWeeklyScopedLimit(limit), "Expected non-weekly for \(limit.id) / \(limit.title)")
+            XCTAssertFalse(CompactPopoverView.isWeeklyScopedLimit(limit, providerKey: "gemini"),
+                           "Expected non-weekly for \(limit.id) / \(limit.title)")
         }
 
+        let now = Date(timeIntervalSince1970: 1_780_000_000)
+        let resetISO = ISO8601DateFormatter().string(from: now.addingTimeInterval(42 * 3600))
+        let claudePayload: [String: Any] = [
+            "limits": [
+                [
+                    "group": "weekly",
+                    "percent": 40,
+                    "resets_at": resetISO,
+                    "scope": ["model": ["id": "claude-opus-5", "display_name": "Opus"]],
+                ]
+            ]
+        ]
+        let parsedClaude = UsageFetcher.claudeScopedLimits(claudePayload, now: now)
+        let opusLimit = try XCTUnwrap(parsedClaude.first)
+        XCTAssertEqual(opusLimit.id, "claude-opus-5")
+        XCTAssertEqual(opusLimit.title, "Opus")
+        XCTAssertEqual(opusLimit.window.resetMinutes, 2_520)
+        XCTAssertTrue(CompactPopoverView.isWeeklyScopedLimit(opusLimit, providerKey: "claude"))
+        XCTAssertFalse(CompactPopoverView.isWeeklyScopedLimit(
+            ScopedLimit(id: "claude-5h", title: "Opus 5h", window: .init(percent: 40, resetMinutes: 120)),
+            providerKey: "claude"
+        ))
+
         let runtime = makeWindowRuntime(defaults: defaults)
+        let claudeOpusAccount = QuotaAccount(
+            id: "claude-opus",
+            label: "Claude",
+            usage: ProviderUsage(scopedLimits: [opusLimit])
+        )
         let weeklyAccount = QuotaAccount(
             id: "weekly-only",
             label: "Weekly",
@@ -757,7 +787,8 @@ final class PopOutRoutingTests: XCTestCase {
                 ScopedLimit(id: "3p-5h", title: "Claude/GPT 5h", window: .init(percent: 40, resetMinutes: 120))
             ])
         )
-        runtime.model.claude.accounts = [weeklyAccount, fiveHourAccount]
+        runtime.model.claude.accounts = [claudeOpusAccount]
+        runtime.model.gemini.accounts = [weeklyAccount, fiveHourAccount]
 
         let width: CGFloat = 372
         let view = CompactPopoverView(model: runtime.model, operations: runtime.operations,
@@ -776,19 +807,96 @@ final class PopOutRoutingTests: XCTestCase {
         let dividers = sublayers
             .filter { $0.frame.height <= 1.5 && $0.frame.width >= width - 4 }
             .sorted { $0.frame.minY < $1.frame.minY }
-        XCTAssertEqual(dividers.count, 2, "Expected 2 dividers between 3 blocks (Claude #1, Claude #2, Codex)")
+        guard dividers.count == 3 else {
+            XCTFail("Expected 3 dividers between 4 blocks (Claude, Codex, Gemini #1, Gemini #2), got \(dividers.count)")
+            return
+        }
 
-        let weeklyTicks = sublayers.filter {
+        let claudeOpusTicks = sublayers.filter {
             $0.frame.maxY < dividers[0].frame.minY
                 && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
         }
-        let fiveHourTicks = sublayers.filter {
-            $0.frame.minY > dividers[0].frame.maxY && $0.frame.maxY < dividers[1].frame.minY
+        let weeklyTicks = sublayers.filter {
+            $0.frame.minY > dividers[1].frame.maxY && $0.frame.maxY < dividers[2].frame.minY
                 && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
         }
+        let fiveHourTicks = sublayers.filter {
+            $0.frame.minY > dividers[2].frame.maxY
+                && abs($0.frame.width - 2.5) <= 0.5 && abs($0.frame.height - 11) <= 0.5
+        }
+        XCTAssertFalse(claudeOpusTicks.isEmpty, "Claude Opus scoped limit should render a weekly pace tick")
+        XCTAssertEqual(Set(claudeOpusTicks.map { Int($0.frame.minX.rounded()) }).count, 1,
+                       "Claude Opus should render one pace tick position")
         XCTAssertFalse(weeklyTicks.isEmpty, "3p-weekly scoped limit should render a weekly pace tick")
         XCTAssertEqual(Set(weeklyTicks.map { Int($0.frame.minX.rounded()) }).count, 1,
                        "3p-weekly should render one pace tick position")
         XCTAssertTrue(fiveHourTicks.isEmpty, "3p-5h scoped limit should not render a weekly pace tick")
+    }
+
+    func testFormattedPercentPreservesNonZeroAndNonExhaustedBoundaries() {
+        let cases: [(Double, String)] = [
+            (0, "0%"),
+            (-5, "0%"),
+            (0.01, "<1%"),
+            (0.4, "<1%"),
+            (1, "1%"),
+            (42.6, "43%"),
+            (99.4, "99%"),
+            (99.6, ">99%"),
+            (99.99, ">99%"),
+            (100, "100%"),
+            (105, "100%"),
+        ]
+        for (input, expected) in cases {
+            XCTAssertEqual(CompactPopoverView.formattedPercent(input), expected, "Input \(input)")
+        }
+
+        let nearFullTooltip = CompactPopoverView.metricTooltip(percent: 99.6, resetMinutes: 60)
+        XCTAssertTrue(nearFullTooltip.contains(">99%"))
+        XCTAssertFalse(nearFullTooltip.contains("100%"))
+
+        let nearZeroTooltip = CompactPopoverView.metricTooltip(percent: 0.4, resetMinutes: 60)
+        XCTAssertTrue(nearZeroTooltip.contains("<1%"))
+        XCTAssertFalse(nearZeroTooltip.contains("0%"))
+
+        let extraLabel = CompactPopoverView.extraUsageAccessibilityLabel(
+            ExtraUsage(used: 99.6, limit: 100, percent: 99.6, unit: "USD")
+        )
+        XCTAssertTrue(extraLabel.contains(">99%"))
+        XCTAssertFalse(extraLabel.contains("100%"))
+    }
+
+    func testReadCodexInvalidatesCacheOnDayAndTimeZoneChanges() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("codex-cache-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let eventDate = try XCTUnwrap(StatusService.timestamp("2026-07-22T01:00:00Z"))
+        let sameDayDate = try XCTUnwrap(StatusService.timestamp("2026-07-22T10:00:00Z"))
+        let nextDayDate = try XCTUnwrap(StatusService.timestamp("2026-07-23T10:00:00Z"))
+        let utc = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        let utcMinus8 = try XCTUnwrap(TimeZone(secondsFromGMT: -8 * 3600))
+
+        let lines = [
+            #"{"timestamp":"2026-07-22T01:00:00Z","payload":{"type":"turn_context","model":"gpt-5.4"}}"#,
+            #"{"timestamp":"2026-07-22T01:00:00Z","payload":{"type":"token_count","info":{"total_token_usage":{"total_tokens":350000,"input_tokens":300000,"cached_input_tokens":0,"output_tokens":50000,"reasoning_output_tokens":0}}}}"#,
+        ]
+        let fileURL = tempDir.appendingPathComponent("session.jsonl")
+        try (lines.joined(separator: "\n") + "\n").write(to: fileURL, atomically: true, encoding: .utf8)
+        try fm.setAttributes([.modificationDate: eventDate], ofItemAtPath: fileURL.path)
+
+        let service = StatusService(usage: UsageFetcher())
+        let first = service.readCodex(in: utc, prices: [:], root: tempDir, now: sameDayDate)
+        XCTAssertEqual(first.tokensToday, 350_000)
+
+        let shiftedTimeZone = service.readCodex(in: utcMinus8, prices: [:], root: tempDir, now: sameDayDate)
+        XCTAssertEqual(shiftedTimeZone.tokensToday, 0)
+
+        let restoredUTC = service.readCodex(in: utc, prices: [:], root: tempDir, now: sameDayDate)
+        XCTAssertEqual(restoredUTC.tokensToday, 350_000)
+
+        let nextDay = service.readCodex(in: utc, prices: [:], root: tempDir, now: nextDayDate)
+        XCTAssertEqual(nextDay.tokensToday, 0)
     }
 }

@@ -90,9 +90,15 @@ struct CompactPopoverView: View {
         return 1.0 - Double(minutes) / Double(weeklyMinutes)
     }
 
-    static func isWeeklyScopedLimit(_ limit: ScopedLimit) -> Bool {
+    static func isWeeklyScopedLimit(_ limit: ScopedLimit, providerKey: String) -> Bool {
         let id = limit.id.lowercased()
         let title = limit.title.lowercased()
+        if providerKey == "claude" {
+            return !id.contains("5h")
+                && !title.contains("5h")
+                && !title.contains("5 小时")
+                && !title.contains("5小时")
+        }
         return id.hasPrefix("seven_day")
             || id.contains("weekly")
             || id.hasSuffix(":w")
@@ -103,9 +109,18 @@ struct CompactPopoverView: View {
             || title.hasSuffix(" 7天")
     }
 
+    static func formattedPercent(_ percent: Double) -> String {
+        let clamped = min(100, max(0, percent))
+        if clamped <= 0 { return "0%" }
+        if clamped >= 100 { return "100%" }
+        if clamped < 1 { return "<1%" }
+        if clamped >= 99.5 { return ">99%" }
+        return "\(Int(clamped.rounded()))%"
+    }
+
     static func metricTooltip(percent: Double, resetMinutes: Int?) -> String {
-        let rounded = Int(percent.rounded())
-        return tr("已用 \(rounded)%", "\(rounded)% used") + " · " + UsagePresentation.quotaResetText(resetMinutes)
+        let pct = formattedPercent(percent)
+        return tr("已用 \(pct)", "\(pct) used") + " · " + UsagePresentation.quotaResetText(resetMinutes)
     }
 
     static func metricAccessibilityLabel(label: String, percent: Double, resetMinutes: Int?) -> String {
@@ -114,8 +129,8 @@ struct CompactPopoverView: View {
 
     static func extraUsageAccessibilityLabel(_ extra: ExtraUsage) -> String {
         let pair = UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit)
-        let rounded = Int(extra.percent.rounded())
-        return "\(tr("额外用量", "Extra")), \(tr("已用 \(rounded)%", "\(rounded)% used")) · \(pair)"
+        let pct = formattedPercent(extra.percent)
+        return "\(tr("额外用量", "Extra")), \(tr("已用 \(pct)", "\(pct) used")) · \(pair)"
     }
 
     static func headerSubtitle(totalTokens: Int, updatedText: String) -> String {
@@ -303,7 +318,7 @@ struct CompactPopoverView: View {
                 }
                 if hasMetrics {
                     VStack(alignment: .leading, spacing: 7) {
-                        quotaMetrics(block.status, block.primaryLabel, theme)
+                        quotaMetrics(block.status, block.primaryLabel, theme, providerKey: block.providerKey)
                         if let extra = block.status.extraUsage {
                             extraUsageMetric(extra, theme)
                         }
@@ -332,12 +347,13 @@ struct CompactPopoverView: View {
     }
 
     @ViewBuilder
-    private func quotaMetrics(_ status: AgentStatus, _ primaryLabel: String, _ theme: PanelTheme) -> some View {
+    private func quotaMetrics(_ status: AgentStatus, _ primaryLabel: String, _ theme: PanelTheme,
+                              providerKey: String) -> some View {
         metric(primaryLabel, status.primary, theme)
         metric("7d", status.weekly, theme,
                paceFraction: Self.weeklyPaceFraction(resetMinutes: status.weekly.resetMinutes))
         ForEach(status.scopedLimits, id: \.id) { limit in
-            let pace = Self.isWeeklyScopedLimit(limit)
+            let pace = Self.isWeeklyScopedLimit(limit, providerKey: providerKey)
                 ? Self.weeklyPaceFraction(resetMinutes: limit.window.resetMinutes)
                 : nil
             metric(limit.title, limit.window, theme, scoped: true, paceFraction: pace)
@@ -385,7 +401,7 @@ struct CompactPopoverView: View {
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(Self.extraUsageAccessibilityLabel(extra))
-        .help("\(tr("额外用量", "Extra")) · \(Int(extra.percent.rounded()))% · \(pair)")
+        .help("\(tr("额外用量", "Extra")) · \(Self.formattedPercent(extra.percent)) · \(pair)")
     }
 
     static func summary(_ status: AgentStatus, now: Date = Date())
