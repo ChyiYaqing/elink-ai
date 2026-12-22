@@ -708,4 +708,39 @@ mod tests {
         table.insert("gemini-4-hydrogen-tiered".to_string(), custom);
         assert_eq!(lookup("gemini-4-hydrogen-tiered", &table), Some(&custom));
     }
+
+    #[test]
+    fn parsed_tiered_gemini_model_keeps_key_and_respects_fallback_and_override() {
+        let jsonl = r#"{"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T02:19:29Z", "model": "gemini-4-hydrogen-tiered-high", "input_tokens": 1000000, "cache_read_tokens": 0, "output_tokens": 0}"#;
+        let events = crate::source::local::sessions::parse_gemini_file(jsonl);
+        assert_eq!(events.len(), 1);
+        let (_, ref model, _, ref categories) = events[0];
+        assert_eq!(model, "gemini-4-hydrogen-tiered");
+
+        let built_in_table = built_in();
+        let fallback_cost = cost(model, categories, &built_in_table).unwrap();
+        assert!((fallback_cost - 1.5).abs() < 1e-9);
+        let usage: HashMap<String, HashMap<String, u64>> = [(
+            model.clone(),
+            categories.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        )]
+        .into_iter()
+        .collect();
+        let fallback_total = total(&usage, &built_in_table);
+        assert!((fallback_total.cost - 1.5).abs() < 1e-9);
+        assert!(fallback_total.unpriced.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("elink-tiered-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pricing.json");
+        std::fs::write(
+            &path,
+            r#"{"gemini-4-hydrogen-tiered": {"input": 9.0, "output": 45.0, "cache_read": 0.9, "cache_write": 0.0}}"#,
+        )
+        .unwrap();
+        let override_table = table(&path);
+        let override_cost = cost(model, categories, &override_table).unwrap();
+        assert!((override_cost - 9.0).abs() < 1e-9);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

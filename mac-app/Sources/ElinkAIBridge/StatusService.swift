@@ -570,10 +570,12 @@ final class StatusService {
     /// 规范化 Gemini 模型名：去掉 Antigravity 附加的 effort/tier 后缀（如 `-medium`、
     /// `-high`、`-tiered`），便于合并统计并命中官方 API 定价表。
     static func normalizedGeminiModel(_ raw: String?) -> String {
-        let suffixes = ["-xhigh", "-medium", "-high", "-low", "-max", "-tiered"]
         var name = normalizedModel(raw)
-        while let suffix = suffixes.first(where: { name.count > $0.count && name.hasSuffix($0) }) {
-            name = String(name.dropLast(suffix.count))
+        for suffix in ["-xhigh", "-medium", "-high", "-low", "-max", "-tiered"] {
+            if name.hasSuffix(suffix) {
+                name = String(name.dropLast(suffix.count))
+                break
+            }
         }
         return name
     }

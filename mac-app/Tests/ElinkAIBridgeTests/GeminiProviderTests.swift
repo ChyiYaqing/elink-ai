@@ -306,13 +306,40 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertEqual(cost, 4.65, accuracy: 0.001)
     }
 
-    func testNormalizedGeminiModelStripsStackedTieredAndEffortSuffixes() {
+    func testTieredGeminiModelPreservesPersistenceKeyAndResolvesFallbackAndOverride() throws {
         XCTAssertEqual(StatusService.normalizedGeminiModel("gemini-4-hydrogen-tiered-high"),
-                       "gemini-4-hydrogen")
-        XCTAssertEqual(StatusService.normalizedGeminiModel("gemini-helium-tiered-medium"),
-                       "gemini-helium")
-        XCTAssertEqual(StatusService.normalizedGeminiModel("gemini-4-carbon-xhigh"),
-                       "gemini-4-carbon")
+                       "gemini-4-hydrogen-tiered")
+
+        let jsonl = """
+        {"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T02:19:29Z", "model": "gemini-4-hydrogen-tiered-high", "input_tokens": 1000000, "cache_read_tokens": 0, "output_tokens": 0}
+        """
+        let events = try XCTUnwrap(
+            StatusService.geminiUsageEvents(data: Data(jsonl.utf8), isJSONL: true)
+        )
+        XCTAssertEqual(events.count, 1)
+        XCTAssertEqual(events[0].model, "gemini-4-hydrogen-tiered")
+
+        let builtInCost = try XCTUnwrap(
+            Pricing.cost(model: events[0].model, categories: events[0].categories, table: Pricing.builtIn)
+        )
+        XCTAssertEqual(builtInCost, 1.50, accuracy: 0.000_001)
+        let rows = events[0].categories.map { category, tokens in
+            ModelCategoryUsage(day: "2026-11-25", provider: "gemini",
+                               model: events[0].model, category: category, tokens: tokens)
+        }
+        let builtInTotal = Pricing.total(rows: rows, table: Pricing.builtIn)
+        XCTAssertEqual(builtInTotal.cost, 1.50, accuracy: 0.000_001)
+        XCTAssertTrue(builtInTotal.unpriced.isEmpty)
+
+        let overridePath = NSTemporaryDirectory() + "elink-tiered-override-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: overridePath) }
+        try #"{"gemini-4-hydrogen-tiered": {"input": 9, "output": 45, "cache_read": 0.9, "cache_write": 0}}"#
+            .write(toFile: overridePath, atomically: true, encoding: .utf8)
+        let overrideTable = Pricing.table(overridePath: overridePath)
+        let overrideCost = try XCTUnwrap(
+            Pricing.cost(model: events[0].model, categories: events[0].categories, table: overrideTable)
+        )
+        XCTAssertEqual(overrideCost, 9.0, accuracy: 0.000_001)
     }
 
     func testUsageFetcherGeminiReadsFresherAntigravityStatuslineWithoutWaitingForTimer() throws {
