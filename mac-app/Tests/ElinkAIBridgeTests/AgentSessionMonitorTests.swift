@@ -346,6 +346,129 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertFalse(parent.isBusy)
     }
 
+    func testRecordedTurnStatusOverridesTheSilenceGuess() {
+        var s = AgentSession(id: "/t", kind: .claude, title: "t", snippet: "",
+                             model: "", lastModified: Date().addingTimeInterval(-300))
+        s.isLive = true
+        s.turnRunning = true
+        XCTAssertTrue(s.isBusy, "长命令执行期间不写日志，仍在运行")
+
+        s.lastActivity = Date()
+        s.turnRunning = false
+        XCTAssertFalse(s.isBusy, "刚写完最后一条也已经停下")
+
+        s.isLive = false
+        s.turnRunning = true
+        XCTAssertFalse(s.isBusy)
+    }
+
+    // MARK: - 本轮状态
+
+    func testClaudeRegistryStatusMapping() throws {
+        for (status, expected) in [("busy", true), ("idle", false), ("waiting", false), ("future", nil)]
+            as [(String, Bool?)] {
+            try write([#"{"pid":7,"sessionId":"abc","status":"\#(status)"}"#], to: "7.json", under: claudeRoot)
+            let record = try XCTUnwrap(ClaudeSessionRecord.load(pid: "7", root: claudeRoot))
+            XCTAssertEqual(record.sessionID, "abc")
+            XCTAssertEqual(record.turnRunning, expected, status)
+        }
+        XCTAssertNil(ClaudeSessionRecord.load(pid: "8", root: claudeRoot))
+        try write(["not json"], to: "9.json", under: claudeRoot)
+        XCTAssertNil(ClaudeSessionRecord.load(pid: "9", root: claudeRoot))
+    }
+
+    /// 同目录三个会话：两个进程有登记，一个没有。登记的按 ID 对上，剩下的才用 cwd 回退。
+    func testClaudeRegistryMatchesSessionsInTheSameDirectory() throws {
+        let old = Self.iso.string(from: Date().addingTimeInterval(-300))
+        let line = #"{"type":"user","message":{"content":"hi"},"timestamp":"\#(old)"}"#
+        for (name, age) in [("newest", 10.0), ("second", 100), ("running", 200), ("odd", 300), ("dead", 400)] {
+            try write([line], to: "-Users-me-proj/\(name).jsonl", under: claudeRoot,
+                      mtime: Date().addingTimeInterval(-age))
+        }
+        let records = ["1": ClaudeSessionRecord(sessionID: "running", turnRunning: true),
+                       "2": ClaudeSessionRecord(sessionID: "newest", turnRunning: false),
+                       "3": ClaudeSessionRecord(sessionID: "odd", turnRunning: nil)]
+        // 5 是 1 所在终端的启动脚本，不能再算一个会话
+        let ps = ((1...4).map { "\($0) 0 tty\($0) claude" } + ["5 0 tty1 zsh -c /Users/me/.local/bin/claude"])
+            .joined(separator: "\n")
+        let snapshots = ProcessDiscovery(claudeRecord: { records[$0] }).snapshots(psOut: ps) { pids in
+            Dictionary(uniqueKeysWithValues: pids.map { ($0, "fcwd\nn/Users/me/proj") })
+        }
+        var tracker = LivenessTracker()
+        func scan(_ snapshots: [ProcessDiscovery.Snapshot]) -> [String: AgentSession] {
+            let tracked = tracker.update(snapshots: snapshots)
+            let sessions = scanner().scan(live: tracked.live, claudeCwdCounts: tracked.claudeCwdCounts,
+                                          claudeSessions: tracked.claudeSessions)
+            return Dictionary(uniqueKeysWithValues: sessions.map {
+                (URL(fileURLWithPath: $0.id).deletingPathExtension().lastPathComponent, $0)
+            })
+        }
+        let sessions = scan(snapshots)
+        XCTAssertEqual(Set(sessions.filter(\.value.isLive).keys), ["running", "newest", "odd", "second"])
+        XCTAssertEqual(sessions["running"]?.isBusy, true)
+        XCTAssertEqual(sessions["newest"]?.turnRunning, false)
+        XCTAssertNil(try XCTUnwrap(sessions["odd"]).turnRunning)
+
+        XCTAssertEqual(scan([])["running"]?.isBusy, true, "一次漏检仍在宽限期，状态沿用")
+        XCTAssertEqual(scan([])["running"]?.isLive, false)
+    }
+
+    func testTailWindowCuttingAMultibyteCharacterKeepsTheSession() throws {
+        for padding in 0..<3 {
+            let filler = String(repeating: "a", count: padding) + String(repeating: "中", count: 50_000)
+            try write([#"{"type":"assistant","message":{"content":"\#(filler)"}}"#,
+                       #"{"type":"user","message":{"content":"继续"}}"#],
+                      to: "-p/cut\(padding).jsonl", under: claudeRoot)
+        }
+        XCTAssertEqual(scanner().scan(live: [], claudeCwdCounts: [:]).map(\.prompt), ["继续", "继续", "继续"])
+    }
+
+    func testClaudeProcessGainingItsRegistryFileIsNotCountedTwice() {
+        var tracker = LivenessTracker()
+        let cwdOnly = ProcessDiscovery.Snapshot(kind: .claude, transcriptPath: nil, cwd: "/p", tty: "tty1")
+        var registered = cwdOnly
+        registered.claudeRecord = ClaudeSessionRecord(sessionID: "a", turnRunning: true)
+        XCTAssertEqual(tracker.update(snapshots: [cwdOnly]).claudeCwdCounts, ["-p": 1])
+        var result = tracker.update(snapshots: [registered])
+        XCTAssertEqual(result.claudeCwdCounts, [:])
+        XCTAssertEqual(result.claudeSessions, ["a": true])
+        result = tracker.update(snapshots: [cwdOnly])
+        XCTAssertEqual(result.claudeCwdCounts, ["-p": 1])
+        XCTAssertEqual(result.claudeSessions, [:])
+    }
+
+    func testCodexTurnStatusFollowsTheLastMarker() throws {
+        func marker(_ type: String, at date: Date? = nil) -> String {
+            let time = date.map { #""timestamp":"\#(Self.iso.string(from: $0))","# } ?? ""
+            return #"{\#(time)"type":"event_msg","payload":{"type":"\#(type)"}}"#
+        }
+        let settings = marker("thread_settings_applied")
+        let quoted = #"{"type":"response_item","payload":{"type":"message","content":"\"task_complete\""}}"#
+        let filler = #"{"type":"response_item","payload":{"type":"message","content":"\#(String(repeating: "中", count: 50_000))"}}"#
+        let cases: [(String, [String], TimeInterval, Bool?)] = [
+            ("started", [marker("task_started"), quoted], 300, true),
+            ("complete", [marker("task_started"), marker("task_complete"), settings], 1, false),
+            ("aborted", [marker("task_started"), marker("turn_aborted")], 1, false),
+            ("next", [marker("task_complete"), marker("task_started")], 300, true),
+            ("long", [marker("task_started"), filler, settings], 300, true),
+            ("long complete", [marker("task_complete"), filler], 300, false),
+            ("long unknown", [settings, filler], 1, nil),
+            ("resumed", [marker("task_started", at: Date().addingTimeInterval(-3600)),
+                         marker("thread_settings_applied", at: Date())], 1, false),
+            ("abandoned", [marker("task_started")], 31 * 60, false),
+            ("unknown", [settings], 300, nil),
+        ]
+        for (name, lines, age, expected) in cases {
+            let file = try write([#"{"payload":{"id":"\#(name)","cwd":"/p"}}"#] + lines,
+                                 to: "rollout-\(name).jsonl", under: codexRoot,
+                                 mtime: Date().addingTimeInterval(-age))
+            let session = try XCTUnwrap(scanner().scan(live: [try canonicalPath(file)], claudeCwdCounts: [:])
+                .first { $0.threadID == name })
+            XCTAssertEqual(session.turnRunning, expected, name)
+            XCTAssertEqual(session.isBusy, expected ?? (age < 30), name)
+        }
+    }
+
     private func withModified(_ s: AgentSession, lastModified: Date) -> AgentSession {
         var out = AgentSession(id: s.id, kind: s.kind, title: s.title, snippet: s.snippet,
                                model: s.model, lastModified: lastModified)

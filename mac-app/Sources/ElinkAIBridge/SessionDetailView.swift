@@ -338,7 +338,7 @@ struct SessionDetailView: View {
                     scrollToBottom(proxy, animated: false)
                 }
                 .onChange(of: AgentSessionsCard.scrollFollowKey(session.transcript)) { _ in
-                    if session.isBusy { scrollToBottom(proxy, animated: true) }
+                    if session.isLive { scrollToBottom(proxy, animated: true) }
                 }
                 .onChange(of: activeMetrics.contextTokens != nil) { visible in
                     guard visible, session.isBusy || initialContextScrollPending else { return }
