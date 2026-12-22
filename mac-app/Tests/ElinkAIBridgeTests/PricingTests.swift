@@ -178,4 +178,22 @@ final class PricingTests: XCTestCase {
         XCTAssertEqual(Pricing.pricing(for: "gemini-4-hydrogen-tiered", in: table),
                        ModelPricing(input: 9, output: 45, cacheRead: 0.9, cacheWrite: 0))
     }
+
+    func testTieredFallbackAppliesOnlyToGeminiModels() {
+        var table = Pricing.builtIn
+        table["private-model"] = ModelPricing(input: 1, output: 2, cacheRead: 0.1, cacheWrite: 0.2)
+
+        XCTAssertNil(Pricing.pricing(for: "gpt-6.3-astra-tiered", in: table))
+        XCTAssertNil(Pricing.pricing(for: "private-model-tiered", in: table))
+
+        let rows = [
+            ModelCategoryUsage(day: "2026-12-22", provider: "codex",
+                               model: "gpt-6.3-astra-tiered", category: "input", tokens: 1_000_000),
+            ModelCategoryUsage(day: "2026-12-22", provider: "custom",
+                               model: "private-model-tiered", category: "input", tokens: 1_000_000),
+        ]
+        let result = Pricing.total(rows: rows, table: table)
+        XCTAssertEqual(result.cost, 0, accuracy: 0.000_001)
+        XCTAssertEqual(result.unpriced, ["gpt-6.3-astra-tiered", "private-model-tiered"])
+    }
 }

@@ -343,15 +343,19 @@ pub fn load_overrides(path: &Path) -> HashMap<String, ModelPricing> {
         .collect()
 }
 
-/// Exact match first; fall back to the base model for historical `-tiered` rows.
+/// Exact match first; for Gemini models, fall back to the base model by stripping `-tiered`.
 pub fn lookup<'a>(
     model: &str,
     table: &'a HashMap<String, ModelPricing>,
 ) -> Option<&'a ModelPricing> {
     table.get(model).or_else(|| {
-        model
-            .strip_suffix("-tiered")
-            .and_then(|base| table.get(base))
+        if model.starts_with("gemini-") {
+            model
+                .strip_suffix("-tiered")
+                .and_then(|base| table.get(base))
+        } else {
+            None
+        }
     })
 }
 
@@ -742,5 +746,43 @@ mod tests {
         let override_cost = cost(model, categories, &override_table).unwrap();
         assert!((override_cost - 9.0).abs() < 1e-9);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tiered_fallback_applies_only_to_gemini_models() {
+        let mut table = built_in();
+        table.insert(
+            "private-model".to_string(),
+            ModelPricing {
+                input: 1.0,
+                output: 2.0,
+                cache_read: 0.1,
+                cache_write: 0.2,
+            },
+        );
+
+        assert_eq!(lookup("gpt-6.3-astra-tiered", &table), None);
+        assert_eq!(lookup("private-model-tiered", &table), None);
+
+        let mut usage: HashMap<String, HashMap<String, u64>> = HashMap::new();
+        usage.insert(
+            "gpt-6.3-astra-tiered".into(),
+            [("input".to_string(), 1_000_000u64)].into_iter().collect(),
+        );
+        usage.insert(
+            "private-model-tiered".into(),
+            [("input".to_string(), 1_000_000u64)].into_iter().collect(),
+        );
+        let result = total(&usage, &table);
+        assert_eq!(result.cost, 0.0);
+        assert_eq!(
+            result.unpriced,
+            [
+                "gpt-6.3-astra-tiered".to_string(),
+                "private-model-tiered".to_string(),
+            ]
+            .into_iter()
+            .collect()
+        );
     }
 }

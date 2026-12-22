@@ -101,10 +101,10 @@ enum Pricing {
         return table
     }
 
-    /// 精确匹配优先，命中不了再剥掉历史库残留的 `-tiered` 后缀回退到基模型。
+    /// 精确匹配优先，命中不了再仅对 Gemini 模型剥掉 `-tiered` 后缀回退到基模型。
     static func pricing(for model: String, in table: [String: ModelPricing]) -> ModelPricing? {
         if let direct = table[model] { return direct }
-        if model.hasSuffix("-tiered") {
+        if model.hasPrefix("gemini-"), model.hasSuffix("-tiered") {
             return table[String(model.dropLast("-tiered".count))]
         }
         return nil
