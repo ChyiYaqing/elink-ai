@@ -1477,11 +1477,11 @@ final class UsageStore {
         }
     }
 
-    func cachedAccountPlan(
+    func cachedAccountPlanRecord(
         ownerID: String,
         now: Date = Date(),
         maxAge: TimeInterval = UsageStore.accountPlanMaxAge
-    ) -> String? {
+    ) -> (plan: String, observedAt: Date)? {
         guard !ownerID.isEmpty, maxAge >= 0 else { return nil }
         return queue.sync {
             guard db != nil,
@@ -1499,8 +1499,17 @@ final class UsageStore {
             let observedAt = Date(timeIntervalSince1970: record.observedAt)
             if observedAt > now.addingTimeInterval(60) { return nil }
             if now.timeIntervalSince(observedAt) > maxAge { return nil }
-            return UsagePlan.normalize(record.plan)
+            guard let normalized = UsagePlan.normalize(record.plan) else { return nil }
+            return (normalized, observedAt)
         }
+    }
+
+    func cachedAccountPlan(
+        ownerID: String,
+        now: Date = Date(),
+        maxAge: TimeInterval = UsageStore.accountPlanMaxAge
+    ) -> String? {
+        cachedAccountPlanRecord(ownerID: ownerID, now: now, maxAge: maxAge)?.plan
     }
 
     private func accountPlanSaltLocked(createIfMissing: Bool) -> Data? {

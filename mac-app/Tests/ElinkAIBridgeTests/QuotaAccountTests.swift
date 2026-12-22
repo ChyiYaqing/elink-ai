@@ -2339,4 +2339,288 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(Set(merged.compactMap(\.email)), Set(["first@example.test", "second@example.test"]))
     }
 
+    func testAntigravityDoubleUnknownWithNilUsagePreservesVerifiedSnapshotAndQuickRetryRecovers() throws {
+        var loginResponse: Data? = Data("Signed in as nil-usage@example.test (Google OAuth).".utf8)
+        var usageResponse: Data? = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.75}]}]}}}"#.utf8)
+
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-nil-usage").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-nil-usage").path,
+            antigravityUsageProvider: { usageResponse },
+            antigravityLoginProvider: { loginResponse },
+            antigravityRetryDelay: 0.05
+        )
+
+        // Poll 1: verified live snapshot (25% used).
+        let first = refresh(fetcher).gemini
+        let firstAccount = try XCTUnwrap(first.accounts?.first)
+        XCTAssertEqual(firstAccount.usage.weekly.percent, 25)
+        XCTAssertFalse(firstAccount.usage.isCached)
+
+        // Poll 2: BOTH login AND usage fail (nil). Must preserve verified snapshot as cached and trigger quick retry.
+        loginResponse = nil
+        usageResponse = nil
+        let recovered = expectation(description: "quick retry recovers after both login and usage failed")
+        var didFulfill = false
+        fetcher.onUpdate = { [weak fetcher] in
+            guard let fetcher, !didFulfill else { return }
+            let current = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+            if let account = current.accounts?.first,
+               !account.usage.isCached,
+               account.usage.weekly.percent == 50 {
+                didFulfill = true
+                recovered.fulfill()
+            }
+        }
+
+        let duringOutage = refresh(fetcher).gemini
+        XCTAssertEqual(duringOutage.accounts?.count, 1)
+        XCTAssertEqual(duringOutage.accounts?.first?.id, firstAccount.id)
+        XCTAssertEqual(duringOutage.accounts?.first?.usage.weekly.percent, 25)
+        XCTAssertTrue(duringOutage.accounts?.first?.usage.isCached == true)
+
+        // Restore login + usage before quick retry fires.
+        loginResponse = Data("Signed in as nil-usage@example.test (Google OAuth).".utf8)
+        usageResponse = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.50}]}]}}}"#.utf8)
+        wait(for: [recovered], timeout: 3)
+
+        let afterRetry = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertEqual(afterRetry.accounts?.count, 1)
+        XCTAssertEqual(afterRetry.accounts?.first?.id, firstAccount.id)
+        XCTAssertEqual(afterRetry.accounts?.first?.usage.weekly.percent, 50)
+        XCTAssertFalse(afterRetry.accounts?.first?.usage.isCached == true)
+    }
+
+    func testStaleQuickRetryInvalidatedBySignedOutForcedRefreshDoesNotOverwriteLoginState() throws {
+        let stateLock = NSLock()
+        let okA = Data("Signed in as race@example.test (Google OAuth).".utf8)
+        let signedOut = Data("Not signed in.".utf8)
+        let usageJSON = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.75}]}]}}}"#.utf8)
+
+        enum Phase {
+            case initial
+            case outage
+            case quickRetryBlocked
+            case signedOutRefresh
+            case postLogoutOneSided
+        }
+        var phase: Phase = .initial
+        var oneSidedResponses: [Data?] = [okA, nil, nil]
+        let retryEnteredUsage = DispatchSemaphore(value: 0)
+        let releaseRetryUsage = DispatchSemaphore(value: 0)
+        let retryFinished = DispatchSemaphore(value: 0)
+
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-race").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-race").path,
+            antigravityUsageProvider: {
+                let current = stateLock.holding { phase }
+                if current == .quickRetryBlocked {
+                    retryEnteredUsage.signal()
+                    _ = releaseRetryUsage.wait(timeout: .now() + 5)
+                    return usageJSON
+                }
+                return usageJSON
+            },
+            antigravityLoginProvider: {
+                let current = stateLock.holding { phase }
+                switch current {
+                case .initial:
+                    return okA
+                case .outage:
+                    return nil
+                case .quickRetryBlocked:
+                    return okA
+                case .signedOutRefresh:
+                    return signedOut
+                case .postLogoutOneSided:
+                    return stateLock.holding {
+                        oneSidedResponses.isEmpty ? nil : oneSidedResponses.removeFirst()
+                    }
+                }
+            },
+            antigravityRetryDelay: 0.05
+        )
+
+        // 1. Verify initial account.
+        let initial = refresh(fetcher).gemini
+        XCTAssertEqual(initial.accounts?.first?.email, "race@example.test")
+
+        // 2. Trigger double-.unknown outage to schedule quick retry.
+        stateLock.holding { phase = .outage }
+        let outage = refresh(fetcher).gemini
+        XCTAssertEqual(outage.accounts?.first?.email, "race@example.test")
+        XCTAssertTrue(outage.accounts?.first?.usage.isCached == true)
+
+        // 3. Let quick retry start and block inside readUsage (having already read okA as beforeState).
+        stateLock.holding { phase = .quickRetryBlocked }
+        XCTAssertEqual(retryEnteredUsage.wait(timeout: .now() + 3), .success)
+
+        // 4. While quick retry is in-flight, run a forced refresh that observes explicit .signedOut.
+        stateLock.holding { phase = .signedOutRefresh }
+        let loggedOut = refresh(fetcher, force: true).gemini
+        XCTAssertNil(loggedOut.accounts)
+        XCTAssertNil(fetcher.localAccounts.antigravity)
+
+        // 5. Release the stale quick retry and wait briefly for it to finish and be discarded.
+        releaseRetryUsage.signal()
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { retryFinished.signal() }
+        XCTAssertEqual(retryFinished.wait(timeout: .now() + 2), .success)
+
+        // 6. Stale quick retry must NOT have overwritten observedAntigravityLoginEmail or lastVerifiedAntigravityEmail.
+        XCTAssertTrue(fetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }.isEmpty)
+
+        // A subsequent one-sided unknown check for race@example.test must stay anonymous (not reuse cleared verification).
+        stateLock.holding { phase = .postLogoutOneSided }
+        let afterSignOut = refresh(fetcher).gemini
+        XCTAssertNil(afterSignOut.accounts, "Cleared verification state must not be resurrected by stale quick retry")
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "race@example.test")
+    }
+
+    func testPreservedSnapshotOnDay29DoesNotRenewPlanTTLInUsageStore() throws {
+        var now = Date()
+        let dbPath = root.appendingPathComponent("agy-plan-no-renew.db").path
+        let statuslineFile = try write("agy-no-renew.json", [
+            "email": "ttl@example.test",
+            "plan_tier": "Google AI Pro",
+            "quota": ["gemini-weekly": ["remaining_fraction": 0.40]],
+        ])
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-60)],
+            ofItemAtPath: statuslineFile.path
+        )
+        let usageWithoutPlan = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.25}]}]}}}"#.utf8)
+        var loginData: Data? = Data("Signed in as ttl@example.test (Google OAuth).".utf8)
+
+        let store = UsageStore(path: dbPath)
+        let fetcher = UsageFetcher(
+            cacheStore: store,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-ttl").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: statuslineFile.path,
+            antigravityUsageProvider: { usageWithoutPlan },
+            antigravityLoginProvider: { loginData },
+            antigravityRetryDelay: 60,
+            pollTime: { now }
+        )
+
+        // Day 0: learn "Pro" from statusline file and persist to UsageStore.
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.plan, "Pro")
+        try FileManager.default.removeItem(at: statuslineFile)
+
+        // Day 29: live poll inherits "Pro" from UsageStore; then double-.unknown preserves that snapshot.
+        now = now.addingTimeInterval(29 * 24 * 3600)
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.plan, "Pro")
+
+        loginData = nil
+        let preserved = refresh(fetcher).gemini
+        XCTAssertEqual(preserved.accounts?.first?.plan, "Pro")
+        XCTAssertTrue(preserved.accounts?.first?.usage.isCached == true)
+
+        // Day 31 (total 31 days since Day 0): plan MUST expire both without restart AND after restart!
+        now = now.addingTimeInterval(2 * 24 * 3600)
+        loginData = Data("Signed in as ttl@example.test (Google OAuth).".utf8)
+        let sameProcessDay31 = refresh(fetcher).gemini
+        XCTAssertNil(sameProcessDay31.accounts?.first?.plan)
+        XCTAssertNil(sameProcessDay31.plan)
+
+        let restarted = UsageFetcher(
+            cacheStore: UsageStore(path: dbPath),
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-ttl-2").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: statuslineFile.path,
+            antigravityUsageProvider: { usageWithoutPlan },
+            antigravityLoginProvider: { loginData },
+            antigravityRetryDelay: 60,
+            pollTime: { now }
+        )
+        let restartedDay31 = refresh(restarted).gemini
+        XCTAssertNil(restartedDay31.accounts?.first?.plan)
+        XCTAssertNil(restartedDay31.plan)
+    }
+
+    func testInMemoryAntigravityPlanExpiresAfter30DaysWithoutRestart() throws {
+        var now = Date()
+        var includePlan = true
+        let fetcher = UsageFetcher(
+            cacheStore: nil,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-inmem-ttl").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-inmem-ttl").path,
+            antigravityUsageProvider: {
+                let planField = includePlan ? #""plan_tier":"Google AI Ultra","# : ""
+                return Data("""
+                {\(planField)"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.25}]}]}}}
+                """.utf8)
+            },
+            antigravityLoginProvider: { Data("Signed in as uptime@example.test (Google OAuth).".utf8) },
+            pollTime: { now }
+        )
+
+        // Day 0: live CLI carries plan_tier -> "Ultra".
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.plan, "Ultra")
+
+        // Day 29: live CLI omits plan_tier -> in-memory plan still valid.
+        includePlan = false
+        now = now.addingTimeInterval(29 * 24 * 3600)
+        XCTAssertEqual(refresh(fetcher).gemini.accounts?.first?.plan, "Ultra")
+
+        // Day 31: >30 days continuous uptime -> in-memory plan expires to nil without restart.
+        now = now.addingTimeInterval(2 * 24 * 3600)
+        let expired = refresh(fetcher).gemini
+        XCTAssertNil(expired.accounts?.first?.plan)
+        XCTAssertNil(expired.plan)
+    }
+
+    func testDoubleUnknownDropsNoResetSnapshotOlderThanSixHours() throws {
+        var now = Date()
+        var loginData: Data? = Data("Signed in as sixhour@example.test (Google OAuth).".utf8)
+        var remaining = 0.75
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-6h").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-6h").path,
+            antigravityUsageProvider: {
+                Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":\#(remaining)}]}]}}}"#.utf8)
+            },
+            antigravityLoginProvider: { loginData },
+            antigravityRetryDelay: 60,
+            pollTime: { now }
+        )
+
+        // Poll 1: verified snapshot with NO reset_time (25% used).
+        let seeded = refresh(fetcher).gemini
+        XCTAssertEqual(seeded.accounts?.count, 1)
+        XCTAssertEqual(seeded.weekly.percent, 25)
+
+        // Advance > 6 hours, fail login on both sides, return fresh anonymous CLI usage (50% used).
+        now = now.addingTimeInterval(6 * 3600 + 60)
+        loginData = nil
+        remaining = 0.50
+        let fallback = refresh(fetcher).gemini
+        XCTAssertNil(fallback.accounts, "Verified snapshot older than 6h without resetAt must not be preserved")
+        XCTAssertEqual(fallback.weekly.percent, 50)
+        XCTAssertFalse(fallback.usageCached)
+    }
+
 }

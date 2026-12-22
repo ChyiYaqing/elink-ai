@@ -2271,5 +2271,37 @@ final class ModelsTests: XCTestCase {
         var otherSource = sameAccountLive
         otherSource.quotaSource = "antigravity-statusline"
         XCTAssertNil(UsageFetcher.keepLastGood(old: old, new: otherSource).plan)
+
+        // Two anonymous observations without credential binding (quotaOwnerID == nil, no ":")
+        // must NEVER inherit plan (live OR cached).
+        let anonOld = ProviderUsage(
+            primary: UsageWindow(percent: 20, resetMinutes: 120, resetAt: now.addingTimeInterval(7200)),
+            plan: "Pro",
+            fetchedAt: now.addingTimeInterval(-60),
+            isCached: false,
+            quotaOwnerID: nil,
+            quotaSource: "antigravity-statusline"
+        )
+        let anonNewLive = ProviderUsage(
+            primary: UsageWindow(percent: 55, resetMinutes: 110, resetAt: now.addingTimeInterval(6600)),
+            plan: nil,
+            fetchedAt: now,
+            isCached: false,
+            quotaOwnerID: nil,
+            quotaSource: "antigravity-statusline"
+        )
+        XCTAssertNil(UsageFetcher.keepLastGood(old: anonOld, new: anonNewLive).plan)
+
+        var anonNewCached = anonNewLive
+        anonNewCached.isCached = true
+        XCTAssertNil(UsageFetcher.keepLastGood(old: anonOld, new: anonNewCached).plan)
+
+        // Credential-bound anonymous source (with ":") still inherits plan unless preservePlan == false.
+        var boundOld = anonOld
+        boundOld.quotaSource = "claude-oauth:deadbeef1234"
+        var boundNew = anonNewLive
+        boundNew.quotaSource = "claude-oauth:deadbeef1234"
+        XCTAssertEqual(UsageFetcher.keepLastGood(old: boundOld, new: boundNew).plan, "Pro")
+        XCTAssertNil(UsageFetcher.keepLastGood(old: boundOld, new: boundNew, preservePlan: false).plan)
     }
 }
