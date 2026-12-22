@@ -606,18 +606,22 @@ final class MeshTests: XCTestCase {
     /// 没配地址时不能显示成「lighthouse 不可达」：那句话会让人去查网络，而实际上
     /// 一次名册请求都还没发出去过。
     func testMissingLighthouseAddressIsNotReportedAsUnreachable() {
-        let unconfigured = UsagePanelView.meshRosterNotice(configured: false, reachable: false)
+        let unconfigured = UsagePanelView.meshRosterNotice(configured: false, reachable: false, hasRoster: true)
         XCTAssertNotNil(unconfigured)
         XCTAssertFalse(unconfigured?.contains("不可达") ?? true,
                        "从没发出过请求，不能说连不上：\(unconfigured ?? "")")
         XCTAssertEqual(
-            UsagePanelView.meshRosterNotice(configured: false, reachable: true),
+            UsagePanelView.meshRosterNotice(configured: false, reachable: true, hasRoster: true),
             unconfigured,
             "没有地址时 reachable 那一位没有意义，说法不该跟着变"
         )
-        XCTAssertNotEqual(UsagePanelView.meshRosterNotice(configured: true, reachable: false),
+        XCTAssertNotEqual(UsagePanelView.meshRosterNotice(configured: true, reachable: false, hasRoster: true),
                           unconfigured)
-        XCTAssertNil(UsagePanelView.meshRosterNotice(configured: true, reachable: true),
+        XCTAssertEqual(UsagePanelView.meshRosterNotice(configured: true, reachable: false, hasRoster: true),
+                       tr("lighthouse 不可达，显示的是上一次的名册", "Lighthouse unreachable: showing the last known roster"))
+        XCTAssertEqual(UsagePanelView.meshRosterNotice(configured: true, reachable: false, hasRoster: false),
+                       tr("lighthouse 不可达，还没有取到名册", "Lighthouse unreachable: no roster received yet"))
+        XCTAssertNil(UsagePanelView.meshRosterNotice(configured: true, reachable: true, hasRoster: true),
                      "一切正常时不该有横幅")
     }
 

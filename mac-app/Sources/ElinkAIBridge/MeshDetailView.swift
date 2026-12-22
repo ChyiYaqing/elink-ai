@@ -224,7 +224,7 @@ struct MeshDetailView: View {
                           "No ICMP socket: reachability unavailable on this host"))
             }
             if let text = UsagePanelView.meshRosterNotice(
-                configured: mesh.configured, reachable: mesh.lighthouseReachable) {
+                configured: mesh.configured, reachable: mesh.lighthouseReachable, hasRoster: !mesh.hosts.isEmpty) {
                 notice(text)
             }
         }
