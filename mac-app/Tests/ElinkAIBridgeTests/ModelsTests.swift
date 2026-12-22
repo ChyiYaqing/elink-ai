@@ -2296,12 +2296,46 @@ final class ModelsTests: XCTestCase {
         anonNewCached.isCached = true
         XCTAssertNil(UsageFetcher.keepLastGood(old: anonOld, new: anonNewCached).plan)
 
-        // Credential-bound anonymous source (with ":") still inherits plan unless preservePlan == false.
+        // Credential-bound anonymous source (with ":") still inherits plan unless disabled.
         var boundOld = anonOld
         boundOld.quotaSource = "claude-oauth:deadbeef1234"
         var boundNew = anonNewLive
         boundNew.quotaSource = "claude-oauth:deadbeef1234"
         XCTAssertEqual(UsageFetcher.keepLastGood(old: boundOld, new: boundNew).plan, "Pro")
-        XCTAssertNil(UsageFetcher.keepLastGood(old: boundOld, new: boundNew, preservePlan: false).plan)
+        XCTAssertNil(UsageFetcher.keepLastGood(
+            old: boundOld,
+            new: boundNew,
+            preservePlanOnLive: false,
+            preservePlanOnFallback: false
+        ).plan)
+
+        // credentialBound=true applies to fallback (error/cached), NOT to live responses with quotaOwnerID==nil.
+        let namedOld = ProviderUsage(
+            primary: UsageWindow(percent: 20, resetMinutes: 120, resetAt: now.addingTimeInterval(7200)),
+            plan: "Plus",
+            fetchedAt: now.addingTimeInterval(-60)
+        )
+        let namedLiveWithoutPlan = ProviderUsage(
+            primary: UsageWindow(percent: 45, resetMinutes: 110, resetAt: now.addingTimeInterval(6600)),
+            plan: nil,
+            fetchedAt: now
+        )
+        XCTAssertNil(UsageFetcher.keepLastGood(
+            old: namedOld,
+            new: namedLiveWithoutPlan,
+            preservePlanOnLive: false,
+            preservePlanOnFallback: true,
+            credentialBound: true
+        ).plan)
+        let namedError = ProviderUsage(error: "Codex usage HTTP 429")
+        let namedFallback = UsageFetcher.keepLastGood(
+            old: namedOld,
+            new: namedError,
+            preservePlanOnLive: false,
+            preservePlanOnFallback: true,
+            credentialBound: true
+        )
+        XCTAssertEqual(namedFallback.plan, "Plus")
+        XCTAssertTrue(namedFallback.isCached)
     }
 }

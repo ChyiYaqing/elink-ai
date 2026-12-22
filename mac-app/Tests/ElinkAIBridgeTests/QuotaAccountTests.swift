@@ -2446,9 +2446,10 @@ final class QuotaAccountTests: XCTestCase {
         }
         var phase: Phase = .initial
         var oneSidedResponses: [Data?] = [okA, nil, nil]
+        var quickRetryThread: pthread_t?
         let retryEnteredUsage = DispatchSemaphore(value: 0)
         let releaseRetryUsage = DispatchSemaphore(value: 0)
-        let retryFinished = DispatchSemaphore(value: 0)
+        let retryAfterLoginReturned = DispatchSemaphore(value: 0)
 
         let fetcher = UsageFetcher(
             claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
@@ -2460,6 +2461,7 @@ final class QuotaAccountTests: XCTestCase {
             antigravityUsageProvider: {
                 let current = stateLock.holding { phase }
                 if current == .quickRetryBlocked {
+                    stateLock.holding { quickRetryThread = pthread_self() }
                     retryEnteredUsage.signal()
                     _ = releaseRetryUsage.wait(timeout: .now() + 5)
                     return usageJSON
@@ -2467,6 +2469,20 @@ final class QuotaAccountTests: XCTestCase {
                 return usageJSON
             },
             antigravityLoginProvider: {
+                let isQuickRetryThread = stateLock.holding { () -> Bool in
+                    guard let retryThread = quickRetryThread,
+                          pthread_equal(pthread_self(), retryThread) != 0 else {
+                        return false
+                    }
+                    quickRetryThread = nil
+                    return true
+                }
+                if isQuickRetryThread {
+                    // Stale quick retry gets its OWN .signedIn(A) response on afterState,
+                    // independent of the concurrent .signedOut forced refresh.
+                    defer { retryAfterLoginReturned.signal() }
+                    return okA
+                }
                 let current = stateLock.holding { phase }
                 switch current {
                 case .initial:
@@ -2483,7 +2499,7 @@ final class QuotaAccountTests: XCTestCase {
                     }
                 }
             },
-            antigravityRetryDelay: 0.05
+            antigravityRetryDelay: 0.01
         )
 
         // 1. Verify initial account.
@@ -2506,13 +2522,15 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertNil(loggedOut.accounts)
         XCTAssertNil(fetcher.localAccounts.antigravity)
 
-        // 5. Release the stale quick retry and wait briefly for it to finish and be discarded.
+        // 5. Release the stale quick retry; its after-login returns okA independently and signals completion.
         releaseRetryUsage.signal()
-        DispatchQueue.global().asyncAfter(deadline: .now() + 0.15) { retryFinished.signal() }
-        XCTAssertEqual(retryFinished.wait(timeout: .now() + 2), .success)
+        XCTAssertEqual(retryAfterLoginReturned.wait(timeout: .now() + 3), .success)
+        // Drain any remaining lock check on the utility worker after after-login returned.
+        Thread.sleep(forTimeInterval: 0.02)
 
         // 6. Stale quick retry must NOT have overwritten observedAntigravityLoginEmail or lastVerifiedAntigravityEmail.
         XCTAssertTrue(fetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }.isEmpty)
+        XCTAssertNil(StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini.accounts)
 
         // A subsequent one-sided unknown check for race@example.test must stay anonymous (not reuse cleared verification).
         stateLock.holding { phase = .postLogoutOneSided }
@@ -2908,6 +2926,255 @@ final class QuotaAccountTests: XCTestCase {
         let afterRestart = refresh(fetcher2).gemini
         XCTAssertEqual(afterRestart.accounts?.first?.plan, "Ultra")
         XCTAssertEqual(afterRestart.plan, "Ultra")
+    }
+
+    func testOneSidedUnverifiedLoginRejectsStaleStatuslineFileAndDoesNotPersistPlan() throws {
+        let now = Date()
+        let dbPath = root.appendingPathComponent("stale-statusline.db").path
+        let store = UsageStore(path: dbPath)
+        let futureReset = ISO8601DateFormatter().string(from: now.addingTimeInterval(5 * 24 * 3600))
+        let staleFile = try write("agy-stale-2d.json", [
+            "email": "stale@example.test",
+            "plan_tier": "Google AI Ultra",
+            "quota": ["gemini-weekly": ["remaining_fraction": 0.40, "reset_time": futureReset]],
+        ])
+        // 2-day-old statusline file (stale > 10 min freshness window, still has future reset_time).
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-48 * 3600)],
+            ofItemAtPath: staleFile.path
+        )
+
+        var loginResponses: [Data?] = [
+            Data("Signed in as stale@example.test (Google OAuth).".utf8),
+            nil,
+            nil,
+        ]
+        let fetcher = UsageFetcher(
+            cacheStore: store,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-stale-1").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: staleFile.path,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { loginResponses.isEmpty ? nil : loginResponses.removeFirst() },
+            pollTime: { now }
+        )
+
+        let result = refresh(fetcher).gemini
+        XCTAssertNil(result.accounts, "One-sided unverified login must reject stale >10min statusline file")
+        XCTAssertFalse(result.quota.hasWindows)
+        let owner = try XCTUnwrap(QuotaIdentity.antigravity(email: "stale@example.test"))
+        XCTAssertNil(store.cachedAccountPlan(ownerID: owner, now: now))
+    }
+
+    func testNamedCodexAccountPollerDoesNotInheritPlanAcrossWorkspacesOnLiveResponse() throws {
+        let token = try jwt([
+            "sub": "named-ws-user",
+            "https://api.openai.com/auth": [
+                "chatgpt_user_id": "named-ws-user",
+                "chatgpt_account_id": "ws-a",
+                "chatgpt_plan_type": "plus",
+            ],
+        ])
+        try write("codex-ws", ["tokens": ["access_token": token, "account_id": "ws-a"]])
+        let accounts = QuotaConfiguration.load(from: try write("named-codex-ws.json", [
+            "codex": [profile("work", "codex-ws")],
+        ]))
+        XCTAssertFalse(accounts.invalid)
+
+        var responseMode = 0
+        let missing = root.appendingPathComponent("missing-named-ws").path
+        let fetcher = UsageFetcher(
+            accounts: accounts,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeRefresher: { _ in false },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: missing,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { nil },
+            requestHandler: { [self] _ in
+                switch responseMode {
+                case 0:
+                    return outcome(#"{"user_id":"named-ws-user","account_id":"ws-a","plan_type":"plus","rate_limit":{"primary_window":{"used_percent":25}}}"#)
+                case 1:
+                    return UsageFetcher.HTTPOutcome(data: Data("{}".utf8), status: 429, retryAfter: 60)
+                default:
+                    // Live response for ws-b omitting plan_type (codexJWTPlan rejects mismatched ws-b).
+                    return outcome(#"{"user_id":"named-ws-user","account_id":"ws-b","rate_limit":{"primary_window":{"used_percent":40}}}"#)
+                }
+            }
+        )
+
+        // 1. Live poll for ws-a -> "Plus".
+        let first = try XCTUnwrap(refresh(fetcher).codex.accounts?.first)
+        XCTAssertEqual(first.plan, "Plus")
+        XCTAssertEqual(first.usage.primary.percent, 25)
+
+        // 2. 429 fallback on same credential -> retains "Plus".
+        responseMode = 1
+        let fallback = try XCTUnwrap(refresh(fetcher).codex.accounts?.first)
+        XCTAssertTrue(fallback.usage.isCached)
+        XCTAssertEqual(fallback.plan, "Plus")
+
+        // 3. Live poll for ws-b omitting plan_type -> must NOT inherit ws-a's "Plus".
+        responseMode = 2
+        let switchedWorkspace = try XCTUnwrap(refresh(fetcher).codex.accounts?.first)
+        XCTAssertFalse(switchedWorkspace.usage.isCached)
+        XCTAssertEqual(switchedWorkspace.usage.primary.percent, 40)
+        XCTAssertNil(switchedWorkspace.plan)
+        XCTAssertNil(switchedWorkspace.usage.plan)
+    }
+
+    func testGeminiCLIRespectsOneHourCodeAssistPlanTTLOnLiveRefresh() throws {
+        for key in ["GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_PROJECT_ID"] {
+            if let previous = ProcessInfo.processInfo.environment[key] {
+                unsetenv(key)
+                addTeardownBlock { setenv(key, previous, 1) }
+            }
+        }
+        var now = Date()
+        let futureReset = ISO8601DateFormatter().string(from: now.addingTimeInterval(4 * 3600))
+        var loadSucceeds = true
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-gcli-ttl").path,
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "valid-token", refreshToken: nil,
+                               expiresAt: now.addingTimeInterval(7200), quotaSubject: "sub-ttl",
+                               email: "gcli@example.test"))
+            },
+            antigravityStatuslinePath: root.appendingPathComponent("none-gcli-ttl").path,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { nil },
+            pollTime: { now },
+            requestHandler: { [self] request in
+                if request.url?.path.hasSuffix(":loadCodeAssist") == true {
+                    guard loadSucceeds else { return nil }
+                    return outcome(#"{"cloudaicompanionProject":"proj-ttl","paidTier":{"id":"g1-pro-tier","name":"Google AI Pro"}}"#)
+                }
+                return outcome("""
+                {"buckets":[{"modelId":"gemini-2.5-pro","remainingFraction":0.6,"resetTime":"\(futureReset)","window":"5h"}]}
+                """)
+            }
+        )
+
+        // T0: loadCodeAssist succeeds -> plan == "Pro".
+        let initial = refresh(fetcher).gemini
+        XCTAssertEqual(initial.accounts?.first?.plan, "Pro")
+        XCTAssertEqual(initial.plan, "Pro")
+
+        // T0 + 3601s (> 1h geminiCodeAssistTTL): loadCodeAssist fails while retrieveUserQuota succeeds -> plan == nil.
+        now = now.addingTimeInterval(3601)
+        loadSucceeds = false
+        let afterTTL = refresh(fetcher).gemini
+        XCTAssertEqual(afterTTL.accounts?.first?.usage.primary.percent, 40)
+        XCTAssertNil(afterTTL.accounts?.first?.plan)
+        XCTAssertNil(afterTTL.plan)
+    }
+
+    func testAfterSignedOutImmediatelyClearsAntigravityStateWhileGeminiAPIIsBlocked() throws {
+        let stateLock = NSLock()
+        let okA = Data("Signed in as midlogout@example.test (Google OAuth).".utf8)
+        let signedOut = Data("Not signed in.".utf8)
+        var loginResponses: [Data?] = [okA, okA]
+        var blockGeminiAPI = false
+        let enteredGeminiAPI = DispatchSemaphore(value: 0)
+        let releaseGeminiAPI = DispatchSemaphore(value: 0)
+
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-midlogout").path,
+            geminiCredentialsProvider: {
+                .success(.init(accessToken: "tok", refreshToken: nil, expiresAt: nil, quotaSubject: "sub-mid"))
+            },
+            antigravityStatuslinePath: root.appendingPathComponent("none-midlogout").path,
+            antigravityUsageProvider: {
+                Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.75}]}]}}}"#.utf8)
+            },
+            antigravityLoginProvider: {
+                stateLock.holding { loginResponses.isEmpty ? nil : loginResponses.removeFirst() }
+            },
+            requestHandler: { [self] request in
+                if stateLock.holding({ blockGeminiAPI }) {
+                    enteredGeminiAPI.signal()
+                    _ = releaseGeminiAPI.wait(timeout: .now() + 5)
+                }
+                if request.url?.path.hasSuffix(":loadCodeAssist") == true {
+                    return outcome(#"{"cloudaicompanionProject":"proj-mid"}"#)
+                }
+                return outcome("{}", 403)
+            }
+        )
+
+        // 1. Poll 1: verified signed-in state.
+        let initial = refresh(fetcher).gemini
+        XCTAssertEqual(initial.accounts?.first?.email, "midlogout@example.test")
+        XCTAssertFalse(fetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }.isEmpty)
+
+        // 2. Poll 2: before == .signedIn(A), after == .signedOut, while fetchGeminiFromAPI is blocked.
+        stateLock.holding {
+            loginResponses = [okA, signedOut]
+            blockGeminiAPI = true
+        }
+        let done = expectation(description: "mid-logout refresh finishes")
+        fetcher.refresh(force: true) { done.fulfill() }
+        XCTAssertEqual(enteredGeminiAPI.wait(timeout: .now() + 3), .success)
+
+        // While performRefresh is still blocked in fetchGeminiFromAPI, both localEmailHints and gemini must ALREADY be cleared!
+        XCTAssertTrue(fetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }.isEmpty)
+        let midRefresh = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertNil(midRefresh.accounts)
+        XCTAssertFalse(midRefresh.quota.hasWindows)
+
+        releaseGeminiAPI.signal()
+        wait(for: [done], timeout: 3)
+    }
+
+    func testGeminiUsagesDropsPreservedNoResetSnapshotPastSixHoursWithoutNewRefresh() throws {
+        var now = Date()
+        var loginData: Data? = Data("Signed in as readexpire@example.test (Google OAuth).".utf8)
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-readexp").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-readexp").path,
+            antigravityUsageProvider: {
+                Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.75}]}]}}}"#.utf8)
+            },
+            antigravityLoginProvider: { loginData },
+            antigravityRetryDelay: 60,
+            pollTime: { now }
+        )
+
+        // Poll 1 at T0: verified snapshot with no reset_time.
+        let seeded = refresh(fetcher).gemini
+        XCTAssertEqual(seeded.accounts?.count, 1)
+        XCTAssertEqual(seeded.weekly.percent, 25)
+
+        // Poll 2 at T0 + 5h 59m 40s: double-.unknown preserves snapshot (< 6h).
+        now = now.addingTimeInterval(6 * 3600 - 20)
+        loginData = nil
+        let stillValid = refresh(fetcher).gemini
+        XCTAssertEqual(stillValid.accounts?.count, 1)
+        XCTAssertEqual(stillValid.accounts?.first?.usage.weekly.percent, 25)
+        XCTAssertTrue(stillValid.accounts?.first?.usage.isCached == true)
+
+        // Advance pollTime by 30s (past 6h) and read directly via StatusService WITHOUT another refresh.
+        now = now.addingTimeInterval(30)
+        let expiredOnRead = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertNil(expiredOnRead.accounts, "Stale >6h no-resetAt cached snapshot must be dropped on read")
+        XCTAssertFalse(expiredOnRead.quota.hasWindows)
     }
 
 }

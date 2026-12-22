@@ -239,6 +239,8 @@ final class AccountPoller {
                     : UsageFetcher.keepLastGood(
                         old: last ?? ProviderUsage(),
                         new: fresh,
+                        preservePlanOnLive: false,
+                        preservePlanOnFallback: true,
                         credentialBound: binding != nil
                     )
             }

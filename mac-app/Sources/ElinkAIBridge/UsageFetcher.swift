@@ -132,17 +132,17 @@ final class UsageFetcher {
                 )
             }
         }
-        let (agy, cli) = lock.holding { () -> (ProviderUsage?, ProviderUsage) in
+        let (agy, cli, loginUnknown) = lock.holding { () -> (ProviderUsage?, ProviderUsage, Bool) in
             if antigravityLogin?.signedOut == true {
-                return (nil, storedGeminiCLI)
+                return (nil, storedGeminiCLI, false)
             }
             if antigravityLogin?.email == nil, lastVerifiedAntigravityEmail == nil,
                let usage = storedAntigravity, usage.quotaOwnerID != nil,
                let date = usage.fetchedAt, now.timeIntervalSince(date) > Self.antigravityCacheFreshness {
-                return (nil, storedGeminiCLI)
+                return (nil, storedGeminiCLI, false)
             }
             guard var usage = storedAntigravity else {
-                return (nil, storedGeminiCLI)
+                return (nil, storedGeminiCLI, false)
             }
             if let owner = usage.quotaOwnerID, usage.plan != nil {
                 if let mem = storedAntigravityPlan,
@@ -157,11 +157,16 @@ final class UsageFetcher {
                     }
                 }
             }
-            return (usage, storedGeminiCLI)
+            return (usage, storedGeminiCLI, antigravityLogin?.isCompletelyUnknown == true)
         }
         let live = Self.discardingExpiredWindows(cli, now: now)
         guard let agy else { return [live] }
-        let primary = Self.discardingExpiredWindows(agy, now: now)
+        let primary = (agy.isCached || loginUnknown)
+            ? Self.discardingExpiredAntigravityWindows(agy, now: now)
+            : Self.discardingExpiredWindows(agy, now: now)
+        if (primary.isCached || loginUnknown), !primary.hasWindows {
+            return [live]
+        }
         if live.quotaOwnerID != nil { return [primary, live] }
         if primary.isCached, primary.quotaOwnerID == nil {
             return [Self.mergeGeminiFallback(live: live, stale: primary)]
@@ -405,7 +410,12 @@ final class UsageFetcher {
                 self.storedLocalAccounts = local
                 let now = self.pollTime()
                 if let cli {
-                    self.storedGeminiCLI = Self.keepLastGood(old: self.storedGeminiCLI, new: cli)
+                    self.storedGeminiCLI = Self.keepLastGood(
+                        old: self.storedGeminiCLI,
+                        new: cli,
+                        preservePlanOnLive: false,
+                        preservePlanOnFallback: true
+                    )
                     let delay = Self.backoffInterval(retryAfter: self.takeRetryAfter(),
                                                      rateLimited: cli.error?.contains("429") == true)
                     self.nextGeminiCLIAllowed = now.addingTimeInterval(delay)
@@ -502,7 +512,12 @@ final class UsageFetcher {
             storedAntigravity = observation.usage
         } else {
             storedAntigravity = observation.usage.map {
-                Self.keepLastGood(old: storedAntigravity ?? ProviderUsage(), new: $0, preservePlan: false)
+                Self.keepLastGood(
+                    old: storedAntigravity ?? ProviderUsage(),
+                    new: $0,
+                    preservePlanOnLive: false,
+                    preservePlanOnFallback: false
+                )
             }
         }
         localAccounts.antigravity = observation.usage?.quotaOwnerID == nil ? login.email : nil
@@ -573,7 +588,8 @@ final class UsageFetcher {
     static func keepLastGood(
         old: ProviderUsage,
         new: ProviderUsage,
-        preservePlan: Bool = true,
+        preservePlanOnLive: Bool = true,
+        preservePlanOnFallback: Bool = true,
         credentialBound: Bool = false
     ) -> ProviderUsage {
         let now = Date()
@@ -582,8 +598,9 @@ final class UsageFetcher {
         guard old.quotaSource == new.quotaSource, old.quotaOwnerID == new.quotaOwnerID else {
             return discardingExpiredWindows(new, now: now)
         }
-        let canInheritPlan = preservePlan
-            && (credentialBound || old.quotaOwnerID != nil || old.quotaSource?.contains(":") == true)
+        let hasIdentityOrBinding = old.quotaOwnerID != nil || old.quotaSource?.contains(":") == true
+        let canInheritPlanOnFallback = preservePlanOnFallback && (credentialBound || hasIdentityOrBinding)
+        let canInheritPlanOnLive = preservePlanOnLive && hasIdentityOrBinding
         var current = new
         // statusline 缓存里没有额外用量和作用域限额，它落地时不该把上一轮真正
         // 取到的那份抹掉——卡片此时已经标了「缓存」，整块消失只会让人以为
@@ -592,7 +609,7 @@ final class UsageFetcher {
             if current.extraUsage == nil { current.extraUsage = old.extraUsage }
             if current.creditBalance == nil { current.creditBalance = old.creditBalance }
             if current.scopedLimits.isEmpty { current.scopedLimits = old.scopedLimits }
-            if canInheritPlan, current.plan == nil { current.plan = old.plan }
+            if canInheritPlanOnFallback, current.plan == nil { current.plan = old.plan }
             if current.primaryIsFiveHour == nil { current.primaryIsFiveHour = old.primaryIsFiveHour }
         }
         current.primary = current.primary.discardingIfExpired(at: now)
@@ -609,11 +626,11 @@ final class UsageFetcher {
             retained.weekly = previousWeekly
             retained.error = new.error
             retained.isCached = true
-            if !canInheritPlan { retained.plan = current.plan }
+            if !canInheritPlanOnFallback { retained.plan = current.plan }
             return retained
         }
         guard current.primary.percent == nil, current.weekly.percent == nil, hadGoodValue else {
-            if canInheritPlan, current.plan == nil { current.plan = old.plan }
+            if canInheritPlanOnLive, current.plan == nil { current.plan = old.plan }
             if current.primaryIsFiveHour == nil { current.primaryIsFiveHour = old.primaryIsFiveHour }
             return current
         }
@@ -622,8 +639,19 @@ final class UsageFetcher {
         retained.weekly = previousWeekly
         retained.error = new.error
         retained.isCached = true
-        if !canInheritPlan { retained.plan = current.plan }
+        if !canInheritPlanOnFallback { retained.plan = current.plan }
         return retained
+    }
+
+    static func discardingExpiredAntigravityWindows(_ usage: ProviderUsage,
+                                                    now: Date = Date()) -> ProviderUsage {
+        var value = discardingExpiredWindows(usage, now: now)
+        if let fetchedAt = value.fetchedAt, now.timeIntervalSince(fetchedAt) > 6 * 3600 {
+            if value.primary.resetAt == nil { value.primary = UsageWindow() }
+            if value.weekly.resetAt == nil { value.weekly = UsageWindow() }
+            value.scopedLimits.removeAll { $0.window.resetAt == nil }
+        }
+        return value
     }
 
     static func discardingExpiredWindows(_ usage: ProviderUsage,
@@ -1588,11 +1616,15 @@ final class UsageFetcher {
 
         func accepts(_ usage: ProviderUsage, fresh: Bool) -> Bool {
             if signedOut { return false }
-            if let email {
+            if let verified = verifiedEmail {
+                guard let owner = usage.quotaOwnerID else { return fresh }
+                return owner == QuotaIdentity.antigravity(email: verified)
+            }
+            if let hinted = email {
                 guard let owner = usage.quotaOwnerID else {
-                    return fresh && (before == .unknown || before == .signedIn(email))
+                    return fresh && (before == .unknown || before == .signedIn(hinted))
                 }
-                return owner == QuotaIdentity.antigravity(email: email)
+                return fresh && owner == QuotaIdentity.antigravity(email: hinted)
             }
             return usage.quotaOwnerID == nil || fresh
         }
@@ -1647,6 +1679,15 @@ final class UsageFetcher {
         }
     }
 
+    private func clearAntigravitySignedOutLocked(before: AntigravityLoginState) {
+        antigravityLogin = AntigravityLogin(before: before, after: .signedOut)
+        observedAntigravityLoginEmail = nil
+        lastVerifiedAntigravityEmail = nil
+        storedAntigravityPlan = nil
+        storedAntigravity = nil
+        storedLocalAccounts.antigravity = nil
+    }
+
     private func preservedVerifiedAntigravity(
         at now: Date,
         expectedGeneration: UInt64
@@ -1659,12 +1700,7 @@ final class UsageFetcher {
                   priorOwner == QuotaIdentity.antigravity(email: verifiedEmail) else {
                 return nil
             }
-            var retained = Self.discardingExpiredWindows(prior, now: now)
-            if let fetchedAt = retained.fetchedAt, now.timeIntervalSince(fetchedAt) > 6 * 3600 {
-                if retained.primary.resetAt == nil { retained.primary = UsageWindow() }
-                if retained.weekly.resetAt == nil { retained.weekly = UsageWindow() }
-                retained.scopedLimits.removeAll { $0.window.resetAt == nil }
-            }
+            var retained = Self.discardingExpiredAntigravityWindows(prior, now: now)
             guard retained.hasWindows else { return nil }
             retained.isCached = true
             return retained
@@ -1824,12 +1860,7 @@ final class UsageFetcher {
             case let .signedIn(email):
                 observedAntigravityLoginEmail = email
             case .signedOut:
-                antigravityLogin = AntigravityLogin(before: .signedOut, after: .signedOut)
-                observedAntigravityLoginEmail = nil
-                lastVerifiedAntigravityEmail = nil
-                storedAntigravityPlan = nil
-                storedAntigravity = nil
-                storedLocalAccounts.antigravity = nil
+                clearAntigravitySignedOutLocked(before: .signedOut)
             case .unknown:
                 break
             }
@@ -1864,6 +1895,10 @@ final class UsageFetcher {
         let login = AntigravityLogin(before: beforeState, after: afterState)
 
         if login.signedOut {
+            lock.holding {
+                guard antigravityRetryGeneration == expectedGeneration else { return }
+                clearAntigravitySignedOutLocked(before: beforeState)
+            }
             return AntigravityCLIObservation(
                 usage: nil,
                 login: login,
