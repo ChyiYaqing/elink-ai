@@ -32,7 +32,7 @@ final class PricingTests: XCTestCase {
         XCTAssertEqual(table["gpt-6-sol"],
                        ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5))
         XCTAssertEqual(table["gpt-5.6-sol"],
-                       ModelPricing(input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5))
+                       ModelPricing(input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25))
         XCTAssertEqual(table["gpt-5.6-luna"],
                        ModelPricing(input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25))
         XCTAssertEqual(table["gemini-4-carbon"],
@@ -41,6 +41,22 @@ final class PricingTests: XCTestCase {
                        ModelPricing(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0))
         XCTAssertEqual(table["gemini-helium"],
                        ModelPricing(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0))
+        XCTAssertEqual(table["claude-fable-5-2"],
+                       ModelPricing(input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10))
+        XCTAssertEqual(table["claude-opus-5-6"],
+                       ModelPricing(input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5))
+        XCTAssertEqual(table["claude-sonnet-5-6"],
+                       ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5))
+        XCTAssertEqual(table["gpt-6.1-sol"],
+                       ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5))
+        XCTAssertEqual(table["gpt-6-luna"],
+                       ModelPricing(input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125))
+        XCTAssertEqual(table["gpt-5.6-terra"],
+                       ModelPricing(input: 2, output: 12, cacheRead: 0.2, cacheWrite: 2.5))
+        XCTAssertEqual(table["gpt-5.5"],
+                       ModelPricing(input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5))
+        XCTAssertEqual(table["gpt-5.4"],
+                       ModelPricing(input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 2.5))
         XCTAssertNil(table["codex-auto-review"])
     }
 
@@ -74,7 +90,7 @@ final class PricingTests: XCTestCase {
         let cost = Pricing.cost(model: "gpt-5.6-sol",
                                 categories: ["reasoning": 1_000_000],
                                 table: Pricing.builtIn)
-        XCTAssertEqual(cost ?? 0, 20, accuracy: 0.000_001)
+        XCTAssertEqual(cost ?? 0, 30, accuracy: 0.000_001)
     }
 
     func testCostSumsCategoriesAtTheirOwnRates() {
@@ -130,13 +146,13 @@ final class PricingTests: XCTestCase {
     func testOverrideCanPriceAModelTheBuiltInTableDoesNotKnow() {
         let path = temporaryPath()
         defer { try? FileManager.default.removeItem(atPath: path) }
-        try? #"{"gpt-5.6-terra": {"input": 2, "output": 12}}"#
+        try? #"{"unlisted-model": {"input": 2, "output": 12}}"#
             .write(toFile: path, atomically: true, encoding: .utf8)
 
         let table = Pricing.table(overridePath: path)
-        XCTAssertEqual(table["gpt-5.6-terra"]?.output, 12)
+        XCTAssertEqual(table["unlisted-model"]?.output, 12)
         // 缺省的缓存字段按 0 计，而不是让整条记录失效
-        XCTAssertEqual(table["gpt-5.6-terra"]?.cacheRead, 0)
+        XCTAssertEqual(table["unlisted-model"]?.cacheRead, 0)
     }
 
     /// 覆盖文件坏了要退回内置价，不能让整个用量面板打不开
