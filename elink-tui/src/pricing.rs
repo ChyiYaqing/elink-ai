@@ -36,19 +36,27 @@ impl ModelPricing {
     }
 }
 
-/// Published list prices, checked 2026-07-31.
+/// Published list prices, checked 2026-07-31; Claude 5.6, Fable 5.2 and the
+/// missing GPT models were added from the official pages on 2026-12-22.
 ///
 /// Anthropic does not publish cache rates separately, so they follow its stated
-/// rules: cache read is 0.1x input, cache write 1.25x input (the 5-minute TTL —
+/// rules: cache read is 0.1x input (0.05x for Opus and Sonnet 5.5 and 5.6, 0.025x
+/// for Fable 5.2), cache write 1.25x input (the 5-minute TTL —
 /// logs cannot tell the two TTLs apart, so take the common one). OpenAI numbers
 /// are published per line and used as-is.
 ///
-/// claude-sonnet-5 carries the standard 3/15 rather than its promotional 2/10,
-/// which expires 2026-08-31. Keeping the standard rate means it becomes correct
-/// on its own once the promo lapses; until then it slightly overstates. Override
-/// via pricing.json to bill at the promo rate.
+/// claude-sonnet-5 launched at a promotional 2/10, which is now its standard price.
 pub fn built_in() -> HashMap<String, ModelPricing> {
     [
+        (
+            "claude-fable-5-2",
+            ModelPricing {
+                input: 8.0,
+                output: 40.0,
+                cache_read: 0.2,
+                cache_write: 10.0,
+            },
+        ),
         (
             "claude-fable-5",
             ModelPricing {
@@ -56,6 +64,15 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
                 output: 50.0,
                 cache_read: 1.0,
                 cache_write: 12.5,
+            },
+        ),
+        (
+            "claude-opus-5-6",
+            ModelPricing {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.2,
+                cache_write: 5.0,
             },
         ),
         (
@@ -86,6 +103,15 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
             },
         ),
         (
+            "claude-sonnet-5-6",
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 2.5,
+            },
+        ),
+        (
             "claude-sonnet-5-5",
             ModelPricing {
                 input: 2.0,
@@ -97,10 +123,10 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
         (
             "claude-sonnet-5",
             ModelPricing {
-                input: 3.0,
-                output: 15.0,
-                cache_read: 0.3,
-                cache_write: 3.75,
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.2,
+                cache_write: 2.5,
             },
         ),
         (
@@ -142,6 +168,15 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
             },
         ),
         (
+            "gpt-6.1-sol",
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 2.5,
+            },
+        ),
+        (
             "gpt-6-astra",
             ModelPricing {
                 input: 10.0,
@@ -160,6 +195,15 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
             },
         ),
         (
+            "gpt-6-luna",
+            ModelPricing {
+                input: 0.1,
+                output: 0.5,
+                cache_read: 0.01,
+                cache_write: 0.125,
+            },
+        ),
+        (
             "gpt-5.6-sol",
             ModelPricing {
                 input: 5.0,
@@ -169,12 +213,40 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
             },
         ),
         (
+            "gpt-5.6-terra",
+            ModelPricing {
+                input: 2.0,
+                output: 12.0,
+                cache_read: 0.2,
+                cache_write: 2.5,
+            },
+        ),
+        (
             "gpt-5.6-luna",
             ModelPricing {
                 input: 0.2,
                 output: 1.2,
                 cache_read: 0.02,
                 cache_write: 0.25,
+            },
+        ),
+        // No separate cache-write rate is published; writes cost the input rate.
+        (
+            "gpt-5.5",
+            ModelPricing {
+                input: 5.0,
+                output: 30.0,
+                cache_read: 0.5,
+                cache_write: 5.0,
+            },
+        ),
+        (
+            "gpt-5.4",
+            ModelPricing {
+                input: 2.5,
+                output: 15.0,
+                cache_read: 0.25,
+                cache_write: 2.5,
             },
         ),
         (
@@ -490,7 +562,15 @@ mod tests {
                 cache_write: 2.5,
             }
         );
-        assert_eq!(table["claude-sonnet-5"].output, 15.0);
+        assert_eq!(
+            table["claude-sonnet-5"],
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.2,
+                cache_write: 2.5,
+            }
+        );
         assert_eq!(
             table["claude-haiku-5-5"],
             ModelPricing {
@@ -582,6 +662,78 @@ mod tests {
                 cache_write: 0.0,
             }
         );
+        assert_eq!(
+            table["claude-fable-5-2"],
+            ModelPricing {
+                input: 8.0,
+                output: 40.0,
+                cache_read: 0.2,
+                cache_write: 10.0,
+            }
+        );
+        assert_eq!(
+            table["claude-opus-5-6"],
+            ModelPricing {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.2,
+                cache_write: 5.0,
+            }
+        );
+        assert_eq!(
+            table["claude-sonnet-5-6"],
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 2.5,
+            }
+        );
+        assert_eq!(
+            table["gpt-6.1-sol"],
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 2.5,
+            }
+        );
+        assert_eq!(
+            table["gpt-6-luna"],
+            ModelPricing {
+                input: 0.1,
+                output: 0.5,
+                cache_read: 0.01,
+                cache_write: 0.125,
+            }
+        );
+        assert_eq!(
+            table["gpt-5.6-terra"],
+            ModelPricing {
+                input: 2.0,
+                output: 12.0,
+                cache_read: 0.2,
+                cache_write: 2.5,
+            }
+        );
+        assert_eq!(
+            table["gpt-5.5"],
+            ModelPricing {
+                input: 5.0,
+                output: 30.0,
+                cache_read: 0.5,
+                cache_write: 5.0,
+            }
+        );
+        assert_eq!(
+            table["gpt-5.4"],
+            ModelPricing {
+                input: 2.5,
+                output: 15.0,
+                cache_read: 0.25,
+                cache_write: 2.5,
+            }
+        );
         assert!(!table.contains_key("codex-auto-review"));
     }
 
@@ -646,15 +798,15 @@ mod tests {
         let path = dir.join("pricing.json");
         std::fs::write(
             &path,
-            r#"{"claude-sonnet-5": {"input": 2, "output": 10},
-                "gpt-5.6-terra": {"input": 2, "output": 12}}"#,
+            r#"{"claude-sonnet-5": {"input": 1, "output": 5},
+                "unlisted-model": {"input": 2, "output": 12}}"#,
         )
         .unwrap();
 
         let table = table(&path);
-        assert_eq!(table["claude-sonnet-5"].input, 2.0);
+        assert_eq!(table["claude-sonnet-5"].input, 1.0);
         // a model the built-in table never knew about
-        assert_eq!(table["gpt-5.6-terra"].output, 12.0);
+        assert_eq!(table["unlisted-model"].output, 12.0);
         // untouched entries keep the built-in rate
         assert_eq!(table["claude-opus-5"].input, 5.0);
         std::fs::remove_dir_all(&dir).ok();

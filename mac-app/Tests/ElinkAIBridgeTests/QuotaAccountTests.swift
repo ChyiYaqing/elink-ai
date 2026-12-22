@@ -314,7 +314,8 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertTrue(accounts.last?.label.contains("Gemini CLI") == true)
         let heading = CompactPopoverView.quotaIdentity(local, localEmail: nil).heading
         XCTAssertEqual(heading, "agy@example.test")
-        XCTAssertEqual(UsagePresentation.QuotaOwner(accounts.first, among: accounts).identityCaption, "Antigravity")
+        XCTAssertNil(UsagePresentation.QuotaOwner(accounts.first, among: accounts).identityCaption)
+        XCTAssertEqual(UsagePresentation.QuotaOwner(accounts.last, among: accounts).identityCaption, "Gemini CLI")
         XCTAssertEqual(CompactPopoverView.accountLabel(accounts.last!, among: accounts), "Gemini CLI · cli@example.test")
         let publicJSON = String(decoding: BridgeSnapshot(gemini: local).jsonData(), as: UTF8.self)
         for secret in ["@example.test", "private-sub", "secret-one"] {
@@ -1140,7 +1141,7 @@ final class QuotaAccountTests: XCTestCase {
 
         let owner = UsagePresentation.QuotaOwner(mergedGemini.first, among: mergedGemini)
         XCTAssertEqual(owner.heading, "remote@example.test")
-        XCTAssertEqual(owner.identityCaption, "Antigravity")
+        XCTAssertNil(owner.identityCaption)
         var geminiStatus = AgentStatus()
         geminiStatus.accounts = mergedGemini
         XCTAssertEqual(CompactPopoverView.quotaIdentity(geminiStatus, localEmail: nil).heading,

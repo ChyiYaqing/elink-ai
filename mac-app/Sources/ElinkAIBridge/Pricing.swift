@@ -28,21 +28,24 @@ struct ModelPricing: Equatable {
 /// 未知模型一律返回 nil 而不是当成 0：静默算成 0 会让总额看着正常却少算一截，
 /// 比缺一个数更难发现。调用方负责把「无定价」显式说出来。
 enum Pricing {
-    /// 官方公布价，2026-09-23 核对。
+    /// 官方公布价，2026-09-23 核对；2026-12-22 补录当时缺价的 Claude 5.6 / Fable 5.2 与 GPT 模型。
     ///
     /// Anthropic 不单独公布缓存价，按其规则推导：缓存写取 5 分钟 TTL 的 1.25×input
     /// （1 小时 TTL 是 2×，日志里区分不出来，取常用的那档）；缓存读一般是 0.1×input，
-    /// 但 Opus 5.5 是 0.05×。claude-sonnet-5 的 2/10 原是首发优惠价，官方已改为正式价。
+    /// 但 Opus / Sonnet 5.5、5.6 是 0.05×，Fable 5.2 是 0.025×。claude-sonnet-5 的 2/10 原是首发优惠价，官方已改为正式价。
     ///
     /// OpenAI 是逐档公布的原值，这里取短上下文档。单次输入超过 272K token 的请求
     /// 官方按 2× 输入/缓存、1.5× 输出计费，而日志只有按天的分类汇总、看不出单次
-    /// 请求多长，长上下文用得多时会少算。gpt-5.6-sol 是促销价，官方称至少持续到
-    /// 2026-11-21，到期后要按官网回调。codex-auto-review 没有官方公布价，不收录。
+    /// 请求多长，长上下文用得多时会少算。gpt-5.6-sol 的促销价已结束，这里是正式价，
+    /// 促销期内的历史用量会偏高。codex-auto-review 没有官方公布价，不收录。
     static let builtIn: [String: ModelPricing] = [
+        "claude-fable-5-2": ModelPricing(input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10),
         "claude-fable-5": ModelPricing(input: 10, output: 50, cacheRead: 1.0, cacheWrite: 12.5),
+        "claude-opus-5-6": ModelPricing(input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5),
         "claude-opus-5-5": ModelPricing(input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5),
         "claude-opus-5": ModelPricing(input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25),
         "claude-opus-4-8": ModelPricing(input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25),
+        "claude-sonnet-5-6": ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5),
         "claude-sonnet-5-5": ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5),
         "claude-sonnet-5": ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5),
         "claude-haiku-5-5": ModelPricing(input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125),
@@ -50,10 +53,16 @@ enum Pricing {
         "gpt-6.3-astra": ModelPricing(input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10),
         "gpt-6.2-astra": ModelPricing(input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10),
         "gpt-6.2-sol": ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5),
+        "gpt-6.1-sol": ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5),
         "gpt-6-astra": ModelPricing(input: 10, output: 50, cacheRead: 1.0, cacheWrite: 12.5),
         "gpt-6-sol": ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5),
-        "gpt-5.6-sol": ModelPricing(input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5),
+        "gpt-6-luna": ModelPricing(input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125),
+        "gpt-5.6-sol": ModelPricing(input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25),
+        "gpt-5.6-terra": ModelPricing(input: 2, output: 12, cacheRead: 0.2, cacheWrite: 2.5),
         "gpt-5.6-luna": ModelPricing(input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25),
+        // 官方没有单列缓存写入价，按输入价计。
+        "gpt-5.5": ModelPricing(input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5),
+        "gpt-5.4": ModelPricing(input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 2.5),
         "gemini-2.5-pro": ModelPricing(input: 1.25, output: 10, cacheRead: 0.125, cacheWrite: 0),
         "gemini-2.5-flash": ModelPricing(input: 0.30, output: 2.50, cacheRead: 0.03, cacheWrite: 0),
         "gemini-2.5-flash-lite": ModelPricing(input: 0.10, output: 0.40, cacheRead: 0.01, cacheWrite: 0),
