@@ -2028,34 +2028,47 @@ final class QuotaAccountTests: XCTestCase {
     }
 
     func testAntigravityBothUnknownPreservesVerifiedSnapshotAsCachedAndQuickRetryRecovers() throws {
+        let stateLock = NSLock()
         var remaining = 0.75
         var loginResponse: Data? = Data("Signed in as agy@example.test (Google OAuth).".utf8)
-        let providerCountsLock = NSLock()
+        var loginCalls = 0
         var claudeCalls = 0
         var codexCalls = 0
         var geminiCLICalls = 0
+        let allowQuickRetry = DispatchSemaphore(value: 0)
 
         let fetcher = UsageFetcher(
             claudeCredentialProvider: {
-                providerCountsLock.holding { claudeCalls += 1 }
+                stateLock.holding { claudeCalls += 1 }
                 return .failure(.invalidClaudeCredentials)
             },
             codexCredentialsProvider: {
-                providerCountsLock.holding { codexCalls += 1 }
+                stateLock.holding { codexCalls += 1 }
                 return .failure(.missingCodexFile)
             },
             claudeConfigProvider: { nil },
             claudeStatuslinePath: root.appendingPathComponent("missing-retry").path,
             geminiCredentialsProvider: {
-                providerCountsLock.holding { geminiCLICalls += 1 }
+                stateLock.holding { geminiCLICalls += 1 }
                 return nil
             },
             antigravityStatuslinePath: root.appendingPathComponent("none-retry").path,
             antigravityUsageProvider: {
-                Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":\#(remaining)}]}]}}}"#.utf8)
+                let value = stateLock.holding { remaining }
+                return Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":\#(value)}]}]}}}"#.utf8)
             },
-            antigravityLoginProvider: { loginResponse },
-            antigravityRetryDelay: 0.05
+            antigravityLoginProvider: {
+                let callIndex = stateLock.holding { () -> Int in
+                    loginCalls += 1
+                    return loginCalls
+                }
+                // Poll 1 uses calls 1-2; Poll 2 (outage) uses calls 3-5; call 6 is the quick retry.
+                if callIndex == 6 {
+                    _ = allowQuickRetry.wait(timeout: .now() + 5)
+                }
+                return stateLock.holding { loginResponse }
+            },
+            antigravityRetryDelay: 0.01
         )
 
         // Poll 1: verified live snapshot (25% used).
@@ -2069,8 +2082,10 @@ final class QuotaAccountTests: XCTestCase {
         // Poll 2: both before and after login return .unknown (nil).
         // Must preserve previously verified snapshot marked isCached = true (no anonymous row),
         // and schedule targeted quick retry.
-        loginResponse = nil
-        remaining = 0.50
+        stateLock.holding {
+            loginResponse = nil
+            remaining = 0.50
+        }
         let retryRecovered = expectation(description: "quick retry recovers live antigravity usage")
         var recoveredOnce = false
         fetcher.onUpdate = { [weak fetcher] in
@@ -2092,9 +2107,12 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(duringOutage.accounts?.first?.usage.weekly.percent, 25)
         XCTAssertTrue(duringOutage.accounts?.first?.usage.isCached == true)
 
-        let countsBeforeRetry = providerCountsLock.holding { (claudeCalls, codexCalls, geminiCLICalls) }
-        // Restore login before quick retry fires.
-        loginResponse = Data("Signed in as agy@example.test (Google OAuth).".utf8)
+        let countsBeforeRetry = stateLock.holding { (claudeCalls, codexCalls, geminiCLICalls) }
+        // Restore login and release quick retry deterministically.
+        stateLock.holding {
+            loginResponse = Data("Signed in as agy@example.test (Google OAuth).".utf8)
+        }
+        allowQuickRetry.signal()
         wait(for: [retryRecovered], timeout: 3)
 
         let afterRetry = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
@@ -2104,7 +2122,7 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertFalse(afterRetry.accounts?.first?.usage.isCached == true)
 
         // Targeted quick retry must NOT touch Claude, Codex, or Gemini CLI providers.
-        let countsAfterRetry = providerCountsLock.holding { (claudeCalls, codexCalls, geminiCLICalls) }
+        let countsAfterRetry = stateLock.holding { (claudeCalls, codexCalls, geminiCLICalls) }
         XCTAssertEqual(countsAfterRetry.0, countsBeforeRetry.0)
         XCTAssertEqual(countsAfterRetry.1, countsBeforeRetry.1)
         XCTAssertEqual(countsAfterRetry.2, countsBeforeRetry.2)
@@ -2340,8 +2358,11 @@ final class QuotaAccountTests: XCTestCase {
     }
 
     func testAntigravityDoubleUnknownWithNilUsagePreservesVerifiedSnapshotAndQuickRetryRecovers() throws {
+        let stateLock = NSLock()
         var loginResponse: Data? = Data("Signed in as nil-usage@example.test (Google OAuth).".utf8)
         var usageResponse: Data? = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.75}]}]}}}"#.utf8)
+        var loginCalls = 0
+        let allowQuickRetry = DispatchSemaphore(value: 0)
 
         let fetcher = UsageFetcher(
             claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
@@ -2350,9 +2371,19 @@ final class QuotaAccountTests: XCTestCase {
             claudeStatuslinePath: root.appendingPathComponent("missing-nil-usage").path,
             geminiCredentialsProvider: { nil },
             antigravityStatuslinePath: root.appendingPathComponent("none-nil-usage").path,
-            antigravityUsageProvider: { usageResponse },
-            antigravityLoginProvider: { loginResponse },
-            antigravityRetryDelay: 0.05
+            antigravityUsageProvider: { stateLock.holding { usageResponse } },
+            antigravityLoginProvider: {
+                let callIndex = stateLock.holding { () -> Int in
+                    loginCalls += 1
+                    return loginCalls
+                }
+                // Poll 1 uses calls 1-2; Poll 2 (outage) uses calls 3-5; call 6 is the quick retry.
+                if callIndex == 6 {
+                    _ = allowQuickRetry.wait(timeout: .now() + 5)
+                }
+                return stateLock.holding { loginResponse }
+            },
+            antigravityRetryDelay: 0.01
         )
 
         // Poll 1: verified live snapshot (25% used).
@@ -2362,8 +2393,10 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertFalse(firstAccount.usage.isCached)
 
         // Poll 2: BOTH login AND usage fail (nil). Must preserve verified snapshot as cached and trigger quick retry.
-        loginResponse = nil
-        usageResponse = nil
+        stateLock.holding {
+            loginResponse = nil
+            usageResponse = nil
+        }
         let recovered = expectation(description: "quick retry recovers after both login and usage failed")
         var didFulfill = false
         fetcher.onUpdate = { [weak fetcher] in
@@ -2383,9 +2416,12 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertEqual(duringOutage.accounts?.first?.usage.weekly.percent, 25)
         XCTAssertTrue(duringOutage.accounts?.first?.usage.isCached == true)
 
-        // Restore login + usage before quick retry fires.
-        loginResponse = Data("Signed in as nil-usage@example.test (Google OAuth).".utf8)
-        usageResponse = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.50}]}]}}}"#.utf8)
+        // Restore login + usage and release quick retry deterministically.
+        stateLock.holding {
+            loginResponse = Data("Signed in as nil-usage@example.test (Google OAuth).".utf8)
+            usageResponse = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.50}]}]}}}"#.utf8)
+        }
+        allowQuickRetry.signal()
         wait(for: [recovered], timeout: 3)
 
         let afterRetry = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
@@ -2621,6 +2657,257 @@ final class QuotaAccountTests: XCTestCase {
         XCTAssertNil(fallback.accounts, "Verified snapshot older than 6h without resetAt must not be preserved")
         XCTAssertEqual(fallback.weekly.percent, 50)
         XCTAssertFalse(fallback.usageCached)
+    }
+
+    func testAcceptingDifferentEmbeddedAccountWhileUnknownRevokesPriorVerification() throws {
+        let dbPath = root.appendingPathComponent("revoke-verify.db").path
+        let store = UsageStore(path: dbPath)
+        let okA = Data("Signed in as a@example.test (Google OAuth).".utf8)
+        var loginResponses: [Data?] = [okA, okA]
+        var usageJSON = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.75}]}]}}}"#.utf8)
+
+        let fetcher = UsageFetcher(
+            cacheStore: store,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-revoke").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-revoke").path,
+            antigravityUsageProvider: { usageJSON },
+            antigravityLoginProvider: { loginResponses.isEmpty ? nil : loginResponses.removeFirst() },
+            antigravityRetryDelay: 60
+        )
+
+        // 1. Verify account A.
+        let initial = refresh(fetcher).gemini
+        XCTAssertEqual(initial.accounts?.first?.email, "a@example.test")
+
+        // 2. Double-.unknown login, but usage carries embedded email B -> accepted as B and revokes A's verification.
+        loginResponses = [nil, nil, nil]
+        usageJSON = Data(#"{"email":"b@example.test","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.50}]}]}}}"#.utf8)
+        let switchedToB = refresh(fetcher).gemini
+        XCTAssertEqual(switchedToB.accounts?.first?.email, "b@example.test")
+
+        // 3. Subsequent poll: before=.unknown (twice), anonymous usage with plan_tier, after=.signedIn(A).
+        // Because A's verification was revoked, must NOT attribute to A or persist plan to A.
+        loginResponses = [nil, nil, okA]
+        usageJSON = Data(#"{"plan_tier":"Google AI Ultra","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.25}]}]}}}"#.utf8)
+        let unattributed = refresh(fetcher).gemini
+        XCTAssertNil(unattributed.accounts)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "a@example.test")
+        let ownerA = try XCTUnwrap(QuotaIdentity.antigravity(email: "a@example.test"))
+        XCTAssertNil(store.cachedAccountPlan(ownerID: ownerA))
+    }
+
+    func testBeforeSignedOutImmediatelyClearsAntigravityStateAndSkipsUsageRead() throws {
+        var loginData = Data("Signed in as active@example.test (Google OAuth).".utf8)
+        var usageCalls = 0
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-signout").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-signout").path,
+            antigravityUsageProvider: {
+                usageCalls += 1
+                return Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.75}]}]}}}"#.utf8)
+            },
+            antigravityLoginProvider: { loginData }
+        )
+
+        // Poll 1: signed in -> populates gemini & localEmailHints.
+        let signedIn = refresh(fetcher).gemini
+        XCTAssertEqual(signedIn.accounts?.first?.email, "active@example.test")
+        XCTAssertFalse(fetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }.isEmpty)
+        XCTAssertEqual(usageCalls, 1)
+
+        // Poll 2: beforeState == .signedOut -> clears state immediately and never invokes readUsage().
+        loginData = Data("Not signed in.".utf8)
+        let signedOut = refresh(fetcher).gemini
+        XCTAssertNil(signedOut.accounts)
+        XCTAssertFalse(signedOut.quota.hasWindows)
+        XCTAssertTrue(fetcher.localEmailHints { ClusterCrypto.protectedQuotaID($0) }.isEmpty)
+        XCTAssertNil(fetcher.localAccounts.antigravity)
+        XCTAssertEqual(usageCalls, 1, "readUsage must not be called when beforeState is .signedOut")
+    }
+
+    func testPreservedSnapshotDoesNotRestoreStrippedOverSixHourNoResetWindows() throws {
+        let formatter = ISO8601DateFormatter()
+
+        // Case 1: valid weekly (future resetAt) + no-resetAt scopedLimits (3p-5h).
+        // After >6h on double-.unknown, 3p-5h must be dropped and stay dropped (not restored by keepLastGood).
+        var now1 = Date()
+        let futureReset1 = formatter.string(from: now1.addingTimeInterval(24 * 3600))
+        var login1: Data? = Data("Signed in as scoped@example.test (Google OAuth).".utf8)
+        let fetcher1 = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-strip1").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-strip1").path,
+            antigravityUsageProvider: {
+                Data("""
+                {"command":{"data":{"groups":[{"buckets":[
+                    {"id":"gemini-weekly","remaining_fraction":0.75,"reset_time":"\(futureReset1)"},
+                    {"id":"3p-5h","remaining_fraction":0.50}
+                ]}]}}}
+                """.utf8)
+            },
+            antigravityLoginProvider: { login1 },
+            antigravityRetryDelay: 60,
+            pollTime: { now1 }
+        )
+        let seeded1 = refresh(fetcher1).gemini
+        XCTAssertEqual(seeded1.accounts?.first?.usage.weekly.percent, 25)
+        XCTAssertEqual(seeded1.accounts?.first?.usage.scopedLimits.map(\.id), ["3p-5h"])
+
+        now1 = now1.addingTimeInterval(6 * 3600 + 60)
+        login1 = nil
+        let preserved1 = refresh(fetcher1).gemini
+        XCTAssertEqual(preserved1.accounts?.count, 1)
+        XCTAssertEqual(preserved1.accounts?.first?.usage.weekly.percent, 25)
+        XCTAssertTrue(preserved1.accounts?.first?.usage.scopedLimits.isEmpty == true)
+        XCTAssertTrue(preserved1.accounts?.first?.usage.isCached == true)
+
+        // Case 2 (reverse): no-resetAt primary + valid scopedLimits (3p-weekly with future resetAt).
+        // After >6h on double-.unknown, primary must be dropped and stay dropped while 3p-weekly remains.
+        var now2 = Date()
+        let futureReset2 = formatter.string(from: now2.addingTimeInterval(24 * 3600))
+        var login2: Data? = Data("Signed in as scoped2@example.test (Google OAuth).".utf8)
+        let fetcher2 = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-strip2").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-strip2").path,
+            antigravityUsageProvider: {
+                Data("""
+                {"command":{"data":{"groups":[{"buckets":[
+                    {"id":"gemini-5h","remaining_fraction":0.50},
+                    {"id":"3p-weekly","remaining_fraction":0.75,"reset_time":"\(futureReset2)"}
+                ]}]}}}
+                """.utf8)
+            },
+            antigravityLoginProvider: { login2 },
+            antigravityRetryDelay: 60,
+            pollTime: { now2 }
+        )
+        let seeded2 = refresh(fetcher2).gemini
+        XCTAssertEqual(seeded2.accounts?.first?.usage.primary.percent, 50)
+        XCTAssertEqual(seeded2.accounts?.first?.usage.scopedLimits.map(\.id), ["3p-weekly"])
+
+        now2 = now2.addingTimeInterval(6 * 3600 + 60)
+        login2 = nil
+        let preserved2 = refresh(fetcher2).gemini
+        XCTAssertEqual(preserved2.accounts?.count, 1)
+        XCTAssertNil(preserved2.accounts?.first?.usage.primary.percent)
+        XCTAssertEqual(preserved2.accounts?.first?.usage.scopedLimits.map(\.id), ["3p-weekly"])
+        XCTAssertTrue(preserved2.accounts?.first?.usage.isCached == true)
+    }
+
+    func testNamedCodexAccountPollerRetainsPlanOn429ForSameCredential() throws {
+        let token = try jwt([
+            "sub": "named-codex-user",
+            "https://api.openai.com/auth": [
+                "chatgpt_user_id": "named-codex-user",
+                "chatgpt_account_id": "ws-named",
+                "chatgpt_plan_type": "plus",
+            ],
+        ])
+        try write("codex-named", ["tokens": ["access_token": token, "account_id": "ws-named"]])
+        let accounts = QuotaConfiguration.load(from: try write("named-codex-429.json", [
+            "codex": [profile("work", "codex-named")],
+        ]))
+        XCTAssertFalse(accounts.invalid)
+
+        var status = 200
+        let missing = root.appendingPathComponent("missing-named-429").path
+        let fetcher = UsageFetcher(
+            accounts: accounts,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeRefresher: { _ in false },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: missing,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: missing,
+            antigravityUsageProvider: { nil },
+            antigravityLoginProvider: { nil },
+            requestHandler: { [self] _ in
+                if status == 200 {
+                    return outcome(#"{"user_id":"named-codex-user","account_id":"ws-named","plan_type":"plus","rate_limit":{"primary_window":{"used_percent":35}}}"#)
+                }
+                return UsageFetcher.HTTPOutcome(data: Data("{}".utf8), status: 429, retryAfter: 60)
+            }
+        )
+
+        let first = try XCTUnwrap(refresh(fetcher).codex.accounts?.first)
+        XCTAssertEqual(first.usage.primary.percent, 35)
+        XCTAssertEqual(first.plan, "Plus")
+        XCTAssertFalse(first.usage.isCached)
+
+        status = 429
+        let limited = try XCTUnwrap(refresh(fetcher).codex.accounts?.first)
+        XCTAssertEqual(limited.usage.primary.percent, 35)
+        XCTAssertTrue(limited.usage.isCached)
+        XCTAssertEqual(limited.plan, "Plus")
+        XCTAssertEqual(limited.usage.plan, "Plus")
+    }
+
+    func testResolveAntigravityPlanPrefersNewestObservedAtOverOlderStatuslineFile() throws {
+        var now = Date()
+        let dbPath = root.appendingPathComponent("newest-plan.db").path
+        let statuslineFile = try write("agy-older-pro.json", [
+            "email": "upgrade@example.test",
+            "plan_tier": "Google AI Pro",
+            "quota": ["gemini-weekly": ["remaining_fraction": 0.40]],
+        ])
+        // Statusline file says "Pro" at T1 = now - 2h (<24h).
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-2 * 3600)],
+            ofItemAtPath: statuslineFile.path
+        )
+
+        var usageJSON = Data(#"{"plan_tier":"Google AI Ultra","command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.25}]}]}}}"#.utf8)
+
+        // 1. Live CLI reports "Ultra" at T2 = now (> T1), persisted to UsageStore.
+        let fetcher1 = UsageFetcher(
+            cacheStore: UsageStore(path: dbPath),
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-newest-1").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: statuslineFile.path,
+            antigravityUsageProvider: { usageJSON },
+            antigravityLoginProvider: { Data("Signed in as upgrade@example.test (Google OAuth).".utf8) },
+            pollTime: { now }
+        )
+        XCTAssertEqual(refresh(fetcher1).gemini.accounts?.first?.plan, "Ultra")
+
+        // 2. Restart with a brand-new UsageFetcher against same UsageStore; live CLI omits plan_tier
+        //    while older statusline file (<24h, T1) still says "Pro". Must resolve "Ultra" (newest observedAt).
+        now = now.addingTimeInterval(300)
+        usageJSON = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.20}]}]}}}"#.utf8)
+        let fetcher2 = UsageFetcher(
+            cacheStore: UsageStore(path: dbPath),
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-newest-2").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: statuslineFile.path,
+            antigravityUsageProvider: { usageJSON },
+            antigravityLoginProvider: { Data("Signed in as upgrade@example.test (Google OAuth).".utf8) },
+            pollTime: { now }
+        )
+        let afterRestart = refresh(fetcher2).gemini
+        XCTAssertEqual(afterRestart.accounts?.first?.plan, "Ultra")
+        XCTAssertEqual(afterRestart.plan, "Ultra")
     }
 
 }

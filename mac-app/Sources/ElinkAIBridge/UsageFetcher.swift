@@ -73,10 +73,10 @@ final class UsageFetcher {
             let filePlan = UsagePlan.normalize(cached.usage.plan)
             var updated = cached.usage
             let persistedRecord: (plan: String, observedAt: Date)? = {
-                guard filePlan == nil, let owner = updated.quotaOwnerID else { return nil }
+                guard let owner = updated.quotaOwnerID else { return nil }
                 return cacheStore?.cachedAccountPlanRecord(ownerID: owner, now: now)
             }()
-            var acceptedOwnerPlan: (owner: String, plan: String, observedAt: Date)?
+            var acceptedFilePlan: (owner: String, plan: String, observedAt: Date)?
             lock.holding {
                 // 首次检查登录前不发布缓存里的账号。轮询之后也要检查新写入的文件。
                 guard updated.quotaOwnerID != nil || storedAntigravity?.quotaOwnerID == nil,
@@ -86,34 +86,34 @@ final class UsageFetcher {
                         && updated.quotaOwnerID != storedAntigravity?.quotaOwnerID),
                       storedAntigravity?.fetchedAt.map({ modified > $0 }) ?? true else { return }
                 if let owner = updated.quotaOwnerID {
-                    if let plan = filePlan {
-                        updated.plan = plan
+                    if let verified = lastVerifiedAntigravityEmail,
+                       owner != QuotaIdentity.antigravity(email: verified) {
+                        lastVerifiedAntigravityEmail = nil
+                        observedAntigravityLoginEmail = nil
+                        storedAntigravityPlan = nil
+                    }
+                    let fileCandidate: (plan: String, observedAt: Date)? = {
+                        guard let plan = filePlan else { return nil }
                         let observedAt = updated.fetchedAt ?? modified
-                        if observedAt <= now.addingTimeInterval(60),
-                           now.timeIntervalSince(observedAt) <= UsageStore.accountPlanMaxAge {
-                            acceptedOwnerPlan = (owner, plan, observedAt)
-                            if let existing = storedAntigravityPlan,
-                               existing.ownerID == owner,
-                               existing.observedAt > observedAt {
-                                // Keep fresher in-memory plan record.
-                            } else {
-                                storedAntigravityPlan = (owner, plan, observedAt)
-                            }
+                        guard observedAt <= now.addingTimeInterval(60),
+                              now.timeIntervalSince(observedAt) <= UsageStore.accountPlanMaxAge else {
+                            return nil
                         }
-                    } else if let record = persistedRecord {
-                        updated.plan = record.plan
-                        if let existing = storedAntigravityPlan,
-                           existing.ownerID == owner,
-                           existing.observedAt > record.observedAt {
-                            // Keep fresher in-memory plan record.
-                        } else {
-                            storedAntigravityPlan = (owner, record.plan, record.observedAt)
-                        }
-                    } else if let mem = storedAntigravityPlan,
+                        acceptedFilePlan = (owner, plan, observedAt)
+                        return (plan, observedAt)
+                    }()
+                    let inMemoryCandidate: (plan: String, observedAt: Date)? = {
+                        guard let mem = storedAntigravityPlan,
                               mem.ownerID == owner,
                               mem.observedAt <= now.addingTimeInterval(60),
-                              now.timeIntervalSince(mem.observedAt) <= UsageStore.accountPlanMaxAge {
-                        updated.plan = mem.plan
+                              now.timeIntervalSince(mem.observedAt) <= UsageStore.accountPlanMaxAge else {
+                            return nil
+                        }
+                        return (mem.plan, mem.observedAt)
+                    }()
+                    if let best = Self.newestPlan([fileCandidate, persistedRecord, inMemoryCandidate]) {
+                        updated.plan = best.plan
+                        storedAntigravityPlan = (owner, best.plan, best.observedAt)
                     } else {
                         updated.plan = nil
                         if storedAntigravityPlan?.ownerID == owner {
@@ -124,11 +124,11 @@ final class UsageFetcher {
                 storedAntigravity = updated
                 storedLocalAccounts.antigravity = nil
             }
-            if let acceptedOwnerPlan {
+            if let acceptedFilePlan {
                 cacheStore?.cacheAccountPlan(
-                    ownerID: acceptedOwnerPlan.owner,
-                    plan: acceptedOwnerPlan.plan,
-                    observedAt: acceptedOwnerPlan.observedAt
+                    ownerID: acceptedFilePlan.owner,
+                    plan: acceptedFilePlan.plan,
+                    observedAt: acceptedFilePlan.observedAt
                 )
             }
         }
@@ -471,7 +471,15 @@ final class UsageFetcher {
             observedAntigravityLoginEmail = confirmedEmail
             lastVerifiedAntigravityEmail = confirmedEmail
         } else if login.isCompletelyUnknown {
-            observedAntigravityLoginEmail = lastVerifiedAntigravityEmail
+            if let usageOwner = observation.usage?.quotaOwnerID,
+               let verified = lastVerifiedAntigravityEmail,
+               usageOwner != QuotaIdentity.antigravity(email: verified) {
+                lastVerifiedAntigravityEmail = nil
+                observedAntigravityLoginEmail = nil
+                storedAntigravityPlan = nil
+            } else {
+                observedAntigravityLoginEmail = lastVerifiedAntigravityEmail
+            }
         } else {
             observedAntigravityLoginEmail = login.email
             lastVerifiedAntigravityEmail = nil
@@ -490,8 +498,12 @@ final class UsageFetcher {
             storedAntigravityPlan = nil
         }
 
-        storedAntigravity = observation.usage.map {
-            Self.keepLastGood(old: storedAntigravity ?? ProviderUsage(), new: $0, preservePlan: false)
+        if observation.preservedExisting {
+            storedAntigravity = observation.usage
+        } else {
+            storedAntigravity = observation.usage.map {
+                Self.keepLastGood(old: storedAntigravity ?? ProviderUsage(), new: $0, preservePlan: false)
+            }
         }
         localAccounts.antigravity = observation.usage?.quotaOwnerID == nil ? login.email : nil
     }
@@ -561,7 +573,8 @@ final class UsageFetcher {
     static func keepLastGood(
         old: ProviderUsage,
         new: ProviderUsage,
-        preservePlan: Bool = true
+        preservePlan: Bool = true,
+        credentialBound: Bool = false
     ) -> ProviderUsage {
         let now = Date()
         // A provider is not a cache key. Do not inherit old windows or paid
@@ -570,7 +583,7 @@ final class UsageFetcher {
             return discardingExpiredWindows(new, now: now)
         }
         let canInheritPlan = preservePlan
-            && (old.quotaOwnerID != nil || old.quotaSource?.contains(":") == true)
+            && (credentialBound || old.quotaOwnerID != nil || old.quotaSource?.contains(":") == true)
         var current = new
         // statusline 缓存里没有额外用量和作用域限额，它落地时不该把上一轮真正
         // 取到的那份抹掉——卡片此时已经标了「缓存」，整块消失只会让人以为
@@ -1591,6 +1604,7 @@ final class UsageFetcher {
         let confirmedEmail: String?
         let freshPlanObservedAt: Date?
         let needsQuickRetry: Bool
+        let preservedExisting: Bool
     }
 
     private struct AntigravityObservation {
@@ -1599,6 +1613,38 @@ final class UsageFetcher {
         let confirmedEmail: String?
         let resolvedPlan: (ownerID: String, plan: String, observedAt: Date)?
         let needsQuickRetry: Bool
+        let preservedExisting: Bool
+    }
+
+    private static func newestPlan(
+        _ candidates: [(plan: String, observedAt: Date)?]
+    ) -> (plan: String, observedAt: Date)? {
+        var best: (plan: String, observedAt: Date)?
+        for candidate in candidates.compactMap({ $0 }) {
+            if let current = best {
+                if candidate.observedAt > current.observedAt {
+                    best = candidate
+                }
+            } else {
+                best = candidate
+            }
+        }
+        return best
+    }
+
+    private func validInMemoryAntigravityPlan(
+        ownerID: String,
+        now: Date
+    ) -> (plan: String, observedAt: Date)? {
+        lock.holding {
+            guard let record = storedAntigravityPlan,
+                  record.ownerID == ownerID,
+                  record.observedAt <= now.addingTimeInterval(60),
+                  now.timeIntervalSince(record.observedAt) <= UsageStore.accountPlanMaxAge else {
+                return nil
+            }
+            return (record.plan, record.observedAt)
+        }
     }
 
     private func preservedVerifiedAntigravity(
@@ -1636,43 +1682,42 @@ final class UsageFetcher {
            let plan = UsagePlan.normalize(usage.plan),
            observedAt <= now.addingTimeInterval(60),
            now.timeIntervalSince(observedAt) <= UsageStore.accountPlanMaxAge {
-            usage.plan = plan
             if lock.holding({ antigravityRetryGeneration == expectedGeneration }) {
                 cacheStore?.cacheAccountPlan(ownerID: owner, plan: plan, observedAt: observedAt)
             }
+            let persisted = cacheStore?.cachedAccountPlanRecord(ownerID: owner, now: now)
+            let inMemory = validInMemoryAntigravityPlan(ownerID: owner, now: now)
+            if let best = Self.newestPlan([(plan, observedAt), persisted, inMemory]) {
+                usage.plan = best.plan
+                return (owner, best.plan, best.observedAt)
+            }
+            usage.plan = plan
             return (owner, plan, observedAt)
         }
         // Not a fresh plan observation: never trust or re-persist an inherited or preserved plan.
         usage.plan = nil
-        if let statusline = Self.cachedAntigravityPlanWithDate(
+        let statusline = Self.cachedAntigravityPlanWithDate(
             forOwnerID: owner,
             path: antigravityStatuslineFilePath,
             now: now
-        ) {
-            usage.plan = statusline.plan
-            if lock.holding({ antigravityRetryGeneration == expectedGeneration }) {
-                cacheStore?.cacheAccountPlan(ownerID: owner, plan: statusline.plan, observedAt: statusline.modified)
-            }
-            return (owner, statusline.plan, statusline.modified)
-        }
-        if let persisted = cacheStore?.cachedAccountPlanRecord(ownerID: owner, now: now) {
-            usage.plan = persisted.plan
-            return (owner, persisted.plan, persisted.observedAt)
-        }
-        let inMemory = lock.holding { () -> (ownerID: String, plan: String, observedAt: Date)? in
-            guard let record = storedAntigravityPlan,
-                  record.ownerID == owner,
-                  record.observedAt <= now.addingTimeInterval(60),
-                  now.timeIntervalSince(record.observedAt) <= UsageStore.accountPlanMaxAge else {
+        )
+        let statuslineCandidate: (plan: String, observedAt: Date)? = statusline.flatMap {
+            guard $0.modified <= now.addingTimeInterval(60),
+                  now.timeIntervalSince($0.modified) <= UsageStore.accountPlanMaxAge else {
                 return nil
             }
-            return record
+            if lock.holding({ antigravityRetryGeneration == expectedGeneration }) {
+                cacheStore?.cacheAccountPlan(ownerID: owner, plan: $0.plan, observedAt: $0.modified)
+            }
+            return ($0.plan, $0.modified)
         }
-        if let inMemory {
-            usage.plan = inMemory.plan
-            return inMemory
+        let persisted = cacheStore?.cachedAccountPlanRecord(ownerID: owner, now: now)
+        let inMemory = validInMemoryAntigravityPlan(ownerID: owner, now: now)
+        guard let best = Self.newestPlan([statuslineCandidate, persisted, inMemory]) else {
+            return nil
         }
-        return nil
+        usage.plan = best.plan
+        return (owner, best.plan, best.observedAt)
     }
 
     private func fetchAntigravity(expectedGeneration: UInt64) -> AntigravityObservation {
@@ -1689,7 +1734,8 @@ final class UsageFetcher {
                 login: login,
                 confirmedEmail: observation.confirmedEmail,
                 resolvedPlan: resolvedPlan,
-                needsQuickRetry: observation.needsQuickRetry
+                needsQuickRetry: observation.needsQuickRetry,
+                preservedExisting: observation.preservedExisting
             )
         }
         guard let cached = Self.cachedAntigravityGeminiUsage(
@@ -1701,7 +1747,8 @@ final class UsageFetcher {
                 login: login,
                 confirmedEmail: observation.confirmedEmail,
                 resolvedPlan: nil,
-                needsQuickRetry: observation.needsQuickRetry
+                needsQuickRetry: observation.needsQuickRetry,
+                preservedExisting: false
             )
         }
         // Anonymous live windows can only be replaced by a complete fresh observation.
@@ -1711,7 +1758,8 @@ final class UsageFetcher {
                 login: login,
                 confirmedEmail: observation.confirmedEmail,
                 resolvedPlan: nil,
-                needsQuickRetry: observation.needsQuickRetry
+                needsQuickRetry: observation.needsQuickRetry,
+                preservedExisting: false
             )
         }
         var usage = cached.usage
@@ -1736,7 +1784,8 @@ final class UsageFetcher {
             login: login,
             confirmedEmail: confirmedEmail,
             resolvedPlan: resolvedPlan,
-            needsQuickRetry: observation.needsQuickRetry
+            needsQuickRetry: observation.needsQuickRetry,
+            preservedExisting: false
         )
     }
 
@@ -1756,7 +1805,8 @@ final class UsageFetcher {
                     login: AntigravityLogin(),
                     confirmedEmail: nil,
                     freshPlanObservedAt: nil,
-                    needsQuickRetry: false
+                    needsQuickRetry: false,
+                    preservedExisting: false
                 )
             }
             readUsage = { Self.runAntigravityCLI(binary: binary, arguments: ["usage", "--json"], timeout: 20) }
@@ -1774,9 +1824,12 @@ final class UsageFetcher {
             case let .signedIn(email):
                 observedAntigravityLoginEmail = email
             case .signedOut:
+                antigravityLogin = AntigravityLogin(before: .signedOut, after: .signedOut)
                 observedAntigravityLoginEmail = nil
                 lastVerifiedAntigravityEmail = nil
                 storedAntigravityPlan = nil
+                storedAntigravity = nil
+                storedLocalAccounts.antigravity = nil
             case .unknown:
                 break
             }
@@ -1788,7 +1841,18 @@ final class UsageFetcher {
                 login: AntigravityLogin(),
                 confirmedEmail: nil,
                 freshPlanObservedAt: nil,
-                needsQuickRetry: false
+                needsQuickRetry: false,
+                preservedExisting: false
+            )
+        }
+        if beforeState.isSignedOut {
+            return AntigravityCLIObservation(
+                usage: nil,
+                login: AntigravityLogin(before: .signedOut, after: .signedOut),
+                confirmedEmail: nil,
+                freshPlanObservedAt: nil,
+                needsQuickRetry: false,
+                preservedExisting: false
             )
         }
         let data = readUsage()
@@ -1805,7 +1869,8 @@ final class UsageFetcher {
                 login: login,
                 confirmedEmail: nil,
                 freshPlanObservedAt: nil,
-                needsQuickRetry: false
+                needsQuickRetry: false,
+                preservedExisting: false
             )
         }
 
@@ -1830,7 +1895,8 @@ final class UsageFetcher {
                     login: login,
                     confirmedEmail: nil,
                     freshPlanObservedAt: nil,
-                    needsQuickRetry: true
+                    needsQuickRetry: true,
+                    preservedExisting: preserved != nil
                 )
             }
             return AntigravityCLIObservation(
@@ -1838,7 +1904,8 @@ final class UsageFetcher {
                 login: login,
                 confirmedEmail: confirmedEmail,
                 freshPlanObservedAt: nil,
-                needsQuickRetry: false
+                needsQuickRetry: false,
+                preservedExisting: false
             )
         }
 
@@ -1851,7 +1918,8 @@ final class UsageFetcher {
                 login: login,
                 confirmedEmail: confirmedEmail,
                 freshPlanObservedAt: accepted != nil ? freshPlanObservedAt : nil,
-                needsQuickRetry: false
+                needsQuickRetry: false,
+                preservedExisting: false
             )
         }
 
@@ -1862,7 +1930,8 @@ final class UsageFetcher {
                     login: login,
                     confirmedEmail: nil,
                     freshPlanObservedAt: nil,
-                    needsQuickRetry: true
+                    needsQuickRetry: true,
+                    preservedExisting: true
                 )
             }
             return AntigravityCLIObservation(
@@ -1870,7 +1939,8 @@ final class UsageFetcher {
                 login: login,
                 confirmedEmail: nil,
                 freshPlanObservedAt: nil,
-                needsQuickRetry: true
+                needsQuickRetry: true,
+                preservedExisting: false
             )
         }
 
@@ -1884,7 +1954,8 @@ final class UsageFetcher {
                 login: login,
                 confirmedEmail: confirmedEmail,
                 freshPlanObservedAt: nil,
-                needsQuickRetry: false
+                needsQuickRetry: false,
+                preservedExisting: false
             )
         }
         usage.quotaOwnerID = owner
@@ -1894,7 +1965,8 @@ final class UsageFetcher {
             login: login,
             confirmedEmail: confirmedEmail,
             freshPlanObservedAt: freshPlanObservedAt,
-            needsQuickRetry: false
+            needsQuickRetry: false,
+            preservedExisting: false
         )
     }
 
