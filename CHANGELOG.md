@@ -6,6 +6,37 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc8
+
+### Added
+
+- Official published API pricing for 7 new models (`claude-sonnet-5-5`,
+  `claude-haiku-5-5`, `gpt-6.2-astra`, `gpt-6.2-sol`, `gemini-4-carbon`,
+  `gemini-4-hydrogen`, and `gemini-helium`) in both the macOS app and
+  `elink-tui`, along with a Gemini-only `-tiered` lookup fallback that keeps
+  persisted database model keys intact.
+
+### Changed
+
+- Redesigned the macOS Settings page and main sidebar navigation: moved
+  **Settings** (`设置`) out of the bottom-left footer into the regular left
+  sidebar under a **System** (`系统`) group, replaced the top horizontal
+  Settings tab bar with a two-column vertical left sub-navigation column
+  (`196pt`) and scrollable detail pane with section headers, refined Settings
+  cards into native macOS inline action rows with semantic `StateBadge`
+  indicators and monospaced truncated paths, and added responsive
+  narrow-width handling across all 3 themes (Graphite, Washi, Violet) in
+  Light/Dark modes and Chinese/English.
+- Updated the macOS `ProviderCard` unpriced-model warning tooltip (and
+  VoiceOver accessibility label) to list the specific unpriced model names
+  instead of a generic notice.
+
+### Fixed
+
+- Compact menu-bar Gemini account labels now omit the `"Antigravity"` prefix
+  so Gemini emails and subscription plan badges (`Pro`, `Ultra`, etc.)
+  display without truncation.
+
 ## 0.2.1-rc7
 
 ### Added
