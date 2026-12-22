@@ -43,9 +43,13 @@ enum Pricing {
         "claude-opus-5-5": ModelPricing(input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5),
         "claude-opus-5": ModelPricing(input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25),
         "claude-opus-4-8": ModelPricing(input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25),
+        "claude-sonnet-5-5": ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5),
         "claude-sonnet-5": ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5),
+        "claude-haiku-5-5": ModelPricing(input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125),
         // 2026-12-13，Standard 短上下文、30 分钟写入：https://developers.openai.com/api/docs/models/gpt-6.3-astra
         "gpt-6.3-astra": ModelPricing(input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10),
+        "gpt-6.2-astra": ModelPricing(input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10),
+        "gpt-6.2-sol": ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5),
         "gpt-6-astra": ModelPricing(input: 10, output: 50, cacheRead: 1.0, cacheWrite: 12.5),
         "gpt-6-sol": ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5),
         "gpt-5.6-sol": ModelPricing(input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5),
@@ -59,7 +63,10 @@ enum Pricing {
         "gemini-3.5-flash-lite": ModelPricing(input: 0.10, output: 0.40, cacheRead: 0.01, cacheWrite: 0),
         "gemini-3.8-flash": ModelPricing(input: 0.75, output: 3.75, cacheRead: 0.0375, cacheWrite: 0),
         "gemini-4-neon": ModelPricing(input: 3.0, output: 15.0, cacheRead: 0.15, cacheWrite: 0),
+        "gemini-4-carbon": ModelPricing(input: 4.0, output: 20.0, cacheRead: 0.20, cacheWrite: 0),
         "gemini-4-argon": ModelPricing(input: 2.0, output: 10.0, cacheRead: 0.10, cacheWrite: 0),
+        "gemini-4-hydrogen": ModelPricing(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0),
+        "gemini-helium": ModelPricing(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0),
     ]
 
     /// 用户覆盖表所在位置，与 usage.db 同目录。
@@ -94,10 +101,19 @@ enum Pricing {
         return table
     }
 
+    /// 精确匹配优先，命中不了再剥掉历史库残留的 `-tiered` 后缀回退到基模型。
+    static func pricing(for model: String, in table: [String: ModelPricing]) -> ModelPricing? {
+        if let direct = table[model] { return direct }
+        if model.hasSuffix("-tiered") {
+            return table[String(model.dropLast("-tiered".count))]
+        }
+        return nil
+    }
+
     /// 一个模型某几类 token 的等价成本，单位美元。无定价返回 nil。
     static func cost(model: String, categories: [String: Int],
                      table: [String: ModelPricing]) -> Double? {
-        guard let pricing = table[model] else { return nil }
+        guard let pricing = pricing(for: model, in: table) else { return nil }
         var total = 0.0
         for (category, tokens) in categories where tokens > 0 {
             guard let rate = pricing.rate(for: category) else { continue }
@@ -114,7 +130,7 @@ enum Pricing {
         var cost = 0.0
         var unpriced: Set<String> = []
         for row in rows {
-            guard let pricing = table[row.model] else {
+            guard let pricing = pricing(for: row.model, in: table) else {
                 unpriced.insert(row.model)
                 continue
             }

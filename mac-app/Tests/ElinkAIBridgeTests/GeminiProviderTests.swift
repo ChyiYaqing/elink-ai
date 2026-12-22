@@ -306,6 +306,15 @@ final class GeminiProviderTests: XCTestCase {
         XCTAssertEqual(cost, 4.65, accuracy: 0.001)
     }
 
+    func testNormalizedGeminiModelStripsStackedTieredAndEffortSuffixes() {
+        XCTAssertEqual(StatusService.normalizedGeminiModel("gemini-4-hydrogen-tiered-high"),
+                       "gemini-4-hydrogen")
+        XCTAssertEqual(StatusService.normalizedGeminiModel("gemini-helium-tiered-medium"),
+                       "gemini-helium")
+        XCTAssertEqual(StatusService.normalizedGeminiModel("gemini-4-carbon-xhigh"),
+                       "gemini-4-carbon")
+    }
+
     func testUsageFetcherGeminiReadsFresherAntigravityStatuslineWithoutWaitingForTimer() throws {
         let tempPath = NSTemporaryDirectory() + "elink-agy-statusline-\(UUID().uuidString).json"
         defer { try? FileManager.default.removeItem(atPath: tempPath) }

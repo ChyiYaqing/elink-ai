@@ -609,6 +609,16 @@ struct ProviderCard: View {
         }
     }
 
+    static func unpricedTooltip(for cost: CostSummary) -> String {
+        if !cost.unpricedModels.isEmpty {
+            return tr(
+                "以下模型没有定价，未计入金额：\(cost.unpricedModels.joined(separator: "、"))",
+                "Unpriced models excluded from cost: \(cost.unpricedModels.joined(separator: ", "))"
+            )
+        }
+        return tr("有模型没有定价，未计入金额", "Some models have no pricing and are not counted")
+    }
+
     /// 成本。是「同样的量走官方 API 要花多少」的折算，不是账单——订阅额度内
     /// 并不按 token 收费，措辞必须守住这个口径。
     private func costSection(_ cost: CostSummary) -> some View {
@@ -623,10 +633,12 @@ struct ProviderCard: View {
                     .foregroundStyle(theme.textTertiary)
                 Spacer()
                 if cost.hasUnpriced {
+                    let tooltip = Self.unpricedTooltip(for: cost)
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.statusWarning)
-                        .help(tr("有模型没有定价，未计入金额", "Some models have no pricing and are not counted"))
+                        .help(tooltip)
+                        .accessibilityLabel(Text(tooltip))
                 }
             }
             costLine(tr("今日", "Today"), cost: cost.todayCost, tokens: cost.todayTokens)

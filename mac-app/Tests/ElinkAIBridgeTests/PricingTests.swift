@@ -15,10 +15,18 @@ final class PricingTests: XCTestCase {
                        ModelPricing(input: 5, output: 25, cacheRead: 0.5, cacheWrite: 6.25))
         XCTAssertEqual(table["claude-opus-5-5"],
                        ModelPricing(input: 4, output: 20, cacheRead: 0.2, cacheWrite: 5))
+        XCTAssertEqual(table["claude-sonnet-5-5"],
+                       ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5))
         XCTAssertEqual(table["claude-sonnet-5"],
                        ModelPricing(input: 2, output: 10, cacheRead: 0.2, cacheWrite: 2.5))
+        XCTAssertEqual(table["claude-haiku-5-5"],
+                       ModelPricing(input: 0.1, output: 0.5, cacheRead: 0.01, cacheWrite: 0.125))
         XCTAssertEqual(table["gpt-6.3-astra"],
                        ModelPricing(input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10))
+        XCTAssertEqual(table["gpt-6.2-astra"],
+                       ModelPricing(input: 8, output: 40, cacheRead: 0.4, cacheWrite: 10))
+        XCTAssertEqual(table["gpt-6.2-sol"],
+                       ModelPricing(input: 2, output: 10, cacheRead: 0.1, cacheWrite: 2.5))
         XCTAssertEqual(table["gpt-6-astra"],
                        ModelPricing(input: 10, output: 50, cacheRead: 1.0, cacheWrite: 12.5))
         XCTAssertEqual(table["gpt-6-sol"],
@@ -27,6 +35,13 @@ final class PricingTests: XCTestCase {
                        ModelPricing(input: 4, output: 20, cacheRead: 0.4, cacheWrite: 5))
         XCTAssertEqual(table["gpt-5.6-luna"],
                        ModelPricing(input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25))
+        XCTAssertEqual(table["gemini-4-carbon"],
+                       ModelPricing(input: 4.0, output: 20.0, cacheRead: 0.20, cacheWrite: 0))
+        XCTAssertEqual(table["gemini-4-hydrogen"],
+                       ModelPricing(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0))
+        XCTAssertEqual(table["gemini-helium"],
+                       ModelPricing(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0))
+        XCTAssertNil(table["codex-auto-review"])
     }
 
     func testCodexAstra63DailyCost() throws {
@@ -138,5 +153,29 @@ final class PricingTests: XCTestCase {
         XCTAssertTrue(Pricing.loadOverrides(path: temporaryPath("absent")).isEmpty)
         XCTAssertEqual(Pricing.table(overridePath: temporaryPath("absent")).count,
                        Pricing.builtIn.count)
+    }
+
+    func testPricingLookupResolvesHistoricalTieredSuffixAndRespectsOverride() {
+        XCTAssertEqual(Pricing.pricing(for: "gemini-4-hydrogen-tiered", in: Pricing.builtIn),
+                       Pricing.builtIn["gemini-4-hydrogen"])
+        XCTAssertEqual(Pricing.pricing(for: "gemini-helium-tiered", in: Pricing.builtIn),
+                       Pricing.builtIn["gemini-helium"])
+        XCTAssertNil(Pricing.pricing(for: "codex-auto-review", in: Pricing.builtIn))
+        XCTAssertNil(Pricing.pricing(for: "codex-auto-review-tiered", in: Pricing.builtIn))
+
+        let tieredCost = Pricing.cost(
+            model: "gemini-4-hydrogen-tiered",
+            categories: ["input": 1_000_000, "output": 1_000_000],
+            table: Pricing.builtIn
+        )
+        XCTAssertEqual(tieredCost ?? 0, 9.0, accuracy: 0.000_001)
+
+        let path = temporaryPath("tiered-override")
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        try? #"{"gemini-4-hydrogen-tiered": {"input": 9, "output": 45, "cache_read": 0.9, "cache_write": 0}}"#
+            .write(toFile: path, atomically: true, encoding: .utf8)
+        let table = Pricing.table(overridePath: path)
+        XCTAssertEqual(Pricing.pricing(for: "gemini-4-hydrogen-tiered", in: table),
+                       ModelPricing(input: 9, output: 45, cacheRead: 0.9, cacheWrite: 0))
     }
 }

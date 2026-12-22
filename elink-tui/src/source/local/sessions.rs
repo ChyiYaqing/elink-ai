@@ -650,16 +650,18 @@ pub fn gemini_chat_files(root: &Path) -> Vec<(PathBuf, SystemTime, u64)> {
 }
 
 fn normalize_gemini_model(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    let mut name = raw.trim();
+    if name.is_empty() {
         return "unknown".to_string();
     }
-    for suffix in ["-xhigh", "-medium", "-high", "-low", "-max", "-tiered"] {
-        if let Some(stripped) = trimmed.strip_suffix(suffix) {
-            return stripped.to_string();
-        }
+    const SUFFIXES: [&str; 6] = ["-xhigh", "-medium", "-high", "-low", "-max", "-tiered"];
+    while let Some(stripped) = SUFFIXES
+        .iter()
+        .find_map(|suffix| name.strip_suffix(suffix).filter(|base| !base.is_empty()))
+    {
+        name = stripped;
     }
-    trimmed.to_string()
+    name.to_string()
 }
 
 /// The messages one Gemini session record carries. Gemini CLI `.jsonl` is an
@@ -1686,5 +1688,21 @@ mod tests {
         let totals: Vec<u64> = events.iter().map(|event| event.2).collect();
         assert_eq!(totals, vec![15, 17]);
         assert!(events.iter().all(|event| event.1 == "gemini-3.5-pro"));
+    }
+
+    #[test]
+    fn normalize_gemini_model_strips_stacked_suffixes() {
+        assert_eq!(
+            normalize_gemini_model("gemini-4-hydrogen-tiered-high"),
+            "gemini-4-hydrogen"
+        );
+        assert_eq!(
+            normalize_gemini_model("gemini-helium-tiered-medium"),
+            "gemini-helium"
+        );
+        assert_eq!(
+            normalize_gemini_model("gemini-4-carbon-xhigh"),
+            "gemini-4-carbon"
+        );
     }
 }
