@@ -115,13 +115,15 @@ enum UsagePanelView {
 
     /// 名册缺席的两种原因要分开说：没配地址是「去填一个」，连不上是「只能等，先看旧的」。
     /// 合成一句「lighthouse 不可达」会把从没发出过请求的情形说成网络故障。
-    static func meshRosterNotice(configured: Bool, reachable: Bool) -> String? {
+    static func meshRosterNotice(configured: Bool, reachable: Bool, hasRoster: Bool) -> String? {
         guard configured else {
             return tr("未配置 lighthouse 地址，取不到设备清单",
                       "No lighthouse address: no roster to show")
         }
-        return reachable ? nil : tr("lighthouse 不可达，显示的是上一次的名册",
-                                    "Lighthouse unreachable: showing the last known roster")
+        guard !reachable else { return nil }
+        return hasRoster
+            ? tr("lighthouse 不可达，显示的是上一次的名册", "Lighthouse unreachable: showing the last known roster")
+            : tr("lighthouse 不可达，还没有取到名册", "Lighthouse unreachable: no roster received yet")
     }
 
     /// 陈旧必须可见。一个 30 秒前的 221ms 和刚测出来的 221ms 长得一模一样，而这块

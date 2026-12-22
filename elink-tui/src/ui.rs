@@ -754,7 +754,11 @@ fn draw_mesh(frame: &mut Frame, area: Rect, app: &App) {
     }
     if !snapshot.lighthouse_reachable {
         lines.push(Line::styled(
-            " Lighthouse unreachable: showing the last known roster",
+            if snapshot.hosts.is_empty() {
+                " Lighthouse unreachable: no roster received yet"
+            } else {
+                " Lighthouse unreachable: showing the last known roster"
+            },
             Style::new().fg(Color::Yellow),
         ));
     }
