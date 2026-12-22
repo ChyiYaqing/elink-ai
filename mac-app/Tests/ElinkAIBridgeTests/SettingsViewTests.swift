@@ -330,6 +330,65 @@ final class SettingsViewTests: XCTestCase {
     }
 
     @MainActor
+    func testVPSEditorRetainsFocusAcrossWidthChanges() throws {
+        let store = UsageStore(path: ":memory:")
+        let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
+            nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
+        ))
+        let model = PanelModel()
+        model.vpsServers = [("123456", "Tokyo VPS")]
+        let view = SettingsView(
+            model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .network),
+            updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
+            mesh: MeshMonitor(store: store, lighthouseURL: nil),
+            initialVPSEditingVeid: "123456"
+        )
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 826, height: 620)),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: NSSize(width: 826, height: 620))
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        func findNameField() throws -> NSTextField {
+            try XCTUnwrap(host.descendants.compactMap { $0 as? NSTextField }
+                .first { !($0 is NSSecureTextField) && $0.placeholderString == "名称" && $0.stringValue == "Tokyo VPS" })
+        }
+        func findKeyField() throws -> NSSecureTextField {
+            try XCTUnwrap(host.descendants.compactMap { $0 as? NSSecureTextField }
+                .first { $0.placeholderString?.contains("留空不换") == true })
+        }
+
+        let initialNameField = try findNameField()
+        let initialKeyField = try findKeyField()
+        XCTAssertTrue(window.makeFirstResponder(initialNameField))
+        XCTAssertNotNil(initialNameField.currentEditor())
+
+        for width in [CGFloat(586), CGFloat(826)] {
+            window.setContentSize(NSSize(width: width, height: 620))
+            host.frame = NSRect(origin: .zero, size: NSSize(width: width, height: 620))
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let currentNameField = try findNameField()
+            let currentKeyField = try findKeyField()
+            XCTAssertTrue(currentNameField === initialNameField, "Name field recreated when resizing to \(width)")
+            XCTAssertTrue(currentKeyField === initialKeyField, "Key field recreated when resizing to \(width)")
+            XCTAssertNotNil(currentNameField.currentEditor(), "Name field lost active editor when resizing to \(width)")
+        }
+    }
+
+    @MainActor
     func testAccountsAndDevicePlaceholdersFitAtNarrowWidth() throws {
         let narrow = NSSize(width: 586, height: 500)
         for language in [AppLanguage.chinese, .english] {

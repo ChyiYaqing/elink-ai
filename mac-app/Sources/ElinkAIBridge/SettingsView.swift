@@ -1011,7 +1011,7 @@ struct SettingsView: View {
     /// VM ID 不给改：它是这台的身份，换 VM ID 就是换一台，走删除再添加。
     private func vpsEditor(_ server: (veid: String, label: String), _ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            ViewThatFits(in: .horizontal) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 6) {
                     Text(server.veid)
                         .font(.system(size: 11, design: .monospaced))
@@ -1019,25 +1019,10 @@ struct SettingsView: View {
                         .frame(width: 76, alignment: .leading)
                     TextField(tr("名称", "Name"), text: $vpsEditLabel)
                         .font(.system(size: 13))
-                        .frame(width: 96)
-                    SecureField(tr("新 API key（留空不换）", "New API key (blank keeps it)"),
-                                text: $vpsEditKey)
-                        .frame(minWidth: 210)
-                        .onSubmit { saveVPSEdit(server.veid) }
                 }
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack(spacing: 6) {
-                        Text(server.veid)
-                            .font(.system(size: 11, design: .monospaced))
-                            .foregroundStyle(theme.textTertiary)
-                            .frame(width: 76, alignment: .leading)
-                        TextField(tr("名称", "Name"), text: $vpsEditLabel)
-                            .font(.system(size: 13))
-                    }
-                    SecureField(tr("新 API key（留空不换）", "New API key (blank keeps it)"),
-                                text: $vpsEditKey)
-                        .onSubmit { saveVPSEdit(server.veid) }
-                }
+                SecureField(tr("新 API key（留空不换）", "New API key (blank keeps it)"),
+                            text: $vpsEditKey)
+                    .onSubmit { saveVPSEdit(server.veid) }
             }
             .textFieldStyle(.roundedBorder)
             .font(.system(size: 11, design: .monospaced))
