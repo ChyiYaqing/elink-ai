@@ -635,8 +635,8 @@ final class QuotaAccountTests: XCTestCase {
     }
 
     func testAntigravityNeverAttributesAnUnstableLoginOrOverridesConflictingFields() throws {
-        var login: String? = "a@example.test"
-        var next: String? = login
+        var login: Data? = Data("Signed in as a@example.test (Google OAuth).".utf8)
+        var next: Data? = login
         var fields = ""
         var nested = ""
         let fetcher = UsageFetcher(
@@ -651,23 +651,21 @@ final class QuotaAccountTests: XCTestCase {
                     {"id":"gemini-weekly","remaining_fraction":0.30}
                 ]}]}}}
                 """.utf8)
-            }, antigravityLoginProvider: {
-                login.map { Data("Signed in as \($0) (Google OAuth).".utf8) }
-            })
+            }, antigravityLoginProvider: { login })
         let initial = try XCTUnwrap(refresh(fetcher).gemini.accounts?.first)
-        next = "b@example.test"
+        next = Data("Signed in as b@example.test (Google OAuth).".utf8)
         let switching = refresh(fetcher).gemini
         XCTAssertNil(switching.accounts)
         XCTAssertEqual(switching.weekly.percent, 70)
-        XCTAssertEqual(fetcher.localAccounts.antigravity, next)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "b@example.test")
         let changed = try XCTUnwrap(refresh(fetcher).gemini.accounts?.first)
         XCTAssertNotEqual(changed.id, initial.id)
-        XCTAssertEqual(changed.email, next)
-        next = nil
+        XCTAssertEqual(changed.email, "b@example.test")
+        next = Data("Not signed in.".utf8)
         XCTAssertNil(refresh(fetcher).gemini.accounts)
         XCTAssertNil(fetcher.localAccounts.antigravity)
 
-        login = "a@example.test"
+        login = Data("Signed in as a@example.test (Google OAuth).".utf8)
         next = login
         fields = #""email":"bad@","#
         XCTAssertNil(refresh(fetcher).gemini.accounts)
@@ -688,7 +686,7 @@ final class QuotaAccountTests: XCTestCase {
                                               ofItemAtPath: cache.path)
         var config: Data? = Data(#"{"oauthAccount":{"emailAddress":"local-claude@example.test"}}"#.utf8)
         var login: Data? = Data("Signed in as local-agy@example.test (Google OAuth).\n".utf8)
-        var before = true
+        var allowSingleLoginCheck = false
         var cli = #"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.30}]}]}}}"#
         let fetcher = UsageFetcher(
             claudeCredentialProvider: { .failure(.expiredClaudeCredentials) },
@@ -696,10 +694,14 @@ final class QuotaAccountTests: XCTestCase {
             claudeRefresher: { _ in false }, claudeConfigProvider: { config },
             claudeStatuslinePath: cache.path, geminiCredentialsProvider: { nil },
             antigravityStatuslinePath: root.appendingPathComponent("missing").path,
-            antigravityUsageProvider: { Data(cli.utf8) }, antigravityLoginProvider: {
+            antigravityUsageProvider: {
+                allowSingleLoginCheck = true
+                return Data(cli.utf8)
+            }, antigravityLoginProvider: {
                 // A single successful check can supply a local hint only.
-                defer { before.toggle() }
-                return before ? nil : login
+                guard allowSingleLoginCheck else { return nil }
+                allowSingleLoginCheck = false
+                return login
             },
             requestHandler: { _ in XCTFail("no API calls expected"); return nil })
         let snapshot = refresh(fetcher)
@@ -1908,6 +1910,433 @@ final class QuotaAccountTests: XCTestCase {
         let snapshot = refresh(fetcher)
         XCTAssertEqual(snapshot.claude.accounts?.first?.plan, "Max 20x")
         XCTAssertEqual(snapshot.claude.plan, "Max 20x")
+    }
+
+    func testAntigravityOneSidedUnknownRecoversOnImmediateRetry() throws {
+        let usageJSON = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.40}]}]}}}"#.utf8)
+        let okLogin = Data("Signed in as stable@example.test (Google OAuth).".utf8)
+        let expectedID = ClusterCrypto.protectedQuotaID(
+            try XCTUnwrap(QuotaIdentity.antigravity(email: "stable@example.test"))
+        )
+
+        // Case 1: before returns .unknown (nil), immediate retry BEFORE readUsage succeeds, after succeeds.
+        var beforeResponses: [Data?] = [nil, okLogin, okLogin]
+        var beforeTrace: [String] = []
+        let fetcherBefore = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-before").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-before").path,
+            antigravityUsageProvider: {
+                beforeTrace.append("usage")
+                return usageJSON
+            },
+            antigravityLoginProvider: {
+                let next = beforeResponses.isEmpty ? nil : beforeResponses.removeFirst()
+                beforeTrace.append(next == nil ? "login:nil" : "login:ok")
+                return next
+            }
+        )
+        let snapBefore = refresh(fetcherBefore).gemini
+        XCTAssertEqual(snapBefore.accounts?.count, 1)
+        XCTAssertEqual(snapBefore.accounts?.first?.id, expectedID)
+        XCTAssertEqual(snapBefore.accounts?.first?.email, "stable@example.test")
+        XCTAssertNil(snapBefore.accounts?.first?.unidentified)
+        XCTAssertEqual(snapBefore.weekly.percent, 60)
+        XCTAssertEqual(beforeTrace, ["login:nil", "login:ok", "usage", "login:ok"])
+
+        // Case 2: before succeeds, after returns .unknown (nil), immediate retry AFTER readUsage succeeds.
+        var afterResponses: [Data?] = [okLogin, nil, okLogin]
+        var afterTrace: [String] = []
+        let fetcherAfter = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-after").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-after").path,
+            antigravityUsageProvider: {
+                afterTrace.append("usage")
+                return usageJSON
+            },
+            antigravityLoginProvider: {
+                let next = afterResponses.isEmpty ? nil : afterResponses.removeFirst()
+                afterTrace.append(next == nil ? "login:nil" : "login:ok")
+                return next
+            }
+        )
+        let snapAfter = refresh(fetcherAfter).gemini
+        XCTAssertEqual(snapAfter.accounts?.count, 1)
+        XCTAssertEqual(snapAfter.accounts?.first?.id, expectedID)
+        XCTAssertEqual(snapAfter.accounts?.first?.email, "stable@example.test")
+        XCTAssertNil(snapAfter.accounts?.first?.unidentified)
+        XCTAssertEqual(snapAfter.weekly.percent, 60)
+        XCTAssertEqual(afterTrace, ["login:ok", "usage", "login:nil", "login:ok"])
+    }
+
+    func testAntigravityOneSidedUnknownWhenRetryFailsRespectsPriorVerification() throws {
+        let usageJSON = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.35}]}]}}}"#.utf8)
+        let okA = Data("Signed in as verified@example.test (Google OAuth).".utf8)
+        let okB = Data("Signed in as other@example.test (Google OAuth).".utf8)
+
+        // 1. Cold start (never verified): one-sided unknown + retry failure stays anonymous.
+        var coldResponses: [Data?] = [okA, nil, nil]
+        let coldFetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-cold").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-cold").path,
+            antigravityUsageProvider: { usageJSON },
+            antigravityLoginProvider: { coldResponses.isEmpty ? nil : coldResponses.removeFirst() }
+        )
+        let coldSnap = refresh(coldFetcher).gemini
+        XCTAssertNil(coldSnap.accounts)
+        XCTAssertEqual(coldSnap.weekly.percent, 65)
+        XCTAssertEqual(coldFetcher.localAccounts.antigravity, "verified@example.test")
+
+        // 2. Previously verified account: one-sided unknown + retry failure retains attribution.
+        var warmResponses: [Data?] = [okA, okA]
+        let warmFetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-warm").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-warm").path,
+            antigravityUsageProvider: { usageJSON },
+            antigravityLoginProvider: { warmResponses.isEmpty ? nil : warmResponses.removeFirst() }
+        )
+        let initial = try XCTUnwrap(refresh(warmFetcher).gemini.accounts?.first)
+        XCTAssertEqual(initial.email, "verified@example.test")
+
+        warmResponses = [okA, nil, nil]
+        let retained = refresh(warmFetcher).gemini
+        XCTAssertEqual(retained.accounts?.count, 1)
+        XCTAssertEqual(retained.accounts?.first?.id, initial.id)
+        XCTAssertEqual(retained.accounts?.first?.email, "verified@example.test")
+        XCTAssertFalse(retained.usageCached)
+
+        // 3. Different email after double pre-usage .unknown must NOT misattribute to B.
+        warmResponses = [nil, nil, okB]
+        let different = refresh(warmFetcher).gemini
+        XCTAssertNil(different.accounts)
+        XCTAssertEqual(warmFetcher.localAccounts.antigravity, "other@example.test")
+    }
+
+    func testAntigravityBothUnknownPreservesVerifiedSnapshotAsCachedAndQuickRetryRecovers() throws {
+        var remaining = 0.75
+        var loginResponse: Data? = Data("Signed in as agy@example.test (Google OAuth).".utf8)
+        let providerCountsLock = NSLock()
+        var claudeCalls = 0
+        var codexCalls = 0
+        var geminiCLICalls = 0
+
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: {
+                providerCountsLock.holding { claudeCalls += 1 }
+                return .failure(.invalidClaudeCredentials)
+            },
+            codexCredentialsProvider: {
+                providerCountsLock.holding { codexCalls += 1 }
+                return .failure(.missingCodexFile)
+            },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-retry").path,
+            geminiCredentialsProvider: {
+                providerCountsLock.holding { geminiCLICalls += 1 }
+                return nil
+            },
+            antigravityStatuslinePath: root.appendingPathComponent("none-retry").path,
+            antigravityUsageProvider: {
+                Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":\#(remaining)}]}]}}}"#.utf8)
+            },
+            antigravityLoginProvider: { loginResponse },
+            antigravityRetryDelay: 0.05
+        )
+
+        // Poll 1: verified live snapshot (25% used).
+        let first = refresh(fetcher).gemini
+        let firstAccount = try XCTUnwrap(first.accounts?.first)
+        XCTAssertEqual(first.accounts?.count, 1)
+        XCTAssertEqual(firstAccount.email, "agy@example.test")
+        XCTAssertEqual(firstAccount.usage.weekly.percent, 25)
+        XCTAssertFalse(firstAccount.usage.isCached)
+
+        // Poll 2: both before and after login return .unknown (nil).
+        // Must preserve previously verified snapshot marked isCached = true (no anonymous row),
+        // and schedule targeted quick retry.
+        loginResponse = nil
+        remaining = 0.50
+        let retryRecovered = expectation(description: "quick retry recovers live antigravity usage")
+        var recoveredOnce = false
+        fetcher.onUpdate = { [weak fetcher] in
+            guard let fetcher, !recoveredOnce else { return }
+            let current = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+            if let account = current.accounts?.first,
+               !account.usage.isCached,
+               account.usage.weekly.percent == 50 {
+                recoveredOnce = true
+                retryRecovered.fulfill()
+            }
+        }
+
+        let duringOutage = refresh(fetcher).gemini
+        XCTAssertEqual(duringOutage.accounts?.count, 1)
+        XCTAssertEqual(duringOutage.accounts?.first?.id, firstAccount.id)
+        XCTAssertEqual(duringOutage.accounts?.first?.email, "agy@example.test")
+        XCTAssertNil(duringOutage.accounts?.first?.unidentified)
+        XCTAssertEqual(duringOutage.accounts?.first?.usage.weekly.percent, 25)
+        XCTAssertTrue(duringOutage.accounts?.first?.usage.isCached == true)
+
+        let countsBeforeRetry = providerCountsLock.holding { (claudeCalls, codexCalls, geminiCLICalls) }
+        // Restore login before quick retry fires.
+        loginResponse = Data("Signed in as agy@example.test (Google OAuth).".utf8)
+        wait(for: [retryRecovered], timeout: 3)
+
+        let afterRetry = StatusService(usage: fetcher).applyingQuota(to: BridgeSnapshot()).gemini
+        XCTAssertEqual(afterRetry.accounts?.count, 1)
+        XCTAssertEqual(afterRetry.accounts?.first?.id, firstAccount.id)
+        XCTAssertEqual(afterRetry.accounts?.first?.usage.weekly.percent, 50)
+        XCTAssertFalse(afterRetry.accounts?.first?.usage.isCached == true)
+
+        // Targeted quick retry must NOT touch Claude, Codex, or Gemini CLI providers.
+        let countsAfterRetry = providerCountsLock.holding { (claudeCalls, codexCalls, geminiCLICalls) }
+        XCTAssertEqual(countsAfterRetry.0, countsBeforeRetry.0)
+        XCTAssertEqual(countsAfterRetry.1, countsBeforeRetry.1)
+        XCTAssertEqual(countsAfterRetry.2, countsBeforeRetry.2)
+
+        // Expired prior snapshot must NOT be preserved as an empty cached shell on double-.unknown.
+        var now = Date()
+        let expiryFormatter = ISO8601DateFormatter()
+        var resetTime = expiryFormatter.string(from: now.addingTimeInterval(600))
+        var expiryLogin: Data? = Data("Signed in as agy@example.test (Google OAuth).".utf8)
+        var expiryRemaining = 0.75
+        let expiryFetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-exp").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-exp").path,
+            antigravityUsageProvider: {
+                Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":\#(expiryRemaining),"reset_time":"\#(resetTime)"}]}]}}}"#.utf8)
+            },
+            antigravityLoginProvider: { expiryLogin },
+            antigravityRetryDelay: 60,
+            pollTime: { now }
+        )
+        let seeded = refresh(expiryFetcher).gemini
+        XCTAssertEqual(seeded.accounts?.count, 1)
+        XCTAssertEqual(seeded.weekly.percent, 25)
+
+        // Advance past the prior window's reset_time, fail login on both sides, return fresh live usage.
+        now = now.addingTimeInterval(900)
+        resetTime = expiryFormatter.string(from: now.addingTimeInterval(3600))
+        expiryRemaining = 0.50
+        expiryLogin = nil
+        let afterExpiry = refresh(expiryFetcher).gemini
+        XCTAssertNil(afterExpiry.accounts, "Expired prior snapshot must not be preserved as an empty shell")
+        XCTAssertEqual(afterExpiry.weekly.percent, 50)
+        XCTAssertFalse(afterExpiry.usageCached)
+    }
+
+    func testAntigravityAccountSwitchDuringQueryRemainsUnattributed() throws {
+        let usageJSON = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.25}]}]}}}"#.utf8)
+        let loginA = Data("Signed in as alice@example.test (Google OAuth).".utf8)
+        let loginB = Data("Signed in as bob@example.test (Google OAuth).".utf8)
+
+        // 1. Direct A -> B switch across before/after.
+        var responses: [Data?] = [loginA, loginB]
+        let fetcher = UsageFetcher(
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-switch").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: root.appendingPathComponent("none-switch").path,
+            antigravityUsageProvider: { usageJSON },
+            antigravityLoginProvider: { responses.isEmpty ? nil : responses.removeFirst() }
+        )
+        let switched = refresh(fetcher).gemini
+        XCTAssertNil(switched.accounts)
+        XCTAssertEqual(switched.weekly.percent, 75)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "bob@example.test")
+
+        // 2. Switch detected on immediate post-usage retry (before=A, after=nil, retry=B).
+        responses = [loginA, nil, loginB]
+        let retrySwitched = refresh(fetcher).gemini
+        XCTAssertNil(retrySwitched.accounts)
+        XCTAssertEqual(retrySwitched.weekly.percent, 75)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "bob@example.test")
+
+        // 3. Before fails twice (.unknown), readUsage runs for A, after sees B:
+        //    neither an unverified fetcher nor an A-verified fetcher may misattribute to B.
+        responses = [nil, nil, loginB]
+        let coldDoubleUnknownBefore = refresh(fetcher).gemini
+        XCTAssertNil(coldDoubleUnknownBefore.accounts)
+        XCTAssertEqual(coldDoubleUnknownBefore.weekly.percent, 75)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "bob@example.test")
+
+        responses = [loginA, loginA]
+        let verifiedA = try XCTUnwrap(refresh(fetcher).gemini.accounts?.first)
+        XCTAssertEqual(verifiedA.email, "alice@example.test")
+
+        responses = [nil, nil, loginB]
+        let verifiedADoubleUnknownBefore = refresh(fetcher).gemini
+        XCTAssertNil(verifiedADoubleUnknownBefore.accounts)
+        XCTAssertEqual(verifiedADoubleUnknownBefore.weekly.percent, 75)
+        XCTAssertEqual(fetcher.localAccounts.antigravity, "bob@example.test")
+    }
+
+    func testAntigravityPersistentPlanSurvivesStaleOrDeletedStatuslineAndRestart() throws {
+        var now = Date(timeIntervalSince1970: 1_790_000_000)
+        let dbPath = root.appendingPathComponent("agy-plan.db").path
+        let statuslineFile = try write("agy-statusline.json", [
+            "email": "pro-user@example.test",
+            "plan_tier": "Google AI Pro",
+            "quota": ["gemini-weekly": ["remaining_fraction": 0.40]],
+        ])
+        try FileManager.default.setAttributes(
+            [.modificationDate: now.addingTimeInterval(-300)],
+            ofItemAtPath: statuslineFile.path
+        )
+        let usageWithoutPlan = Data(#"{"command":{"data":{"groups":[{"buckets":[{"id":"gemini-weekly","remaining_fraction":0.30}]}]}}}"#.utf8)
+        var currentEmail = "pro-user@example.test"
+
+        func makeFetcher(store: UsageStore?) -> UsageFetcher {
+            UsageFetcher(
+                cacheStore: store,
+                claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+                codexCredentialsProvider: { .failure(.missingCodexFile) },
+                claudeConfigProvider: { nil },
+                claudeStatuslinePath: root.appendingPathComponent("missing-plan").path,
+                geminiCredentialsProvider: { nil },
+                antigravityStatuslinePath: statuslineFile.path,
+                antigravityUsageProvider: { usageWithoutPlan },
+                antigravityLoginProvider: {
+                    Data("Signed in as \(currentEmail) (Google OAuth).".utf8)
+                },
+                pollTime: { now }
+            )
+        }
+
+        // 1. First run reads plan from statusline file and persists it in UsageStore.
+        let store1 = UsageStore(path: dbPath)
+        let fetcher1 = makeFetcher(store: store1)
+        let initial = refresh(fetcher1).gemini
+        XCTAssertEqual(initial.accounts?.first?.plan, "Pro")
+        XCTAssertEqual(initial.plan, "Pro")
+
+        // 2. Age statusline past 24h AND restart with a brand-new UsageFetcher + UsageStore.
+        now = now.addingTimeInterval(25 * 3600)
+        let store2 = UsageStore(path: dbPath)
+        let fetcher2 = makeFetcher(store: store2)
+        let afterStaleRestart = refresh(fetcher2).gemini
+        XCTAssertEqual(afterStaleRestart.accounts?.first?.plan, "Pro")
+        XCTAssertEqual(afterStaleRestart.plan, "Pro")
+
+        // 3. Delete statusline file completely and restart again -> still resolves "Pro".
+        try FileManager.default.removeItem(at: statuslineFile)
+        now = now.addingTimeInterval(3600)
+        let store3 = UsageStore(path: dbPath)
+        let fetcher3 = makeFetcher(store: store3)
+        let afterDeleteRestart = refresh(fetcher3).gemini
+        XCTAssertEqual(afterDeleteRestart.accounts?.first?.plan, "Pro")
+        XCTAssertEqual(afterDeleteRestart.plan, "Pro")
+
+        // 4. Switching to a different email must NOT inherit "Pro".
+        currentEmail = "other-user@example.test"
+        let switched = refresh(fetcher3).gemini
+        XCTAssertNil(switched.accounts?.first?.plan)
+        XCTAssertNil(switched.plan)
+
+        // 5. After 30 days maxAge, persisted plan expires.
+        currentEmail = "pro-user@example.test"
+        now = now.addingTimeInterval(UsageStore.accountPlanMaxAge + 3600)
+        let expired = refresh(makeFetcher(store: UsageStore(path: dbPath))).gemini
+        XCTAssertNil(expired.accounts?.first?.plan)
+        XCTAssertNil(expired.plan)
+
+        // 6. Verify SQLite file contains neither plaintext email nor raw ownerID.
+        let rawDB = try Data(contentsOf: URL(fileURLWithPath: dbPath))
+        let ownerID = try XCTUnwrap(QuotaIdentity.antigravity(email: "pro-user@example.test"))
+        XCTAssertNil(rawDB.range(of: Data("pro-user@example.test".utf8)))
+        XCTAssertNil(rawDB.range(of: Data(ownerID.utf8)))
+
+        // 7. In-memory fallback (cacheStore == nil) preserves plan across statusline -> live transition for same owner.
+        let memStatusline = try write("agy-mem.json", [
+            "email": "mem@example.test",
+            "plan_tier": "Google AI Ultra",
+            "quota": ["gemini-weekly": ["remaining_fraction": 0.40]],
+        ])
+        let memNow = Date()
+        try FileManager.default.setAttributes(
+            [.modificationDate: memNow.addingTimeInterval(-60)],
+            ofItemAtPath: memStatusline.path
+        )
+        var returnLiveUsage = false
+        let memFetcher = UsageFetcher(
+            cacheStore: nil,
+            claudeCredentialProvider: { .failure(.invalidClaudeCredentials) },
+            codexCredentialsProvider: { .failure(.missingCodexFile) },
+            claudeConfigProvider: { nil },
+            claudeStatuslinePath: root.appendingPathComponent("missing-mem").path,
+            geminiCredentialsProvider: { nil },
+            antigravityStatuslinePath: memStatusline.path,
+            antigravityUsageProvider: { returnLiveUsage ? usageWithoutPlan : nil },
+            antigravityLoginProvider: { Data("Signed in as mem@example.test (Google OAuth).".utf8) }
+        )
+        let fromStatusline = refresh(memFetcher).gemini
+        XCTAssertEqual(fromStatusline.accounts?.first?.plan, "Ultra")
+        try FileManager.default.removeItem(at: memStatusline)
+        returnLiveUsage = true
+        let fromLive = refresh(memFetcher).gemini
+        XCTAssertEqual(fromLive.accounts?.first?.plan, "Ultra")
+    }
+
+    func testClusterMergeKeepsTwoDistinctAccountsWithEqualQuotasSeparate() throws {
+        let now = Date()
+        let resetAt = now.addingTimeInterval(4 * 3600)
+        let ownerA = try XCTUnwrap(QuotaIdentity.antigravity(email: "first@example.test"))
+        let ownerB = try XCTUnwrap(QuotaIdentity.antigravity(email: "second@example.test"))
+        let idA = ClusterCrypto.protectedQuotaID(ownerA)
+        let idB = ClusterCrypto.protectedQuotaID(ownerB)
+        XCTAssertNotEqual(idA, idB)
+
+        let equalUsage = ProviderUsage(
+            primary: UsageWindow(percent: 42, resetMinutes: 240, resetAt: resetAt),
+            weekly: UsageWindow(percent: 68, resetMinutes: 4000, resetAt: now.addingTimeInterval(240_000)),
+            plan: "Pro",
+            fetchedAt: now
+        )
+        let rowA = QuotaAccount(
+            id: idA,
+            label: QuotaIdentity.automaticLabel(idA, product: "Antigravity"),
+            usage: equalUsage,
+            sourceNode: "Mac-A",
+            email: "first@example.test",
+            plan: "Pro"
+        )
+        let rowB = QuotaAccount(
+            id: idB,
+            label: QuotaIdentity.automaticLabel(idB, product: "Antigravity"),
+            usage: equalUsage,
+            sourceNode: "Mac-B",
+            email: "second@example.test",
+            plan: "Pro"
+        )
+
+        let merged = try XCTUnwrap(ClusterManager.mergeAccounts([
+            (now, AgentStatus(accounts: [rowA])),
+            (now, AgentStatus(accounts: [rowB])),
+        ], now: now))
+        XCTAssertEqual(merged.count, 2)
+        XCTAssertEqual(Set(merged.map(\.id)), Set([idA, idB]))
+        XCTAssertEqual(Set(merged.compactMap(\.email)), Set(["first@example.test", "second@example.test"]))
     }
 
 }
