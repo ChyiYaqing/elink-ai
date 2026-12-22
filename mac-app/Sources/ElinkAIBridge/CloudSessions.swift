@@ -17,6 +17,8 @@ struct SyncedSession: Codable {
     let nickname: String?
     let metrics: SessionMetrics
     let tokensPerSecond: Double?
+    /// 存原始字符串：旧版本遇到将来新增的状态时当作没有记录，而不是整条解码失败
+    let turn: String?
     var transcript: [TranscriptEntry] = []
 
     init(_ session: AgentSession, parentID: String?) {
@@ -35,6 +37,7 @@ struct SyncedSession: Codable {
         nickname = session.nickname.map { String($0.unicodeScalars.prefix(96)) }
         metrics = session.metrics
         tokensPerSecond = session.tokensPerSecond
+        turn = session.turn?.rawValue
     }
 
     fileprivate static func identifier(_ value: String) -> String {
@@ -86,6 +89,7 @@ struct ClusterSessionSnapshot: Codable {
         candidates.removeAll { !$0.session.isLive && $0.activity < cutoff }
         candidates.sort { a, b in
             if a.session.isLive != b.session.isLive { return a.session.isLive }
+            if a.session.needsYou != b.session.needsYou { return a.session.needsYou }
             return a.activity == b.activity ? a.session.id < b.session.id : a.activity > b.activity
         }
         var assigned: [Int: Candidate] = [:]
@@ -160,15 +164,17 @@ struct ClusterSessionSnapshot: Codable {
             let activity = value.lastActivity ?? value.lastModified
             guard (value.isLive && age <= history) || now.timeIntervalSince(activity) <= history else { continue }
             let id = prefix + value.id
-            sessions[id] = AgentSession(
+            var session = AgentSession(
                 id: id, kind: value.kind, title: value.title, snippet: value.snippet, model: value.model,
                 lastModified: value.lastModified, prompt: value.prompt, transcript: value.transcript,
                 parentID: value.parentID.map { prefix + $0 }, nickname: value.nickname, isLive: live,
                 lastActivity: value.lastActivity, tokensPerSecond: value.tokensPerSecond, metrics: value.metrics,
                 projectDirectory: value.projectDirectory, isAntigravity: value.isAntigravity,
                 remoteDevice: QuotaIdentity.nodeLabel(snapshot.nodeID, name: snapshot.nodeName))
+            session.turn = value.turn.flatMap(SessionTurn.init)
+            sessions[id] = session
         }
-        let ordered = sessions.values.sorted { $0.effectiveActivity > $1.effectiveActivity }
+        let ordered = sessions.values.sorted(by: AgentSession.listOrder)
         var children: [String: [AgentSession]] = [:]
         var roots: [AgentSession] = []
         for session in ordered {

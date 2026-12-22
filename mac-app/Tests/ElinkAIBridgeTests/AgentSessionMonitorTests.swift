@@ -350,27 +350,77 @@ final class AgentSessionMonitorTests: XCTestCase {
         var s = AgentSession(id: "/t", kind: .claude, title: "t", snippet: "",
                              model: "", lastModified: Date().addingTimeInterval(-300))
         s.isLive = true
-        s.turnRunning = true
+        s.turn = .working
         XCTAssertTrue(s.isBusy, "长命令执行期间不写日志，仍在运行")
 
         s.lastActivity = Date()
-        s.turnRunning = false
+        s.turn = .idle
         XCTAssertFalse(s.isBusy, "刚写完最后一条也已经停下")
 
         s.isLive = false
-        s.turnRunning = true
+        s.turn = .working
         XCTAssertFalse(s.isBusy)
     }
 
     // MARK: - 本轮状态
 
+    func testSessionsWaitingForTheUserComeFirst() {
+        func session(_ id: String, _ turn: SessionTurn?, age: TimeInterval, live: Bool = true) -> AgentSession {
+            var s = AgentSession(id: id, kind: .claude, title: id, snippet: "", model: "",
+                                 lastModified: Date().addingTimeInterval(-age))
+            s.isLive = live
+            s.turn = turn
+            return s
+        }
+        let waiting = session("waiting", .needsYou, age: 900)
+        XCTAssertTrue(waiting.needsYou)
+        XCTAssertFalse(waiting.isBusy)
+        XCTAssertFalse(session("gone", .needsYou, age: 1, live: false).needsYou)
+
+        let all = [session("working", .working, age: 1), session("idle", .idle, age: 5), waiting,
+                   session("gone", .needsYou, age: 2, live: false)]
+        XCTAssertEqual(all.sorted(by: AgentSession.listOrder).map(\.id), ["waiting", "working", "gone", "idle"])
+        XCTAssertEqual(CompactPopoverView.compactSessions(from: all, limit: 2).map(\.id), ["waiting", "working"])
+    }
+
+    func testBridgeSummaryKeepsTheMostRecentSessionsWhenOneIsWaiting() {
+        let sessions = (0..<4).map { i -> AgentSession in
+            var s = AgentSession(id: "/\(i)", kind: .claude, title: "\(i)", snippet: "", model: "",
+                                 lastModified: Date().addingTimeInterval(-Double(i) * 60))
+            s.isLive = true
+            s.turn = i == 3 ? .needsYou : .working
+            return s
+        }.sorted(by: AgentSession.listOrder)
+        XCTAssertEqual(sessions.first?.title, "3")
+        XCTAssertEqual(StatusService.sessionSummaries(sessions).map(\.project), ["0", "1", "2"])
+    }
+
+    func testWaitingSessionRaisesAndClearsProviderAttention() {
+        let status = StatusService(usage: UsageFetcher())
+        var s = AgentSession(id: "/s", kind: .claude, title: "p", snippet: "", model: "", lastModified: Date())
+        s.isLive = true
+        s.turn = .needsYou
+        func current() -> BridgeSnapshot { status.applyingQuota(to: BridgeSnapshot()) }
+        status.updateSessions([s])
+        status.updateSessions([s])
+        XCTAssertTrue(current().claude.needsInput)
+        XCTAssertFalse(current().codex.needsInput)
+        status.recordEvent(agent: "claude", event: "PermissionRequest", message: nil)
+        XCTAssertEqual(current().recentEvents.map(\.kind), ["needs_input"], "同一次等待只记一次")
+        status.recordEvent(agent: "claude", event: "PostToolUse", message: nil)
+
+        s.turn = .working
+        status.updateSessions([s])
+        XCTAssertFalse(current().claude.needsInput, "批准后下一轮扫描就清除")
+    }
+
     func testClaudeRegistryStatusMapping() throws {
-        for (status, expected) in [("busy", true), ("idle", false), ("waiting", false), ("future", nil)]
-            as [(String, Bool?)] {
+        for (status, expected) in [("busy", .working), ("idle", .idle), ("waiting", .needsYou), ("future", nil)]
+            as [(String, SessionTurn?)] {
             try write([#"{"pid":7,"sessionId":"abc","status":"\#(status)"}"#], to: "7.json", under: claudeRoot)
             let record = try XCTUnwrap(ClaudeSessionRecord.load(pid: "7", root: claudeRoot))
             XCTAssertEqual(record.sessionID, "abc")
-            XCTAssertEqual(record.turnRunning, expected, status)
+            XCTAssertEqual(record.turn, expected, status)
         }
         XCTAssertNil(ClaudeSessionRecord.load(pid: "8", root: claudeRoot))
         try write(["not json"], to: "9.json", under: claudeRoot)
@@ -385,9 +435,9 @@ final class AgentSessionMonitorTests: XCTestCase {
             try write([line], to: "-Users-me-proj/\(name).jsonl", under: claudeRoot,
                       mtime: Date().addingTimeInterval(-age))
         }
-        let records = ["1": ClaudeSessionRecord(sessionID: "running", turnRunning: true),
-                       "2": ClaudeSessionRecord(sessionID: "newest", turnRunning: false),
-                       "3": ClaudeSessionRecord(sessionID: "odd", turnRunning: nil)]
+        let records = ["1": ClaudeSessionRecord(sessionID: "running", turn: .working),
+                       "2": ClaudeSessionRecord(sessionID: "newest", turn: .idle),
+                       "3": ClaudeSessionRecord(sessionID: "odd", turn: nil)]
         // 5 是 1 所在终端的启动脚本，不能再算一个会话
         let ps = ((1...4).map { "\($0) 0 tty\($0) claude" } + ["5 0 tty1 zsh -c /Users/me/.local/bin/claude"])
             .joined(separator: "\n")
@@ -406,8 +456,8 @@ final class AgentSessionMonitorTests: XCTestCase {
         let sessions = scan(snapshots)
         XCTAssertEqual(Set(sessions.filter(\.value.isLive).keys), ["running", "newest", "odd", "second"])
         XCTAssertEqual(sessions["running"]?.isBusy, true)
-        XCTAssertEqual(sessions["newest"]?.turnRunning, false)
-        XCTAssertNil(try XCTUnwrap(sessions["odd"]).turnRunning)
+        XCTAssertEqual(sessions["newest"]?.turn, .idle)
+        XCTAssertNil(try XCTUnwrap(sessions["odd"]).turn)
 
         XCTAssertEqual(scan([])["running"]?.isBusy, true, "一次漏检仍在宽限期，状态沿用")
         XCTAssertEqual(scan([])["running"]?.isLive, false)
@@ -427,11 +477,11 @@ final class AgentSessionMonitorTests: XCTestCase {
         var tracker = LivenessTracker()
         let cwdOnly = ProcessDiscovery.Snapshot(kind: .claude, transcriptPath: nil, cwd: "/p", tty: "tty1")
         var registered = cwdOnly
-        registered.claudeRecord = ClaudeSessionRecord(sessionID: "a", turnRunning: true)
+        registered.claudeRecord = ClaudeSessionRecord(sessionID: "a", turn: .working)
         XCTAssertEqual(tracker.update(snapshots: [cwdOnly]).claudeCwdCounts, ["-p": 1])
         var result = tracker.update(snapshots: [registered])
         XCTAssertEqual(result.claudeCwdCounts, [:])
-        XCTAssertEqual(result.claudeSessions, ["a": true])
+        XCTAssertEqual(result.claudeSessions, ["a": .working])
         result = tracker.update(snapshots: [cwdOnly])
         XCTAssertEqual(result.claudeCwdCounts, ["-p": 1])
         XCTAssertEqual(result.claudeSessions, [:])
@@ -464,7 +514,7 @@ final class AgentSessionMonitorTests: XCTestCase {
                                  mtime: Date().addingTimeInterval(-age))
             let session = try XCTUnwrap(scanner().scan(live: [try canonicalPath(file)], claudeCwdCounts: [:])
                 .first { $0.threadID == name })
-            XCTAssertEqual(session.turnRunning, expected, name)
+            XCTAssertEqual(session.turn, expected.map { $0 ? .working : .idle }, name)
             XCTAssertEqual(session.isBusy, expected ?? (age < 30), name)
         }
     }

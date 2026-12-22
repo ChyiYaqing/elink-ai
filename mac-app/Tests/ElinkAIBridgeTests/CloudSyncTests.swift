@@ -445,6 +445,29 @@ extension CloudSyncTests {
         XCTAssertTrue(empty.allSatisfy { $0.snapshot.session == nil })
     }
 
+    func testSessionWaitingForTheUserKeepsASyncSlot() throws {
+        let now = Date()
+        var sessions = (0..<20).map { agent(String($0), at: now.addingTimeInterval(-Double($0)), live: true) }
+        sessions[19].turn = .needsYou
+        let slots = try ClusterSessionSnapshot.slots(sessions, live: status(now), previous: [:])
+        XCTAssertTrue(slots.contains { $0.snapshot.session?.id == "19" })
+    }
+
+    func testSyncedTurnFromOtherVersionsIsTreatedAsUnrecorded() throws {
+        var source = agent("/s", at: Date(), live: true)
+        source.turn = .working
+        let snapshot = try ClusterSessionSnapshot.slots([source], live: status(Date()), previous: [:])[0].snapshot
+        let json = try XCTUnwrap(String(data: ClusterCrypto.encoder.encode(snapshot), encoding: .utf8))
+        let field = #""turn":"working""#
+        XCTAssertTrue(json.contains(field))
+        for (replacement, expected) in [(field, SessionTurn.working), (#""turn":"future""#, nil), (#""x":0"#, nil)]
+            as [(String, SessionTurn?)] {
+            let data = Data(json.replacingOccurrences(of: field, with: replacement).utf8)
+            let decoded = try ClusterCrypto.decoder.decode(ClusterSessionSnapshot.self, from: data)
+            XCTAssertEqual(ClusterSessionSnapshot.roots([decoded]).map(\.turn), [expected], replacement)
+        }
+    }
+
     func testSessionsDefaultOffEvenWithLocalHistory() async throws {
         let a = store("a")
         let now = Date()
@@ -621,6 +644,7 @@ extension CloudSyncTests {
         var root = agent("/same/path", at: now, live: true)
         root.transcript = [TranscriptEntry(id: "1", role: .user, title: "", text: "hello")]
         root.children = [agent("child", at: now.addingTimeInterval(-10))]
+        root.turn = .needsYou
         let cipher = try AccountCrypto.RecordCipher(session.secret)
         var uploads: [[CloudRecord]] = []
         let sender = sync(a) { cursor, records in
@@ -659,6 +683,7 @@ extension CloudSyncTests {
         let remote = try XCTUnwrap(roots(2).first)
         XCTAssertTrue(remote.isLive)
         XCTAssertTrue(remote.isRemote)
+        XCTAssertTrue(remote.needsYou)
         XCTAssertEqual(remote.deviceLabel, QuotaIdentity.nodeLabel("a", name: "Studio@home"))
         XCTAssertNotEqual(remote.id, root.id)
         XCTAssertEqual(remote.transcript.first?.text, "hello")

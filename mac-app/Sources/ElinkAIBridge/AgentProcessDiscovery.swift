@@ -8,7 +8,7 @@ import Foundation
 /// 这是未公开的内部格式，读不懂就当没有，由 cwd 回退兜底。
 struct ClaudeSessionRecord: Equatable {
     let sessionID: String
-    let turnRunning: Bool?
+    let turn: SessionTurn?
 
     static let root = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".claude/sessions")
@@ -17,13 +17,14 @@ struct ClaudeSessionRecord: Equatable {
         guard let data = try? Data(contentsOf: root.appendingPathComponent("\(pid).json")),
               let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let id = object["sessionId"] as? String, !id.isEmpty else { return nil }
-        let running: Bool?
+        let turn: SessionTurn?
         switch object["status"] as? String {
-        case "busy": running = true
-        case "idle", "waiting": running = false
-        default: running = nil
+        case "busy": turn = .working
+        case "waiting": turn = .needsYou
+        case "idle": turn = .idle
+        default: turn = nil
         }
-        return Self(sessionID: id, turnRunning: running)
+        return Self(sessionID: id, turn: turn)
     }
 }
 

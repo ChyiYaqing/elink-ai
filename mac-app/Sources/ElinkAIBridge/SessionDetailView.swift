@@ -119,7 +119,10 @@ struct SessionDetailView: View {
                     .truncationMode(.middle)
                 Spacer()
                 HStack(spacing: 5) {
-                    if session.isBusy {
+                    if session.needsYou {
+                        Circle().fill(theme.statusWarning).frame(width: 6, height: 6)
+                        Text(tr("等你", "Needs you"))
+                    } else if session.isBusy {
                         Circle().fill(theme.statusInfo).frame(width: 6, height: 6)
                         Text(tr("运行中", "Working"))
                     } else {
@@ -127,7 +130,7 @@ struct SessionDetailView: View {
                     }
                 }
                 .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(session.isBusy ? theme.textSecondary : theme.textTertiary)
+                .foregroundStyle(session.isBusy || session.needsYou ? theme.textSecondary : theme.textTertiary)
                 .fixedSize()
             }
             HStack(spacing: 6) {

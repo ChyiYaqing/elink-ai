@@ -18,6 +18,8 @@ final class StatusService {
     private var cachedAt = Date.distantPast
     private var hooks: [String: HookState] = [:]
     private var needsInput: [String: Date] = [:]
+    /// 有会话正停在批准或提问上的 provider，每轮会话扫描整体替换
+    private var waitingProviders = Set<String>()
     private var currentSessions: [BridgeSessionSummary] = []
     private var recentEvents: [BridgeRecentEvent] = []
     private var historyMaintenanceRetryPending = false
@@ -114,7 +116,8 @@ final class StatusService {
             let now = Date()
             if ["PermissionRequest", "Elicitation"].contains(event)
                 || (event == "Notification" && isPermission(message)) {
-                if !Self.attentionIsCurrent(previousAt: needsInput[agent], now: now) {
+                if !waitingProviders.contains(agent),
+                   !Self.attentionIsCurrent(previousAt: needsInput[agent], now: now) {
                     appendRecentEvent(provider: agent, kind: "needs_input", at: now)
                 }
                 needsInput[agent] = now
@@ -140,23 +143,36 @@ final class StatusService {
     }
 
     func updateSessions(_ sessions: [AgentSession]) {
-        lock.holding { currentSessions = Self.sessionSummaries(sessions) }
+        let waiting = Set(sessions.filter(\.anyNeedsYou).map { Self.providerKey($0.kind) })
+        lock.holding {
+            currentSessions = Self.sessionSummaries(sessions)
+            let now = Date()
+            for provider in waiting.subtracting(waitingProviders).sorted()
+            where !Self.attentionIsCurrent(previousAt: needsInput[provider], now: now) {
+                appendRecentEvent(provider: provider, kind: "needs_input", at: now)
+            }
+            waitingProviders = waiting
+        }
+    }
+
+    private static func providerKey(_ kind: AgentKind) -> String {
+        switch kind {
+        case .claude: return "claude"
+        case .codex: return "codex"
+        case .gemini: return "gemini"
+        }
     }
 
     static func sessionSummaries(_ sessions: [AgentSession]) -> [BridgeSessionSummary] {
-        sessions.filter(\.anyLive).prefix(3).map { session in
+        // 只有三个位置，按活动时间取：等待状态已由 needs_input 单独上报，
+        // 沿用界面的置顶顺序会挤掉正在运行的会话
+        sessions.filter(\.anyLive).sorted { $0.effectiveActivity > $1.effectiveActivity }.prefix(3).map { session in
             let rawID = session.threadID.isEmpty
                 ? URL(fileURLWithPath: session.id).deletingPathExtension().lastPathComponent
                 : session.threadID
             return BridgeSessionSummary(
                 id: protocolText(rawID, limit: 128),
-                provider: {
-                    switch session.kind {
-                    case .claude: return "claude"
-                    case .codex: return "codex"
-                    case .gemini: return "gemini"
-                    }
-                }(),
+                provider: providerKey(session.kind),
                 project: protocolText(session.title, limit: 80),
                 model: protocolText(session.model, limit: 80),
                 state: session.anyBusy ? "working" : "idle",
@@ -228,7 +244,8 @@ final class StatusService {
             if hook.state == "working", age < 600 { value.state = "working" }
             if hook.state == "idle", age < 60, value.state == "working" { value.state = "idle" }
         }
-        value.needsInput = needsInput[provider].map { Date().timeIntervalSince($0) < 300 } ?? false
+        value.needsInput = waitingProviders.contains(provider)
+            || (needsInput[provider].map { Date().timeIntervalSince($0) < 300 } ?? false)
         return value
     }
 

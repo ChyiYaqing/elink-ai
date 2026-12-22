@@ -7,7 +7,7 @@ struct LivenessTracker {
         var live = Set<String>()
         var claudeCwdCounts: [String: Int] = [:]
         /// 有登记文件的 Claude 会话 ID → 本轮状态
-        var claudeSessions: [String: Bool?] = [:]
+        var claudeSessions: [String: SessionTurn?] = [:]
         /// 进程 cwd（原样）→ 该目录下未持有 transcript fd 的 Gemini CLI 进程数
         var geminiCwdCounts: [String: Int] = [:]
         /// 运行中的 Antigravity（`agy`）进程数
@@ -16,7 +16,7 @@ struct LivenessTracker {
 
     private(set) var missCounts: [String: Int] = [:]
     /// Claude 会话 ID → 最近一次读到的本轮状态，漏检宽限期内沿用
-    private var claudeTurns: [String: Bool] = [:]
+    private var claudeTurns: [String: SessionTurn] = [:]
     /// 终端 → 其中 Claude 会话上次用的键。登记文件出现或消失会换键，旧键要立刻
     /// 作废，否则宽限期里一个会话会算成两个存活会话。
     private var claudeKeys: [String: String] = [:]
@@ -48,7 +48,7 @@ struct LivenessTracker {
             } else if let record = snap.claudeRecord {
                 claudeKey = "claude#\(record.sessionID)"
                 seen.insert("claude#\(record.sessionID)")
-                claudeTurns[record.sessionID] = record.turnRunning
+                claudeTurns[record.sessionID] = record.turn
             } else if let path = snap.transcriptPath {
                 if snap.kind == .claude { claudeKey = path }
                 seen.insert(path)

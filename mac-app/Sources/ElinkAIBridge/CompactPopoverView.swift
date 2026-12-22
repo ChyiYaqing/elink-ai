@@ -26,6 +26,7 @@ struct CompactPopoverView: View {
         let live = roots.flatMap { [$0] + $0.children }.filter(\.isLive)
         let candidates = live.isEmpty ? roots : live
         return Array(candidates.sorted {
+            if $0.needsYou != $1.needsYou { return $0.needsYou }
             let lhs = $0.effectiveActivity, rhs = $1.effectiveActivity
             return lhs == rhs ? $0.lastModified > $1.lastModified : lhs > rhs
         }.prefix(limit))
@@ -503,12 +504,16 @@ struct CompactPopoverView: View {
                     open(.sessions, sessionID: session.id, showAllSessions: !session.isLive)
                 } label: {
                     HStack(spacing: 6) {
-                        Circle().fill(session.isLive ? theme.statusHealthy : theme.textTertiary)
+                        Circle().fill(session.needsYou ? theme.statusWarning
+                                      : session.isLive ? theme.statusHealthy : theme.textTertiary)
                             .frame(width: 5, height: 5)
                         PixelPetView(art: model.mascots.art(for: session.kind), color: session.kind.accentColor(dark: theme.dark))
                             .frame(width: 12, height: 9)
                             .fixedSize()
                         Text(Self.sessionTitle(session)).font(.system(size: 12, weight: .medium))
+                        if session.needsYou {
+                            Text(tr("等你", "Needs you")).foregroundStyle(theme.statusWarning).fixedSize()
+                        }
                         Spacer()
                         Text(verbatim: session.deviceLabel).foregroundStyle(theme.textSecondary)
                             .layoutPriority(1).help(Text(verbatim: session.deviceLabel))

@@ -191,7 +191,7 @@ struct SessionSummaryRow: View {
     var body: some View {
         let preview = Self.previewText(for: session)
         HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Circle().fill(session.isBusy ? theme.statusInfo : session.isLive ? theme.statusHealthy : theme.textTertiary)
+            Circle().fill(session.needsYou ? theme.statusWarning : session.isBusy ? theme.statusInfo : session.isLive ? theme.statusHealthy : theme.textTertiary)
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 4) {
                 HStack(spacing: 6) {
@@ -202,6 +202,12 @@ struct SessionSummaryRow: View {
                         .font(.system(size: 13, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
                     Spacer(minLength: 0)
+                    if session.needsYou {
+                        Text(tr("等你", "Needs you"))
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(theme.statusWarning)
+                            .fixedSize()
+                    }
                     Text(AgentSessionsCard.relativeTime(session.effectiveActivity))
                         .font(.system(size: 11)).monospacedDigit()
                         .foregroundStyle(theme.textSecondary)
