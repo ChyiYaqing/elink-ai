@@ -52,7 +52,10 @@ final class AgentSessionMonitor {
                                              geminiCwdCounts: tracked.geminiCwdCounts,
                                              antigravityLive: tracked.antigravityCount,
                                              claudeSessions: tracked.claudeSessions)
-            for index in sessions.indices { sessions[index].resolveDirectory(from: snapshots) }
+            for index in sessions.indices {
+                sessions[index].resolveDirectory(from: snapshots)
+                sessions[index].resolveProcess(from: snapshots)
+            }
             DispatchQueue.main.async { [sessions] in completion(sessions) }
         }
     }

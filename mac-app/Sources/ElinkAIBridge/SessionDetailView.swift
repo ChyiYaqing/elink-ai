@@ -23,6 +23,7 @@ struct SessionDetailView: View {
     let loadInspection: (AgentSession, @escaping (SessionInspection) -> Void) -> Void
     let layout: WorkspaceLayoutStyle
     let isVisible: Bool
+    let showTerminal: (pid_t, @escaping (Bool) -> Void) -> Void
     let onBack: () -> Void
 
     @AppStorage(MascotProvider.claude.defaultsKey) private var claudeMascot = PixelPet.defaultOption(for: .claude).id
@@ -33,15 +34,19 @@ struct SessionDetailView: View {
     @State private var tab: DetailTab
     @State private var userSelectedTab = false
     @State private var initialContextScrollPending = true
+    @State private var terminalNotFound = false
 
     init(session: AgentSession, theme: PanelTheme,
          loadInspection: @escaping (AgentSession, @escaping (SessionInspection) -> Void) -> Void,
-         layout: WorkspaceLayoutStyle = .compact, isVisible: Bool = true, onBack: @escaping () -> Void) {
+         layout: WorkspaceLayoutStyle = .compact, isVisible: Bool = true,
+         showTerminal: @escaping (pid_t, @escaping (Bool) -> Void) -> Void = SessionTerminal.show,
+         onBack: @escaping () -> Void) {
         self.session = session
         self.theme = theme
         self.loadInspection = loadInspection
         self.layout = layout
         self.isVisible = isVisible
+        self.showTerminal = showTerminal
         self.onBack = onBack
         _tab = State(initialValue: Self.defaultTab(for: session))
     }
@@ -132,6 +137,19 @@ struct SessionDetailView: View {
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(session.isBusy || session.needsYou ? theme.textSecondary : theme.textTertiary)
                 .fixedSize()
+                if session.isLive, let pid = session.pid {
+                    PillButton(title: tr("回到终端", "Show Terminal"), icon: "terminal", theme: theme) {
+                        showTerminal(pid) { terminalNotFound = !$0 }
+                    }
+                    .fixedSize()
+                    .help(tr("herdr 里的会话会切到对应面板，其他终端只切到应用窗口",
+                             "Switches to the pane in herdr. Other terminals only come to the front."))
+                }
+            }
+            if terminalNotFound {
+                Text(tr("没能切到这个会话的终端", "Could not switch to this session's terminal"))
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.statusWarning)
             }
             HStack(spacing: 6) {
                 Text(session.agentName)

@@ -145,6 +145,7 @@ struct AgentSession: Identifiable {
     var projectDirectory: String?
     var isAntigravity = false
     var remoteDevice: String?
+    var pid: pid_t?
     var isRemote: Bool { remoteDevice != nil }
     var deviceLabel: String { remoteDevice ?? tr("本机", "This Mac") }
     var agentName: String { isAntigravity ? "Antigravity" : kind.rawValue }
@@ -153,6 +154,22 @@ struct AgentSession: Identifiable {
         guard let value, value.hasPrefix("/"), !value.hasPrefix("//"),
               value.rangeOfCharacter(from: .controlCharacters) == nil else { return nil }
         return value
+    }
+
+    /// 只有能确定归属的会话才有进程号。没匹配到进程的成员沿用组内唯一的进程；
+    /// 有多个进程，或有成员同时开在两个终端里时不猜。
+    mutating func resolveProcess(from snapshots: [ProcessDiscovery.Snapshot]) {
+        guard anyLive else { return }
+        let matches = ([self] + children).map { member in
+            let name = URL(fileURLWithPath: member.id).deletingPathExtension().lastPathComponent
+            return snapshots.first {
+                $0.kind == member.kind && ($0.claudeRecord.map { $0.sessionID == name } ?? ($0.transcriptPath == member.id))
+            }
+        }
+        let owners = Set(matches.compactMap { $0 }.map(\.pid))
+        let shared = owners.count == 1 ? owners.first ?? nil : nil
+        pid = matches[0]?.pid ?? shared
+        for index in children.indices { children[index].pid = matches[index + 1]?.pid ?? shared }
     }
 
     mutating func resolveDirectory(from snapshots: [ProcessDiscovery.Snapshot]) {
