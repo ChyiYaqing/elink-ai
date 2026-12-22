@@ -601,6 +601,20 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertTrue(tooltipWithoutReset.contains("0%"))
         XCTAssertTrue(tooltipWithoutReset.contains(UsagePresentation.quotaResetText(nil)))
 
+        // The weekly tick is explained only where it is drawn.
+        XCTAssertFalse(tooltipWithReset.contains("\n"))
+        for (percent, verdict) in [
+            (76.0, tr("用量偏快", "usage is ahead of pace")),
+            (22.0, tr("用量与时间同步", "usage is on pace")),
+            (10.0, tr("用量偏慢", "usage is behind pace")),
+        ] {
+            let expected = tr("竖线：7 天已过 20%，\(verdict)", "Tick: 20% of the 7 days elapsed, \(verdict)")
+            let tooltip = CompactPopoverView.metricTooltip(percent: percent, resetMinutes: 8_064, paceFraction: 0.2)
+            XCTAssertEqual(tooltip.components(separatedBy: "\n").last, expected)
+            XCTAssertTrue(CompactPopoverView.metricAccessibilityLabel(
+                label: "7d", percent: percent, resetMinutes: 8_064, paceFraction: 0.2).contains(expected))
+        }
+
         let fallback = "Updated 1m ago"
         XCTAssertEqual(CompactPopoverView.headerSubtitle(totalTokens: 0, updatedText: fallback), fallback)
         XCTAssertEqual(CompactPopoverView.headerSubtitle(totalTokens: -10, updatedText: fallback), fallback)

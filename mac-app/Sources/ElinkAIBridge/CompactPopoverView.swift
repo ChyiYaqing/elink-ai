@@ -118,13 +118,31 @@ struct CompactPopoverView: View {
         return "\(Int(clamped.rounded()))%"
     }
 
-    static func metricTooltip(percent: Double, resetMinutes: Int?) -> String {
+    static func metricTooltip(percent: Double, resetMinutes: Int?, paceFraction: Double? = nil) -> String {
         let pct = formattedPercent(percent)
-        return tr("已用 \(pct)", "\(pct) used") + " · " + UsagePresentation.quotaResetText(resetMinutes)
+        let usage = tr("已用 \(pct)", "\(pct) used") + " · " + UsagePresentation.quotaResetText(resetMinutes)
+        guard let paceFraction else { return usage }
+        return usage + "\n" + weeklyPaceText(percent: percent, paceFraction: paceFraction)
     }
 
-    static func metricAccessibilityLabel(label: String, percent: Double, resetMinutes: Int?) -> String {
-        "\(label), \(metricTooltip(percent: percent, resetMinutes: resetMinutes))"
+    /// Explains the tick on 7-day bars. Within 5 points of the elapsed time counts as on pace.
+    private static func weeklyPaceText(percent: Double, paceFraction: Double) -> String {
+        let elapsed = paceFraction * 100
+        let verdict: String
+        if percent > elapsed + 5 {
+            verdict = tr("用量偏快", "usage is ahead of pace")
+        } else if percent < elapsed - 5 {
+            verdict = tr("用量偏慢", "usage is behind pace")
+        } else {
+            verdict = tr("用量与时间同步", "usage is on pace")
+        }
+        let pct = formattedPercent(elapsed)
+        return tr("竖线：7 天已过 \(pct)，\(verdict)", "Tick: \(pct) of the 7 days elapsed, \(verdict)")
+    }
+
+    static func metricAccessibilityLabel(label: String, percent: Double, resetMinutes: Int?,
+                                         paceFraction: Double? = nil) -> String {
+        "\(label), \(metricTooltip(percent: percent, resetMinutes: resetMinutes, paceFraction: paceFraction))"
     }
 
     static func extraUsageAccessibilityLabel(_ extra: ExtraUsage) -> String {
@@ -404,8 +422,9 @@ struct CompactPopoverView: View {
                     .lineLimit(1)
             }
             .accessibilityElement(children: .ignore)
-            .accessibilityLabel(Self.metricAccessibilityLabel(label: label, percent: percent, resetMinutes: window.resetMinutes))
-            .help("\(label) · \(Self.metricTooltip(percent: percent, resetMinutes: window.resetMinutes))")
+            .accessibilityLabel(Self.metricAccessibilityLabel(label: label, percent: percent, resetMinutes: window.resetMinutes,
+                                                                 paceFraction: paceFraction))
+            .help("\(label) · \(Self.metricTooltip(percent: percent, resetMinutes: window.resetMinutes, paceFraction: paceFraction))")
         }
     }
 
