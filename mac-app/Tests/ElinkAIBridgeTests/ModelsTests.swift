@@ -2153,4 +2153,189 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(StatusService.resumeOffset(size: 1, recorded: 0), 0)
         XCTAssertNil(StatusService.resumeOffset(size: 0, recorded: 0), "空文件没有可读的")
     }
+
+    func testUsageStoreAccountPlanPersistenceExpiryFutureRejectionAndNoPlaintextLeak() throws {
+        let path = NSTemporaryDirectory() + "elink-account-plan-\(UUID().uuidString).db"
+        defer { try? FileManager.default.removeItem(atPath: path) }
+
+        let now = Date(timeIntervalSince1970: 1_790_000_000)
+        let email = "secret-user@example.test"
+        let ownerA = try XCTUnwrap(QuotaIdentity.antigravity(email: email))
+        let ownerB = try XCTUnwrap(QuotaIdentity.antigravity(email: "other-user@example.test"))
+
+        do {
+            let store = UsageStore(path: path)
+            XCTAssertNil(store.cachedAccountPlan(ownerID: ownerA, now: now))
+
+            // Cache initial plan and verify fresher observedAt wins while older observedAt does not clobber.
+            store.cacheAccountPlan(ownerID: ownerA, plan: "Google AI Pro", observedAt: now)
+            XCTAssertEqual(store.cachedAccountPlan(ownerID: ownerA, now: now), "Pro")
+            store.cacheAccountPlan(ownerID: ownerA, plan: "Google AI Ultra", observedAt: now.addingTimeInterval(-60))
+            XCTAssertEqual(store.cachedAccountPlan(ownerID: ownerA, now: now), "Pro",
+                           "Older observedAt must not overwrite a fresher cached plan")
+            store.cacheAccountPlan(ownerID: ownerA, plan: "Google AI Ultra", observedAt: now.addingTimeInterval(60))
+            XCTAssertEqual(store.cachedAccountPlan(ownerID: ownerA, now: now.addingTimeInterval(60)), "Ultra")
+
+            // Invalid/empty inputs are ignored.
+            store.cacheAccountPlan(ownerID: "", plan: "Pro", observedAt: now)
+            store.cacheAccountPlan(ownerID: ownerA, plan: "leak@example.test", observedAt: now.addingTimeInterval(120))
+            XCTAssertEqual(store.cachedAccountPlan(ownerID: ownerA, now: now.addingTimeInterval(60)), "Ultra")
+        }
+
+        // Reopen with a new UsageStore instance: deterministic lookup across restarts.
+        let reopened = UsageStore(path: path)
+        XCTAssertEqual(reopened.cachedAccountPlan(ownerID: ownerA, now: now.addingTimeInterval(120)), "Ultra")
+        XCTAssertNil(reopened.cachedAccountPlan(ownerID: ownerB, now: now.addingTimeInterval(120)))
+
+        // Future timestamp (> now + 60s) is rejected.
+        let futureObserved = now.addingTimeInterval(3600)
+        reopened.cacheAccountPlan(ownerID: ownerB, plan: "Pro", observedAt: futureObserved)
+        XCTAssertNil(reopened.cachedAccountPlan(ownerID: ownerB, now: now))
+        XCTAssertEqual(reopened.cachedAccountPlan(ownerID: ownerB, now: futureObserved.addingTimeInterval(-60)), "Pro")
+        XCTAssertNil(reopened.cachedAccountPlan(ownerID: ownerB, now: futureObserved.addingTimeInterval(-61)))
+
+        // Expiry after maxAge (30 days).
+        XCTAssertEqual(
+            reopened.cachedAccountPlan(ownerID: ownerA, now: now.addingTimeInterval(60 + UsageStore.accountPlanMaxAge)),
+            "Ultra"
+        )
+        XCTAssertNil(
+            reopened.cachedAccountPlan(ownerID: ownerA, now: now.addingTimeInterval(61 + UsageStore.accountPlanMaxAge))
+        )
+
+        // Inspect usage_metadata rows directly and raw DB bytes: neither plaintext email nor raw ownerID may appear.
+        var db: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(path, &db), SQLITE_OK)
+        defer { sqlite3_close(db) }
+        var stmt: OpaquePointer?
+        XCTAssertEqual(sqlite3_prepare_v2(db, "SELECT key, value FROM usage_metadata", -1, &stmt, nil), SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+        var metadataRows: [(String, String)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW,
+              let keyPtr = sqlite3_column_text(stmt, 0),
+              let valPtr = sqlite3_column_text(stmt, 1) {
+            metadataRows.append((String(cString: keyPtr), String(cString: valPtr)))
+        }
+        XCTAssertTrue(metadataRows.contains { $0.0 == "account_plan_salt" })
+        XCTAssertEqual(metadataRows.filter { $0.0.hasPrefix("account_plan:") }.count, 2)
+        for (key, value) in metadataRows {
+            XCTAssertFalse(key.contains(email))
+            XCTAssertFalse(value.contains(email))
+            XCTAssertFalse(key.contains(ownerA))
+            XCTAssertFalse(value.contains(ownerA))
+            XCTAssertFalse(key.contains(ownerB))
+            XCTAssertFalse(value.contains(ownerB))
+        }
+        let rawDB = try Data(contentsOf: URL(fileURLWithPath: path))
+        XCTAssertNil(rawDB.range(of: Data(email.utf8)))
+        XCTAssertNil(rawDB.range(of: Data(ownerA.utf8)))
+        XCTAssertNil(rawDB.range(of: Data(ownerB.utf8)))
+    }
+
+    func testKeepLastGoodPreservesPlanAcrossLivePollsForSameAccountAndDropsOnChange() {
+        let now = Date()
+        let old = ProviderUsage(
+            primary: UsageWindow(percent: 25, resetMinutes: 120, resetAt: now.addingTimeInterval(7200)),
+            plan: "Pro",
+            fetchedAt: now.addingTimeInterval(-60),
+            isCached: false,
+            quotaOwnerID: "owner-a",
+            quotaSource: "antigravity-live"
+        )
+
+        // Same source & account, live poll without plan -> preserves old.plan.
+        let sameAccountLive = ProviderUsage(
+            primary: UsageWindow(percent: 40, resetMinutes: 110, resetAt: now.addingTimeInterval(6600)),
+            plan: nil,
+            fetchedAt: now,
+            isCached: false,
+            quotaOwnerID: "owner-a",
+            quotaSource: "antigravity-live"
+        )
+        let preserved = UsageFetcher.keepLastGood(old: old, new: sameAccountLive)
+        XCTAssertEqual(preserved.primary.percent, 40)
+        XCTAssertFalse(preserved.isCached)
+        XCTAssertEqual(preserved.plan, "Pro")
+
+        // Same source & account, live poll with new plan -> uses new plan.
+        var upgraded = sameAccountLive
+        upgraded.plan = "Ultra"
+        XCTAssertEqual(UsageFetcher.keepLastGood(old: old, new: upgraded).plan, "Ultra")
+
+        // Different account -> drops old.plan.
+        var otherAccount = sameAccountLive
+        otherAccount.quotaOwnerID = "owner-b"
+        XCTAssertNil(UsageFetcher.keepLastGood(old: old, new: otherAccount).plan)
+
+        // Different source -> drops old.plan.
+        var otherSource = sameAccountLive
+        otherSource.quotaSource = "antigravity-statusline"
+        XCTAssertNil(UsageFetcher.keepLastGood(old: old, new: otherSource).plan)
+
+        // Two anonymous observations without credential binding (quotaOwnerID == nil, no ":")
+        // must NEVER inherit plan (live OR cached).
+        let anonOld = ProviderUsage(
+            primary: UsageWindow(percent: 20, resetMinutes: 120, resetAt: now.addingTimeInterval(7200)),
+            plan: "Pro",
+            fetchedAt: now.addingTimeInterval(-60),
+            isCached: false,
+            quotaOwnerID: nil,
+            quotaSource: "antigravity-statusline"
+        )
+        let anonNewLive = ProviderUsage(
+            primary: UsageWindow(percent: 55, resetMinutes: 110, resetAt: now.addingTimeInterval(6600)),
+            plan: nil,
+            fetchedAt: now,
+            isCached: false,
+            quotaOwnerID: nil,
+            quotaSource: "antigravity-statusline"
+        )
+        XCTAssertNil(UsageFetcher.keepLastGood(old: anonOld, new: anonNewLive).plan)
+
+        var anonNewCached = anonNewLive
+        anonNewCached.isCached = true
+        XCTAssertNil(UsageFetcher.keepLastGood(old: anonOld, new: anonNewCached).plan)
+
+        // Credential-bound anonymous source (with ":") still inherits plan unless disabled.
+        var boundOld = anonOld
+        boundOld.quotaSource = "claude-oauth:deadbeef1234"
+        var boundNew = anonNewLive
+        boundNew.quotaSource = "claude-oauth:deadbeef1234"
+        XCTAssertEqual(UsageFetcher.keepLastGood(old: boundOld, new: boundNew).plan, "Pro")
+        XCTAssertNil(UsageFetcher.keepLastGood(
+            old: boundOld,
+            new: boundNew,
+            preservePlanOnLive: false,
+            preservePlanOnFallback: false
+        ).plan)
+
+        // credentialBound=true applies to fallback (error/cached), NOT to live responses with quotaOwnerID==nil.
+        let namedOld = ProviderUsage(
+            primary: UsageWindow(percent: 20, resetMinutes: 120, resetAt: now.addingTimeInterval(7200)),
+            plan: "Plus",
+            fetchedAt: now.addingTimeInterval(-60)
+        )
+        let namedLiveWithoutPlan = ProviderUsage(
+            primary: UsageWindow(percent: 45, resetMinutes: 110, resetAt: now.addingTimeInterval(6600)),
+            plan: nil,
+            fetchedAt: now
+        )
+        XCTAssertNil(UsageFetcher.keepLastGood(
+            old: namedOld,
+            new: namedLiveWithoutPlan,
+            preservePlanOnLive: false,
+            preservePlanOnFallback: true,
+            credentialBound: true
+        ).plan)
+        let namedError = ProviderUsage(error: "Codex usage HTTP 429")
+        let namedFallback = UsageFetcher.keepLastGood(
+            old: namedOld,
+            new: namedError,
+            preservePlanOnLive: false,
+            preservePlanOnFallback: true,
+            credentialBound: true
+        )
+        XCTAssertEqual(namedFallback.plan, "Plus")
+        XCTAssertTrue(namedFallback.isCached)
+    }
 }

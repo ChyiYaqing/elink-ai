@@ -234,7 +234,15 @@ final class AccountPoller {
                 return
             }
             lock.holding {
-                last = profile.source == "statusline" ? fresh : UsageFetcher.keepLastGood(old: last ?? ProviderUsage(), new: fresh)
+                last = profile.source == "statusline"
+                    ? fresh
+                    : UsageFetcher.keepLastGood(
+                        old: last ?? ProviderUsage(),
+                        new: fresh,
+                        preservePlanOnLive: false,
+                        preservePlanOnFallback: true,
+                        credentialBound: binding != nil
+                    )
             }
             if let binding { cache?.cacheUsage(provider: binding, usage: fresh) }
         }

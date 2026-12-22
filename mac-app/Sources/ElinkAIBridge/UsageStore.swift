@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SQLite3
 
@@ -124,6 +125,9 @@ final class UsageStore {
     private var cloudGeneration: String?
     private static let transient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
     private static let noResetMaxAge: TimeInterval = 6 * 60 * 60
+    static let accountPlanMaxAge: TimeInterval = 30 * 24 * 3600
+    private static let accountPlanSaltKey = "account_plan_salt"
+    private static let accountPlanKeyPrefix = "account_plan:"
     private static let bucketTimeZoneMetadataKey = "usage_bucket_timezone"
     private static let bucketLegacyUnknownMetadataKey = "usage_bucket_legacy_unknown"
     private static let parserVersionMetadataKey = "usage_parser_version"
@@ -1440,6 +1444,96 @@ final class UsageStore {
                 isCached: true
             )
         }
+    }
+
+    // MARK: - Owner-bound account plan cache
+
+    private struct CachedAccountPlanRecord: Codable {
+        let plan: String
+        let observedAt: TimeInterval
+    }
+
+    func cacheAccountPlan(ownerID: String, plan: String, observedAt: Date = Date()) {
+        guard !ownerID.isEmpty, let normalized = UsagePlan.normalize(plan) else { return }
+        let timestamp = observedAt.timeIntervalSince1970
+        guard timestamp.isFinite else { return }
+        queue.sync {
+            guard db != nil,
+                  let key = accountPlanMetadataKeyLocked(ownerID: ownerID, createSaltIfMissing: true) else {
+                return
+            }
+            let existing = metadataValueLocked(key)
+            guard existing.succeeded else { return }
+            if let raw = existing.value,
+               let record = try? ClusterCrypto.decoder.decode(
+                   CachedAccountPlanRecord.self, from: Data(raw.utf8)
+               ),
+               record.observedAt > timestamp {
+                return
+            }
+            let record = CachedAccountPlanRecord(plan: normalized, observedAt: timestamp)
+            guard let encoded = try? ClusterCrypto.encoder.encode(record) else { return }
+            _ = setMetadataValueLocked(key, value: String(decoding: encoded, as: UTF8.self))
+        }
+    }
+
+    func cachedAccountPlanRecord(
+        ownerID: String,
+        now: Date = Date(),
+        maxAge: TimeInterval = UsageStore.accountPlanMaxAge
+    ) -> (plan: String, observedAt: Date)? {
+        guard !ownerID.isEmpty, maxAge >= 0 else { return nil }
+        return queue.sync {
+            guard db != nil,
+                  let key = accountPlanMetadataKeyLocked(ownerID: ownerID, createSaltIfMissing: false) else {
+                return nil
+            }
+            let existing = metadataValueLocked(key)
+            guard existing.succeeded, let raw = existing.value,
+                  let record = try? ClusterCrypto.decoder.decode(
+                      CachedAccountPlanRecord.self, from: Data(raw.utf8)
+                  ),
+                  record.observedAt.isFinite else {
+                return nil
+            }
+            let observedAt = Date(timeIntervalSince1970: record.observedAt)
+            if observedAt > now.addingTimeInterval(60) { return nil }
+            if now.timeIntervalSince(observedAt) > maxAge { return nil }
+            guard let normalized = UsagePlan.normalize(record.plan) else { return nil }
+            return (normalized, observedAt)
+        }
+    }
+
+    func cachedAccountPlan(
+        ownerID: String,
+        now: Date = Date(),
+        maxAge: TimeInterval = UsageStore.accountPlanMaxAge
+    ) -> String? {
+        cachedAccountPlanRecord(ownerID: ownerID, now: now, maxAge: maxAge)?.plan
+    }
+
+    private func accountPlanSaltLocked(createIfMissing: Bool) -> Data? {
+        let existing = metadataValueLocked(Self.accountPlanSaltKey)
+        guard existing.succeeded else { return nil }
+        if let raw = existing.value, let data = Data(base64Encoded: raw), data.count >= 32 {
+            return data
+        }
+        guard createIfMissing else { return nil }
+        let salt = ClusterCrypto.randomData(count: 32)
+        guard setMetadataValueLocked(Self.accountPlanSaltKey, value: salt.base64EncodedString()) else {
+            return nil
+        }
+        return salt
+    }
+
+    private func accountPlanMetadataKeyLocked(ownerID: String, createSaltIfMissing: Bool) -> String? {
+        guard let salt = accountPlanSaltLocked(createIfMissing: createSaltIfMissing) else { return nil }
+        let mac = HMAC<SHA256>.authenticationCode(
+            for: Data("account-plan-v1\0\(ownerID)".utf8),
+            using: SymmetricKey(data: salt)
+        )
+        let hex = mac.map { String(format: "%02x", $0) }.joined()
+        return Self.accountPlanKeyPrefix + hex
     }
 
     // MARK: - Cluster usage snapshots
