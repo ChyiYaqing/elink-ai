@@ -734,7 +734,7 @@ final class AppRuntime {
             let remote = ClusterSessionSnapshot.roots(cloud.remoteSessions)
             withAnimation(.easeOut(duration: 0.2)) {
                 self.model.agentSessions = remote.isEmpty ? sessions
-                    : (sessions + remote).sorted { $0.effectiveActivity > $1.effectiveActivity }
+                    : (sessions + remote).sorted(by: AgentSession.listOrder)
             }
         }
     }

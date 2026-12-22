@@ -63,7 +63,7 @@ final class SessionScanner {
     /// Gemini CLI 进程数；`antigravityLive` = Antigravity 进程数。它们是判活的唯一依据。
     func scan(live: Set<String>, claudeCwdCounts: [String: Int],
               geminiCwdCounts: [String: Int] = [:], antigravityLive: Int = 0,
-              claudeSessions: [String: Bool?] = [:],
+              claudeSessions: [String: SessionTurn?] = [:],
               pricing: [String: ModelPricing] = Pricing.table()) -> [AgentSession] {
         let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < self.recentInterval }
         touched = []
@@ -79,7 +79,7 @@ final class SessionScanner {
         stateLock.lock()
         antigravityStepEnds = antigravityStepEnds.filter { touched.contains($0.key) }
         stateLock.unlock()
-        sessions.sort { $0.effectiveActivity > $1.effectiveActivity }
+        sessions.sort(by: AgentSession.listOrder)
         return sessions
     }
 
@@ -113,7 +113,7 @@ final class SessionScanner {
         return out
     }
 
-    private func scanClaude(live: Set<String>, cwdCounts: [String: Int], registered: [String: Bool?],
+    private func scanClaude(live: Set<String>, cwdCounts: [String: Int], registered: [String: SessionTurn?],
                             pricing: [String: ModelPricing]) -> [AgentSession] {
         var out: [AgentSession] = []
         guard let projects = try? fm.contentsOfDirectory(at: claudeRoot, includingPropertiesForKeys: nil) else { return out }
@@ -149,7 +149,7 @@ final class SessionScanner {
                 sess.tokensPerSecond = info.rate
                 sess.metrics = info.metrics
                 sess.isLive = isLive
-                sess.turnRunning = turn ?? nil
+                sess.turn = turn ?? nil
                 sess.children = claudeSubagents(sessionFile: f, parentLive: sess.isLive, pricing: pricing)
                 out.append(sess)
             }
@@ -174,8 +174,9 @@ final class SessionScanner {
             sess.metrics = info.metrics
             sess.isLive = live.contains(f.path)
             // 轮次中途被杀的会话恢复后，结尾仍是未结束的轮次，静默太久就不再当作运行中
-            sess.turnRunning = info.turn.map {
-                $0.running && Date().timeIntervalSince($0.at ?? mtime) < Self.maxTurnSilence
+            // 等批准时日志与执行中完全一样，所以 Codex 分不出 needsYou
+            sess.turn = info.turn.map {
+                $0.running && Date().timeIntervalSince($0.at ?? mtime) < Self.maxTurnSilence ? .working : .idle
             }
             sess.projectDirectory = meta.directory
             sess.threadID = meta.id

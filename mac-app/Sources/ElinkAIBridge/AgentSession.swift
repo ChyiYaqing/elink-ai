@@ -102,6 +102,10 @@ struct SessionInspection: Equatable {
     var totalStepCount: Int = 0
 }
 
+enum SessionTurn: String {
+    case working, needsYou, idle
+}
+
 struct AgentSession: Identifiable {
     let id: String
     let kind: AgentKind
@@ -144,19 +148,27 @@ struct AgentSession: Identifiable {
         if paths.count == 1 { projectDirectory = paths.first }
     }
 
-    /// CLI 自己记录的本轮状态：true 还在跑，false 已停下，nil 没有记录。
-    var turnRunning: Bool?
+    /// CLI 自己记录的本轮状态，nil 表示没有记录。
+    var turn: SessionTurn?
     /// 有记录就以记录为准：长命令执行期间不写 transcript，按写入时间会误判为空闲。
     /// 没有记录时才退回“30 秒内有对话”的推测。
     var isBusy: Bool {
-        isLive && (turnRunning ?? (Date().timeIntervalSince(lastActivity ?? lastModified) < 30))
+        isLive && (turn.map { $0 == .working } ?? (Date().timeIntervalSince(lastActivity ?? lastModified) < 30))
     }
+    /// 停在批准或提问上，不处理就不会继续
+    var needsYou: Bool { isLive && turn == .needsYou }
+    var anyNeedsYou: Bool { needsYou || children.contains { $0.needsYou } }
     var anyLive: Bool { isLive || children.contains { $0.isLive } }
     var anyBusy: Bool { isBusy || children.contains { $0.isBusy } }
     var effectiveLastModified: Date { children.reduce(lastModified) { max($0, $1.lastModified) } }
     /// 列表排序键：与行尾显示的时间同源（最近一次对话活动），子任务更新时父会话随之上浮
     var effectiveActivity: Date {
         children.reduce(lastActivity ?? lastModified) { max($0, $1.lastActivity ?? $1.lastModified) }
+    }
+
+    /// 列表顺序：等你处理的在前，其余按最近活动
+    static func listOrder(_ a: AgentSession, _ b: AgentSession) -> Bool {
+        a.anyNeedsYou == b.anyNeedsYou ? a.effectiveActivity > b.effectiveActivity : a.anyNeedsYou
     }
 }
 
