@@ -21,9 +21,21 @@ extension SettingsSection {
         case .advanced: return "slider.horizontal.3"
         }
     }
+
+    var subtitle: String {
+        switch self {
+        case .general: return tr("外观、语言、吉祥物、窗口行为与快捷键", "Appearance, language, mascots, window behavior, and shortcuts")
+        case .accounts: return tr("云同步、本地用量账号与 Claude 凭据", "Cloud sync, local usage accounts, and Claude credentials")
+        case .device: return tr("树莓派电子纸屏幕配对与数据桥接", "Raspberry Pi e-paper pairing and data bridge")
+        case .network: return tr("Nebula Lighthouse 与 KiwiVM 服务器监控", "Nebula Lighthouse and KiwiVM server monitoring")
+        case .advanced: return tr("软件更新、Agent 会话、系统权限与日志", "Software updates, Agent sessions, system permissions, and logs")
+        }
+    }
 }
 
 struct SettingsView: View {
+    static let tabColumnWidth: CGFloat = 196
+
     @ObservedObject var windowModel: SettingsWindowModel
     @ObservedObject var model: PanelModel
     @ObservedObject var operations: AsyncOperationStore
@@ -32,6 +44,7 @@ struct SettingsView: View {
     @ObservedObject private var cloud: CloudAccount
     @ObservedObject var mesh: MeshMonitor
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.pixelLength) private var pixel
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
     @State private var launchError: String?
     @State private var logError: String?
@@ -48,7 +61,8 @@ struct SettingsView: View {
     @State private var vpsEditKey = ""
 
     init(model: PanelModel, operations: AsyncOperationStore, windowModel: SettingsWindowModel, updater: UpdateChecker,
-         cluster: ClusterManager, mesh: MeshMonitor, initialExpandedNodeID: String? = nil) {
+         cluster: ClusterManager, mesh: MeshMonitor, initialExpandedNodeID: String? = nil,
+         initialVPSEditingVeid: String? = nil) {
         self.windowModel = windowModel
         self.model = model
         self.operations = operations
@@ -58,21 +72,31 @@ struct SettingsView: View {
         self.mesh = mesh
         _expandedNodeID = State(initialValue: initialExpandedNodeID)
         _lighthouseDraft = State(initialValue: model.lighthouseURL)
+        _vpsEditingVeid = State(initialValue: initialVPSEditingVeid)
+        _vpsEditLabel = State(initialValue: model.vpsServers.first { $0.veid == initialVPSEditingVeid }?.label ?? "")
     }
 
     var body: some View {
         let theme = PanelTheme(appearance.scheme ?? scheme, model.theme)
-        VStack(spacing: 0) {
+        HStack(spacing: 0) {
             tabs(theme)
-            PanelDivider(theme: theme)
+            Rectangle().fill(theme.glassBorder).frame(width: pixel)
             ScrollViewReader { proxy in
                 ScrollView(.vertical) {
                     VStack(alignment: .leading, spacing: 18) {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(windowModel.section.title)
+                                .font(.system(size: 16, weight: .semibold))
+                                .foregroundStyle(theme.textPrimary)
+                            Text(windowModel.section.subtitle)
+                                .font(.system(size: 12))
+                                .foregroundStyle(theme.textSecondary)
+                        }
                         groups(theme)
                     }
-                    .frame(maxWidth: 640, alignment: .leading)
-                    .padding(20)
-                    .frame(maxWidth: .infinity)
+                    .frame(maxWidth: 620, alignment: .leading)
+                    .padding(.horizontal, 20).padding(.vertical, 18)
+                    .frame(maxWidth: .infinity, alignment: .topLeading)
                 }
                 .id(windowModel.section)
                 .onAppear { scrollToPendingAnchor(using: proxy) }
@@ -94,37 +118,29 @@ struct SettingsView: View {
     }
 
     func tabs(_ theme: PanelTheme) -> some View {
-        let sections = SettingsSection.allCases
-        return ViewThatFits(in: .horizontal) {
-            tabRow(sections, theme)
-            VStack(spacing: 4) {
-                tabRow(Array(sections.prefix(3)), theme)
-                tabRow(Array(sections.dropFirst(3)), theme)
-            }
-        }
-        .frame(maxWidth: .infinity)
-        .padding(.horizontal, 20).padding(.vertical, 10)
-    }
-
-    private func tabRow(_ sections: [SettingsSection], _ theme: PanelTheme) -> some View {
-        HStack(spacing: 3) {
-            ForEach(sections) { section in
+        VStack(alignment: .leading, spacing: 3) {
+            ForEach(SettingsSection.allCases) { section in
                 let selected = section == windowModel.section
                 Button { windowModel.section = section } label: {
-                    HStack(spacing: 5) {
-                        Image(systemName: section.icon)
-                        Text(section.title)
+                    HStack(spacing: 7) {
+                        Image(systemName: section.icon).frame(width: 16)
+                        Text(section.title).lineLimit(1)
                     }
-                    .font(.system(size: 12, weight: selected ? .semibold : .medium))
-                    .lineLimit(1).fixedSize()
+                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
                     .foregroundStyle(selected ? theme.selectionForeground : theme.textSecondary)
-                    .padding(.horizontal, 9).frame(height: 28)
-                    .rowHighlight(theme, selected: selected)
+                    .padding(.horizontal, 9)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(height: 32)
+                    .rowHighlight(theme, selected: selected, radius: 7)
                 }
                 .buttonStyle(WorkspaceButtonStyle())
                 .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
+        .padding(.horizontal, 10).padding(.vertical, 14)
+        .frame(width: Self.tabColumnWidth, alignment: .topLeading)
+        .frame(maxHeight: .infinity, alignment: .topLeading)
+        .background(theme.sidebarBackground.opacity(theme.dark ? 0.5 : 0.55))
     }
 
     private func formGroup<Rows: View>(_ title: String, _ theme: PanelTheme,
@@ -133,6 +149,7 @@ struct SettingsView: View {
             Text(title)
                 .font(.system(size: 12, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
+                .padding(.leading, 2)
                 .accessibilityAddTraits(.isHeader)
             VStack(alignment: .leading, spacing: 12) {
                 rows()
@@ -233,10 +250,9 @@ struct SettingsView: View {
 
     private func behaviorSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Text(tr("关闭最后一个窗口", "Close last window"))
-                Spacer()
-                Picker(tr("关闭最后一个窗口", "Close last window"), selection: Binding(
+            behaviorPickerRow(
+                title: tr("关闭最后一个窗口", "Close last window"),
+                picker: Picker(tr("关闭最后一个窗口", "Close last window"), selection: Binding(
                     get: { windowModel.windowCloseBehavior },
                     set: windowModel.selectWindowCloseBehavior
                 )) {
@@ -244,12 +260,11 @@ struct SettingsView: View {
                     Text(tr("退出应用", "Quit app")).tag(WindowCloseBehavior.quitApp)
                 }
                 .labelsHidden()
-            }
+            )
             Divider()
-            HStack {
-                Text(tr("Dock 图标", "Dock icon"))
-                Spacer()
-                Picker(tr("Dock 图标", "Dock icon"), selection: Binding(
+            behaviorPickerRow(
+                title: tr("Dock 图标", "Dock icon"),
+                picker: Picker(tr("Dock 图标", "Dock icon"), selection: Binding(
                     get: { windowModel.dockVisibilityPolicy },
                     set: windowModel.selectDockVisibilityPolicy
                 )) {
@@ -257,9 +272,26 @@ struct SettingsView: View {
                     Text(tr("始终在 Dock 显示", "Always show in Dock")).tag(DockVisibilityPolicy.always)
                 }
                 .labelsHidden()
-            }
+            )
         }
         .foregroundStyle(theme.textPrimary)
+    }
+
+    private func behaviorPickerRow<P: View>(title: String, picker: P) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .fixedSize()
+                Spacer(minLength: 8)
+                picker.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                picker.fixedSize()
+            }
+        }
     }
 
     private func launchSettings(_ theme: PanelTheme) -> some View {
@@ -307,7 +339,7 @@ struct SettingsView: View {
             .pickerStyle(.segmented)
             .labelsHidden()
             .tint(theme.segmentedTint)
-            .frame(width: 206, alignment: .trailing)
+            .frame(width: 196, alignment: .trailing)
         }
     }
 
@@ -323,7 +355,7 @@ struct SettingsView: View {
                 .labelsHidden()
                 .pickerStyle(.segmented)
                 .tint(theme.segmentedTint)
-                .frame(width: 206, alignment: .trailing)
+                .frame(width: 196, alignment: .trailing)
             }
             Divider()
             HStack {
@@ -344,7 +376,7 @@ struct SettingsView: View {
                 .pickerStyle(.segmented)
                 .labelsHidden()
                 .tint(theme.segmentedTint)
-                .frame(width: 206, alignment: .trailing)
+                .frame(width: 196, alignment: .trailing)
             }
         }
     }
@@ -590,13 +622,19 @@ struct SettingsView: View {
     }
 
     private func accountSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            settingsHeader(theme, subtitle: tr("在此文件中配置本机的多个服务账号，重启应用后生效。",
-                                              "Configure multiple local accounts in this file, then restart Elink AI."))
-            Text(QuotaConfiguration.url.path)
-                .font(.system(size: 11))
-                .foregroundStyle(theme.textSecondary)
-                .textSelection(.enabled)
+        HStack(spacing: 12) {
+            VStack(alignment: .leading, spacing: 4) {
+                settingsHeader(theme, subtitle: tr("在此文件中配置本机的多个服务账号，重启应用后生效。",
+                                                   "Configure multiple local accounts in this file, then restart Elink AI."))
+                Text(QuotaConfiguration.url.path)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(theme.textTertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(QuotaConfiguration.url.path)
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
             PillButton(title: tr("在访达中显示", "Show in Finder"), icon: "folder", theme: theme) {
                 let url = QuotaConfiguration.url
                 if FileManager.default.fileExists(atPath: url.path) {
@@ -605,21 +643,21 @@ struct SettingsView: View {
                     NSWorkspace.shared.open(url.deletingLastPathComponent())
                 }
             }
+            .fixedSize()
         }
     }
 
     private func claudeCredentialSettings(_ theme: PanelTheme) -> some View {
         let configured = model.claudeCredentialState == .configured
         let invalid = model.claudeCredentialState == .invalid
+        let badgeColor = model.claudeCredentialValidating ? theme.statusInfo
+            : configured ? theme.statusHealthy
+            : invalid || model.claudeCredentialState == .unavailable
+                ? theme.statusWarning : theme.textTertiary
         return VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 settingsHeader(theme, subtitle: claudeCredentialSubtitle)
-                Text(claudeCredentialBadge)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(model.claudeCredentialValidating ? theme.statusInfo
-                        : configured ? theme.statusHealthy
-                        : invalid || model.claudeCredentialState == .unavailable
-                            ? theme.statusWarning : theme.textTertiary)
+                StateBadge(text: claudeCredentialBadge, color: badgeColor)
                     .fixedSize()
             }
 
@@ -650,30 +688,17 @@ struct SettingsView: View {
                     icon: model.claudeCredentialValidating ? "hourglass" : "checkmark.shield.fill",
                     theme: theme
                 ) { saveClaudeToken() }
+                .fixedSize()
                 .disabled(model.claudeCredentialValidating
                           || claudeTokenInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
             }
 
-            HStack(spacing: 8) {
-                WideButton(title: tr("复制生成命令", "Copy Setup Command"),
-                           icon: "doc.on.doc", theme: theme) {
-                    NSPasteboard.general.clearContents()
-                    NSPasteboard.general.setString("claude setup-token", forType: .string)
-                    if operations.phase(for: .claudeTokenValidation) == .idle {
-                        operations.succeed(.claudeTokenValidation, message: tr("已复制：claude setup-token",
-                                                                               "Copied: claude setup-token"))
-                    }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    claudeCredentialActions(theme, invalid: invalid)
                 }
-                if model.canRemoveClaudeCredential {
-                    DestructiveButton(title: invalid
-                                      ? tr("重置 Elink token", "Reset Elink Token")
-                                      : tr("移除 Elink token", "Remove Elink Token"),
-                                      icon: "trash", theme: theme,
-                                      hint: tr("删除 Elink 自己的 Keychain 条目并恢复自动凭据发现",
-                                               "Deletes Elink's Keychain item and restores automatic credential discovery")) {
-                        showRemoveClaudeTokenConfirmation = true
-                    }
-                    .disabled(model.claudeCredentialValidating)
+                VStack(alignment: .leading, spacing: 6) {
+                    claudeCredentialActions(theme, invalid: invalid)
                 }
             }
             AsyncStatusBanner(operations: operations, scope: .claudeTokenValidation, theme: theme)
@@ -687,6 +712,32 @@ struct SettingsView: View {
         } message: {
             Text(tr("只会删除 Elink 自己的 Keychain 条目；Claude Code 的登录不会改变。Elink 将恢复自动发现凭据。",
                     "Only Elink's Keychain item is deleted. Claude Code stays signed in and Elink returns to automatic credential discovery."))
+        }
+    }
+
+    @ViewBuilder
+    private func claudeCredentialActions(_ theme: PanelTheme, invalid: Bool) -> some View {
+        PillButton(title: tr("复制生成命令", "Copy Setup Command"),
+                   icon: "doc.on.doc", theme: theme) {
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString("claude setup-token", forType: .string)
+            if operations.phase(for: .claudeTokenValidation) == .idle {
+                operations.succeed(.claudeTokenValidation, message: tr("已复制：claude setup-token",
+                                                                       "Copied: claude setup-token"))
+            }
+        }
+        .fixedSize()
+        if model.canRemoveClaudeCredential {
+            DestructiveButton(title: invalid
+                              ? tr("重置 Elink token", "Reset Elink Token")
+                              : tr("移除 Elink token", "Remove Elink Token"),
+                              icon: "trash", theme: theme,
+                              hint: tr("删除 Elink 自己的 Keychain 条目并恢复自动凭据发现",
+                                       "Deletes Elink's Keychain item and restores automatic credential discovery")) {
+                showRemoveClaudeTokenConfirmation = true
+            }
+            .fixedSize()
+            .disabled(model.claudeCredentialValidating)
         }
     }
 
@@ -771,16 +822,20 @@ struct SettingsView: View {
                     PillButton(title: tr("保存", "Save"), icon: "checkmark", theme: theme) {
                         model.onSaveHost?(model.deviceHost)
                     }
+                    .fixedSize()
                 }
-                HStack(spacing: 8) {
-                    PillButton(title: tr("自动配对屏幕", "Auto-Pair Screen"), icon: "antenna.radiowaves.left.and.right", theme: theme) {
-                        model.onAutoPair?()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        deviceActionAutoPair(theme)
+                        deviceActionPointHere(theme)
+                        deviceActionStatusPage(theme)
                     }
-                    PillButton(title: tr("设为数据桥接", "Set as Data Bridge"), icon: "point.3.connected.trianglepath.dotted", theme: theme) {
-                        model.onPointHere?()
-                    }
-                    PillButton(title: tr("设备状态页", "Device Status Page"), icon: "safari", theme: theme) {
-                        model.onOpenDeviceStatus?()
+                    VStack(alignment: .leading, spacing: 6) {
+                        HStack(spacing: 8) {
+                            deviceActionAutoPair(theme)
+                            deviceActionPointHere(theme)
+                        }
+                        deviceActionStatusPage(theme)
                     }
                 }
                 .disabled(operations.isDeviceBusy)
@@ -788,19 +843,44 @@ struct SettingsView: View {
                 AsyncStatusBanner(operations: operations, scope: .deviceAction, theme: theme)
             }
             Divider()
-            HStack {
+            HStack(spacing: 8) {
                 let baseURL = Self.bridgeBaseURL(from: model.bridgeAddress)
                 Text(baseURL)
                     .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
                     .textSelection(.enabled)
-                Spacer()
+                    .help(baseURL)
+                Spacer(minLength: 0)
                 PillButton(title: tr("复制桥接地址", "Copy Bridge Address"), icon: "doc.on.doc", theme: theme) {
                     model.onCopyBridgeAddress?()
                 }
+                .fixedSize()
             }
             AsyncStatusBanner(operations: operations, scope: .bridgeAddress, theme: theme)
         }
+    }
+
+    private func deviceActionAutoPair(_ theme: PanelTheme) -> some View {
+        PillButton(title: tr("自动配对屏幕", "Auto-Pair Screen"), icon: "antenna.radiowaves.left.and.right", theme: theme) {
+            model.onAutoPair?()
+        }
+        .fixedSize()
+    }
+
+    private func deviceActionPointHere(_ theme: PanelTheme) -> some View {
+        PillButton(title: tr("设为数据桥接", "Set as Data Bridge"), icon: "point.3.connected.trianglepath.dotted", theme: theme) {
+            model.onPointHere?()
+        }
+        .fixedSize()
+    }
+
+    private func deviceActionStatusPage(_ theme: PanelTheme) -> some View {
+        PillButton(title: tr("设备状态页", "Device Status Page"), icon: "safari", theme: theme) {
+            model.onOpenDeviceStatus?()
+        }
+        .fixedSize()
     }
 
     private func lighthouseSettings(_ theme: PanelTheme) -> some View {
@@ -813,13 +893,14 @@ struct SettingsView: View {
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
             }
-            HStack {
-                TextField(tr("Lighthouse 地址，例如 192.168.100.200:8767",
-                             "Lighthouse address, e.g. 192.168.100.200:8767"), text: $lighthouseDraft)
+            HStack(spacing: 8) {
+                TextField(tr("Lighthouse，如 192.168.100.200:8767",
+                             "Lighthouse: 192.168.100.200:8767"), text: $lighthouseDraft)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11, design: .monospaced))
                     .onSubmit(saveLighthouse)
                 PillButton(title: tr("保存", "Save"), icon: "checkmark", theme: theme, action: saveLighthouse)
+                    .fixedSize()
             }
         }
     }
@@ -930,14 +1011,15 @@ struct SettingsView: View {
     /// VM ID 不给改：它是这台的身份，换 VM ID 就是换一台，走删除再添加。
     private func vpsEditor(_ server: (veid: String, label: String), _ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 6) {
-                Text(server.veid)
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(theme.textTertiary)
-                    .frame(width: 76, alignment: .leading)
-                TextField(tr("名称", "Name"), text: $vpsEditLabel)
-                    .font(.system(size: 13))
-                    .frame(width: 96)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    Text(server.veid)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(theme.textTertiary)
+                        .frame(width: 76, alignment: .leading)
+                    TextField(tr("名称", "Name"), text: $vpsEditLabel)
+                        .font(.system(size: 13))
+                }
                 SecureField(tr("新 API key（留空不换）", "New API key (blank keeps it)"),
                             text: $vpsEditKey)
                     .onSubmit { saveVPSEdit(server.veid) }
@@ -1030,97 +1112,135 @@ struct SettingsView: View {
             Label(tr("系统与权限", "System & Permissions"), systemImage: "checkmark.shield")
                 .font(.system(size: 13, weight: .medium))
                 .foregroundStyle(theme.textPrimary)
-            ForEach(systemStatusRows, id: \.label) { row in
-                HStack {
+            ForEach(Array(systemStatusRows.enumerated()), id: \.element.label) { index, row in
+                HStack(spacing: 12) {
                     Text(row.label)
-                    Spacer()
-                    Text(row.value).textSelection(.enabled)
+                        .font(.system(size: 13))
+                        .foregroundStyle(theme.textSecondary)
+                        .fixedSize()
+                    Spacer(minLength: 8)
+                    switch index {
+                    case 0:
+                        StateBadge(text: row.value, color: model.launchAtLogin ? theme.statusHealthy : theme.textTertiary)
+                            .fixedSize()
+                    case 1:
+                        StateBadge(text: row.value, color: mesh.icmpAvailable ? theme.statusHealthy : theme.textTertiary)
+                            .fixedSize()
+                    default:
+                        Text(row.value)
+                            .font(.system(size: 12, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .textSelection(.enabled)
+                            .help(row.value)
+                    }
                 }
-                .font(.system(size: 13))
-                .foregroundStyle(theme.textSecondary)
             }
         }
     }
 
     private func logSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            settingsHeader(theme, title: tr("日志", "Logs"), subtitle: tr("查看桥接应用运行日志", "View the bridge app's runtime logs"))
-            if let logError { Text(logError).foregroundStyle(theme.statusWarning) }
-            Text(AppInfo.logPath)
-                .font(.system(size: 11))
-                .foregroundStyle(theme.textSecondary)
-                .textSelection(.enabled)
-            WideButton(title: tr("在控制台中打开", "Open in Console"), icon: "doc.text", theme: theme) {
-                logError = nil
-                let url = Log.fileURL()
-                Log.flush()
-                if let console = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Console") {
-                    NSWorkspace.shared.open([url], withApplicationAt: console, configuration: .init()) { _, error in
-                        if let error {
-                            DispatchQueue.main.async { logError = error.localizedDescription }
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 12) {
+                settingsHeader(theme, title: tr("日志", "Logs"),
+                               subtitle: tr("查看桥接应用运行日志", "View the bridge app's runtime logs"))
+                PillButton(title: tr("在控制台中打开", "Open in Console"), icon: "doc.text", theme: theme) {
+                    logError = nil
+                    let url = Log.fileURL()
+                    Log.flush()
+                    if let console = NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.Console") {
+                        NSWorkspace.shared.open([url], withApplicationAt: console, configuration: .init()) { _, error in
+                            if let error {
+                                DispatchQueue.main.async { logError = error.localizedDescription }
+                            }
                         }
+                    } else {
+                        logError = tr("无法使用 Console 打开日志文件：\(url.path)",
+                                      "Could not open the log file with Console: \(url.path)")
                     }
-                } else {
-                    logError = tr("无法使用 Console 打开日志文件：\(url.path)",
-                                  "Could not open the log file with Console: \(url.path)")
                 }
+                .fixedSize()
             }
+            if let logError {
+                Text(logError)
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.statusWarning)
+            }
+            Text(AppInfo.logPath)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(AppInfo.logPath)
         }
     }
 
     private func aboutSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            settingsHeader(theme, title: tr("关于", "About"), subtitle: tr("版本 \(AppInfo.version)", "Version \(AppInfo.version)"))
-            WideButton(title: tr("在 GitHub 查看", "View on GitHub"), icon: "link", theme: theme) {
+        HStack(spacing: 12) {
+            settingsHeader(theme, title: tr("关于 Elink AI", "About Elink AI"),
+                           subtitle: tr("版本 \(AppInfo.version) · 在 GitHub 反馈问题或参与贡献",
+                                        "Version \(AppInfo.version) · Report issues or contribute on GitHub"))
+            PillButton(title: tr("在 GitHub 查看", "View on GitHub"), icon: "arrow.up.right.square", theme: theme) {
                 Log.user("open project page on GitHub")
                 NSWorkspace.shared.open(AppInfo.repoURL)
             }
-            Text(tr("在 GitHub 反馈问题或参与贡献", "Report issues or contribute on GitHub"))
-                .font(.system(size: 11, weight: .medium))
-                .foregroundStyle(theme.textTertiary)
+            .fixedSize()
         }
     }
 
     private func updateSettings(_ theme: PanelTheme) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            settingsHeader(theme, subtitle: tr("当前版本 \(updater.currentVersion)", "Current version \(updater.currentVersion)"))
-            UpdateCheckButton(checking: updater.isChecking, theme: theme) {
-                Log.user("check for application updates")
-                updater.check()
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 12) {
+                VStack(alignment: .leading, spacing: 4) {
+                    ViewThatFits(in: .horizontal) {
+                        HStack(spacing: 8) {
+                            Text(tr("当前版本 \(updater.currentVersion)", "Current version \(updater.currentVersion)"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(theme.textPrimary)
+                                .fixedSize()
+                            if operations.phase(for: .appUpdate) == .idle {
+                                updateStatus(theme).fixedSize()
+                            }
+                        }
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(tr("当前版本 \(updater.currentVersion)", "Current version \(updater.currentVersion)"))
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(theme.textPrimary)
+                            if operations.phase(for: .appUpdate) == .idle {
+                                updateStatus(theme)
+                            }
+                        }
+                    }
+                    if let lastCheckedAt = updater.lastCheckedAt {
+                        Text(tr("上次检查：\(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))",
+                                "Last checked: \(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textTertiary)
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+
+                UpdateCheckButton(checking: updater.isChecking, theme: theme) {
+                    Log.user("check for application updates")
+                    updater.check()
+                }
+                .disabled(updater.isChecking || updater.isInstalling)
             }
-            .disabled(updater.isChecking || updater.isInstalling)
 
             AsyncStatusBanner(operations: operations, scope: .appUpdate, theme: theme)
-            if operations.phase(for: .appUpdate) == .idle {
-                updateStatus(theme).font(.system(size: 11, weight: .semibold))
-            }
 
             if case .relaunchFailed = updater.installState {
-                WideButton(title: updateInstallTitle, icon: "arrow.clockwise", theme: theme) {
+                PillButton(title: updateInstallTitle, icon: "arrow.clockwise", theme: theme) {
                     updater.relaunchInstalledUpdate()
                 }
+                .fixedSize()
             } else if updater.state == .updateAvailable {
-                if updater.canInstallAvailableUpdate {
-                    WideButton(title: updateInstallTitle, icon: "arrow.triangle.2.circlepath", theme: theme) {
-                        updater.installAvailableUpdate()
-                    }
-                    .disabled(updater.isChecking || updater.isInstalling)
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) { updateActionButtons(theme) }
+                    VStack(alignment: .leading, spacing: 6) { updateActionButtons(theme) }
                 }
-                // 不能自动安装、或自动安装失败时，保留手动下载入口。
-                if !updater.canInstallAvailableUpdate || updateInstallFailed {
-                    WideButton(title: tr("下载 v\(updater.latestVersion ?? "最新版") DMG",
-                                         "Download v\(updater.latestVersion ?? "latest") DMG"),
-                               icon: "arrow.down.to.line.compact", theme: theme) {
-                        updater.openAvailableUpdate()
-                    }
-                }
-            }
-
-            if let lastCheckedAt = updater.lastCheckedAt {
-                Text(tr("上次检查：\(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))",
-                        "Last checked: \(lastCheckedAt.formatted(date: .abbreviated, time: .shortened))"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(theme.textTertiary)
             }
 
             Divider()
@@ -1149,6 +1269,26 @@ struct SettingsView: View {
         }
     }
 
+    @ViewBuilder
+    private func updateActionButtons(_ theme: PanelTheme) -> some View {
+        if updater.canInstallAvailableUpdate {
+            PillButton(title: updateInstallTitle, icon: "arrow.triangle.2.circlepath", theme: theme) {
+                updater.installAvailableUpdate()
+            }
+            .fixedSize()
+            .disabled(updater.isChecking || updater.isInstalling)
+        }
+        // 不能自动安装、或自动安装失败时，保留手动下载入口。
+        if !updater.canInstallAvailableUpdate || updateInstallFailed {
+            PillButton(title: tr("下载 v\(updater.latestVersion ?? "最新版") DMG",
+                                 "Download v\(updater.latestVersion ?? "latest") DMG"),
+                       icon: "arrow.down.to.line.compact", theme: theme) {
+                updater.openAvailableUpdate()
+            }
+            .fixedSize()
+        }
+    }
+
     private func updateToggle(title: String, subtitle: String,
                               isOn: Binding<Bool>, theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
@@ -1174,15 +1314,12 @@ struct SettingsView: View {
     private func updateStatus(_ theme: PanelTheme) -> some View {
         switch updater.state {
         case .idle:
-            Text(tr("尚未检查更新", "Not checked yet"))
-                .foregroundStyle(theme.textTertiary)
+            StateBadge(text: tr("尚未检查更新", "Not checked yet"), color: theme.textTertiary)
         case .upToDate:
-            Label(tr("已是最新版", "Up to date"), systemImage: "checkmark.circle.fill")
-                .foregroundStyle(theme.statusHealthy)
+            StateBadge(text: tr("已是最新版", "Up to date"), color: theme.statusHealthy)
         case .updateAvailable:
             let version = updater.latestVersion ?? ""
-            Label(tr("发现新版本 v\(version)", "New version v\(version) available"), systemImage: "arrow.down.circle.fill")
-                .foregroundStyle(theme.statusHealthy)
+            StateBadge(text: tr("发现新版本 v\(version)", "New version v\(version)"), color: theme.statusHealthy)
         case .failed:
             EmptyView()
         }
@@ -1222,7 +1359,7 @@ struct SettingsView: View {
 /// 列表行末尾的图标按钮。
 ///
 /// 与 `DestructiveButton` 分开是因为它们回答的不是同一个问题：那个是设置页里一段
-/// 独立操作的主按钮，理应显眼且占满半行；这个挂在一行内容的末尾，行的主体是内容
+/// 独立操作的显式破坏性按钮；这个挂在一行内容的末尾，行的主体是内容
 /// 本身，动作要退到后面去。破坏性的提示交给悬停时的红色和之后的二次确认，常态
 /// 不喊——一列常驻的红按钮会让整节看起来像是在推销删除。
 private struct RowIconButton: View {
@@ -1265,8 +1402,8 @@ private struct DestructiveButton: View {
                 Image(systemName: icon)
                 Text(title)
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
             .controlSurface(theme, foreground: theme.statusCritical)
         }
         .buttonStyle(WorkspaceButtonStyle())
@@ -1290,10 +1427,11 @@ private struct UpdateCheckButton: View {
                 }
                 Text(checking ? tr("正在检查…", "Checking…") : tr("检查更新", "Check for Updates"))
             }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
+            .padding(.horizontal, 11)
+            .padding(.vertical, 6)
             .controlSurface(theme)
         }
         .buttonStyle(WorkspaceButtonStyle())
+        .fixedSize()
     }
 }

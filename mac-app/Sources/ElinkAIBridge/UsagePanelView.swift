@@ -742,26 +742,6 @@ struct PillButton: View {
     }
 }
 
-struct WideButton: View {
-    let title: String
-    let icon: String
-    let theme: PanelTheme
-    let action: () -> Void
-
-    var body: some View {
-        Button(action: action) {
-            HStack(spacing: 5) {
-                Image(systemName: icon)
-                Text(title)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, 7)
-            .controlSurface(theme)
-        }
-        .buttonStyle(WorkspaceButtonStyle())
-    }
-}
-
 struct PanelDivider: View {
     let theme: PanelTheme
     @Environment(\.pixelLength) private var pixel

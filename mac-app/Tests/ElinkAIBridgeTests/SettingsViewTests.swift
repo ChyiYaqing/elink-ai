@@ -45,14 +45,15 @@ final class SettingsViewTests: XCTestCase {
                 for size in [NSSize(width: 826, height: 620), NSSize(width: 586, height: 500)] {
                     let tabs = NSHostingController(rootView: view.tabs(PanelTheme(.light)))
                     let tabSize = tabs.sizeThatFits(in: size)
+                    XCTAssertEqual(tabSize.width, SettingsView.tabColumnWidth, accuracy: 1, section.rawValue)
                     XCTAssertLessThanOrEqual(tabSize.width, size.width, section.rawValue)
                     let host = render(view, size: size)
                     let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
                     XCTAssertGreaterThan(scroll.frame.height, 0, section.rawValue)
                     let viewport = host.convert(scroll.bounds, from: scroll)
-                    XCTAssertEqual(viewport.width, size.width, accuracy: 1, "设置内容应占满详情栏")
-                    XCTAssertGreaterThanOrEqual(tabSize.height, 48)
-                    XCTAssertEqual(size.height - viewport.height, tabSize.height, accuracy: 1, "顶部标签栏应完整显示")
+                    XCTAssertEqual(viewport.minX, SettingsView.tabColumnWidth, accuracy: 2, "设置内容应位于左侧子导航栏右侧")
+                    XCTAssertEqual(viewport.maxX, size.width, accuracy: 1, "设置内容应占满右侧剩余宽度")
+                    XCTAssertEqual(viewport.height, size.height, accuracy: 1, "设置内容应占满详情栏高度")
                     XCTAssertGreaterThan(host.fittingSize.height, 0, section.rawValue)
                     let document = try XCTUnwrap(scroll.documentView)
                     XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width, section.rawValue)
@@ -63,6 +64,361 @@ final class SettingsViewTests: XCTestCase {
                     }
                 }
             }
+        }
+    }
+
+    @MainActor
+    func testSettingsSubTabsStackVerticallyInLeftColumn() throws {
+        let enhancedAttr = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previousEnhanced = NSApplication.shared.accessibilityAttributeValue(enhancedAttr)
+        NSApplication.shared.accessibilitySetValue(kCFBooleanTrue, forAttribute: enhancedAttr)
+        defer {
+            NSApplication.shared.accessibilitySetValue(previousEnhanced ?? kCFBooleanFalse, forAttribute: enhancedAttr)
+        }
+
+        let size = NSSize(width: 826, height: 620)
+        let host = NSHostingView(rootView: settings(.general))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        var buttonFrames: [String: NSRect] = [:]
+        var visited = Set<ObjectIdentifier>()
+        func stringValue(_ obj: NSObject, _ selector: Selector) -> String? {
+            guard obj.responds(to: selector) else { return nil }
+            return obj.perform(selector)?.takeUnretainedValue() as? String
+        }
+        func frameValue(_ obj: NSObject) -> NSRect {
+            if let rect = (obj.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue, !rect.isEmpty {
+                return rect
+            }
+            if let pos = (obj.accessibilityAttributeValue(.position) as? NSValue)?.pointValue,
+               let sz = (obj.accessibilityAttributeValue(.size) as? NSValue)?.sizeValue {
+                return NSRect(origin: pos, size: sz)
+            }
+            return .zero
+        }
+        func collect(_ element: AnyObject) {
+            let id = ObjectIdentifier(element)
+            guard visited.insert(id).inserted else { return }
+            if let obj = element as? NSObject {
+                let role = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityRole))
+                if role == NSAccessibility.Role.button.rawValue {
+                    let title = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityTitle))
+                        ?? stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityLabel))
+                        ?? ""
+                    let frame = frameValue(obj)
+                    if !title.isEmpty, !frame.isEmpty {
+                        buttonFrames[title] = frame
+                    }
+                }
+                let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+                if obj.responds(to: childrenSel),
+                   let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in children { collect(child as AnyObject) }
+                }
+            }
+            if let view = element as? NSView {
+                for subview in view.subviews { collect(subview) }
+            }
+        }
+        collect(host)
+
+        let frames = try SettingsSection.allCases.map { section in
+            try XCTUnwrap(buttonFrames[section.title], "Missing settings sub-tab button for \(section.title): \(buttonFrames)")
+        }
+        XCTAssertEqual(frames.count, 5)
+        let firstMinX = frames[0].minX
+        for frame in frames {
+            XCTAssertEqual(frame.minX, firstMinX, accuracy: 1, "All settings sub-tabs should align on the same left X")
+            XCTAssertGreaterThanOrEqual(frame.minX, window.frame.minX - 0.5)
+            XCTAssertLessThanOrEqual(frame.maxX, window.frame.minX + SettingsView.tabColumnWidth + 0.5)
+        }
+        for pair in zip(frames, frames.dropFirst()) {
+            // AppKit accessibilityFrame uses bottom-left screen coordinates, so top-to-bottom has strictly decreasing minY.
+            XCTAssertGreaterThan(pair.0.minY, pair.1.minY, "Settings sub-tabs should stack vertically top-to-bottom")
+            XCTAssertGreaterThanOrEqual(pair.0.minY, pair.1.maxY - 0.5, "Settings sub-tabs should not overlap")
+        }
+    }
+
+    @MainActor
+    func testBehaviorPickersDoNotTruncateAndFitAcrossWidths() throws {
+        let enhancedAttr = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previousEnhanced = NSApplication.shared.accessibilityAttributeValue(enhancedAttr)
+        NSApplication.shared.accessibilitySetValue(kCFBooleanTrue, forAttribute: enhancedAttr)
+        defer {
+            NSApplication.shared.accessibilitySetValue(previousEnhanced ?? kCFBooleanFalse, forAttribute: enhancedAttr)
+        }
+
+        func stringValue(_ obj: NSObject, _ selector: Selector) -> String? {
+            guard obj.responds(to: selector) else { return nil }
+            return obj.perform(selector)?.takeUnretainedValue() as? String
+        }
+        func frameValue(_ obj: NSObject) -> NSRect {
+            if let rect = (obj.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue, !rect.isEmpty {
+                return rect
+            }
+            if let pos = (obj.accessibilityAttributeValue(.position) as? NSValue)?.pointValue,
+               let sz = (obj.accessibilityAttributeValue(.size) as? NSValue)?.sizeValue {
+                return NSRect(origin: pos, size: sz)
+            }
+            return .zero
+        }
+
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            let expectedSelections = [
+                tr("关闭最后一个窗口", "Close last window"): tr("保留在菜单栏后台运行", "Keep running in menu bar"),
+                tr("Dock 图标", "Dock icon"): tr("仅在窗口打开时显示", "Show while windows are open"),
+            ]
+            for size in [NSSize(width: 826, height: 620), NSSize(width: 586, height: 500)] {
+                let host = NSHostingView(rootView: settings(.general))
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                                      backing: .buffered, defer: false)
+                defer {
+                    window.orderOut(nil)
+                    window.contentView = nil
+                }
+                window.contentView = host
+                host.frame = NSRect(origin: .zero, size: size)
+                window.orderBack(nil)
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+                var popups: [(label: String, value: String, frame: NSRect)] = []
+                var visited = Set<ObjectIdentifier>()
+                func collect(_ element: AnyObject) {
+                    let id = ObjectIdentifier(element)
+                    guard visited.insert(id).inserted else { return }
+                    if let obj = element as? NSObject {
+                        let role = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityRole))
+                        if role == NSAccessibility.Role.popUpButton.rawValue
+                            || role == NSAccessibility.Role.menuButton.rawValue {
+                            let label = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityLabel))
+                                ?? stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityTitle))
+                                ?? ""
+                            let value = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityValue))
+                                ?? stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityTitle))
+                                ?? ""
+                            let frame = frameValue(obj)
+                            if !frame.isEmpty {
+                                popups.append((label: label, value: value, frame: frame))
+                            }
+                        }
+                        let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+                        if obj.responds(to: childrenSel),
+                           let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                            for child in children { collect(child as AnyObject) }
+                        }
+                    }
+                    if let view = element as? NSView {
+                        for subview in view.subviews { collect(subview) }
+                    }
+                }
+                collect(host)
+
+                for (label, selectedTitle) in expectedSelections {
+                    let match = try XCTUnwrap(
+                        popups.first { $0.label.contains(label) || $0.value.contains(selectedTitle) },
+                        "Missing behavior picker '\(label)' / '\(selectedTitle)' at \(language) \(size): \(popups)"
+                    )
+                    XCTAssertGreaterThanOrEqual(match.frame.minX, window.frame.minX - 0.5, "\(language) \(size)")
+                    XCTAssertLessThanOrEqual(match.frame.maxX, window.frame.maxX + 0.5, "\(language) \(size)")
+
+                    let textWidth = NSAttributedString(
+                        string: selectedTitle,
+                        attributes: [.font: NSFont.systemFont(ofSize: 13)]
+                    ).size().width
+                    // macOS popup button needs text width + chevron + horizontal padding (~28pt).
+                    XCTAssertGreaterThanOrEqual(
+                        match.frame.width,
+                        textWidth + 28,
+                        "Picker '\(selectedTitle)' appears truncated at \(language) \(size): width=\(match.frame.width), textWidth=\(textWidth)"
+                    )
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testLighthousePlaceholderFitsWithoutClippingAcrossWidths() throws {
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            for size in [NSSize(width: 826, height: 620), NSSize(width: 640, height: 600), NSSize(width: 586, height: 500)] {
+                let host = render(settings(.network), size: size)
+                let field = try XCTUnwrap(
+                    host.descendants.compactMap { $0 as? NSTextField }
+                        .first { $0.placeholderString?.contains("Lighthouse") == true },
+                    "\(language) \(size)"
+                )
+                let frame = host.convert(field.bounds, from: field)
+                XCTAssertGreaterThanOrEqual(frame.minX, 0, "\(language) \(size)")
+                XCTAssertLessThanOrEqual(frame.maxX, size.width, "\(language) \(size)")
+
+                let placeholder = try XCTUnwrap(field.placeholderString)
+                let font = field.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                let placeholderWidth = NSAttributedString(string: placeholder, attributes: [.font: font]).size().width
+                let textRect = field.cell?.titleRect(forBounds: field.bounds) ?? field.bounds.insetBy(dx: 6, dy: 0)
+                XCTAssertGreaterThanOrEqual(
+                    textRect.width,
+                    placeholderWidth,
+                    "Lighthouse placeholder '\(placeholder)' clipped at \(language) \(size): textRect=\(textRect.width), placeholder=\(placeholderWidth)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    field.frame.width,
+                    placeholderWidth + 12,
+                    "Lighthouse field too narrow for placeholder '\(placeholder)' at \(language) \(size): field=\(field.frame.width), placeholder=\(placeholderWidth)"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testVPSEditorPlaceholderFitsWithoutClippingAcrossWidths() throws {
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            let expectedSubstring = tr("留空不换", "blank keeps it")
+            for size in [NSSize(width: 826, height: 620), NSSize(width: 640, height: 600), NSSize(width: 586, height: 500)] {
+                let store = UsageStore(path: ":memory:")
+                let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
+                    nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
+                ))
+                let model = PanelModel()
+                model.vpsServers = [("123456", "Tokyo VPS")]
+                let view = SettingsView(
+                    model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .network),
+                    updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
+                    mesh: MeshMonitor(store: store, lighthouseURL: nil),
+                    initialVPSEditingVeid: "123456"
+                )
+                let host = render(view, size: size)
+                let field = try XCTUnwrap(
+                    host.descendants.compactMap { $0 as? NSSecureTextField }
+                        .first { $0.placeholderString?.contains(expectedSubstring) == true },
+                    "Missing VPS edit SecureField at \(language) \(size)"
+                )
+                let frame = host.convert(field.bounds, from: field)
+                XCTAssertGreaterThanOrEqual(frame.minX, 0, "\(language) \(size)")
+                XCTAssertLessThanOrEqual(frame.maxX, size.width, "\(language) \(size)")
+
+                let placeholder = try XCTUnwrap(field.placeholderString)
+                let font = field.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                let placeholderWidth = NSAttributedString(string: placeholder, attributes: [.font: font]).size().width
+                let textRect = field.cell?.titleRect(forBounds: field.bounds) ?? field.bounds.insetBy(dx: 6, dy: 0)
+                XCTAssertGreaterThanOrEqual(
+                    textRect.width,
+                    placeholderWidth,
+                    "VPS edit placeholder '\(placeholder)' clipped at \(language) \(size): textRect=\(textRect.width), placeholder=\(placeholderWidth)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    field.frame.width,
+                    placeholderWidth + 12,
+                    "VPS edit field too narrow for placeholder '\(placeholder)' at \(language) \(size): field=\(field.frame.width), placeholder=\(placeholderWidth)"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testVPSEditorRetainsFocusAcrossWidthChanges() throws {
+        let store = UsageStore(path: ":memory:")
+        let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
+            nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
+        ))
+        let model = PanelModel()
+        model.vpsServers = [("123456", "Tokyo VPS")]
+        let view = SettingsView(
+            model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .network),
+            updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
+            mesh: MeshMonitor(store: store, lighthouseURL: nil),
+            initialVPSEditingVeid: "123456"
+        )
+        let host = NSHostingView(rootView: view)
+        let window = NSWindow(
+            contentRect: NSRect(origin: .zero, size: NSSize(width: 826, height: 620)),
+            styleMask: [.titled, .resizable],
+            backing: .buffered,
+            defer: false
+        )
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: NSSize(width: 826, height: 620))
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        func findNameField() throws -> NSTextField {
+            try XCTUnwrap(host.descendants.compactMap { $0 as? NSTextField }
+                .first { !($0 is NSSecureTextField) && $0.placeholderString == "名称" && $0.stringValue == "Tokyo VPS" })
+        }
+        func findKeyField() throws -> NSSecureTextField {
+            try XCTUnwrap(host.descendants.compactMap { $0 as? NSSecureTextField }
+                .first { $0.placeholderString?.contains("留空不换") == true })
+        }
+
+        let initialNameField = try findNameField()
+        let initialKeyField = try findKeyField()
+        XCTAssertTrue(window.makeFirstResponder(initialNameField))
+        XCTAssertNotNil(initialNameField.currentEditor())
+
+        for width in [CGFloat(586), CGFloat(826)] {
+            window.setContentSize(NSSize(width: width, height: 620))
+            host.frame = NSRect(origin: .zero, size: NSSize(width: width, height: 620))
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+            let currentNameField = try findNameField()
+            let currentKeyField = try findKeyField()
+            XCTAssertTrue(currentNameField === initialNameField, "Name field recreated when resizing to \(width)")
+            XCTAssertTrue(currentKeyField === initialKeyField, "Key field recreated when resizing to \(width)")
+            XCTAssertNotNil(currentNameField.currentEditor(), "Name field lost active editor when resizing to \(width)")
+        }
+    }
+
+    @MainActor
+    func testAccountsAndDevicePlaceholdersFitAtNarrowWidth() throws {
+        let narrow = NSSize(width: 586, height: 500)
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            for state in [ClaudeCredentialState.automatic, .configured, .invalid] {
+                let model = PanelModel()
+                model.claudeCredentialState = state
+                let host = render(settings(.accounts, model: model), size: narrow)
+                let field = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSecureTextField }.first)
+                let placeholder = try XCTUnwrap(field.placeholderString)
+                let font = field.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                let placeholderWidth = NSAttributedString(string: placeholder, attributes: [.font: font]).size().width
+                let textRect = field.cell?.titleRect(forBounds: field.bounds) ?? field.bounds.insetBy(dx: 6, dy: 0)
+                XCTAssertGreaterThanOrEqual(textRect.width, placeholderWidth, "\(language) \(state) \(placeholder)")
+                XCTAssertGreaterThanOrEqual(field.frame.width, placeholderWidth + 12, "\(language) \(state) \(placeholder)")
+            }
+
+            let deviceModel = PanelModel()
+            deviceModel.deviceConnectionEnabled = true
+            let deviceHost = render(settings(.device, model: deviceModel), size: narrow)
+            let deviceField = try XCTUnwrap(
+                deviceHost.descendants.compactMap { $0 as? NSTextField }
+                    .first { $0.placeholderString?.contains("192.168.1.50:8766") == true }
+            )
+            let placeholder = try XCTUnwrap(deviceField.placeholderString)
+            let font = deviceField.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            let placeholderWidth = NSAttributedString(string: placeholder, attributes: [.font: font]).size().width
+            let textRect = deviceField.cell?.titleRect(forBounds: deviceField.bounds) ?? deviceField.bounds.insetBy(dx: 6, dy: 0)
+            XCTAssertGreaterThanOrEqual(textRect.width, placeholderWidth, "\(language) device \(placeholder)")
+            XCTAssertGreaterThanOrEqual(deviceField.frame.width, placeholderWidth + 12, "\(language) device \(placeholder)")
         }
     }
 
