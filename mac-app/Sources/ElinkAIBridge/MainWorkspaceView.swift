@@ -42,6 +42,7 @@ struct MainWorkspaceView: View {
                 .padding(.horizontal, 10)
                 group(tr("工作区", "Workspace"), [.overview, .usage, .sessions, .receipt], theme)
                 group(tr("设备与网络", "Devices & Network"), [.screen, .mesh, .vps], theme)
+                group(tr("系统", "System"), [.settings], theme)
                 Spacer(minLength: 0)
                 VStack(alignment: .leading, spacing: 6) {
                     PanelDivider(theme: theme)
@@ -54,7 +55,6 @@ struct MainWorkspaceView: View {
                     } else {
                         cloudLine(theme)
                     }
-                    navigationRow(.settings, theme)
                 }
             }
             .padding(.horizontal, 10).padding(.vertical, 14)
@@ -163,6 +163,7 @@ struct MainWorkspaceView: View {
                 let online = cluster.nodes.filter { $0.isOnline() }.count
                 statusLine(tr("\(online)/\(cluster.nodes.count) 台在线", "\(online)/\(cluster.nodes.count) online"),
                            online == cluster.nodes.count ? theme.statusHealthy : theme.statusWarning, theme)
+                    .fixedSize()
             }
             CircleIconButton(icon: "arrow.clockwise", theme: theme) { model.onRefreshAll?() }
                 .disabled(model.refreshingUsage)

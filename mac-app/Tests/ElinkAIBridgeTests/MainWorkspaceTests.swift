@@ -304,6 +304,94 @@ final class MainWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testSettingsSidebarEntryAppearsAboveBottomCloudStatus() throws {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
+        AppLanguage.current = .chinese
+
+        let enhancedAttr = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previousEnhanced = NSApplication.shared.accessibilityAttributeValue(enhancedAttr)
+        NSApplication.shared.accessibilitySetValue(kCFBooleanTrue, forAttribute: enhancedAttr)
+        defer {
+            NSApplication.shared.accessibilitySetValue(previousEnhanced ?? kCFBooleanFalse, forAttribute: enhancedAttr)
+        }
+
+        let runtime = try makeRuntime()
+        let windowModel = MainWindowModel()
+        let workspace = MainWorkspaceView(model: runtime.model, operations: runtime.operations, windowModel: windowModel,
+                                          cluster: runtime.cluster, mesh: runtime.mesh, kiwi: runtime.kiwi,
+                                          settingsModel: SettingsWindowModel(), updater: runtime.updater,
+                                          receiptSessionCounter: { _, _ in 0 })
+        let size = NSSize(width: 1080, height: 720)
+        let host = NSHostingView(rootView: workspace)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        var buttonFrames: [String: NSRect] = [:]
+        var visited = Set<ObjectIdentifier>()
+        func stringValue(_ obj: NSObject, _ selector: Selector) -> String? {
+            guard obj.responds(to: selector) else { return nil }
+            return obj.perform(selector)?.takeUnretainedValue() as? String
+        }
+        func frameValue(_ obj: NSObject) -> NSRect {
+            if let rect = (obj.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue, !rect.isEmpty {
+                return rect
+            }
+            if let pos = (obj.accessibilityAttributeValue(.position) as? NSValue)?.pointValue,
+               let sz = (obj.accessibilityAttributeValue(.size) as? NSValue)?.sizeValue {
+                return NSRect(origin: pos, size: sz)
+            }
+            return .zero
+        }
+        func collect(_ element: AnyObject) {
+            let id = ObjectIdentifier(element)
+            guard visited.insert(id).inserted else { return }
+            if let obj = element as? NSObject {
+                let role = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityRole))
+                if role == NSAccessibility.Role.button.rawValue {
+                    let title = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityTitle))
+                        ?? stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityLabel))
+                        ?? ""
+                    let frame = frameValue(obj)
+                    if !title.isEmpty, !frame.isEmpty {
+                        buttonFrames[title] = frame
+                    }
+                }
+                let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+                if obj.responds(to: childrenSel),
+                   let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in children { collect(child as AnyObject) }
+                }
+            }
+            if let view = element as? NSView {
+                for subview in view.subviews { collect(subview) }
+            }
+        }
+        collect(host)
+
+        let overview = try XCTUnwrap(buttonFrames["总览"], "Missing sidebar button 总览: \(buttonFrames)")
+        let vps = try XCTUnwrap(buttonFrames["服务器"], "Missing sidebar button 服务器: \(buttonFrames)")
+        let settings = try XCTUnwrap(buttonFrames["设置"], "Missing sidebar button 设置: \(buttonFrames)")
+        let cloud = try XCTUnwrap(buttonFrames["未登录云端"], "Missing footer cloud status button 未登录云端: \(buttonFrames)")
+
+        // AppKit accessibilityFrame uses bottom-left screen coordinates: higher on screen = larger minY.
+        XCTAssertGreaterThan(overview.minY, vps.minY, "总览 should sit above 服务器")
+        XCTAssertGreaterThan(vps.minY, settings.minY, "设置 should sit below 设备与网络 (服务器)")
+        XCTAssertGreaterThan(settings.minY, cloud.maxY, "设置 should sit above bottom cloud status line")
+        XCTAssertGreaterThan(settings.minY - cloud.maxY, 80, "设置 should be in main sidebar flow, not pinned to bottom footer")
+    }
+
+    @MainActor
     func testSettingsReplaceOverviewInsideExistingMainWindow() throws {
         let runtime = try makeRuntime()
         let router = WindowRouter(runtime: runtime, hooks: .init(

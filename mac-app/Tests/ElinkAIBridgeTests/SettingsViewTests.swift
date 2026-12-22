@@ -45,14 +45,15 @@ final class SettingsViewTests: XCTestCase {
                 for size in [NSSize(width: 826, height: 620), NSSize(width: 586, height: 500)] {
                     let tabs = NSHostingController(rootView: view.tabs(PanelTheme(.light)))
                     let tabSize = tabs.sizeThatFits(in: size)
+                    XCTAssertEqual(tabSize.width, SettingsView.tabColumnWidth, accuracy: 1, section.rawValue)
                     XCTAssertLessThanOrEqual(tabSize.width, size.width, section.rawValue)
                     let host = render(view, size: size)
                     let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
                     XCTAssertGreaterThan(scroll.frame.height, 0, section.rawValue)
                     let viewport = host.convert(scroll.bounds, from: scroll)
-                    XCTAssertEqual(viewport.width, size.width, accuracy: 1, "设置内容应占满详情栏")
-                    XCTAssertGreaterThanOrEqual(tabSize.height, 48)
-                    XCTAssertEqual(size.height - viewport.height, tabSize.height, accuracy: 1, "顶部标签栏应完整显示")
+                    XCTAssertEqual(viewport.minX, SettingsView.tabColumnWidth, accuracy: 2, "设置内容应位于左侧子导航栏右侧")
+                    XCTAssertEqual(viewport.maxX, size.width, accuracy: 1, "设置内容应占满右侧剩余宽度")
+                    XCTAssertEqual(viewport.height, size.height, accuracy: 1, "设置内容应占满详情栏高度")
                     XCTAssertGreaterThan(host.fittingSize.height, 0, section.rawValue)
                     let document = try XCTUnwrap(scroll.documentView)
                     XCTAssertLessThanOrEqual(document.frame.width, scroll.contentSize.width, section.rawValue)
@@ -63,6 +64,89 @@ final class SettingsViewTests: XCTestCase {
                     }
                 }
             }
+        }
+    }
+
+    @MainActor
+    func testSettingsSubTabsStackVerticallyInLeftColumn() throws {
+        let enhancedAttr = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previousEnhanced = NSApplication.shared.accessibilityAttributeValue(enhancedAttr)
+        NSApplication.shared.accessibilitySetValue(kCFBooleanTrue, forAttribute: enhancedAttr)
+        defer {
+            NSApplication.shared.accessibilitySetValue(previousEnhanced ?? kCFBooleanFalse, forAttribute: enhancedAttr)
+        }
+
+        let size = NSSize(width: 826, height: 620)
+        let host = NSHostingView(rootView: settings(.general))
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                              backing: .buffered, defer: false)
+        defer {
+            window.orderOut(nil)
+            window.contentView = nil
+        }
+        window.contentView = host
+        host.frame = NSRect(origin: .zero, size: size)
+        window.orderBack(nil)
+        host.layoutSubtreeIfNeeded()
+        host.displayIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+        var buttonFrames: [String: NSRect] = [:]
+        var visited = Set<ObjectIdentifier>()
+        func stringValue(_ obj: NSObject, _ selector: Selector) -> String? {
+            guard obj.responds(to: selector) else { return nil }
+            return obj.perform(selector)?.takeUnretainedValue() as? String
+        }
+        func frameValue(_ obj: NSObject) -> NSRect {
+            if let rect = (obj.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue, !rect.isEmpty {
+                return rect
+            }
+            if let pos = (obj.accessibilityAttributeValue(.position) as? NSValue)?.pointValue,
+               let sz = (obj.accessibilityAttributeValue(.size) as? NSValue)?.sizeValue {
+                return NSRect(origin: pos, size: sz)
+            }
+            return .zero
+        }
+        func collect(_ element: AnyObject) {
+            let id = ObjectIdentifier(element)
+            guard visited.insert(id).inserted else { return }
+            if let obj = element as? NSObject {
+                let role = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityRole))
+                if role == NSAccessibility.Role.button.rawValue {
+                    let title = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityTitle))
+                        ?? stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityLabel))
+                        ?? ""
+                    let frame = frameValue(obj)
+                    if !title.isEmpty, !frame.isEmpty {
+                        buttonFrames[title] = frame
+                    }
+                }
+                let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+                if obj.responds(to: childrenSel),
+                   let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                    for child in children { collect(child as AnyObject) }
+                }
+            }
+            if let view = element as? NSView {
+                for subview in view.subviews { collect(subview) }
+            }
+        }
+        collect(host)
+
+        let frames = try SettingsSection.allCases.map { section in
+            try XCTUnwrap(buttonFrames[section.title], "Missing settings sub-tab button for \(section.title): \(buttonFrames)")
+        }
+        XCTAssertEqual(frames.count, 5)
+        let firstMinX = frames[0].minX
+        for frame in frames {
+            XCTAssertEqual(frame.minX, firstMinX, accuracy: 1, "All settings sub-tabs should align on the same left X")
+            XCTAssertGreaterThanOrEqual(frame.minX, window.frame.minX - 0.5)
+            XCTAssertLessThanOrEqual(frame.maxX, window.frame.minX + SettingsView.tabColumnWidth + 0.5)
+        }
+        for pair in zip(frames, frames.dropFirst()) {
+            // AppKit accessibilityFrame uses bottom-left screen coordinates, so top-to-bottom has strictly decreasing minY.
+            XCTAssertGreaterThan(pair.0.minY, pair.1.minY, "Settings sub-tabs should stack vertically top-to-bottom")
+            XCTAssertGreaterThanOrEqual(pair.0.minY, pair.1.maxY - 0.5, "Settings sub-tabs should not overlap")
         }
     }
 
