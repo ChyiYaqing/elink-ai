@@ -284,6 +284,86 @@ final class SettingsViewTests: XCTestCase {
     }
 
     @MainActor
+    func testVPSEditorPlaceholderFitsWithoutClippingAcrossWidths() throws {
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            let expectedSubstring = tr("留空不换", "blank keeps it")
+            for size in [NSSize(width: 826, height: 620), NSSize(width: 640, height: 600), NSSize(width: 586, height: 500)] {
+                let store = UsageStore(path: ":memory:")
+                let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
+                    nodeID: "local", nodeName: "Test Mac", clusterID: nil, clusterSecret: nil, timezone: nil
+                ))
+                let model = PanelModel()
+                model.vpsServers = [("123456", "Tokyo VPS")]
+                let view = SettingsView(
+                    model: model, operations: AsyncOperationStore(), windowModel: SettingsWindowModel(section: .network),
+                    updater: UpdateChecker(currentVersion: "0.1.31"), cluster: cluster,
+                    mesh: MeshMonitor(store: store, lighthouseURL: nil),
+                    initialVPSEditingVeid: "123456"
+                )
+                let host = render(view, size: size)
+                let field = try XCTUnwrap(
+                    host.descendants.compactMap { $0 as? NSSecureTextField }
+                        .first { $0.placeholderString?.contains(expectedSubstring) == true },
+                    "Missing VPS edit SecureField at \(language) \(size)"
+                )
+                let frame = host.convert(field.bounds, from: field)
+                XCTAssertGreaterThanOrEqual(frame.minX, 0, "\(language) \(size)")
+                XCTAssertLessThanOrEqual(frame.maxX, size.width, "\(language) \(size)")
+
+                let placeholder = try XCTUnwrap(field.placeholderString)
+                let font = field.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                let placeholderWidth = NSAttributedString(string: placeholder, attributes: [.font: font]).size().width
+                let textRect = field.cell?.titleRect(forBounds: field.bounds) ?? field.bounds.insetBy(dx: 6, dy: 0)
+                XCTAssertGreaterThanOrEqual(
+                    textRect.width,
+                    placeholderWidth,
+                    "VPS edit placeholder '\(placeholder)' clipped at \(language) \(size): textRect=\(textRect.width), placeholder=\(placeholderWidth)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    field.frame.width,
+                    placeholderWidth + 12,
+                    "VPS edit field too narrow for placeholder '\(placeholder)' at \(language) \(size): field=\(field.frame.width), placeholder=\(placeholderWidth)"
+                )
+            }
+        }
+    }
+
+    @MainActor
+    func testAccountsAndDevicePlaceholdersFitAtNarrowWidth() throws {
+        let narrow = NSSize(width: 586, height: 500)
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            for state in [ClaudeCredentialState.automatic, .configured, .invalid] {
+                let model = PanelModel()
+                model.claudeCredentialState = state
+                let host = render(settings(.accounts, model: model), size: narrow)
+                let field = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSecureTextField }.first)
+                let placeholder = try XCTUnwrap(field.placeholderString)
+                let font = field.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                let placeholderWidth = NSAttributedString(string: placeholder, attributes: [.font: font]).size().width
+                let textRect = field.cell?.titleRect(forBounds: field.bounds) ?? field.bounds.insetBy(dx: 6, dy: 0)
+                XCTAssertGreaterThanOrEqual(textRect.width, placeholderWidth, "\(language) \(state) \(placeholder)")
+                XCTAssertGreaterThanOrEqual(field.frame.width, placeholderWidth + 12, "\(language) \(state) \(placeholder)")
+            }
+
+            let deviceModel = PanelModel()
+            deviceModel.deviceConnectionEnabled = true
+            let deviceHost = render(settings(.device, model: deviceModel), size: narrow)
+            let deviceField = try XCTUnwrap(
+                deviceHost.descendants.compactMap { $0 as? NSTextField }
+                    .first { $0.placeholderString?.contains("192.168.1.50:8766") == true }
+            )
+            let placeholder = try XCTUnwrap(deviceField.placeholderString)
+            let font = deviceField.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+            let placeholderWidth = NSAttributedString(string: placeholder, attributes: [.font: font]).size().width
+            let textRect = deviceField.cell?.titleRect(forBounds: deviceField.bounds) ?? deviceField.bounds.insetBy(dx: 6, dy: 0)
+            XCTAssertGreaterThanOrEqual(textRect.width, placeholderWidth, "\(language) device \(placeholder)")
+            XCTAssertGreaterThanOrEqual(deviceField.frame.width, placeholderWidth + 12, "\(language) device \(placeholder)")
+        }
+    }
+
+    @MainActor
     func testGlobalShortcutControlsAndSelection() throws {
         let view = settings(.general)
         let model = view.windowModel
