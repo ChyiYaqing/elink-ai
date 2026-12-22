@@ -106,6 +106,20 @@ enum SessionTurn: String {
     case working, needsYou, idle
 }
 
+/// 会话页的分组，按显示顺序排列。子代理随父会话归组。
+enum SessionGroup: CaseIterable {
+    case needsYou, working, open, recent
+
+    var title: String {
+        switch self {
+        case .needsYou: return tr("等你", "Needs you")
+        case .working: return tr("运行中", "Working")
+        case .open: return tr("空闲", "Idle")
+        case .recent: return tr("最近", "Recent")
+        }
+    }
+}
+
 struct AgentSession: Identifiable {
     let id: String
     let kind: AgentKind
@@ -164,6 +178,10 @@ struct AgentSession: Identifiable {
     /// 列表排序键：与行尾显示的时间同源（最近一次对话活动），子任务更新时父会话随之上浮
     var effectiveActivity: Date {
         children.reduce(lastActivity ?? lastModified) { max($0, $1.lastActivity ?? $1.lastModified) }
+    }
+
+    var group: SessionGroup {
+        anyNeedsYou ? .needsYou : anyBusy ? .working : anyLive ? .open : .recent
     }
 
     /// 列表顺序：等你处理的在前，其余按最近活动
