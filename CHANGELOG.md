@@ -6,6 +6,27 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc9
+
+### Fixed
+
+- Three-state Antigravity login verification (`signedIn` / `signedOut` /
+  `unknown`): prevents transient `agy login --status` timeouts or non-zero
+  exits from splitting a verified macOS account into a duplicate unidentified
+  (`账号未识别`) row. One-sided unknown checks retry once in temporal order,
+  double-unknown checks preserve valid verified snapshots as cached and
+  schedule a targeted 15-second Antigravity-only retry (generation-guarded
+  against concurrent refreshes), explicit sign-outs clear publishable state
+  immediately, and unexpected non-zero CLI exits log only the subcommand and
+  exit code.
+- Owner-bound Antigravity subscription plan persistence in `UsageStore`
+  (30-day TTL keyed by a per-database random-salt HMAC with no plaintext email
+  stored), newest-`observedAt` plan resolution across statusLine cache,
+  SQLite, and memory, and stricter `keepLastGood` plan carry-over boundaries
+  (preserving named `AccountPoller` plans on 429 fallbacks without leaking
+  plans across workspaces, anonymous statusLine snapshots, or past Gemini
+  CLI's 1-hour `loadCodeAssist` TTL).
+
 ## 0.2.1-rc8
 
 ### Added
