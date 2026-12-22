@@ -512,9 +512,8 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertEqual(CompactPopoverView.quotaIdentity(runtime.model.gemini, localEmail: nil).heading, "first@example.test")
         XCTAssertEqual(CompactPopoverView.accountLabel(secondAccount, among: [firstAccount, secondAccount]), "second@example.test")
         let secondOwner = UsagePresentation.QuotaOwner(secondAccount, among: [firstAccount, secondAccount])
-        XCTAssertEqual(secondOwner.identityCaption, "Antigravity")
-        XCTAssertEqual([secondOwner.identityCaption, secondOwner.heading, secondOwner.headingSuffix]
-            .compactMap { $0 }.joined(separator: " · "), "Antigravity · second@example.test")
+        XCTAssertNil(secondOwner.identityCaption)
+        XCTAssertEqual(secondOwner.heading, "second@example.test")
 
         let width: CGFloat = 372
         let view = CompactPopoverView(model: runtime.model, operations: runtime.operations,

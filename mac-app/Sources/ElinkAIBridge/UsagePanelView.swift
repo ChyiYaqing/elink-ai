@@ -276,7 +276,9 @@ enum UsagePresentation {
             if account.unidentified == true {
                 identityCaption = tr("账号未识别", "Account unknown")
             } else {
-                identityCaption = accounts.count > 1 && account.email != nil ? account.geminiProduct : nil
+                // Antigravity is the default Gemini source; only Gemini CLI needs a caption.
+                identityCaption = accounts.count > 1 && account.email != nil && account.geminiProduct != "Antigravity"
+                    ? account.geminiProduct : nil
             }
             fullName = account.unidentified == true
                 ? tr("账号未识别 · \(account.label)", "Account unknown · \(account.label)")
