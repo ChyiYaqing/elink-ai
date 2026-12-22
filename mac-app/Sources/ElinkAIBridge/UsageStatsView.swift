@@ -41,6 +41,7 @@ struct CostSummary: Equatable {
     var monthCost = 0.0
     var monthTokens = 0
     var hasUnpriced = false
+    var unpricedModels: [String] = []
 
     var isEmpty: Bool { monthTokens == 0 }
 }
@@ -221,7 +222,7 @@ enum UsageStats {
         let windowed = rows.filter { inWindow($0.day) }
         let result = Pricing.total(rows: windowed, table: table)
         let priced = windowed
-            .filter { table[$0.model] != nil }
+            .filter { Pricing.pricing(for: $0.model, in: table) != nil }
             .reduce(0) { $0 + $1.tokens }
         return (result.cost, result.unpriced, priced)
     }
@@ -237,8 +238,13 @@ enum UsageStats {
         let start = StatusService.dayKey(
             StatusService.aggregationCalendar.date(byAdding: .day, value: -29, to: now) ?? now)
         var summary = CostSummary()
+        var unpriced: Set<String> = []
         for row in rows where row.day >= start {
-            let priced = table[row.model].flatMap { $0.rate(for: row.category) }
+            let modelPricing = Pricing.pricing(for: row.model, in: table)
+            if modelPricing == nil {
+                unpriced.insert(row.model)
+            }
+            let priced = modelPricing.flatMap { $0.rate(for: row.category) }
                 .map { Double(row.tokens) / 1_000_000 * $0 }
             if priced == nil { summary.hasUnpriced = true }
             summary.monthCost += priced ?? 0
@@ -248,6 +254,8 @@ enum UsageStats {
                 summary.todayTokens += row.tokens
             }
         }
+        summary.unpricedModels = unpriced.sorted()
+        if !unpriced.isEmpty { summary.hasUnpriced = true }
         return summary
     }
 
@@ -276,14 +284,14 @@ enum UsageStats {
                 promptTokens += row.tokens
             case "cache_write":
                 promptTokens += row.tokens
-                if let pricing = table[row.model] {
+                if let pricing = Pricing.pricing(for: row.model, in: table) {
                     // 带符号累加价差，仅在最终合计处截零
                     netSavedCost -= Double(row.tokens) / 1_000_000 * (pricing.cacheWrite - pricing.input)
                 }
             case "cache_read":
                 promptTokens += row.tokens
                 cacheReadTokens += row.tokens
-                if let pricing = table[row.model] {
+                if let pricing = Pricing.pricing(for: row.model, in: table) {
                     netSavedCost += Double(row.tokens) / 1_000_000 * (pricing.input - pricing.cacheRead)
                 }
             default:

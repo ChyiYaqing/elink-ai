@@ -59,6 +59,15 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
             },
         ),
         (
+            "claude-opus-5-5",
+            ModelPricing {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.2,
+                cache_write: 5.0,
+            },
+        ),
+        (
             "claude-opus-5",
             ModelPricing {
                 input: 5.0,
@@ -77,12 +86,30 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
             },
         ),
         (
+            "claude-sonnet-5-5",
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 2.5,
+            },
+        ),
+        (
             "claude-sonnet-5",
             ModelPricing {
                 input: 3.0,
                 output: 15.0,
                 cache_read: 0.3,
                 cache_write: 3.75,
+            },
+        ),
+        (
+            "claude-haiku-5-5",
+            ModelPricing {
+                input: 0.1,
+                output: 0.5,
+                cache_read: 0.01,
+                cache_write: 0.125,
             },
         ),
         // Standard short context, 30m cache write (2026-12-13):
@@ -97,12 +124,57 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
             },
         ),
         (
+            "gpt-6.2-astra",
+            ModelPricing {
+                input: 8.0,
+                output: 40.0,
+                cache_read: 0.4,
+                cache_write: 10.0,
+            },
+        ),
+        (
+            "gpt-6.2-sol",
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 2.5,
+            },
+        ),
+        (
+            "gpt-6-astra",
+            ModelPricing {
+                input: 10.0,
+                output: 50.0,
+                cache_read: 1.0,
+                cache_write: 12.5,
+            },
+        ),
+        (
+            "gpt-6-sol",
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.2,
+                cache_write: 2.5,
+            },
+        ),
+        (
             "gpt-5.6-sol",
             ModelPricing {
                 input: 5.0,
                 output: 30.0,
                 cache_read: 0.5,
                 cache_write: 6.25,
+            },
+        ),
+        (
+            "gpt-5.6-luna",
+            ModelPricing {
+                input: 0.2,
+                output: 1.2,
+                cache_read: 0.02,
+                cache_write: 0.25,
             },
         ),
         (
@@ -187,11 +259,38 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
             },
         ),
         (
+            "gemini-4-carbon",
+            ModelPricing {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.20,
+                cache_write: 0.0,
+            },
+        ),
+        (
             "gemini-4-argon",
             ModelPricing {
                 input: 2.0,
                 output: 10.0,
                 cache_read: 0.10,
+                cache_write: 0.0,
+            },
+        ),
+        (
+            "gemini-4-hydrogen",
+            ModelPricing {
+                input: 1.5,
+                output: 7.5,
+                cache_read: 0.075,
+                cache_write: 0.0,
+            },
+        ),
+        (
+            "gemini-helium",
+            ModelPricing {
+                input: 1.5,
+                output: 7.5,
+                cache_read: 0.075,
                 cache_write: 0.0,
             },
         ),
@@ -244,13 +343,29 @@ pub fn load_overrides(path: &Path) -> HashMap<String, ModelPricing> {
         .collect()
 }
 
+/// Exact match first; for Gemini models, fall back to the base model by stripping `-tiered`.
+pub fn lookup<'a>(
+    model: &str,
+    table: &'a HashMap<String, ModelPricing>,
+) -> Option<&'a ModelPricing> {
+    table.get(model).or_else(|| {
+        if model.starts_with("gemini-") {
+            model
+                .strip_suffix("-tiered")
+                .and_then(|base| table.get(base))
+        } else {
+            None
+        }
+    })
+}
+
 /// Cost of one model's category breakdown, in USD. `None` when unpriced.
 pub fn cost(
     model: &str,
     categories: &BTreeMap<String, u64>,
     table: &HashMap<String, ModelPricing>,
 ) -> Option<f64> {
-    let pricing = table.get(model)?;
+    let pricing = lookup(model, table)?;
     Some(
         categories
             .iter()
@@ -276,7 +391,7 @@ pub fn total(
 ) -> CostTotal {
     let mut result = CostTotal::default();
     for (model, categories) in usage {
-        let Some(pricing) = table.get(model) else {
+        let Some(pricing) = lookup(model, table) else {
             result.unpriced.insert(model.clone());
             continue;
         };
@@ -355,9 +470,36 @@ mod tests {
         let table = built_in();
         assert_eq!(table["claude-fable-5"].input, 10.0);
         assert_eq!(table["claude-fable-5"].output, 50.0);
+        assert_eq!(
+            table["claude-opus-5-5"],
+            ModelPricing {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.2,
+                cache_write: 5.0,
+            }
+        );
         assert_eq!(table["claude-opus-5"].input, 5.0);
         assert_eq!(table["claude-opus-5"].cache_write, 6.25);
+        assert_eq!(
+            table["claude-sonnet-5-5"],
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 2.5,
+            }
+        );
         assert_eq!(table["claude-sonnet-5"].output, 15.0);
+        assert_eq!(
+            table["claude-haiku-5-5"],
+            ModelPricing {
+                input: 0.1,
+                output: 0.5,
+                cache_read: 0.01,
+                cache_write: 0.125,
+            }
+        );
         assert_eq!(
             table["gpt-6.3-astra"],
             ModelPricing {
@@ -367,7 +509,80 @@ mod tests {
                 cache_write: 10.0,
             }
         );
+        assert_eq!(
+            table["gpt-6.2-astra"],
+            ModelPricing {
+                input: 8.0,
+                output: 40.0,
+                cache_read: 0.4,
+                cache_write: 10.0,
+            }
+        );
+        assert_eq!(
+            table["gpt-6.2-sol"],
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.1,
+                cache_write: 2.5,
+            }
+        );
+        assert_eq!(
+            table["gpt-6-astra"],
+            ModelPricing {
+                input: 10.0,
+                output: 50.0,
+                cache_read: 1.0,
+                cache_write: 12.5,
+            }
+        );
+        assert_eq!(
+            table["gpt-6-sol"],
+            ModelPricing {
+                input: 2.0,
+                output: 10.0,
+                cache_read: 0.2,
+                cache_write: 2.5,
+            }
+        );
         assert_eq!(table["gpt-5.6-sol"].output, 30.0);
+        assert_eq!(
+            table["gpt-5.6-luna"],
+            ModelPricing {
+                input: 0.2,
+                output: 1.2,
+                cache_read: 0.02,
+                cache_write: 0.25,
+            }
+        );
+        assert_eq!(
+            table["gemini-4-carbon"],
+            ModelPricing {
+                input: 4.0,
+                output: 20.0,
+                cache_read: 0.20,
+                cache_write: 0.0,
+            }
+        );
+        assert_eq!(
+            table["gemini-4-hydrogen"],
+            ModelPricing {
+                input: 1.5,
+                output: 7.5,
+                cache_read: 0.075,
+                cache_write: 0.0,
+            }
+        );
+        assert_eq!(
+            table["gemini-helium"],
+            ModelPricing {
+                input: 1.5,
+                output: 7.5,
+                cache_read: 0.075,
+                cache_write: 0.0,
+            }
+        );
+        assert!(!table.contains_key("codex-auto-review"));
     }
 
     #[test]
@@ -466,5 +681,108 @@ mod tests {
         assert_eq!(format_cost(0.42), "$0.42");
         assert_eq!(format_cost(53.5), "$53.50");
         assert_eq!(format_cost(1234.56), "$1235");
+    }
+
+    #[test]
+    fn lookup_resolves_tiered_suffix_and_prefers_exact_override() {
+        let mut table = built_in();
+        assert_eq!(
+            lookup("gemini-4-hydrogen-tiered", &table),
+            table.get("gemini-4-hydrogen")
+        );
+        assert_eq!(
+            lookup("gemini-helium-tiered", &table),
+            table.get("gemini-helium")
+        );
+        assert_eq!(lookup("codex-auto-review-tiered", &table), None);
+
+        let tiered_cost = cost(
+            "gemini-4-hydrogen-tiered",
+            &categories(&[("input", 1_000_000), ("output", 1_000_000)]),
+            &table,
+        );
+        assert!((tiered_cost.unwrap() - 9.0).abs() < 1e-9);
+
+        let custom = ModelPricing {
+            input: 9.0,
+            output: 45.0,
+            cache_read: 0.9,
+            cache_write: 0.0,
+        };
+        table.insert("gemini-4-hydrogen-tiered".to_string(), custom);
+        assert_eq!(lookup("gemini-4-hydrogen-tiered", &table), Some(&custom));
+    }
+
+    #[test]
+    fn parsed_tiered_gemini_model_keeps_key_and_respects_fallback_and_override() {
+        let jsonl = r#"{"step_index": 1, "type": "PLANNER_RESPONSE", "created_at": "2026-11-25T02:19:29Z", "model": "gemini-4-hydrogen-tiered-high", "input_tokens": 1000000, "cache_read_tokens": 0, "output_tokens": 0}"#;
+        let events = crate::source::local::sessions::parse_gemini_file(jsonl);
+        assert_eq!(events.len(), 1);
+        let (_, ref model, _, ref categories) = events[0];
+        assert_eq!(model, "gemini-4-hydrogen-tiered");
+
+        let built_in_table = built_in();
+        let fallback_cost = cost(model, categories, &built_in_table).unwrap();
+        assert!((fallback_cost - 1.5).abs() < 1e-9);
+        let usage: HashMap<String, HashMap<String, u64>> = [(
+            model.clone(),
+            categories.iter().map(|(k, v)| (k.clone(), *v)).collect(),
+        )]
+        .into_iter()
+        .collect();
+        let fallback_total = total(&usage, &built_in_table);
+        assert!((fallback_total.cost - 1.5).abs() < 1e-9);
+        assert!(fallback_total.unpriced.is_empty());
+
+        let dir = std::env::temp_dir().join(format!("elink-tiered-e2e-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("pricing.json");
+        std::fs::write(
+            &path,
+            r#"{"gemini-4-hydrogen-tiered": {"input": 9.0, "output": 45.0, "cache_read": 0.9, "cache_write": 0.0}}"#,
+        )
+        .unwrap();
+        let override_table = table(&path);
+        let override_cost = cost(model, categories, &override_table).unwrap();
+        assert!((override_cost - 9.0).abs() < 1e-9);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tiered_fallback_applies_only_to_gemini_models() {
+        let mut table = built_in();
+        table.insert(
+            "private-model".to_string(),
+            ModelPricing {
+                input: 1.0,
+                output: 2.0,
+                cache_read: 0.1,
+                cache_write: 0.2,
+            },
+        );
+
+        assert_eq!(lookup("gpt-6.3-astra-tiered", &table), None);
+        assert_eq!(lookup("private-model-tiered", &table), None);
+
+        let mut usage: HashMap<String, HashMap<String, u64>> = HashMap::new();
+        usage.insert(
+            "gpt-6.3-astra-tiered".into(),
+            [("input".to_string(), 1_000_000u64)].into_iter().collect(),
+        );
+        usage.insert(
+            "private-model-tiered".into(),
+            [("input".to_string(), 1_000_000u64)].into_iter().collect(),
+        );
+        let result = total(&usage, &table);
+        assert_eq!(result.cost, 0.0);
+        assert_eq!(
+            result.unpriced,
+            [
+                "gpt-6.3-astra-tiered".to_string(),
+                "private-model-tiered".to_string(),
+            ]
+            .into_iter()
+            .collect()
+        );
     }
 }

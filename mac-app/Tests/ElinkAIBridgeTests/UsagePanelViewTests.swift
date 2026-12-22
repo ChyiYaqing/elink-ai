@@ -535,6 +535,46 @@ final class UsagePanelViewTests: XCTestCase {
             XCTAssertLessThanOrEqual(frame.maxX, 228.5)
         }
     }
+
+    func testCostSummaryUnpricedModelsAndProviderCardTooltip() {
+        let now = StatusService.aggregationCalendar.date(
+            from: DateComponents(year: 2026, month: 12, day: 20, hour: 12)
+        )!
+        let today = StatusService.dayKey(now)
+        let rows = [
+            ModelCategoryUsage(day: today, provider: "gemini", model: "gemini-4-hydrogen-tiered",
+                               category: "input", tokens: 1_000_000),
+            ModelCategoryUsage(day: today, provider: "codex", model: "zeta-preview",
+                               category: "input", tokens: 100),
+            ModelCategoryUsage(day: today, provider: "codex", model: "codex-auto-review",
+                               category: "input", tokens: 200),
+            ModelCategoryUsage(day: today, provider: "codex", model: "codex-auto-review",
+                               category: "output", tokens: 300),
+        ]
+        let summary = UsageStats.costSummary(rows: rows, now: now, table: Pricing.builtIn)
+        XCTAssertEqual(summary.todayCost, 1.5, accuracy: 0.000_001)
+        XCTAssertTrue(summary.hasUnpriced)
+        XCTAssertEqual(summary.unpricedModels, ["codex-auto-review", "zeta-preview"])
+
+        XCTAssertEqual(
+            ProviderCard.unpricedTooltip(for: summary),
+            "以下模型没有定价，未计入金额：codex-auto-review、zeta-preview"
+        )
+        XCTAssertEqual(
+            ProviderCard.unpricedTooltip(for: CostSummary(hasUnpriced: true)),
+            "有模型没有定价，未计入金额"
+        )
+
+        UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.defaultsKey)
+        XCTAssertEqual(
+            ProviderCard.unpricedTooltip(for: summary),
+            "Unpriced models excluded from cost: codex-auto-review, zeta-preview"
+        )
+        XCTAssertEqual(
+            ProviderCard.unpricedTooltip(for: CostSummary(hasUnpriced: true)),
+            "Some models have no pricing and are not counted"
+        )
+    }
 }
 
 extension NSView {
