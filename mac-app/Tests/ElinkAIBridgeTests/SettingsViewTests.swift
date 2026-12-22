@@ -151,6 +151,139 @@ final class SettingsViewTests: XCTestCase {
     }
 
     @MainActor
+    func testBehaviorPickersDoNotTruncateAndFitAcrossWidths() throws {
+        let enhancedAttr = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let previousEnhanced = NSApplication.shared.accessibilityAttributeValue(enhancedAttr)
+        NSApplication.shared.accessibilitySetValue(kCFBooleanTrue, forAttribute: enhancedAttr)
+        defer {
+            NSApplication.shared.accessibilitySetValue(previousEnhanced ?? kCFBooleanFalse, forAttribute: enhancedAttr)
+        }
+
+        func stringValue(_ obj: NSObject, _ selector: Selector) -> String? {
+            guard obj.responds(to: selector) else { return nil }
+            return obj.perform(selector)?.takeUnretainedValue() as? String
+        }
+        func frameValue(_ obj: NSObject) -> NSRect {
+            if let rect = (obj.value(forKey: "accessibilityFrame") as? NSValue)?.rectValue, !rect.isEmpty {
+                return rect
+            }
+            if let pos = (obj.accessibilityAttributeValue(.position) as? NSValue)?.pointValue,
+               let sz = (obj.accessibilityAttributeValue(.size) as? NSValue)?.sizeValue {
+                return NSRect(origin: pos, size: sz)
+            }
+            return .zero
+        }
+
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            let expectedSelections = [
+                tr("关闭最后一个窗口", "Close last window"): tr("保留在菜单栏后台运行", "Keep running in menu bar"),
+                tr("Dock 图标", "Dock icon"): tr("仅在窗口打开时显示", "Show while windows are open"),
+            ]
+            for size in [NSSize(width: 826, height: 620), NSSize(width: 586, height: 500)] {
+                let host = NSHostingView(rootView: settings(.general))
+                let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: .borderless,
+                                      backing: .buffered, defer: false)
+                defer {
+                    window.orderOut(nil)
+                    window.contentView = nil
+                }
+                window.contentView = host
+                host.frame = NSRect(origin: .zero, size: size)
+                window.orderBack(nil)
+                host.layoutSubtreeIfNeeded()
+                host.displayIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+
+                var popups: [(label: String, value: String, frame: NSRect)] = []
+                var visited = Set<ObjectIdentifier>()
+                func collect(_ element: AnyObject) {
+                    let id = ObjectIdentifier(element)
+                    guard visited.insert(id).inserted else { return }
+                    if let obj = element as? NSObject {
+                        let role = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityRole))
+                        if role == NSAccessibility.Role.popUpButton.rawValue
+                            || role == NSAccessibility.Role.menuButton.rawValue {
+                            let label = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityLabel))
+                                ?? stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityTitle))
+                                ?? ""
+                            let value = stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityValue))
+                                ?? stringValue(obj, #selector(NSAccessibilityProtocol.accessibilityTitle))
+                                ?? ""
+                            let frame = frameValue(obj)
+                            if !frame.isEmpty {
+                                popups.append((label: label, value: value, frame: frame))
+                            }
+                        }
+                        let childrenSel = #selector(NSAccessibilityProtocol.accessibilityChildren)
+                        if obj.responds(to: childrenSel),
+                           let children = obj.perform(childrenSel)?.takeUnretainedValue() as? [Any] {
+                            for child in children { collect(child as AnyObject) }
+                        }
+                    }
+                    if let view = element as? NSView {
+                        for subview in view.subviews { collect(subview) }
+                    }
+                }
+                collect(host)
+
+                for (label, selectedTitle) in expectedSelections {
+                    let match = try XCTUnwrap(
+                        popups.first { $0.label.contains(label) || $0.value.contains(selectedTitle) },
+                        "Missing behavior picker '\(label)' / '\(selectedTitle)' at \(language) \(size): \(popups)"
+                    )
+                    XCTAssertGreaterThanOrEqual(match.frame.minX, window.frame.minX - 0.5, "\(language) \(size)")
+                    XCTAssertLessThanOrEqual(match.frame.maxX, window.frame.maxX + 0.5, "\(language) \(size)")
+
+                    let textWidth = NSAttributedString(
+                        string: selectedTitle,
+                        attributes: [.font: NSFont.systemFont(ofSize: 13)]
+                    ).size().width
+                    // macOS popup button needs text width + chevron + horizontal padding (~28pt).
+                    XCTAssertGreaterThanOrEqual(
+                        match.frame.width,
+                        textWidth + 28,
+                        "Picker '\(selectedTitle)' appears truncated at \(language) \(size): width=\(match.frame.width), textWidth=\(textWidth)"
+                    )
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testLighthousePlaceholderFitsWithoutClippingAcrossWidths() throws {
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            for size in [NSSize(width: 826, height: 620), NSSize(width: 640, height: 600), NSSize(width: 586, height: 500)] {
+                let host = render(settings(.network), size: size)
+                let field = try XCTUnwrap(
+                    host.descendants.compactMap { $0 as? NSTextField }
+                        .first { $0.placeholderString?.contains("Lighthouse") == true },
+                    "\(language) \(size)"
+                )
+                let frame = host.convert(field.bounds, from: field)
+                XCTAssertGreaterThanOrEqual(frame.minX, 0, "\(language) \(size)")
+                XCTAssertLessThanOrEqual(frame.maxX, size.width, "\(language) \(size)")
+
+                let placeholder = try XCTUnwrap(field.placeholderString)
+                let font = field.font ?? NSFont.monospacedSystemFont(ofSize: 11, weight: .regular)
+                let placeholderWidth = NSAttributedString(string: placeholder, attributes: [.font: font]).size().width
+                let textRect = field.cell?.titleRect(forBounds: field.bounds) ?? field.bounds.insetBy(dx: 6, dy: 0)
+                XCTAssertGreaterThanOrEqual(
+                    textRect.width,
+                    placeholderWidth,
+                    "Lighthouse placeholder '\(placeholder)' clipped at \(language) \(size): textRect=\(textRect.width), placeholder=\(placeholderWidth)"
+                )
+                XCTAssertGreaterThanOrEqual(
+                    field.frame.width,
+                    placeholderWidth + 12,
+                    "Lighthouse field too narrow for placeholder '\(placeholder)' at \(language) \(size): field=\(field.frame.width), placeholder=\(placeholderWidth)"
+                )
+            }
+        }
+    }
+
+    @MainActor
     func testGlobalShortcutControlsAndSelection() throws {
         let view = settings(.general)
         let model = view.windowModel

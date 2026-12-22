@@ -247,11 +247,9 @@ struct SettingsView: View {
 
     private func behaviorSettings(_ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                Text(tr("关闭最后一个窗口", "Close last window"))
-                    .font(.system(size: 13, weight: .medium))
-                Spacer(minLength: 8)
-                Picker(tr("关闭最后一个窗口", "Close last window"), selection: Binding(
+            behaviorPickerRow(
+                title: tr("关闭最后一个窗口", "Close last window"),
+                picker: Picker(tr("关闭最后一个窗口", "Close last window"), selection: Binding(
                     get: { windowModel.windowCloseBehavior },
                     set: windowModel.selectWindowCloseBehavior
                 )) {
@@ -259,14 +257,11 @@ struct SettingsView: View {
                     Text(tr("退出应用", "Quit app")).tag(WindowCloseBehavior.quitApp)
                 }
                 .labelsHidden()
-                .frame(maxWidth: 210, alignment: .trailing)
-            }
+            )
             Divider()
-            HStack(spacing: 8) {
-                Text(tr("Dock 图标", "Dock icon"))
-                    .font(.system(size: 13, weight: .medium))
-                Spacer(minLength: 8)
-                Picker(tr("Dock 图标", "Dock icon"), selection: Binding(
+            behaviorPickerRow(
+                title: tr("Dock 图标", "Dock icon"),
+                picker: Picker(tr("Dock 图标", "Dock icon"), selection: Binding(
                     get: { windowModel.dockVisibilityPolicy },
                     set: windowModel.selectDockVisibilityPolicy
                 )) {
@@ -274,10 +269,26 @@ struct SettingsView: View {
                     Text(tr("始终在 Dock 显示", "Always show in Dock")).tag(DockVisibilityPolicy.always)
                 }
                 .labelsHidden()
-                .frame(maxWidth: 210, alignment: .trailing)
-            }
+            )
         }
         .foregroundStyle(theme.textPrimary)
+    }
+
+    private func behaviorPickerRow<P: View>(title: String, picker: P) -> some View {
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .fixedSize()
+                Spacer(minLength: 8)
+                picker.fixedSize()
+            }
+            VStack(alignment: .leading, spacing: 6) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                picker.fixedSize()
+            }
+        }
     }
 
     private func launchSettings(_ theme: PanelTheme) -> some View {
@@ -879,13 +890,14 @@ struct SettingsView: View {
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
             }
-            HStack {
-                TextField(tr("Lighthouse 地址，例如 192.168.100.200:8767",
-                             "Lighthouse address, e.g. 192.168.100.200:8767"), text: $lighthouseDraft)
+            HStack(spacing: 8) {
+                TextField(tr("Lighthouse，如 192.168.100.200:8767",
+                             "Lighthouse: 192.168.100.200:8767"), text: $lighthouseDraft)
                     .textFieldStyle(.roundedBorder)
                     .font(.system(size: 11, design: .monospaced))
                     .onSubmit(saveLighthouse)
                 PillButton(title: tr("保存", "Save"), icon: "checkmark", theme: theme, action: saveLighthouse)
+                    .fixedSize()
             }
         }
     }
