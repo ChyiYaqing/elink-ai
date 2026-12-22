@@ -272,10 +272,11 @@ final class ProcessDiscovery {
     ///
     /// 超时改由只发 SIGKILL 的 timer source 兜底。SIGKILL 不可被忽略或阻塞，
     /// 子进程必死、管道必然 EOF，因此下面的阻塞读取必然返回。
-    func run(_ path: String, _ args: [String], timeout: TimeInterval) -> String? {
+    func run(_ path: String, _ args: [String], environment: [String: String]? = nil, timeout: TimeInterval) -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
+        if let environment { p.environment = environment }
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = Pipe()

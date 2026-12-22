@@ -40,35 +40,46 @@ enum SessionTerminal {
         }
     }
 
-    /// 挂在终端上、连着同一个服务的 herdr 界面进程；`--remote` 连的是别的机器，不算。
+    /// 挂在终端上、连着同一个服务的 herdr 界面进程。
     /// 命名会话的 socket 在 `sessions/<名字>/` 下，默认会话直接在配置目录里。
-    static func herdrClients(in ps: String, socket: String) -> [pid_t] {
+    static func herdrClients(in ps: String, socket: String,
+                             environment: (pid_t) -> [String: String] = environment) -> [pid_t] {
         let directory = URL(fileURLWithPath: socket).deletingLastPathComponent()
         let target = directory.deletingLastPathComponent().lastPathComponent == "sessions"
             ? directory.lastPathComponent : "default"
         return ps.split(whereSeparator: \.isNewline).compactMap { line in
             let parts = line.split(maxSplits: 2, whereSeparator: \.isWhitespace)
-            guard parts.count == 3, parts[1] != "??" else { return nil }
-            let command = parts[2].split(whereSeparator: \.isWhitespace)
-            guard command.first?.split(separator: "/").last == "herdr", !command.contains("--remote") else { return nil }
-            var name = "default"
-            if let flag = command.firstIndex(of: "--session"), flag + 1 < command.count {
-                name = String(command[flag + 1])
-            } else if command.count > 3, command[1] == "session", command[2] == "attach" {
-                name = String(command[3])
-            }
-            return name == target ? pid_t(parts[0]) : nil
+            guard parts.count == 3, parts[1] != "??", let pid = pid_t(parts[0]) else { return nil }
+            let command = parts[2].split(whereSeparator: \.isWhitespace).map(String.init)
+            guard command.first?.split(separator: "/").last == "herdr" else { return nil }
+            let fallback = environment(pid)["HERDR_SESSION"] ?? "default"
+            return clientSession(command.dropFirst(), fallback: fallback) == target ? pid : nil
         }
     }
 
+    /// 界面进程所连会话的名字。`--remote` 连的是别的机器，其他子命令没有界面，都返回 nil。
+    private static func clientSession(_ arguments: ArraySlice<String>, fallback: String) -> String? {
+        var arguments = arguments
+        var name = fallback
+        while let argument = arguments.popFirst() {
+            if argument == "--session", let value = arguments.popFirst() { name = value }
+            else if argument.hasPrefix("--session=") { name = String(argument.dropFirst("--session=".count)) }
+            else if argument == "session", arguments.popFirst() == "attach" { return arguments.first }
+            else if argument.hasPrefix("--remote") || !argument.hasPrefix("-") { return nil }
+        }
+        return name
+    }
+
     /// `KERN_PROCARGS2` 的布局：argc、可执行文件路径、若干 NUL、argc 个参数、环境变量。
+    /// 进程改短自己的标题后，参数和环境变量之间会多出一串 NUL。
     static func parseEnvironment(_ data: Data) -> [String: String] {
         guard data.count > 4 else { return [:] }
         let argc = Int(data.prefix(4).withUnsafeBytes { $0.loadUnaligned(as: Int32.self) })
         var rest = data.dropFirst(4)
         rest = rest.drop { $0 != 0 }.drop { $0 == 0 }
         var result: [String: String] = [:]
-        for field in rest.split(separator: 0, omittingEmptySubsequences: false).dropFirst(max(0, argc)) {
+        for field in rest.split(separator: 0, omittingEmptySubsequences: false)
+            .dropFirst(max(0, argc)).drop(while: \.isEmpty) {
             if field.isEmpty { break }
             let pair = String(decoding: field, as: UTF8.self).split(separator: "=", maxSplits: 1,
                                                                     omittingEmptySubsequences: false)
@@ -110,33 +121,19 @@ enum SessionTerminal {
     }
 
     private static func focus(_ pane: HerdrPane, using herdr: URL) -> Bool {
-        // 面板移到别的工作区后会换 ID，进程环境里还是旧的；`pane get` 认得旧 ID
-        guard let output = run(herdr, ["pane", "get", pane.id], socket: pane.socket),
-              let id = paneID(in: output) else { return false }
-        return run(herdr, ["agent", "focus", id], socket: pane.socket) != nil
-    }
-
-    static func paneID(in output: Data) -> String? {
-        let json = try? JSONSerialization.jsonObject(with: output) as? [String: Any]
-        let pane = (json?["result"] as? [String: Any])?["pane"] as? [String: Any]
-        return pane?["pane_id"] as? String
-    }
-
-    private static func run(_ herdr: URL, _ arguments: [String], socket: String) -> Data? {
-        let process = Process()
-        process.executableURL = herdr
-        process.arguments = arguments
-        process.environment = ProcessInfo.processInfo.environment.merging(["HERDR_SOCKET_PATH": socket]) { $1 }
-        let pipe = Pipe()
-        process.standardOutput = pipe
-        process.standardError = FileHandle.nullDevice
-        let done = DispatchSemaphore(value: 0)
-        process.terminationHandler = { _ in done.signal() }
-        guard (try? process.run()) != nil else { return nil }
-        guard done.wait(timeout: .now() + 3) == .success else {
-            process.terminate()
-            return nil
+        func run(_ arguments: [String]) -> String {
+            let environment = ProcessInfo.processInfo.environment.merging(["HERDR_SOCKET_PATH": pane.socket]) { $1 }
+            return ProcessDiscovery().run(herdr.path, arguments, environment: environment, timeout: 3) ?? ""
         }
-        return process.terminationStatus == 0 ? pipe.fileHandleForReading.readDataToEndOfFile() : nil
+        // 面板移到别的工作区后会换 ID，进程环境里还是旧的；`pane get` 认得旧 ID
+        guard let id = paneID(of: "pane", in: run(["pane", "get", pane.id])) else { return false }
+        return paneID(of: "agent", in: run(["agent", "focus", id])) == id
+    }
+
+    /// 出错时返回的是 `error`，没有 `result`。
+    static func paneID(of key: String, in output: String) -> String? {
+        let json = try? JSONSerialization.jsonObject(with: Data(output.utf8)) as? [String: Any]
+        let object = (json?["result"] as? [String: Any])?[key] as? [String: Any]
+        return object?["pane_id"] as? String
     }
 }

@@ -468,11 +468,14 @@ final class AgentSessionMonitorTests: XCTestCase {
         let environment = SessionTerminal.parseEnvironment(data)
         XCTAssertEqual(environment, ["HERDR_PANE_ID": "w8:pA", "EMPTY": "", "URL": "a=b", "HERDR_SOCKET_PATH": "/s"])
         XCTAssertEqual(SessionTerminal.HerdrPane(environment: environment)?.id, "w8:pA")
-        XCTAssertEqual(SessionTerminal.paneID(in: Data(#"{"id":"x","result":{"pane":{"pane_id":"w2:p2"}}}"#.utf8)), "w2:p2")
-        XCTAssertNil(SessionTerminal.paneID(in: Data(#"{"error":{"code":"pane_not_found"}}"#.utf8)))
+        XCTAssertEqual(SessionTerminal.paneID(of: "pane", in: #"{"id":"x","result":{"pane":{"pane_id":"w2:p2"}}}"#), "w2:p2")
+        XCTAssertNil(SessionTerminal.paneID(of: "pane", in: #"{"error":{"code":"pane_not_found"}}"#))
         XCTAssertNil(SessionTerminal.HerdrPane(environment: ["HERDR_SOCKET_PATH": "/s"]))
         XCTAssertNil(SessionTerminal.HerdrPane(environment: ["HERDR_PANE_ID": "--help", "HERDR_SOCKET_PATH": "/s"]))
         XCTAssertEqual(SessionTerminal.parseEnvironment(Data()), [:])
+        var renamed = Data(bytes: &argc, count: 4)
+        renamed.append(Data("/bin/node\0\0x\0\0\0\0\0HERDR_PANE_ID=w8:pA\0\0".utf8))
+        XCTAssertEqual(SessionTerminal.parseEnvironment(renamed), ["HERDR_PANE_ID": "w8:pA"], "进程改过标题")
     }
 
     func testHerdrClientsMatchTheSessionServer() {
@@ -483,10 +486,18 @@ final class AgentSessionMonitorTests: XCTestCase {
           13 ttys003 herdr --remote host
           14 ttys004 vim herdr
           15 ttys005 herdr session attach work
+          16 ttys006 herdr --session=work
+          17 ttys007 herdr --remote=host
+          18 ttys008 herdr agent wait w1:p1
+          19 ttys009 herdr
+          20 ttys010 herdr session list
         """
-        XCTAssertEqual(SessionTerminal.herdrClients(in: ps, socket: "/c/herdr/herdr.sock"), [11])
-        XCTAssertEqual(SessionTerminal.herdrClients(in: ps, socket: "/c/herdr/sessions/work/herdr.sock"), [12, 15])
-        XCTAssertEqual(SessionTerminal.herdrClients(in: ps, socket: "/c/herdr/sessions/other/herdr.sock"), [])
+        func clients(_ socket: String) -> [pid_t] {
+            SessionTerminal.herdrClients(in: ps, socket: socket) { $0 == 19 ? ["HERDR_SESSION": "work"] : [:] }
+        }
+        XCTAssertEqual(clients("/c/herdr/herdr.sock"), [11])
+        XCTAssertEqual(clients("/c/herdr/sessions/work/herdr.sock"), [12, 15, 16, 19])
+        XCTAssertEqual(clients("/c/herdr/sessions/other/herdr.sock"), [])
     }
 
     func testSessionGroupFollowsTheMostUrgentMember() {
