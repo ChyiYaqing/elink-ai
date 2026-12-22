@@ -151,8 +151,13 @@ struct AgentSession: Identifiable {
         if paths.count == 1 { projectDirectory = paths.first }
     }
 
-    // 混合判定：busy = 进程存活且正在对话；存活但安静视为空闲而非完成
-    var isBusy: Bool { isLive && Date().timeIntervalSince(lastActivity ?? lastModified) < 30 }
+    /// CLI 自己记录的本轮状态：true 还在跑，false 已停下，nil 没有记录。
+    var turnRunning: Bool?
+    /// 有记录就以记录为准：长命令执行期间不写 transcript，按写入时间会误判为空闲。
+    /// 没有记录时才退回“30 秒内有对话”的推测。
+    var isBusy: Bool {
+        isLive && (turnRunning ?? (Date().timeIntervalSince(lastActivity ?? lastModified) < 30))
+    }
     var anyLive: Bool { isLive || children.contains { $0.isLive } }
     var anyBusy: Bool { isBusy || children.contains { $0.isBusy } }
     var effectiveLastModified: Date { children.reduce(lastModified) { max($0, $1.lastModified) } }
@@ -164,6 +169,29 @@ struct AgentSession: Identifiable {
 
 // MARK: - 进程发现
 
+/// Claude Code 为每个进程维护的登记文件 `~/.claude/sessions/<pid>.json`。
+/// 这是未公开的内部格式，读不懂就当没有，由 cwd 回退兜底。
+struct ClaudeSessionRecord: Equatable {
+    let sessionID: String
+    let turnRunning: Bool?
+
+    static let root = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent(".claude/sessions")
+
+    static func load(pid: String, root: URL = root) -> Self? {
+        guard let data = try? Data(contentsOf: root.appendingPathComponent("\(pid).json")),
+              let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let id = object["sessionId"] as? String, !id.isEmpty else { return nil }
+        let running: Bool?
+        switch object["status"] as? String {
+        case "busy": running = true
+        case "idle", "waiting": running = false
+        default: running = nil
+        }
+        return Self(sessionID: id, turnRunning: running)
+    }
+}
+
 final class ProcessDiscovery {
     // Claude Code 写完即关 transcript，lsof 通常看不到打开的 jsonl，
     // 回退到进程 cwd；Codex 持有 rollout 文件的 fd，路径路由始终可用。
@@ -174,9 +202,16 @@ final class ProcessDiscovery {
         let transcriptPath: String?
         var cwd: String?
         var antigravity = false
-        /// Gemini CLI 的会话身份：一个终端一个会话。它默认会派生一个共用
+        /// Claude 与 Gemini CLI 的会话身份：一个终端一个会话。它默认会派生一个共用
         /// 终端的 node 子进程，按 pid 算会把同一次启动算成两个。
         var tty = ""
+        var claudeRecord: ClaudeSessionRecord?
+    }
+
+    private let claudeRecord: (String) -> ClaudeSessionRecord?
+
+    init(claudeRecord: @escaping (String) -> ClaudeSessionRecord? = { ClaudeSessionRecord.load(pid: $0) }) {
+        self.claudeRecord = claudeRecord
     }
 
     // 高负载下 Process 启动开销可能超过短超时导致所有 agent 误判为死亡，
@@ -228,11 +263,17 @@ final class ProcessDiscovery {
             case .claude:
                 let files = paths(in: lsof, containing: "/.claude/projects/")
                 record(files, cwd)
+                if let record = claudeRecord(pid) {
+                    guard claimed.insert("claude#\(record.sessionID)").inserted else { continue }
+                    let path = files.first { $0.hasSuffix("/\(record.sessionID).jsonl") }
+                    out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty, claudeRecord: record))
+                    continue
+                }
                 let path = bestClaudeTranscript(in: files, cwd: cwd)
                 guard path != nil || cwd != nil else { continue }
                 // claim key：sessionID ?? tty —— 一个终端对应一个会话
                 guard claimed.insert("claude:\(path ?? tty)").inserted else { continue }
-                out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
+                out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty))
             case .codex:
                 let files = paths(in: lsof, containing: "/.codex/sessions/")
                 record(files, cwd)
@@ -251,6 +292,11 @@ final class ProcessDiscovery {
                 if geminiByTTY[tty]?.transcriptPath != nil { continue }
                 geminiByTTY[tty] = Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty)
             }
+        }
+        // 同一终端已有登记的会话时，靠 cwd 匹配的是它的启动脚本或子进程
+        let registeredTTYs = Set(out.filter { $0.claudeRecord != nil }.map(\.tty))
+        out.removeAll {
+            $0.kind == .claude && $0.claudeRecord == nil && $0.transcriptPath == nil && registeredTTYs.contains($0.tty)
         }
         out += geminiByTTY.keys.sorted().compactMap { geminiByTTY[$0] }
         for i in out.indices {
@@ -434,7 +480,7 @@ final class SessionScanner {
     /// 内容不变就可以原样复用。只在所属监视器的串行队列上访问。
     private typealias TailInfo = (snippet: String, model: String, prompt: String,
                                   transcript: [TranscriptEntry], activity: Date?, rate: Double?,
-                                  metrics: SessionMetrics, directory: String?)
+                                  metrics: SessionMetrics, directory: String?, turn: (running: Bool, at: Date?)?)
     private var tailCache: [String: (size: Int, mtime: Date, pricing: [String: ModelPricing], info: TailInfo)] = [:]
     /// Gemini 会话文件的解析结果，同样按大小、mtime 与定价表复用。Gemini CLI 的 `.json`
     /// 会话是整份对话，长会话可达数 MB，不能每轮 poll 都整份重读。
@@ -477,11 +523,13 @@ final class SessionScanner {
     /// Gemini CLI 进程数；`antigravityLive` = Antigravity 进程数。它们是判活的唯一依据。
     func scan(live: Set<String>, claudeCwdCounts: [String: Int],
               geminiCwdCounts: [String: Int] = [:], antigravityLive: Int = 0,
+              claudeSessions: [String: Bool?] = [:],
               pricing: [String: ModelPricing] = Pricing.table()) -> [AgentSession] {
         let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < self.recentInterval }
         touched = []
         touchedSubagents = []
-        var sessions = scanClaude(live: live, cwdCounts: claudeCwdCounts, pricing: pricing).filter(recent)
+        var sessions = scanClaude(live: live, cwdCounts: claudeCwdCounts,
+                                  registered: claudeSessions, pricing: pricing).filter(recent)
             + groupCodex(scanCodex(live: live, pricing: pricing).filter(recent))
             + scanGemini(live: live, cwdCounts: geminiCwdCounts,
                          antigravityLive: antigravityLive, pricing: pricing).filter(recent)
@@ -1371,7 +1419,7 @@ final class SessionScanner {
         return out
     }
 
-    private func scanClaude(live: Set<String>, cwdCounts: [String: Int],
+    private func scanClaude(live: Set<String>, cwdCounts: [String: Int], registered: [String: Bool?],
                             pricing: [String: ModelPricing]) -> [AgentSession] {
         var out: [AgentSession] = []
         guard let projects = try? fm.contentsOfDirectory(at: claudeRoot, includingPropertiesForKeys: nil) else { return out }
@@ -1385,9 +1433,15 @@ final class SessionScanner {
             dated.sort { $0.1 > $1.1 }
             // cwd 回退：该项目目录下有 N 个 claude 进程，则最新 N 个 transcript
             // 判活（claude 不持有 transcript fd）
-            let liveByCwd = cwdCounts[proj.lastPathComponent] ?? 0
-            for (idx, (f, mtime)) in dated.enumerated() {
-                let isLive = live.contains(f.path) || idx < liveByCwd
+            var liveByCwd = cwdCounts[proj.lastPathComponent] ?? 0
+            for (f, mtime) in dated {
+                let turn = registered[f.deletingPathExtension().lastPathComponent]
+                var isLive = live.contains(f.path) || turn != nil
+                // 已确定归属的会话不占 cwd 回退的名额
+                if !isLive, liveByCwd > 0 {
+                    isLive = true
+                    liveByCwd -= 1
+                }
                 // 与 scan() 的过滤条件一致：反正会被丢弃的旧文件不读内容
                 if !isLive && Date().timeIntervalSince(mtime) >= recentInterval { continue }
                 let projName = proj.lastPathComponent.split(separator: "-").last.map(String.init) ?? proj.lastPathComponent
@@ -1401,6 +1455,7 @@ final class SessionScanner {
                 sess.tokensPerSecond = info.rate
                 sess.metrics = info.metrics
                 sess.isLive = isLive
+                sess.turnRunning = turn ?? nil
                 sess.children = claudeSubagents(sessionFile: f, parentLive: sess.isLive, pricing: pricing)
                 out.append(sess)
             }
@@ -1424,6 +1479,10 @@ final class SessionScanner {
             sess.tokensPerSecond = info.rate
             sess.metrics = info.metrics
             sess.isLive = live.contains(f.path)
+            // 轮次中途被杀的会话恢复后，结尾仍是未结束的轮次，静默太久就不再当作运行中
+            sess.turnRunning = info.turn.map {
+                $0.running && Date().timeIntervalSince($0.at ?? mtime) < Self.maxTurnSilence
+            }
             sess.projectDirectory = meta.directory
             sess.threadID = meta.id
             sess.parentID = meta.parentID
@@ -1486,6 +1545,39 @@ final class SessionScanner {
     /// SessionDetailView 最多保留的最近步骤数，避免超长会话撑爆 UI 与内存。
     static let maxInspectionSteps = 80
 
+    /// 实测 Codex 轮次内最长静默不到 10 分钟，留三倍余量。
+    static let maxTurnSilence: TimeInterval = 30 * 60
+
+    /// Codex 每轮开始和结束各写一条标记，最后一条决定当前是否在跑。长轮次的开始
+    /// 标记可能在几 MB 之前（实测最长 6.3 MB），所以窗口逐级放大，仍找不到就算未知。
+    /// `at` 是最后一条对话记录的时间：恢复会话时追加的设置记录不代表本轮还活着。
+    static func codexTurn(in fh: FileHandle, size: UInt64) -> (running: Bool, at: Date?)? {
+        let markers = ["task_started", "task_complete", "turn_aborted"].map { Data("\"type\":\"\($0)\"".utf8) }
+        func object(_ line: Data) -> [String: Any]? {
+            try? JSONSerialization.jsonObject(with: line) as? [String: Any]
+        }
+        func payloadType(_ object: [String: Any]) -> String? { (object["payload"] as? [String: Any])?["type"] as? String }
+        for window: UInt64 in [131_072, 1 << 20, 8 << 20] {
+            try? fh.seek(toOffset: size - min(size, window))
+            guard let data = try? fh.readToEnd() else { return nil }
+            var at: Date?
+            for line in data.split(separator: 0x0A).reversed() {
+                if at == nil, let record = object(line), payloadType(record) != "thread_settings_applied" {
+                    at = (record["timestamp"] as? String).flatMap(isoParser.date)
+                }
+                guard markers.contains(where: { line.range(of: $0) != nil }), let record = object(line),
+                      record["type"] as? String == "event_msg" else { continue }
+                switch payloadType(record) {
+                case "task_started": return (true, at)
+                case "task_complete", "turn_aborted": return (false, at)
+                default: continue
+                }
+            }
+            if size <= window { return nil }
+        }
+        return nil
+    }
+
     private func cachedTailInfo(of file: URL, kind: AgentKind, mtime: Date,
                                 pricing: [String: ModelPricing]) -> TailInfo {
         let path = file.path
@@ -1504,16 +1596,18 @@ final class SessionScanner {
                   pricing: [String: ModelPricing] = Pricing.builtIn)
         -> (snippet: String, model: String, prompt: String,
             transcript: [TranscriptEntry], activity: Date?, rate: Double?,
-            metrics: SessionMetrics, directory: String?) {
+            metrics: SessionMetrics, directory: String?, turn: (running: Bool, at: Date?)?) {
         var directory: String?
-        let empty = ("", "", "", [TranscriptEntry](), Date?.none, Double?.none, SessionMetrics(), String?.none)
+        let empty = ("", "", "", [TranscriptEntry](), Date?.none, Double?.none, SessionMetrics(), String?.none, (running: Bool, at: Date?)?.none)
         guard let fh = try? FileHandle(forReadingFrom: file) else { return empty }
         defer { try? fh.close() }
         let size = (try? fh.seekToEnd()) ?? 0
         let readLen: UInt64 = min(size, 131_072)
+        let turn = kind == .codex ? Self.codexTurn(in: fh, size: size) : nil
         try? fh.seek(toOffset: size - readLen)
-        guard let data = try? fh.readToEnd(),
-              let text = String(data: data, encoding: .utf8) else { return empty }
+        guard let data = try? fh.readToEnd() else { return empty }
+        // 窗口可能切在多字节字符中间，严格解码会让整段变空
+        let text = String(decoding: data, as: UTF8.self)
         var snippet = "", model = "", prompt = ""
         var transcript: [TranscriptEntry] = []
         var activity: Date?
@@ -1575,7 +1669,8 @@ final class SessionScanner {
                                             hasUnpricedModels: !parsed.unpriced.isEmpty)
         }
         metrics.isPartialWindow = isPartial
-        return (snippet, model, prompt, transcript, activity, outputRate(lines), metrics, directory)
+        return (snippet, model, prompt, transcript, activity, outputRate(lines), metrics, directory,
+                turn)
     }
 
     // MARK: - 会话指标与按需步骤明细
@@ -2448,6 +2543,8 @@ struct LivenessTracker {
     struct Result {
         var live = Set<String>()
         var claudeCwdCounts: [String: Int] = [:]
+        /// 有登记文件的 Claude 会话 ID → 本轮状态
+        var claudeSessions: [String: Bool?] = [:]
         /// 进程 cwd（原样）→ 该目录下未持有 transcript fd 的 Gemini CLI 进程数
         var geminiCwdCounts: [String: Int] = [:]
         /// 运行中的 Antigravity（`agy`）进程数
@@ -2455,6 +2552,11 @@ struct LivenessTracker {
     }
 
     private(set) var missCounts: [String: Int] = [:]
+    /// Claude 会话 ID → 最近一次读到的本轮状态，漏检宽限期内沿用
+    private var claudeTurns: [String: Bool] = [:]
+    /// 终端 → 其中 Claude 会话上次用的键。登记文件出现或消失会换键，旧键要立刻
+    /// 作废，否则宽限期里一个会话会算成两个存活会话。
+    private var claudeKeys: [String: String] = [:]
 
     /// Gemini CLI 按终端跟踪：同一个会话只保留最新的匹配方式（打开的会话文件，
     /// 或者没打开时的 cwd），宽限期也按终端算。按键跟踪时，会话在两种方式
@@ -2470,10 +2572,22 @@ struct LivenessTracker {
         var agyIndex = 0
         var geminiSeen: [String: GeminiMatch] = [:]
         for snap in snapshots {
+            var claudeKey: String?
+            defer {
+                if let claudeKey, !snap.tty.isEmpty {
+                    if let old = claudeKeys[snap.tty], old != claudeKey { missCounts[old] = nil }
+                    claudeKeys[snap.tty] = claudeKey
+                }
+            }
             if snap.kind == .gemini, !snap.antigravity {
                 if let path = snap.transcriptPath { geminiSeen[snap.tty] = .transcript(path) }
                 else if let cwd = snap.cwd { geminiSeen[snap.tty] = .cwd(cwd) }
+            } else if let record = snap.claudeRecord {
+                claudeKey = "claude#\(record.sessionID)"
+                seen.insert("claude#\(record.sessionID)")
+                claudeTurns[record.sessionID] = record.turnRunning
             } else if let path = snap.transcriptPath {
+                if snap.kind == .claude { claudeKey = path }
                 seen.insert(path)
             } else if snap.antigravity {
                 seen.insert("agy#\(agyIndex)")
@@ -2482,6 +2596,7 @@ struct LivenessTracker {
                 let key = "cwd#\(sanitizedClaudeProjectPath(cwd))"
                 let i = cwdIndex[key, default: 0]
                 cwdIndex[key] = i + 1
+                claudeKey = "\(key)#\(i)"
                 seen.insert("\(key)#\(i)")
             }
         }
@@ -2489,6 +2604,8 @@ struct LivenessTracker {
         for (p, n) in missCounts where !seen.contains(p) {
             if n + 1 >= 2 { missCounts.removeValue(forKey: p) } else { missCounts[p] = n + 1 }
         }
+        claudeKeys = claudeKeys.filter { missCounts[$0.value] != nil }
+        claudeTurns = claudeTurns.filter { missCounts["claude#\($0.key)"] != nil }
         for (tty, entry) in gemini where geminiSeen[tty] == nil {
             if entry.misses + 1 >= 2 { gemini.removeValue(forKey: tty) } else { gemini[tty]?.misses += 1 }
         }
@@ -2504,6 +2621,9 @@ struct LivenessTracker {
             if key.hasPrefix("cwd#") {
                 let encoded = String(key.dropFirst(4).split(separator: "#")[0])
                 result.claudeCwdCounts[encoded, default: 0] += 1
+            } else if key.hasPrefix("claude#") {
+                let id = String(key.dropFirst(7))
+                result.claudeSessions.updateValue(claudeTurns[id], forKey: id)
             } else if key.hasPrefix("agy#") {
                 result.antigravityCount += 1
             } else {
@@ -2515,6 +2635,8 @@ struct LivenessTracker {
 
     mutating func reset() {
         missCounts = [:]
+        claudeTurns = [:]
+        claudeKeys = [:]
         gemini = [:]
     }
 }
@@ -2571,7 +2693,8 @@ final class AgentSessionMonitor {
             var sessions = self.scanner.scan(live: tracked.live,
                                              claudeCwdCounts: tracked.claudeCwdCounts,
                                              geminiCwdCounts: tracked.geminiCwdCounts,
-                                             antigravityLive: tracked.antigravityCount)
+                                             antigravityLive: tracked.antigravityCount,
+                                             claudeSessions: tracked.claudeSessions)
             for index in sessions.indices { sessions[index].resolveDirectory(from: snapshots) }
             DispatchQueue.main.async { [sessions] in completion(sessions) }
         }
