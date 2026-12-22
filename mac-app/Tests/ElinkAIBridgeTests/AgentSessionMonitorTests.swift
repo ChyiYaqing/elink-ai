@@ -383,6 +383,26 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(CompactPopoverView.compactSessions(from: all, limit: 2).map(\.id), ["waiting", "working"])
     }
 
+    func testSessionGroupFollowsTheMostUrgentMember() {
+        func session(_ turn: SessionTurn?, live: Bool = true) -> AgentSession {
+            var s = AgentSession(id: UUID().uuidString, kind: .claude, title: "", snippet: "", model: "",
+                                 lastModified: Date().addingTimeInterval(-300))
+            s.isLive = live
+            s.turn = turn
+            return s
+        }
+        XCTAssertEqual(session(.needsYou).group, .needsYou)
+        XCTAssertEqual(session(.working).group, .working)
+        XCTAssertEqual(session(.idle).group, .open)
+        XCTAssertEqual(session(nil).group, .open)
+        XCTAssertEqual(session(.working, live: false).group, .recent)
+        var parent = session(.idle)
+        parent.children = [session(.working)]
+        XCTAssertEqual(parent.group, .working)
+        parent.children.append(session(.needsYou))
+        XCTAssertEqual(parent.group, .needsYou)
+    }
+
     func testBridgeSummaryKeepsTheMostRecentSessionsWhenOneIsWaiting() {
         let sessions = (0..<4).map { i -> AgentSession in
             var s = AgentSession(id: "/\(i)", kind: .claude, title: "\(i)", snippet: "", model: "",

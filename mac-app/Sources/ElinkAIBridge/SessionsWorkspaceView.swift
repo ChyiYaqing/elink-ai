@@ -7,14 +7,20 @@ struct SessionsWorkspaceView: View {
     @State private var liveOnly = false
     @State private var expanded = Set<String>()
 
-    func roots(liveOnly: Bool) -> [AgentSession] {
+    /// 每个会话只归组一次：没有状态记录的会话按时间推测，分别过滤可能在边界上同时落进两组。
+    func sections(liveOnly: Bool) -> [(group: SessionGroup, members: [AgentSession])] {
         guard model.agentSessionsEnabled else { return [] }
-        guard liveOnly else { return model.agentSessions }
-        return model.agentSessions.filter(\.anyLive).map { session in
+        let sessions = liveOnly ? model.agentSessions.filter(\.anyLive).map { session in
             var root = session
             root.children = session.children.filter(\.isLive)
             return root
-        }
+        } : model.agentSessions
+        let groups = Dictionary(grouping: sessions, by: \.group)
+        return SessionGroup.allCases.compactMap { group in groups[group].map { (group, $0) } }
+    }
+
+    func roots(liveOnly: Bool) -> [AgentSession] {
+        sections(liveOnly: liveOnly).flatMap(\.members)
     }
 
     private func session(_ id: String, in roots: [AgentSession]) -> AgentSession? {
@@ -51,13 +57,14 @@ struct SessionsWorkspaceView: View {
     }
 
     var body: some View {
-        let roots = roots(liveOnly: liveOnly)
+        let sections = sections(liveOnly: liveOnly)
+        let roots = sections.flatMap(\.members)
         let selected = selectedSession(in: roots)
         HStack(spacing: 12) {
             VStack(spacing: 12) {
                 Picker(tr("筛选会话", "Filter sessions"), selection: $liveOnly) {
                     Text(tr("全部", "All")).tag(false)
-                    Text(tr("运行中", "Live")).tag(true)
+                    Text(tr("在线", "Live")).tag(true)
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
@@ -68,12 +75,20 @@ struct SessionsWorkspaceView: View {
                         model.onOpenSettings?(.advanced)
                     }
                 } else if roots.isEmpty {
-                    Text(liveOnly ? tr("暂无运行中的会话", "No live sessions") : tr("暂无会话", "No sessions yet"))
+                    Text(liveOnly ? tr("暂无在线会话", "No live sessions") : tr("暂无会话", "No sessions yet"))
                 } else {
                     ScrollView {
                         LazyVStack(alignment: .leading, spacing: 6) {
-                            ForEach(roots) { root in
-                                group(root, selectedID: selected?.id)
+                            ForEach(sections, id: \.group) { section in
+                                Text(verbatim: "\(section.group.title) \(section.members.count)")
+                                    .font(.system(size: 11, weight: .semibold))
+                                    .foregroundStyle(section.group == .needsYou ? theme.statusWarning : theme.textSecondary)
+                                    .padding(.horizontal, 8)
+                                    .padding(.top, 4)
+                                    .accessibilityAddTraits(.isHeader)
+                                ForEach(section.members) { root in
+                                    group(root, selectedID: selected?.id)
+                                }
                             }
                         }
                     }
