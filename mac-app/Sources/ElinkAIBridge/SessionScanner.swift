@@ -453,9 +453,8 @@ final class SessionScanner {
         case ("agent_message", _), ("item_completed", "AgentMessage"): role = .assistant
         default: return nil
         }
-        if let text = payload["message"] as? String { return (role, text) }
-        guard let content = item?["content"] as? [[String: Any]] else { return nil }
-        let text = content.compactMap { $0["text"] as? String }.joined()
+        let parts = (item?["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }
+        guard let text = payload["message"] as? String ?? parts?.joined() else { return nil }
         return (role, role == .user ? questionReply(text) ?? text : text)
     }
 
@@ -465,10 +464,12 @@ final class SessionScanner {
         guard let open = text.range(of: "<" + tag),
               let close = text.range(of: "</" + tag, options: .backwards, range: open.upperBound..<text.endIndex),
               text[..<open.lowerBound].allSatisfy(\.isWhitespace),
+              text[close.upperBound...].allSatisfy(\.isWhitespace),
               let replies = try? JSONSerialization.jsonObject(
                 with: Data(text[open.upperBound..<close.lowerBound].utf8)) as? [[String: Any]]
         else { return nil }
-        return replies.compactMap { $0["answer"] as? String }.joined(separator: "\n")
+        let answers = replies.compactMap { $0["answer"] as? String }.joined(separator: "\n")
+        return answers.allSatisfy(\.isWhitespace) ? nil : answers
     }
 
     /// 若该行是用户消息则提取。
