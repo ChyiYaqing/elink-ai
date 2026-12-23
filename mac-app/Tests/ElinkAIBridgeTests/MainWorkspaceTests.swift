@@ -207,7 +207,7 @@ final class MainWorkspaceTests: XCTestCase {
             } while !done() && Date() < deadline
         }
         func isAtBottom() -> Bool { abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) <= 1 }
-        settleLayout(until: isAtBottom)
+        settleLayout { document.bounds.height > scroll.contentSize.height && isAtBottom() }
         let height = document.bounds.height
         XCTAssertGreaterThan(height, scroll.contentSize.height)
         XCTAssertEqual(scroll.documentVisibleRect.maxY, height, accuracy: 1)
@@ -231,11 +231,13 @@ final class MainWorkspaceTests: XCTestCase {
         let viewport = scroll.contentSize.height
         let metrics = SessionMetrics(contextTokens: 42000, contextWindow: 200000)
         try XCTUnwrap(complete)(SessionInspection(metrics: metrics, steps: []))
-        settleLayout { scroll.contentSize.height < viewport && (scrollUpBeforeInspection || isAtBottom()) }
+        settleLayout { scroll.contentSize.height < viewport }
         XCTAssertLessThan(scroll.contentSize.height, viewport)
         if scrollUpBeforeInspection {
+            settleLayout()  // 多转一轮，让不该发生的滚动有机会暴露出来
             XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
         } else {
+            settleLayout(until: isAtBottom)
             XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
         }
     }
