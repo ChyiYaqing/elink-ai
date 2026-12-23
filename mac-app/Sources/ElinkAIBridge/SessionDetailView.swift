@@ -35,6 +35,7 @@ struct SessionDetailView: View {
     @State private var userSelectedTab = false
     @State private var initialContextScrollPending = true
     @State private var terminalNotFound = false
+    @State private var expandedTools: Set<String> = []
 
     init(session: AgentSession, theme: PanelTheme,
          loadInspection: @escaping (AgentSession, @escaping (SessionInspection) -> Void) -> Void,
@@ -99,6 +100,7 @@ struct SessionDetailView: View {
             userSelectedTab = false
             tab = Self.defaultTab(for: session)
             onlyAnomalies = false
+            expandedTools = []
             inspection = nil
             refresh(isVisible: isVisible)
         }
@@ -420,8 +422,37 @@ struct SessionDetailView: View {
     }
 
     private func toolRow(_ entry: TranscriptEntry) -> some View {
+        let expanded = expandedTools.contains(entry.id)
+        return VStack(alignment: .leading, spacing: 6) {
+            if let detail = entry.detail {
+                Button {
+                    expandedTools.formSymmetricDifference([entry.id])
+                } label: {
+                    toolSummary(entry, marker: expanded ? "▾ " : "▸ ")
+                }
+                .buttonStyle(.plain)
+                .accessibilityValue(expanded ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
+                if expanded {
+                    Text(detail)
+                        .foregroundStyle(theme.textSecondary)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            } else {
+                toolSummary(entry, marker: "")
+                    .textSelection(.enabled)
+            }
+        }
+        .font(.system(size: 11, design: .monospaced))
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 10)
+        .padding(.vertical, 5)
+        .background(theme.glassBackground, in: RoundedRectangle(cornerRadius: 6))
+    }
+
+    private func toolSummary(_ entry: TranscriptEntry, marker: String) -> some View {
         HStack(alignment: .firstTextBaseline, spacing: 6) {
-            Text("▸ \(entry.title)")
+            Text(marker + entry.title)
                 .fontWeight(.semibold)
                 .foregroundStyle(theme.textSecondary)
                 .lineLimit(1)
@@ -431,12 +462,8 @@ struct SessionDetailView: View {
                 .lineLimit(2)
                 .truncationMode(.middle)
         }
-        .font(.system(size: 11, design: .monospaced))
-        .textSelection(.enabled)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
-        .background(theme.glassBackground, in: RoundedRectangle(cornerRadius: 6))
+        .contentShape(Rectangle())
     }
 
     @ViewBuilder

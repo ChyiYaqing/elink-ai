@@ -305,6 +305,8 @@ final class SessionScanner {
         let text = String(decoding: data, as: UTF8.self)
         var snippet = "", model = "", prompt = ""
         var transcript: [TranscriptEntry] = []
+        // 倒着读，输出总是先于它对应的调用出现
+        var toolOutputs: [String: String] = [:]
         var activity: Date?
         let lines = text.split(separator: "\n")
         for line in lines.reversed() {
@@ -321,7 +323,7 @@ final class SessionScanner {
                 if snippet.isEmpty, let s = extractText(obj) { snippet = s }
                 if prompt.isEmpty, let p = extractUserPrompt(obj) { prompt = p }
                 if transcript.count < Self.maxTranscriptEntries {
-                    transcript.insert(contentsOf: transcriptRows(obj), at: 0)
+                    transcript.insert(contentsOf: transcriptRows(obj, outputs: &toolOutputs), at: 0)
                 }
                 // "system" 条目（away_summary、压缩记录等）是内部维护，不算活动
                 if activity == nil, let ty = obj["type"] as? String,
@@ -334,11 +336,7 @@ final class SessionScanner {
                 && transcript.count >= Self.maxTranscriptEntries { break }
         }
         transcript = Array(transcript.suffix(Self.maxTranscriptEntries))
-        // 滚动区靠 id 定位，同一条在两次 poll 之间必须拿到同一个 id
-        transcript = transcript.enumerated().map { i, e in
-            TranscriptEntry(id: "\(i)|\(e.role)|\(e.title)|\(e.text.prefix(24))",
-                            role: e.role, title: e.title, text: e.text)
-        }
+        transcript = Self.identified(transcript)
         if model.isEmpty, size > readLen {
             // 长 transcript 里模型名可能只出现在开头 —— 补查文件头
             try? fh.seek(toOffset: 0)
@@ -462,8 +460,8 @@ final class SessionScanner {
 
     /// 把一行 transcript 展开成滚动区里的若干行。一条 Claude assistant 条目
     /// 可以同时含文本块和工具块，因此返回数组而不是单条。
-    /// id 留空，由 `tailInfo` 定位完最终顺序后统一编号。
-    private func transcriptRows(_ obj: [String: Any]) -> [TranscriptEntry] {
+    /// 工具行的 id 用调用 id，其余留空，由 `tailInfo` 定位完最终顺序后统一编号。
+    private func transcriptRows(_ obj: [String: Any], outputs: inout [String: String]) -> [TranscriptEntry] {
         func row(_ role: TranscriptEntry.Role, _ title: String, _ text: String) -> TranscriptEntry {
             TranscriptEntry(id: "", role: role, title: title, text: text)
         }
@@ -483,7 +481,11 @@ final class SessionScanner {
                 // exec 的 input 是一段 JS，arguments 是 JSON；两者都只取开头当摘要
                 let name = (payload["name"] as? String) ?? "tool"
                 let raw = (payload["input"] as? String) ?? (payload["arguments"] as? String) ?? ""
-                return [row(.tool, name, oneLine(raw))]
+                let id = payload["call_id"] as? String ?? ""
+                return [TranscriptEntry(id: id, role: .tool, title: name, text: oneLine(raw),
+                                        detail: Self.toolDetail(raw, output: outputs.removeValue(forKey: id)))]
+            case "custom_tool_call_output", "function_call_output":
+                if let id = payload["call_id"] as? String { outputs[id] = Self.toolOutput(payload["output"]) }
             default:
                 return []
             }
@@ -497,6 +499,9 @@ final class SessionScanner {
             if let c = msg["content"] as? String, let t = cleanLong(c) { return [row(.user, "", t)] }
             // tool_result 是工具回填给模型的，不是用户说的话
             if let arr = msg["content"] as? [[String: Any]] {
+                for part in arr where part["type"] as? String == "tool_result" {
+                    if let id = part["tool_use_id"] as? String { outputs[id] = Self.toolOutput(part["content"]) }
+                }
                 return arr.compactMap { part in
                     guard part["type"] as? String == "text",
                           let s = part["text"] as? String, let t = cleanLong(s) else { return nil }
@@ -516,11 +521,51 @@ final class SessionScanner {
                 return row(.assistant, "", t)
             case "tool_use":
                 let name = (part["name"] as? String) ?? "tool"
-                return row(.tool, name, toolSummary(part["input"] as? [String: Any] ?? [:]))
+                let id = part["id"] as? String ?? "", input = part["input"] as? [String: Any] ?? [:]
+                return TranscriptEntry(id: id, role: .tool, title: name, text: toolSummary(input),
+                                       detail: Self.toolDetail(Self.toolInput(input), output: outputs.removeValue(forKey: id)))
             default:
                 return nil
             }
         }
+    }
+
+    /// 滚动和展开状态都靠 id 定位，同一条在两次 poll 之间必须拿到同一个 id。
+    /// 恢复会话会把同一次调用再写一遍，从最新的一条往前编号，旧的滑出窗口时新的不受影响。
+    static func identified(_ rows: [TranscriptEntry]) -> [TranscriptEntry] {
+        var seen: [String: Int] = [:]
+        return Array(rows.enumerated().reversed().map { i, e in
+            var id = "\(i)|\(e.role)|\(e.title)|\(e.text.prefix(24))"
+            if !e.id.isEmpty {
+                let copies = seen[e.id, default: 0]
+                seen[e.id] = copies + 1
+                id = copies == 0 ? e.id : "\(e.id)#\(copies)"
+            }
+            return TranscriptEntry(id: id, role: e.role, title: e.title, text: e.text, detail: e.detail)
+        }.reversed())
+    }
+
+    /// 命令原样显示，其他工具逐项列出参数。
+    static func toolInput(_ input: [String: Any]) -> String {
+        if let command = (input["command"] ?? input["CommandLine"]) as? String { return command }
+        return input.sorted { $0.key < $1.key }.map { key, value in
+            let json = value is String ? nil : try? JSONSerialization.data(
+                withJSONObject: value, options: [.fragmentsAllowed, .withoutEscapingSlashes])
+            return "\(key): \(json.map { String(decoding: $0, as: UTF8.self) } ?? "\(value)")"
+        }.joined(separator: "\n")
+    }
+
+    static func toolOutput(_ value: Any?) -> String {
+        if let text = value as? String { return text }
+        return (value as? [[String: Any]] ?? []).compactMap { $0["text"] as? String }.joined(separator: "\n")
+    }
+
+    static func toolDetail(_ input: String, output: String?) -> String? {
+        let parts = [input, output ?? ""].map { part -> String in
+            let text = part.trimmingCharacters(in: .whitespacesAndNewlines)
+            return text.count > 2000 ? String(text.prefix(2000)) + "…" : text
+        }.filter { !$0.isEmpty }
+        return parts.isEmpty ? nil : parts.joined(separator: "\n\n")
     }
 
     /// 工具行只有一行宽度，挑参数里最有信息量的那个。未知工具退回第一个字符串参数，
