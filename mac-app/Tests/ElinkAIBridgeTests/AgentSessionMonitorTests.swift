@@ -109,6 +109,66 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(again.transcript.map(\.id), s.transcript.map(\.id))
     }
 
+    func testToolRowsCarryFullCommandAndOutput() throws {
+        let now = Self.iso.string(from: Date())
+        try write([
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"description":"跑测试","command":"swift test\n--filter A"}}]},"timestamp":"\#(now)"}"#,
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"All passed"}]},"timestamp":"\#(now)"}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t2","name":"Todo","input":{"force":true,"items":["写/测试"],"path":"/a"}}]},"timestamp":"\#(now)"}"#,
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t2","content":[{"type":"image"},{"type":"text","text":"ok"}]}]},"timestamp":"\#(now)"}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"sleep 9"}}]},"timestamp":"\#(now)"}"#,
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"pwd"}}]},"timestamp":"\#(now)"}"#,
+            #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"t1","content":"/repo"}]},"timestamp":"\#(now)"}"#
+        ], to: "-Users-me-p/s.jsonl", under: claudeRoot)
+        let rows = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first).transcript
+        XCTAssertEqual(rows.map(\.role), [.tool, .tool, .tool, .tool], "工具输出不单独成行")
+        XCTAssertEqual(rows[0].text, "跑测试")
+        XCTAssertEqual(rows[0].detail, "swift test\n--filter A\n\nAll passed")
+        XCTAssertEqual(rows[1].detail, "force: true\nitems: [\"写/测试\"]\npath: /a\n\nok")
+        XCTAssertEqual(rows.map(\.id), ["t1#2", "t2", "t1#1", "t1"], "日志重复写入同一次调用时 id 仍不能重复")
+        XCTAssertEqual(rows.suffix(2).map(\.detail), ["sleep 9", "pwd\n\n/repo"], "输出只归紧邻它的那次调用")
+    }
+
+    func testCodexToolRowsCarryFullCommandAndOutput() throws {
+        let now = Self.iso.string(from: Date())
+        try write([
+            #"{"timestamp":"\#(now)","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"exec","input":"ls\npwd"}}"#,
+            #"{"timestamp":"\#(now)","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":[{"type":"input_text","text":"a"},{"type":"input_text","text":"b"}]}}"#,
+            #"{"timestamp":"\#(now)","type":"response_item","payload":{"type":"function_call","call_id":"c2","name":"wait","arguments":"{}"}}"#
+        ], to: "2026/07/18/rollout-t.jsonl", under: codexRoot)
+        let rows = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first).transcript
+        XCTAssertEqual(rows.map(\.id), ["c1", "c2"])
+        XCTAssertEqual(rows.map(\.detail), ["ls\npwd\n\na\nb", "{}"])
+    }
+
+    func testToolRowKeepsItsIDWhenTheWindowSlides() throws {
+        let now = Self.iso.string(from: Date())
+        func line(_ i: Int) -> String {
+            #"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"t\#(i)","name":"Bash","input":{"command":"ls"}}]},"timestamp":"\#(now)"}"#
+        }
+        try write((0..<45).map(line), to: "-Users-me-p/s.jsonl", under: claudeRoot)
+        let before = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first).transcript
+        try write((0..<46).map(line), to: "-Users-me-p/s.jsonl", under: claudeRoot)
+        let after = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first).transcript
+        XCTAssertEqual(before.last?.id, "t44")
+        XCTAssertEqual(after.suffix(2).map(\.id), ["t44", "t45"])
+    }
+
+    func testAntigravityStepNumberOverflowDoesNotCrash() throws {
+        let ts = ISO8601DateFormatter().string(from: Date().addingTimeInterval(-30))
+        try write([
+            #"{"step_index":\#(Int.max),"source":"MODEL","type":"PLANNER_RESPONSE","created_at":"\#(ts)","tool_calls":[{"name":"run_command","args":{"CommandLine":"\"ls\""}}]}"#
+        ], to: "conv-3/.system_generated/logs/transcript.jsonl", under: antigravityRoot)
+        let s = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
+        XCTAssertEqual(s.transcript.map(\.detail), ["ls"])
+    }
+
+    func testLongToolDetailIsCut() {
+        let detail = SessionScanner.toolDetail(String(repeating: "a", count: 3000), output: String(repeating: "b", count: 3000))
+        XCTAssertEqual(detail?.count, 4004)
+        XCTAssertNil(SessionScanner.toolDetail(" ", output: nil))
+    }
+
     /// 窗口满 40 条后条数不再变，新条目滑入时展开区的跟随键仍必须变，
     /// 否则忙碌的会话不再贴底。正文前 24 字相同（id 序列滑动后不变）也一样。
     func testFullTranscriptWindowStillTriggersScrollFollow() throws {
@@ -986,7 +1046,7 @@ final class AgentSessionMonitorTests: XCTestCase {
           {"id":"i","type":"info","timestamp":"\(ts)","content":"Installing IDE companion..."},
           {"id":"u","type":"user","timestamp":"\(ts)","content":[{"text":"code review"}]},
           {"id":"g","type":"gemini","timestamp":"\(ts)","model":"gemini-3-pro","content":"看一下 go.mod",
-           "toolCalls":[{"id":"t","name":"read_file","args":{"file_path":"/repo/go.mod"}},
+           "toolCalls":[{"id":"t","name":"read_file","args":{"file_path":"/repo/go.mod"},"resultDisplay":"module elink"},
                         {"id":"t2","name":"grep","args":{"pattern":"\\"exact phrase\\""}}]},
           {"id":"g2","type":"gemini","timestamp":"\(ts)","content":"<div>结果</div>"}
         ]}
@@ -1001,6 +1061,8 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(s.transcript.map(\.text),
                        ["code review", "看一下 go.mod", "go.mod", "\"exact phrase\"", "<div>结果</div>"])
         XCTAssertEqual(s.transcript[2].title, "read_file")
+        XCTAssertEqual(s.transcript[2].id, "t")
+        XCTAssertEqual(s.transcript[2].detail, "file_path: /repo/go.mod\n\nmodule elink")
         XCTAssertEqual(Set(s.transcript.map(\.id)).count, s.transcript.count)
     }
 
@@ -1017,6 +1079,9 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(s.transcript.map(\.role), [.user, .assistant, .tool, .tool])
         XCTAssertEqual(s.transcript.map(\.text), ["/plan review MR", "先看代码", "List repo root", "/repo/main.go"])
         XCTAssertEqual(s.transcript.map(\.title), ["", "", "run_command", "view_file"])
+        XCTAssertEqual(s.transcript.suffix(2).map(\.id), ["step1.0", "step1.1"])
+        XCTAssertEqual(s.transcript[2].detail, "ls -la\n\ntotal 8\ndrwxr-xr-x")
+        XCTAssertEqual(s.transcript[3].detail, "AbsolutePath: /repo/main.go", "没有对应输出时只显示参数")
     }
 
     /// 列表按行尾显示的最近活动时间倒序，而不是文件 mtime：

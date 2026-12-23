@@ -424,7 +424,8 @@ extension CloudSyncTests {
         var recent = (0..<15).map { agent(String($0), at: now.addingTimeInterval(-Double($0))) }
         var active = agent("live", at: now.addingTimeInterval(-100_000), live: true)
         active.transcript = (0..<40).map {
-            TranscriptEntry(id: String($0), role: .assistant, title: "", text: String(repeating: "你好\n", count: 2000))
+            TranscriptEntry(id: String($0), role: .assistant, title: "", text: String(repeating: "你好\n", count: 2000),
+                            detail: "local only")
         }
         recent.append(active)
         let slots = try ClusterSessionSnapshot.slots(recent, live: status(now), previous: [:])
@@ -436,6 +437,7 @@ extension CloudSyncTests {
         XCTAssertLessThan(tail.count, active.transcript.count)
         XCTAssertEqual(tail.map(\.id), active.transcript.suffix(tail.count).map(\.id))
         XCTAssertEqual(tail.last?.text.unicodeScalars.count, 2048)
+        XCTAssertTrue(tail.allSatisfy { $0.detail == nil }, "工具的完整参数和输出只留在本机")
         let cipher = try AccountCrypto.RecordCipher(session.secret)
         let record = try CloudSync.Payload.session(snapshot: snapshot).seal(cipher)
         XCTAssertLessThanOrEqual(try XCTUnwrap(Data(base64Encoded: record.sealed)).count, 32 * 1024)

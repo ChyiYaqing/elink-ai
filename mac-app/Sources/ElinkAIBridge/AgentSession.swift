@@ -15,6 +15,8 @@ struct TranscriptEntry: Identifiable, Codable {
     /// 工具行的工具名；对话行为空
     let title: String
     let text: String
+    /// 工具行展开后的完整参数和输出。只在本机使用，云同步另建条目，不带它
+    var detail: String? = nil
 }
 
 /// 单会话轻量实时监控摘要（随每 3 秒轮询缓存计算，不常驻全量步骤数组）。
