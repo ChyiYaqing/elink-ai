@@ -383,6 +383,123 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(CompactPopoverView.compactSessions(from: all, limit: 2).map(\.id), ["waiting", "working"])
     }
 
+    func testOnlySessionsWithAKnownProcessGetAPid() {
+        func session(_ id: String, _ kind: AgentKind, live: Bool = true) -> AgentSession {
+            var s = AgentSession(id: id, kind: kind, title: "", snippet: "", model: "", lastModified: Date())
+            s.isLive = live
+            return s
+        }
+        let snapshots = [
+            ProcessDiscovery.Snapshot(kind: .claude, transcriptPath: nil, cwd: "/p", tty: "tty1",
+                                      claudeRecord: ClaudeSessionRecord(sessionID: "a", turn: .idle), pid: 11),
+            ProcessDiscovery.Snapshot(kind: .claude, transcriptPath: nil, cwd: "/p", tty: "tty2"),
+            ProcessDiscovery.Snapshot(kind: .codex, transcriptPath: "/child.jsonl", cwd: "/p", pid: 22),
+        ]
+        func resolved(_ session: AgentSession) -> AgentSession {
+            var session = session
+            session.resolveProcess(from: snapshots)
+            return session
+        }
+        XCTAssertEqual(resolved(session("/x/a.jsonl", .claude)).pid, 11)
+        XCTAssertNil(resolved(session("/x/b.jsonl", .claude)).pid, "靠目录猜的会话不能跳转")
+        XCTAssertNil(resolved(session("/x/a.jsonl", .claude, live: false)).pid)
+        var parent = session("/parent.jsonl", .codex)
+        parent.children = [session("/other.jsonl", .codex), session("/child.jsonl", .codex)]
+        parent = resolved(parent)
+        XCTAssertEqual([parent.pid] + parent.children.map(\.pid), [22, 22, 22], "一个 Codex 进程服务整个线程组")
+
+        var split = session("/x/a.jsonl", .claude)
+        split.children = [session("/child.jsonl", .codex), session("/other.jsonl", .codex)]
+        split = resolved(split)
+        XCTAssertEqual([split.pid] + split.children.map(\.pid), [11, 22, nil], "各自在不同终端打开时不互相覆盖")
+    }
+
+    func testSessionOpenInTwoTerminalsHasNoPid() {
+        let path = "/.codex/sessions/log.jsonl"
+        func pids(_ command: String, ttys: [String]) -> [pid_t?] {
+            let ps = ttys.enumerated().map { "\($0.offset + 1) 0 \($0.element) \(command)" }.joined(separator: "\n")
+            return ProcessDiscovery(claudeRecord: { _ in ClaudeSessionRecord(sessionID: "a", turn: .idle) })
+                .snapshots(psOut: ps) { _ in ["1": "fcwd\nn/one\nn\(path)", "2": "fcwd\nn/one\nn\(path)"] }.map(\.pid)
+        }
+        for command in ["claude", "codex"] {
+            XCTAssertEqual(pids(command, ttys: ["tty1", "tty2"]), [nil], command)
+            XCTAssertEqual(pids(command, ttys: ["tty1", "tty1"]), [1], command)
+        }
+    }
+
+    func testThreadHeldByTwoTerminalsDoesNotBorrowAnotherPid() {
+        let a = "/.codex/sessions/a.jsonl", b = "/.codex/sessions/b.jsonl"
+        let snapshots = ProcessDiscovery().snapshots(psOut: "1 0 tty1 codex\n2 0 tty2 codex\n3 0 tty3 codex") { _ in
+            ["1": "fcwd\nn/one\nn\(a)", "2": "fcwd\nn/one\nn\(a)", "3": "fcwd\nn/one\nn\(b)"]
+        }
+        func session(_ id: String) -> AgentSession {
+            var s = AgentSession(id: id, kind: .codex, title: "", snippet: "", model: "", lastModified: Date())
+            s.isLive = true
+            return s
+        }
+        var parent = session(a)
+        parent.children = [session(b)]
+        parent.resolveProcess(from: snapshots)
+        XCTAssertNil(parent.pid)
+        XCTAssertEqual(parent.children[0].pid, 3)
+    }
+
+    func testOlderTranscriptAlsoHeldElsewhereHasNoPid() {
+        // rollout 文件名带时间戳，名称大的更新
+        let old = "/.codex/sessions/rollout-1.jsonl", new = "/.codex/sessions/rollout-2.jsonl"
+        let snapshots = ProcessDiscovery().snapshots(psOut: "1 0 tty1 codex\n2 0 tty2 codex") { _ in
+            ["1": "fcwd\nn/one\nn\(old)\nn\(new)", "2": "fcwd\nn/one\nn\(old)"]
+        }
+        XCTAssertEqual(snapshots.map(\.transcriptPath), [new, old])
+        XCTAssertEqual(snapshots.map(\.pid), [1, nil])
+    }
+
+    func testTranscriptHeldByAnUnregisteredTerminalHasNoPid() {
+        let path = "/.claude/projects/p/a.jsonl"
+        let snapshots = ProcessDiscovery(claudeRecord: { $0 == "1" ? ClaudeSessionRecord(sessionID: "a", turn: .idle) : nil })
+            .snapshots(psOut: "1 0 tty1 claude\n2 0 tty2 claude") { _ in ["1": "fcwd\nn/one", "2": "fcwd\nn/one\nn\(path)"] }
+        XCTAssertEqual(snapshots.map(\.pid), [nil, nil])
+    }
+
+    func testProcessEnvironmentLocatesTheHerdrPane() {
+        var argc = Int32(2)
+        var data = Data(bytes: &argc, count: 4)
+        data.append(Data("/bin/claude\0\0\0\0claude\0HERDR_PANE_ID=argument\0HERDR_PANE_ID=w8:pA\0EMPTY=\0URL=a=b\0HERDR_SOCKET_PATH=/s\0\0junk=1\0".utf8))
+        let environment = SessionTerminal.parseEnvironment(data)
+        XCTAssertEqual(environment, ["HERDR_PANE_ID": "w8:pA", "EMPTY": "", "URL": "a=b", "HERDR_SOCKET_PATH": "/s"])
+        XCTAssertEqual(SessionTerminal.HerdrPane(environment: environment)?.id, "w8:pA")
+        XCTAssertEqual(SessionTerminal.paneID(of: "pane", in: #"{"id":"x","result":{"pane":{"pane_id":"w2:p2"}}}"#), "w2:p2")
+        XCTAssertNil(SessionTerminal.paneID(of: "pane", in: #"{"error":{"code":"pane_not_found"}}"#))
+        XCTAssertNil(SessionTerminal.HerdrPane(environment: ["HERDR_SOCKET_PATH": "/s"]))
+        XCTAssertNil(SessionTerminal.HerdrPane(environment: ["HERDR_PANE_ID": "--help", "HERDR_SOCKET_PATH": "/s"]))
+        XCTAssertEqual(SessionTerminal.parseEnvironment(Data()), [:])
+        var renamed = Data(bytes: &argc, count: 4)
+        renamed.append(Data("/bin/node\0\0x\0\0\0\0\0HERDR_PANE_ID=w8:pA\0\0".utf8))
+        XCTAssertEqual(SessionTerminal.parseEnvironment(renamed), ["HERDR_PANE_ID": "w8:pA"], "进程改过标题")
+    }
+
+    func testHerdrClientsMatchTheSessionServer() {
+        let ps = """
+          10 ??      /Users/me/.local/bin/herdr server
+          11 ttys001 herdr
+          12 ttys002 /Users/me/.local/bin/herdr --session work
+          13 ttys003 herdr --remote host
+          14 ttys004 vim herdr
+          15 ttys005 herdr session attach work
+          16 ttys006 herdr --session=work
+          17 ttys007 herdr --remote=host
+          18 ttys008 herdr agent wait w1:p1
+          19 ttys009 herdr
+          20 ttys010 herdr session list
+        """
+        func clients(_ socket: String) -> [pid_t] {
+            SessionTerminal.herdrClients(in: ps, socket: socket) { $0 == 19 ? ["HERDR_SESSION": "work"] : [:] }
+        }
+        XCTAssertEqual(clients("/c/herdr/herdr.sock"), [11])
+        XCTAssertEqual(clients("/c/herdr/sessions/work/herdr.sock"), [12, 15, 16, 19])
+        XCTAssertEqual(clients("/c/herdr/sessions/other/herdr.sock"), [])
+    }
+
     func testSessionGroupFollowsTheMostUrgentMember() {
         func session(_ turn: SessionTurn?, live: Bool = true) -> AgentSession {
             var s = AgentSession(id: UUID().uuidString, kind: .claude, title: "", snippet: "", model: "",

@@ -42,6 +42,7 @@ final class ProcessDiscovery {
         /// 终端的 node 子进程，按 pid 算会把同一次启动算成两个。
         var tty = ""
         var claudeRecord: ClaudeSessionRecord?
+        var pid: pid_t?
     }
 
     private let claudeRecord: (String) -> ClaudeSessionRecord?
@@ -77,6 +78,8 @@ final class ProcessDiscovery {
         let chunks = loadChunks(candidates.map(\.pid))
         var out: [Snapshot] = []
         var claimed = Set<String>()
+        // 两个终端开着同一个会话时，在线状态仍然成立，但说不清该回到哪一个
+        var terminals: [String: Set<String>] = [:]
         var geminiByTTY: [String: Snapshot] = [:]
         // 判活可按文件名择一，目录归属必须在择一和去重前排除交叉持有。
         var directories: [String: Set<String>] = [:]
@@ -100,13 +103,19 @@ final class ProcessDiscovery {
                 let files = paths(in: lsof, containing: "/.claude/projects/")
                 record(files, cwd)
                 if let record = claudeRecord(pid) {
+                    terminals[record.sessionID, default: []].insert(tty)
                     guard claimed.insert("claude#\(record.sessionID)").inserted else { continue }
                     let path = files.first { $0.hasSuffix("/\(record.sessionID).jsonl") }
-                    out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty, claudeRecord: record))
+                    out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty,
+                                        claudeRecord: record, pid: pid_t(pid)))
                     continue
                 }
                 let path = bestClaudeTranscript(in: files, cwd: cwd)
                 guard path != nil || cwd != nil else { continue }
+                if let path {
+                    let id = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                    terminals[id, default: []].insert(tty)
+                }
                 // claim key：sessionID ?? tty —— 一个终端对应一个会话
                 guard claimed.insert("claude:\(path ?? tty)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd, tty: tty))
@@ -114,8 +123,9 @@ final class ProcessDiscovery {
                 let files = paths(in: lsof, containing: "/.codex/sessions/")
                 record(files, cwd)
                 guard let path = newestTranscript(in: files) else { continue }
+                for file in files { terminals[file, default: []].insert(tty) }
                 guard claimed.insert("codex:\(path)").inserted else { continue }
-                out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd))
+                out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd, pid: pid_t(pid)))
             case .gemini where antigravity:
                 guard claimed.insert("agy:\(tty)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: nil, cwd: cwd, antigravity: true))
@@ -136,6 +146,9 @@ final class ProcessDiscovery {
         }
         out += geminiByTTY.keys.sorted().compactMap { geminiByTTY[$0] }
         for i in out.indices {
+            if let key = out[i].claudeRecord?.sessionID ?? out[i].transcriptPath, terminals[key]?.count != 1 {
+                out[i].pid = nil
+            }
             if let path = out[i].transcriptPath, ambiguous.contains(path) || directories[path]?.count != 1 {
                 out[i].cwd = nil
             }
@@ -259,10 +272,11 @@ final class ProcessDiscovery {
     ///
     /// 超时改由只发 SIGKILL 的 timer source 兜底。SIGKILL 不可被忽略或阻塞，
     /// 子进程必死、管道必然 EOF，因此下面的阻塞读取必然返回。
-    func run(_ path: String, _ args: [String], timeout: TimeInterval) -> String? {
+    func run(_ path: String, _ args: [String], environment: [String: String]? = nil, timeout: TimeInterval) -> String? {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: path)
         p.arguments = args
+        if let environment { p.environment = environment }
         let pipe = Pipe()
         p.standardOutput = pipe
         p.standardError = Pipe()
