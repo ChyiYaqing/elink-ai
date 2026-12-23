@@ -6,6 +6,39 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc10
+
+### Added
+
+- Claude sessions that are waiting for your approval are marked **Needs you**
+  (`等你`) in the macOS app and listed first.
+- **Show Terminal** (`回到终端`) on the session detail page for Claude and Codex.
+  In herdr it focuses the session's pane and brings its window to the front.
+  In other terminals it only brings the terminal app to the front.
+- Published API prices for `claude-opus-5-6`, `claude-sonnet-5-6`,
+  `claude-fable-5-2`, `gpt-6.1-sol`, `gpt-6-luna`, `gpt-5.6-terra`, `gpt-5.5`
+  and `gpt-5.4` in the macOS app and `elink-tui`. Their usage was missing from
+  cost totals.
+
+### Changed
+
+- The macOS Sessions page groups sessions under Needs you, Working, Idle and
+  Recent. In Chinese, its live filter is now `在线` instead of `运行中`.
+- Updated two prices, which also changes past cost totals: `gpt-5.6-sol` in the
+  macOS app to 5/30 USD per million input/output tokens, and
+  `claude-sonnet-5` in `elink-tui` to 2/10.
+- The tooltip on the weekly quota bar in the menu bar explains the tick mark.
+- The Overview page no longer shows an "Antigravity" caption under Gemini
+  accounts.
+
+### Fixed
+
+- Claude and Codex sessions in the macOS app no longer show as idle during long
+  silent steps. Their status now comes from what each tool records about its
+  current turn.
+- The Nebula page and `elink-tui` no longer claim to show the last known device
+  list when none was ever received.
+
 ## 0.2.1-rc9
 
 ### Fixed
