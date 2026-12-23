@@ -163,7 +163,14 @@ final class MainWorkspaceTests: XCTestCase {
 
     @MainActor
     func testTranscriptFollowsBusyAppendAndInitialContextBar() throws {
-        try checkTranscriptScroll(scrollUpBeforeInspection: false)
+        // 熄屏或读不到显示器时系统不推进动画，滚动会一直停在半路
+        try XCTSkipIf(CGDisplayIsAsleep(CGMainDisplayID()) != 0, "No awake display to drive the scroll animation")
+        try checkTranscriptScroll(appendWhileBusy: true)
+    }
+
+    @MainActor
+    func testTranscriptStaysAtBottomWhenContextBarAppears() throws {
+        try checkTranscriptScroll()
     }
 
     @MainActor
@@ -172,7 +179,7 @@ final class MainWorkspaceTests: XCTestCase {
     }
 
     @MainActor
-    private func checkTranscriptScroll(scrollUpBeforeInspection: Bool) throws {
+    private func checkTranscriptScroll(appendWhileBusy: Bool = false, scrollUpBeforeInspection: Bool = false) throws {
         var live = session("follow")
         live.transcript = [
             TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "Output\n", count: 80))
@@ -191,20 +198,24 @@ final class MainWorkspaceTests: XCTestCase {
         host.layoutSubtreeIfNeeded()
         let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
         let document = try XCTUnwrap(scroll.documentView)
-        func settleLayout(animated: Bool = false) {
-            host.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(animated ? 0.35 : 0.05))
-            host.layoutSubtreeIfNeeded()
+        func settleLayout(until done: () -> Bool = { true }) {
+            let deadline = Date().addingTimeInterval(5)
+            repeat {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                host.layoutSubtreeIfNeeded()
+            } while !done() && Date() < deadline
         }
-        settleLayout()
+        func isAtBottom() -> Bool { abs(scroll.documentVisibleRect.maxY - document.bounds.maxY) <= 1 }
+        settleLayout { document.bounds.height > scroll.contentSize.height && isAtBottom() }
         let height = document.bounds.height
         XCTAssertGreaterThan(height, scroll.contentSize.height)
         XCTAssertEqual(scroll.documentVisibleRect.maxY, height, accuracy: 1)
-        if !scrollUpBeforeInspection {
+        if appendWhileBusy {
             live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "",
                                                    text: String(repeating: "More output\n", count: 40)))
             host.rootView = detail()
-            settleLayout(animated: true)
+            settleLayout { document.bounds.height > height && isAtBottom() }
             XCTAssertGreaterThan(document.bounds.height, height)
             XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
         }
@@ -220,11 +231,13 @@ final class MainWorkspaceTests: XCTestCase {
         let viewport = scroll.contentSize.height
         let metrics = SessionMetrics(contextTokens: 42000, contextWindow: 200000)
         try XCTUnwrap(complete)(SessionInspection(metrics: metrics, steps: []))
-        settleLayout()
+        settleLayout { scroll.contentSize.height < viewport }
         XCTAssertLessThan(scroll.contentSize.height, viewport)
         if scrollUpBeforeInspection {
+            settleLayout()  // 多转一轮，让不该发生的滚动有机会暴露出来
             XCTAssertEqual(scroll.documentVisibleRect.minY, 0, accuracy: 1)
         } else {
+            settleLayout(until: isAtBottom)
             XCTAssertEqual(scroll.documentVisibleRect.maxY, document.bounds.maxY, accuracy: 1)
         }
     }
