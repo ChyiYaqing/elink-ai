@@ -403,7 +403,7 @@ struct SessionDetailView: View {
     }
 
     private func message(_ text: String, label: String, color: Color, isUser: Bool = false) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
             Text(label)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(color)
@@ -413,10 +413,11 @@ struct SessionDetailView: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 10)
         .padding(.vertical, isUser ? 10 : 8)
         .background(isUser ? theme.selectionFill.opacity(0.6) : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.leading, isUser ? 60 : 0)
+        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     }
 
     private func toolRow(_ entry: TranscriptEntry) -> some View {
