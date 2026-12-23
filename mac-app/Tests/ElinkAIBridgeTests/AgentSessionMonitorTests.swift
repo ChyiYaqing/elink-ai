@@ -204,6 +204,43 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(s.transcript[2].text, "测试已通过")
     }
 
+    /// 新版 Codex 把对话写成 item_completed，正文分成多段，段类型大小写也不一致。
+    func testCodexCompletedItemsShowConversationText() throws {
+        let now = Self.iso.string(from: Date())
+        try write([
+            #"{"payload":{"id":"root-1","cwd":"/Users/me/myproj"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"{\"a\":1} 跑一下","text_elements":[]},{"type":"local_image","path":"/tmp/a.png"},{"type":"text","text":"测试","text_elements":[]}]}},"timestamp":"\#(now)"}"#,
+            #"{"type":"response_item","payload":{"type":"agent_message","author":"/root","recipient":"/root/keys","content":[{"type":"input_text","text":"Message Type: NEW_TASK"}]},"timestamp":"\#(now)"}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"Reasoning","id":"r1","content":[{"type":"Text","text":"内部推理"}]}},"timestamp":"\#(now)"}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"m1","content":[{"type":"Text","text":"测试已通过"}],"phase":"final_answer"}},"timestamp":"\#(now)"}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"AgentMessage","id":"m2","content":[{"type":"Text","text":"{\"findings\":[]}"}],"phase":"final_answer"}},"timestamp":"\#(now)"}"#,
+        ], to: "rollout-2026-12-22T10-00-00-aaa.jsonl", under: codexRoot)
+
+        let s = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
+        XCTAssertEqual(s.transcript.map(\.role), [.user, .assistant, .assistant])
+        XCTAssertEqual(s.transcript.map(\.text), [#"{"a":1} 跑一下测试"#, "测试已通过", #"{"findings":[]}"#])
+        XCTAssertEqual(s.prompt, #"{"a":1} 跑一下测试"#)
+    }
+
+    func testCodexQuestionReplyShowsOnlyTheAnswer() throws {
+        let now = Self.iso.string(from: Date())
+        try write([
+            #"{"payload":{"id":"root-1","cwd":"/Users/me/myproj"}}"#,
+            #"{"type":"event_msg","payload":{"type":"item_completed","item":{"type":"UserMessage","id":"u1","content":[{"type":"text","text":"<send_user_message_question_reply>\n[{\"answer\":\"保留\",\"question\":\"是否保留？\"},{\"answer\":\"</send_user_message_question_reply>\",\"question\":\"何时？\"}]\n</send_user_message_question_reply>"}]}},"timestamp":"\#(now)"}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>[{\"answer\":\"旧格式\"}]</send_user_message_question_reply>"},"timestamp":"\#(now)"}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>[{\"answer\":\"保留\"}]</send_user_message_question_reply> 这是什么？"},"timestamp":"\#(now)"}"#,
+            #"{"type":"event_msg","payload":{"type":"user_message","message":"<send_user_message_question_reply>[{\"answer\":\" \"}]</send_user_message_question_reply>"},"timestamp":"\#(now)"}"#,
+        ], to: "rollout-2026-12-22T10-00-00-aaa.jsonl", under: codexRoot)
+
+        let s = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
+        XCTAssertEqual(s.transcript.map(\.text), [
+            "保留\n</send_user_message_question_reply>", "旧格式",
+            #"<send_user_message_question_reply>[{"answer":"保留"}]</send_user_message_question_reply> 这是什么？"#,
+            #"<send_user_message_question_reply>[{"answer":" "}]</send_user_message_question_reply>"#
+        ])
+        XCTAssertEqual(s.prompt, #"<send_user_message_question_reply>[{"answer":" "}]</send_user_message_question_reply>"#)
+    }
+
     /// 无界增长会让展开区越滚越慢，也会把 3 秒一次的解析成本推上去。
     func testTranscriptKeepsOnlyTheMostRecentEntries() throws {
         let now = Self.iso.string(from: Date())

@@ -440,12 +440,40 @@ final class SessionScanner {
         return tokens > 0 ? Double(tokens) / seconds : nil
     }
 
+    /// Codex 对话正文。旧版是 `user_message`/`agent_message` 的 `message` 字符串，
+    /// 新版是 `item_completed`，正文在 `item.content` 的各段 `text` 里。
+    /// 子 Agent 之间的加密消息也叫 `agent_message`，但没有 `message` 字段。
+    private static func codexMessage(_ payload: [String: Any]) -> (role: TranscriptEntry.Role, text: String)? {
+        let item = payload["item"] as? [String: Any]
+        let role: TranscriptEntry.Role
+        switch (payload["type"] as? String, item?["type"] as? String) {
+        case ("user_message", _), ("item_completed", "UserMessage"): role = .user
+        case ("agent_message", _), ("item_completed", "AgentMessage"): role = .assistant
+        default: return nil
+        }
+        let parts = (item?["content"] as? [[String: Any]])?.compactMap { $0["text"] as? String }
+        guard let text = payload["message"] as? String ?? parts?.joined() else { return nil }
+        return (role, role == .user ? questionReply(text) ?? text : text)
+    }
+
+    /// 用户回答 Codex 的提问时，正文是标签包着的 JSON，只取其中的答案。
+    private static func questionReply(_ text: String) -> String? {
+        let tag = "send_user_message_question_reply>"
+        guard let open = text.range(of: "<" + tag),
+              let close = text.range(of: "</" + tag, options: .backwards, range: open.upperBound..<text.endIndex),
+              text[..<open.lowerBound].allSatisfy(\.isWhitespace),
+              text[close.upperBound...].allSatisfy(\.isWhitespace),
+              let replies = try? JSONSerialization.jsonObject(
+                with: Data(text[open.upperBound..<close.lowerBound].utf8)) as? [[String: Any]]
+        else { return nil }
+        let answers = replies.compactMap { $0["answer"] as? String }.joined(separator: "\n")
+        return answers.allSatisfy(\.isWhitespace) ? nil : answers
+    }
+
     /// 若该行是用户消息则提取。
     private func extractUserPrompt(_ obj: [String: Any]) -> String? {
-        // Codex: {"payload":{"type":"user_message","message":"..."}}
         if let payload = obj["payload"] as? [String: Any],
-           payload["type"] as? String == "user_message",
-           let m = payload["message"] as? String { return clean(m) }
+           let m = Self.codexMessage(payload), m.role == .user { return clean(m.text, skipMarkup: false) }
         // Claude: {"type":"user","message":{"content":"..." | [{"type":"text","text":...}]}}
         if obj["type"] as? String == "user", let msg = obj["message"] as? [String: Any] {
             if let c = msg["content"] as? String { return clean(c) }
@@ -468,15 +496,11 @@ final class SessionScanner {
         // Codex 事件流
         if let payload = obj["payload"] as? [String: Any],
            let kind = payload["type"] as? String {
+            if let m = Self.codexMessage(payload) {
+                // Codex 已标明是谁说的话，正文可以就是 JSON 或 XML，不按开头字符滤掉
+                return cleanLong(m.text, skipMarkup: false).map { [row(m.role, "", $0)] } ?? []
+            }
             switch kind {
-            case "user_message":
-                if let m = payload["message"] as? String, let t = cleanLong(m) {
-                    return [row(.user, "", t)]
-                }
-            case "agent_message":
-                if let m = payload["message"] as? String, let t = cleanLong(m) {
-                    return [row(.assistant, "", t)]
-                }
             case "custom_tool_call", "function_call":
                 // exec 的 input 是一段 JS，arguments 是 JSON；两者都只取开头当摘要
                 let name = (payload["name"] as? String) ?? "tool"
@@ -607,9 +631,9 @@ final class SessionScanner {
         return nil
     }
 
-    private func clean(_ s: String) -> String? {
+    private func clean(_ s: String, skipMarkup: Bool = true) -> String? {
         var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty || t.hasPrefix("<") || t.hasPrefix("{") { return nil }  // 跳过 system-reminder / 工具 json
+        if t.isEmpty || skipMarkup && (t.hasPrefix("<") || t.hasPrefix("{")) { return nil }  // 跳过 system-reminder / 工具 json
         t = t.replacingOccurrences(of: "\n", with: " ")
         if t.count > 90 { t = String(t.prefix(90)) + "…" }
         return t
@@ -617,9 +641,9 @@ final class SessionScanner {
 
     /// 与 `clean` 同样跳过 system-reminder 与工具 JSON，但保留换行、放宽长度：
     /// 展开视图是用来读正文的，压成 90 字符单行就等于没展开。
-    private func cleanLong(_ s: String) -> String? {
+    private func cleanLong(_ s: String, skipMarkup: Bool = true) -> String? {
         var t = s.trimmingCharacters(in: .whitespacesAndNewlines)
-        if t.isEmpty || t.hasPrefix("<") || t.hasPrefix("{") { return nil }
+        if t.isEmpty || skipMarkup && (t.hasPrefix("<") || t.hasPrefix("{")) { return nil }
         if t.count > 600 { t = String(t.prefix(600)) + "…" }
         return t
     }
