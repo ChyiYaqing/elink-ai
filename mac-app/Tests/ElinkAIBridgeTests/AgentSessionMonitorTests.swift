@@ -1046,7 +1046,7 @@ final class AgentSessionMonitorTests: XCTestCase {
           {"id":"i","type":"info","timestamp":"\(ts)","content":"Installing IDE companion..."},
           {"id":"u","type":"user","timestamp":"\(ts)","content":[{"text":"code review"}]},
           {"id":"g","type":"gemini","timestamp":"\(ts)","model":"gemini-3-pro","content":"看一下 go.mod",
-           "toolCalls":[{"id":"t","name":"read_file","args":{"file_path":"/repo/go.mod"}},
+           "toolCalls":[{"id":"t","name":"read_file","args":{"file_path":"/repo/go.mod"},"resultDisplay":"module elink"},
                         {"id":"t2","name":"grep","args":{"pattern":"\\"exact phrase\\""}}]},
           {"id":"g2","type":"gemini","timestamp":"\(ts)","content":"<div>结果</div>"}
         ]}
@@ -1061,6 +1061,8 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(s.transcript.map(\.text),
                        ["code review", "看一下 go.mod", "go.mod", "\"exact phrase\"", "<div>结果</div>"])
         XCTAssertEqual(s.transcript[2].title, "read_file")
+        XCTAssertEqual(s.transcript[2].id, "t")
+        XCTAssertEqual(s.transcript[2].detail, "file_path: /repo/go.mod\n\nmodule elink")
         XCTAssertEqual(Set(s.transcript.map(\.id)).count, s.transcript.count)
     }
 

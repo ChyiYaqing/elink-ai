@@ -737,7 +737,11 @@ extension SessionScanner {
         for msg in messages where msg["type"] as? String == "GENERIC" {
             if let step = msg["step_index"] as? Int { outputs[step] = msg["content"] as? String }
         }
-        for msg in messages {
+        // 从最新的往回读，够数就停：长会话里旧工具行的详情拼出来也会被丢掉
+        for msg in messages.reversed() {
+            if rows.count >= Self.maxTranscriptEntries { break }
+            var part: [TranscriptEntry] = []
+            defer { rows.insert(contentsOf: part, at: 0) }
             if msg["source"] as? String == "SYSTEM" { continue }
             let type = msg["type"] as? String
             // 注入标签已由 geminiSnippetText 剔除，`<div>` 等开头的正文照常保留，只限长度
@@ -745,9 +749,9 @@ extension SessionScanner {
                 .map { $0.count > 600 ? String($0.prefix(600)) + "…" : $0 }
             switch type {
             case "user", "USER_INPUT":
-                if let text { rows.append(TranscriptEntry(id: "", role: .user, title: "", text: text)) }
+                if let text { part.append(TranscriptEntry(id: "", role: .user, title: "", text: text)) }
             case "gemini", "PLANNER_RESPONSE":
-                if let text { rows.append(TranscriptEntry(id: "", role: .assistant, title: "", text: text)) }
+                if let text { part.append(TranscriptEntry(id: "", role: .assistant, title: "", text: text)) }
                 let calls = (msg["toolCalls"] ?? msg["tool_calls"]) as? [[String: Any]] ?? []
                 let step = msg["step_index"] as? Int
                 for (index, call) in calls.enumerated() {
@@ -767,7 +771,7 @@ extension SessionScanner {
                     let id = call["id"] as? String ?? step.map { "step\($0).\(index)" } ?? ""
                     // 日志里的步骤号不可信，溢出时回绕成查不到，而不是崩溃
                     let output = call["resultDisplay"] as? String ?? step.flatMap { outputs[$0 &+ 1 &+ index] }
-                    rows.append(TranscriptEntry(id: id, role: .tool,
+                    part.append(TranscriptEntry(id: id, role: .tool,
                                                 title: (call["name"] as? String) ?? "tool", text: summary,
                                                 detail: Self.toolDetail(Self.toolInput(input), output: output)))
                 }
