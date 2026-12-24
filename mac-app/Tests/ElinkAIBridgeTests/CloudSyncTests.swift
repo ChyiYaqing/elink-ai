@@ -114,6 +114,32 @@ final class CloudSyncTests: XCTestCase {
         XCTAssertEqual(snapshot.categories, ["opus": ["input": 12]])
     }
 
+    func testOversizeGrokUsageIsDroppedWithoutLosingOtherQuota() async throws {
+        let store = store("a")
+        var local = BridgeSnapshot()
+        local.claude.weekly = UsageWindow(percent: 40)
+        local.grok.modelUsageToday = [ModelUsage(model: String(repeating: "m", count: 70_000), tokens: 1)]
+        local.grokDays = ["2026-12-24": Dictionary(uniqueKeysWithValues: (0..<2000).map {
+            ("model-\($0)", GrokUsage.DayUsage(tokens: 1, cost: 1))
+        })]
+        let cipher = try AccountCrypto.RecordCipher(session.secret)
+        var sent: [ClusterLiveStatus] = []
+        let sync = sync(store) { cursor, records in
+            for record in records {
+                let data = try cipher.open(record.sealed, recordID: record.recordID, revision: record.revision)
+                if case .live(let status) = try ClusterCrypto.decoder.decode(CloudSync.Payload.self, from: data) {
+                    sent.append(status)
+                }
+            }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        _ = try await sync.run(session: session, epoch: store.clusterDataEpoch(), live: ClusterLiveStatus(
+            nodeID: "a", nodeName: "Mac", observedAt: Date(), local: local))
+        XCTAssertEqual(sent.map(\.claude.weekly.percent), [40])
+        XCTAssertNil(sent.first?.grok)
+        XCTAssertNil(sent.first?.grokDays)
+    }
+
     func testLostReplyAndConcurrentEditRetryLatestRevision() async throws {
         let a = store("a")
         func record(_ value: Int) {

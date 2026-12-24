@@ -386,8 +386,7 @@ final class ClusterManager: ObservableObject {
 
     func cloudLiveStatus() async -> ClusterLiveStatus {
         let local = localStatusProvider?() ?? BridgeSnapshot()
-        return ClusterLiveStatus(nodeID: nodeID, nodeName: nodeName, observedAt: Date(),
-                                 claude: local.claude, codex: local.codex, gemini: local.gemini)
+        return ClusterLiveStatus(nodeID: nodeID, nodeName: nodeName, observedAt: Date(), local: local)
     }
 
     @MainActor
@@ -432,19 +431,20 @@ final class ClusterManager: ObservableObject {
             + store.clusterUsage(provider: "codex", since: today)
             + store.clusterUsage(provider: "gemini", since: today)
         let localID = nodeID
-        let live = lock.holding {
-            Self.quotaPeers(Array(liveStatuses.values), excluding: localID, now: now)
-        } + [ClusterLiveStatus(
-                nodeID: localID,
-                nodeName: nodeName,
-                observedAt: now,
-                claude: local.claude,
-                codex: local.codex,
-                gemini: local.gemini
-            )]
+        let known = lock.holding { Array(liveStatuses.values) }
+        let live = Self.quotaPeers(known, excluding: localID, now: now)
+            + [ClusterLiveStatus(nodeID: localID, nodeName: nodeName, observedAt: now, local: local)]
         result.claude = aggregateProvider("claude", rows: rows, live: live, now: now, localEmailHints: emailHints)
         result.codex = aggregateProvider("codex", rows: rows, live: live, now: now, localEmailHints: emailHints)
         result.gemini = aggregateProvider("gemini", rows: rows, live: live, now: now, localEmailHints: emailHints)
+        // 额度只看 7 天内的观测，用量按日期算，机器离线再久也不丢
+        result.grokDays = GrokUsage.merged(known.filter { $0.nodeID != localID }.compactMap(\.grokDays) + [local.grokDays])
+        let grokCost = GrokUsage.costSummary(result.grokDays, now: now)
+        result.grok = aggregateProvider("grok", rows: (result.grokDays[today] ?? [:]).map {
+            DailyModelUsage(day: today, provider: "grok", model: $0.key, tokens: $0.value.tokens)
+        }, live: live, now: now, localEmailHints: emailHints)
+        result.grok.costToday = grokCost.todayTokens > 0 ? grokCost.todayCost : nil
+        result.grok.unpricedModels = grokCost.unpricedModels
         result.usageFetchedAt = StatusService.latestUsageFetchedAt(
             claude: result.claude.usageFetchedAt,
             codex: result.codex.usageFetchedAt,
@@ -506,6 +506,7 @@ final class ClusterManager: ObservableObject {
             switch provider {
             case "claude": input = node.claude
             case "codex": input = node.codex
+            case "grok": input = node.grok
             default: input = node.gemini // Legacy peers may not report Gemini.
             }
             guard var status = input else { return nil }
@@ -760,8 +761,7 @@ final class ClusterManager: ObservableObject {
         guard let auth = authorize(request) else { return .error("unauthorized", status: 401) }
         let local = localStatusProvider?() ?? BridgeSnapshot()
         let localLive = ClusterLiveStatus(
-            nodeID: nodeID, nodeName: nodeName, observedAt: Date(),
-            claude: local.claude, codex: local.codex, gemini: local.gemini
+            nodeID: nodeID, nodeName: nodeName, observedAt: Date(), local: local
         )
         var knownLive = lock.holding { liveStatuses }
         knownLive[nodeID] = localLive

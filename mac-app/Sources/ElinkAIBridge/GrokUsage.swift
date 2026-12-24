@@ -105,10 +105,13 @@ enum GrokUsage {
                   let models = (update["usage"] as? [String: Any])?["modelUsage"] as? [String: Any] else { return [] }
             let turn = update["prompt_id"] as? String ?? "\(seconds)"
             return models.compactMap { model, value in
-                guard let usage = value as? [String: Any],
-                      let tokens = (usage["totalTokens"] as? NSNumber)?.intValue, tokens > 0 else { return nil }
+                // 异常值会让整条在线状态通不过同步校验，连带其他服务的额度也发不出去
+                guard !model.isEmpty, !model.utf8.contains(0), let usage = value as? [String: Any],
+                      let tokens = (usage["totalTokens"] as? NSNumber)?.intValue,
+                      (1...1_000_000_000).contains(tokens) else { return nil }
+                let cost = (usage["costUsdTicks"] as? NSNumber).map { $0.doubleValue / 1e10 }
                 return Turn(id: "\(turn)|\(model)", date: Date(timeIntervalSince1970: seconds), model: model,
-                            tokens: tokens, cost: (usage["costUsdTicks"] as? NSNumber).map { $0.doubleValue / 1e10 })
+                            tokens: tokens, cost: cost.flatMap { (0...100_000).contains($0) ? $0 : nil })
             }
         }
     }
@@ -119,20 +122,68 @@ enum GrokUsage {
         return turns.filter { seen.insert($0.id).inserted }
     }
 
-    static func costSummary(_ turns: [Turn], today: Date, monthStart: Date) -> CostSummary {
+    /// 日期 → 模型 → 当天用量。随在线状态同步给同账户的其他机器。
+    typealias Days = [String: [String: DayUsage]]
+
+    struct DayUsage: Codable, Equatable {
+        var tokens = 0
+        var cost = 0.0
+        /// 有些轮次没记费用，`cost` 偏低。
+        var unpriced = false
+    }
+
+    static func days(_ turns: [Turn], since: Date) -> Days {
+        var days: Days = [:]
+        for turn in turns where turn.date >= since {
+            add(DayUsage(tokens: turn.tokens, cost: turn.cost ?? 0, unpriced: turn.cost == nil),
+                to: &days[StatusService.dayKey(turn.date), default: [:]][turn.model, default: DayUsage()])
+        }
+        return days
+    }
+
+    static func merged(_ all: [Days]) -> Days {
+        var result: Days = [:]
+        for (day, models) in all.joined() {
+            // 局域网对端的数据没有经过云同步的校验，过大的数会让加法溢出
+            for (model, usage) in models
+            where (0...1_000_000_000_000).contains(usage.tokens) && (0...1e9).contains(usage.cost) {
+                add(usage, to: &result[day, default: [:]][model, default: DayUsage()])
+            }
+        }
+        return result
+    }
+
+    private static func add(_ usage: DayUsage, to total: inout DayUsage) {
+        total.tokens += usage.tokens
+        total.cost += usage.cost
+        total.unpriced = total.unpriced || usage.unpriced
+    }
+
+    /// 今日和近 30 天。远端的数据可能是几天前发来的，所以这里再按日期过滤。
+    static func costSummary(_ days: Days, now: Date) -> CostSummary {
+        let today = StatusService.dayKey(now)
+        let since = StatusService.dayKey(monthStart(now))
         var summary = CostSummary()
         var unpriced = Set<String>()
-        for turn in turns where turn.date >= monthStart {
-            summary.monthTokens += turn.tokens
-            summary.monthCost += turn.cost ?? 0
-            if turn.cost == nil { unpriced.insert(turn.model) }
-            if turn.date >= today {
-                summary.todayTokens += turn.tokens
-                summary.todayCost += turn.cost ?? 0
+        for (day, models) in days where day >= since && day <= today {
+            for (model, usage) in models {
+                summary.monthTokens += usage.tokens
+                summary.monthCost += usage.cost
+                if usage.unpriced { unpriced.insert(model) }
+                if day == today {
+                    summary.todayTokens += usage.tokens
+                    summary.todayCost += usage.cost
+                }
             }
         }
         summary.unpricedModels = unpriced.sorted()
         summary.hasUnpriced = !unpriced.isEmpty
         return summary
+    }
+
+    static func monthStart(_ now: Date) -> Date {
+        let calendar = StatusService.aggregationCalendar
+        let today = calendar.startOfDay(for: now)
+        return calendar.date(byAdding: .day, value: -29, to: today) ?? today
     }
 }

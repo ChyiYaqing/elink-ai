@@ -308,8 +308,9 @@ struct BridgeSnapshot: Codable {
     var claude = AgentStatus()
     var codex = AgentStatus()
     var gemini = AgentStatus()
-    /// 只在本机显示：设备协议和同步都不带它，旧版本的对端不认识。
+    /// 设备协议不带 Grok，墨水屏不认识。同步给其他机器时随 `ClusterLiveStatus` 走。
     var grok = AgentStatus()
+    var grokDays: GrokUsage.Days = [:]
     var generatedAt = Date()
     var usageFetchedAt: Date?
     var cluster = ClusterSummary()

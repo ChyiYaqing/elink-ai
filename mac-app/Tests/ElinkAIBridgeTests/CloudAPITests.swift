@@ -222,7 +222,11 @@ final class CloudAPITests: XCTestCase {
         let entries = try store.getEntries(
             at: store.position(date: start),
             matching: NSPredicate(format: "subsystem == 'local.elink-ai.bridge' AND category == 'cloud'"))
-        XCTAssertEqual(entries.map(\.composedMessage).filter { $0.contains("v1/devices/log-") }, [
+        // OSLogStore 偶尔把同一条记录返回两次，时间戳完全相同；真的写了两次时间戳会不同
+        var seen = Set<String>()
+        let messages = entries.filter { seen.insert("\($0.date.timeIntervalSince1970) \($0.composedMessage)").inserted }
+            .map(\.composedMessage)
+        XCTAssertEqual(messages.filter { $0.contains("v1/devices/log-") }, [
             "DELETE v1/devices/log-timeout failed: NSURLErrorDomain -1001",
             "DELETE v1/devices/log-503 returned HTTP 503"
         ])
