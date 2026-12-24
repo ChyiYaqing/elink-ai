@@ -6,6 +6,17 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc12
+
+### Changed
+
+- The macOS app uses much less CPU and memory to read agent logs. In a test with
+  a year of logs, the history scan at launch took 6.5 seconds of CPU time
+  instead of 52, and its peak memory fell from 890 MB to 52 MB. An open Claude
+  session page now reads only new log lines.
+- The Grok icon is now near-black in light mode and near-white in dark mode, so
+  it no longer looks disabled.
+
 ## 0.2.1-rc11
 
 ### Added
