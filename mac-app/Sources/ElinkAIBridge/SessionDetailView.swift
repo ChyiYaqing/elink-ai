@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 实时对话直接读取会话快照，Token 步骤与完整指标按需加载。
+/// 实时对话直接读取会话快照，模型请求与完整指标按需加载。
 struct SessionDetailView: View {
     enum DetailTab: String, CaseIterable, Identifiable {
         case transcript, steps
@@ -168,8 +168,8 @@ struct SessionDetailView: View {
                 if let total = inspection?.totalStepCount, total > 0 {
                     let shown = inspection?.steps.count ?? 0
                     Text(total > shown
-                         ? tr("显示最近 \(shown) / 共 \(total) 步", "Latest \(shown) of \(total) steps")
-                         : tr("共 \(total) 步", "\(total) steps"))
+                         ? tr("显示最近 \(shown) / 共 \(total) 次", "Latest \(shown) of \(total)")
+                         : tr("共 \(total) 次请求", "\(total) requests"))
                         .font(.system(size: 11)).monospacedDigit()
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(1)
@@ -283,12 +283,17 @@ struct SessionDetailView: View {
                 let transcript = item == .transcript
                 let title = transcript
                     ? (compact ? tr("对话", "Transcript") : tr("实时对话", "Live Transcript"))
-                    : (compact ? tr("步骤", "Steps") : tr("Token 步骤", "Call Steps"))
+                    : (compact ? tr("请求", "Requests") : tr("模型请求", "Model Requests"))
                 let count = transcript ? session.transcript.count : inspection?.steps.count ?? 0
                 pill(title, selected: tab == item, count: count, compact: compact) {
                     userSelectedTab = true
                     tab = item
                 }
+                .help(transcript
+                      ? tr("你和 AI 的消息，以及 AI 调用的工具", "Your messages, the AI's replies and its tool calls")
+                      : tr("每行是 AI 向模型发出的一次请求，列出 token 用量、耗时和折算成本。发一条消息可能触发多次请求。只统计日志里有用量记录的请求。",
+                           "Each row is one request the AI sent to the model, with tokens, time and estimated cost. "
+                           + "One message can trigger several requests. Only requests with usage in the log are counted."))
             }
             Spacer(minLength: 0)
             if tab == .steps {
@@ -473,15 +478,15 @@ struct SessionDetailView: View {
         if inspection == nil {
             VStack(spacing: 6) {
                 ProgressView().scaleEffect(0.7)
-                Text(tr("正在解析会话步骤…", "Loading session steps…"))
+                Text(tr("正在解析模型请求…", "Loading model requests…"))
                     .font(.system(size: 11))
                     .foregroundStyle(theme.textTertiary)
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else if visibleSteps.isEmpty {
             Text(onlyAnomalies
-                 ? tr("没有检测到异常步骤", "No anomalous steps detected")
-                 : tr("该会话暂无可解析的 token 调用步骤", "No token-bearing call steps found"))
+                 ? tr("没有检测到异常请求", "No anomalous requests detected")
+                 : tr("该会话暂无可解析的模型请求", "No model requests found"))
                 .font(.system(size: 11))
                 .foregroundStyle(theme.textTertiary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -586,7 +591,7 @@ struct SessionDetailView: View {
 
     static func contextSubtext(_ metrics: SessionMetrics) -> String {
         guard let ctx = metrics.contextTokens else {
-            return tr("日志未提供单步上下文", "No per-step context")
+            return tr("当前上下文未知", "Context unknown")
         }
         if let limit = metrics.contextWindow {
             return "\(UsageFormat.tokens(ctx)) / \(UsageFormat.tokens(limit))"
