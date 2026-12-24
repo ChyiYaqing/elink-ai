@@ -112,6 +112,8 @@ final class ClaudeDelegatedRefreshTests: XCTestCase {
                 }
                 return renewSucceeds
             },
+            // 不读本机真实的 Gemini 凭据，否则会去翻 CLI 安装文件，机器忙时超时
+            geminiCredentialsProvider: { nil },
             antigravityUsageProvider: { nil },
             requestHandler: { request in
                 guard request.url?.host == "api.anthropic.com" else {

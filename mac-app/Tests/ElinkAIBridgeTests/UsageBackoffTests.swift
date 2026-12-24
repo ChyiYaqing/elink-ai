@@ -76,6 +76,8 @@ final class UsageBackoffTests: XCTestCase {
         let validUsage = Data(#"{"five_hour":{"utilization":11,"resets_at":"2099-01-01T00:00:00Z"},"seven_day":{"utilization":22,"resets_at":"2099-01-02T00:00:00Z"}}"#.utf8)
         let fetcher = UsageFetcher(
             claudeTokenProvider: { .success("test-claude-token") },
+            // 不读本机真实的 Gemini 凭据，否则会去翻 CLI 安装文件，机器忙时超时
+            geminiCredentialsProvider: { nil },
             antigravityUsageProvider: { nil },
             requestHandler: { request in
                 guard request.url?.host == "api.anthropic.com" else {
