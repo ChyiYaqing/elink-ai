@@ -78,7 +78,8 @@ final class MenuBarController: NSObject {
             let percent = Self.menuBarWeeklyPercent(
                 claudeWeekly: snapshot.claude.highestWeeklyPercent,
                 codexWeekly: snapshot.codex.highestWeeklyPercent,
-                geminiWeekly: snapshot.gemini.highestWeeklyPercent
+                geminiWeekly: snapshot.gemini.highestWeeklyPercent,
+                grokWeekly: snapshot.grok.highestWeeklyPercent
             )
             DispatchQueue.main.async {
                 guard let button = self.item.button else { return }
@@ -94,8 +95,8 @@ final class MenuBarController: NSObject {
         }
     }
     static func menuBarWeeklyPercent(claudeWeekly: Double?, codexWeekly: Double?,
-                                     geminiWeekly: Double? = nil) -> Double? {
-        [claudeWeekly, codexWeekly, geminiWeekly].compactMap { $0 }.max()
+                                     geminiWeekly: Double? = nil, grokWeekly: Double? = nil) -> Double? {
+        [claudeWeekly, codexWeekly, geminiWeekly, grokWeekly].compactMap { $0 }.max()
     }
     static func statusColor(percent: Double) -> NSColor {
         switch UsageLevel.level(usedPercent: percent) {

@@ -224,6 +224,19 @@ enum PixelPet {
     static var claude: [String] { art(for: .claude) }
     static var codex: [String] { art(for: .codex) }
     static var gemini: [String] { art(for: .gemini) }
+    /// Grok 的斜杠圆环，暂不提供其他形象。
+    static let grok = [
+        "............##",
+        "....#####..##.",
+        "..###...###...",
+        ".##.....###...",
+        ".##....##.##..",
+        ".##...##..##..",
+        ".##..##...##..",
+        "..###....##...",
+        ".###..####....",
+        "##............",
+    ]
 }
 
 struct PixelPetSelection: Equatable {

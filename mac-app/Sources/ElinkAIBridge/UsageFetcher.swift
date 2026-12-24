@@ -16,6 +16,11 @@ final class UsageFetcher {
     private let cacheStore: UsageStore?
     private var storedClaude = ProviderUsage()
     private var storedCodex = ProviderUsage()
+    private var storedGrok: ProviderUsage?
+    /// 只在串行的刷新任务里读写。
+    private var nextGrokAllowed = Date.distantPast
+    /// nil 表示不读 Grok。只有 App 本身传真实目录，测试不会碰到本机登录信息。
+    let grokHome: URL?
     private var storedAntigravity: ProviderUsage?
     private var antigravityLogin: AntigravityLogin?
     private var observedAntigravityLoginEmail: String?
@@ -58,6 +63,8 @@ final class UsageFetcher {
     var claude: ProviderUsage { lock.holding { Self.discardingExpiredWindows(storedClaude) } }
     var codex: ProviderUsage { lock.holding { Self.discardingExpiredWindows(storedCodex) } }
     var gemini: ProviderUsage { geminiUsages.first ?? ProviderUsage() }
+    /// nil 表示本机没有登录 Grok。
+    var grok: ProviderUsage? { lock.holding { storedGrok.map { Self.discardingExpiredWindows($0) } } }
 
     var geminiUsages: [ProviderUsage] {
         // statusLine 可在两次轮询之间更新，只替换 Antigravity 的整份快照。
@@ -228,6 +235,7 @@ final class UsageFetcher {
          antigravityUsageProvider: (() -> Data?)? = nil,
          antigravityLoginProvider: (() -> Data?)? = nil,
          antigravityRetryDelay: TimeInterval = 15,
+         grokHome: URL? = nil,
          pollTime: @escaping () -> Date = Date.init,
          requestHandler: ((URLRequest) -> HTTPOutcome?)? = nil) {
         self.pollTime = pollTime
@@ -264,6 +272,7 @@ final class UsageFetcher {
         self.antigravityUsageProvider = antigravityUsageProvider
         self.antigravityLoginProvider = antigravityLoginProvider
         self.antigravityRetryDelay = antigravityRetryDelay
+        self.grokHome = grokHome
         self.requestHandler = requestHandler ?? Self.request
         // Never load legacy provider-only rows into an unknown login. Codex
         // has a local file; Claude (Keychain) and Gemini (project lookup)
@@ -382,6 +391,7 @@ final class UsageFetcher {
             let claude = self.accountPollers["claude"] == nil ? self.fetchClaude(userInitiated: force) : ProviderUsage()
             let codex = self.accountPollers["codex"] == nil ? self.fetchCodex() : ProviderUsage()
             let retryAfter = self.takeRetryAfter()
+            let grok = self.fetchGrok(force: force)
             var local = LocalAccounts()
             let automaticGemini = self.accountPollers["gemini"] == nil
             let observation = automaticGemini ? self.fetchAntigravity(expectedGeneration: refreshGeneration) : nil
@@ -396,6 +406,7 @@ final class UsageFetcher {
             let result = self.lock.holding { () -> (completions: [() -> Void], refreshAgain: Bool, retryWorkItem: DispatchWorkItem?) in
                 self.storedClaude = Self.keepLastGood(old: self.storedClaude, new: claude)
                 self.storedCodex = Self.keepLastGood(old: self.storedCodex, new: codex)
+                self.storedGrok = grok
                 if let observation {
                     if self.antigravityRetryGeneration == refreshGeneration {
                         self.applyAntigravityObservationLocked(observation, localAccounts: &local)
@@ -1034,6 +1045,50 @@ final class UsageFetcher {
     private static func remainingMinutes(untilEpoch epoch: Double, now: Date = Date()) -> Int? {
         let seconds = epoch - now.timeIntervalSince1970
         return seconds > 0 ? Int(seconds / 60) : nil
+    }
+
+    private func fetchGrok(force: Bool) -> ProviderUsage? {
+        guard let grokHome, let login = GrokUsage.login(in: grokHome) else { return nil }
+        let owner = QuotaIdentity.account("grok", parts: [login.userID])
+        let logged = GrokUsage.lastLogged(in: grokHome, userID: login.userID)
+        let old = grok.flatMap { owner != nil && $0.quotaOwnerID == owner ? $0 : nil }
+        let signedIn = login.expiresAt.map { $0 > Date() } ?? true
+        var live: ProviderUsage?
+        var error = tr("Grok 登录已过期，打开 grok 后自动恢复", "Grok sign-in expired. Open grok to renew it")
+        if signedIn, !force, pollTime() < nextGrokAllowed {
+            error = tr("Grok 用量 HTTP 429，稍后自动重试", "Grok usage HTTP 429 — will retry automatically")
+        } else if signedIn {
+            let outcome = requestHandler(GrokUsage.request(token: login.token))
+            if let outcome, (200...299).contains(outcome.status) {
+                let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any]
+                live = (json?["config"] as? [String: Any]).flatMap { GrokUsage.quota($0, fetchedAt: Date()) }
+                nextGrokAllowed = .distantPast
+                error = tr("Grok 用量响应解析失败", "Failed to parse Grok usage response")
+            } else if let outcome, outcome.status == 429 {
+                nextGrokAllowed = pollTime().addingTimeInterval(
+                    Self.backoffInterval(retryAfter: outcome.retryAfter, rateLimited: true))
+                error = tr("Grok 用量 HTTP 429，稍后自动重试", "Grok usage HTTP 429 — will retry automatically")
+            } else if let outcome, outcome.status != 401 {
+                error = tr("Grok 用量 HTTP \(outcome.status)", "Grok usage HTTP \(outcome.status)")
+            } else if outcome == nil {
+                error = tr("Grok 用量请求失败", "Grok usage request failed")
+            }
+        }
+        var result = live ?? ProviderUsage()
+        if live == nil {
+            // 日志和上一轮结果里取较新的一份；过期的周期不算
+            let known = [logged.map { Self.discardingExpiredWindows($0) }, old].compactMap { $0 }.filter(\.hasWindows)
+            if let latest = known.max(by: { ($0.fetchedAt ?? .distantPast) < ($1.fetchedAt ?? .distantPast) }) {
+                result = latest
+                result.isCached = true
+            }
+            // 令牌几小时就过期，只要还有这一周期的缓存就不当成错误
+            result.error = signedIn || !result.hasWindows ? error : nil
+        }
+        result.plan = logged?.plan ?? old?.plan
+        result = QuotaIdentity.bound(result, source: "grok", ownerID: owner)
+        result.accountEmail = login.email.flatMap(AccountCrypto.normalizedEmail)
+        return result
     }
 
     private func fetchCodex() -> ProviderUsage {
@@ -2847,7 +2902,7 @@ final class UsageFetcher {
         ).discardingIfExpired(at: now)
     }
 
-    private static func isoDate(_ value: String) -> Date? {
+    static func isoDate(_ value: String) -> Date? {
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
         if let date = formatter.date(from: value) { return date }

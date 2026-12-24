@@ -106,10 +106,12 @@ final class AppRuntime {
             self.model.claude = AgentStatus()
             self.model.codex = AgentStatus()
             self.model.gemini = AgentStatus()
+            self.model.grok = AgentStatus()
             self.model.localAccounts = .init()
             self.model.claudeCost = nil
             self.model.codexCost = nil
             self.model.geminiCost = nil
+            self.model.grokCost = nil
             self.model.updatedText = tr("用量更新中…", "Updating usage…")
             if !self.activeSurfaces.isEmpty { self.hooks.reloadSnapshot(self) }
         }
@@ -749,6 +751,7 @@ final class AppRuntime {
             let snapshot = self.status.snapshot()
             let localAccounts = self.usage.localAccounts
             let costs = Self.costSummaries()
+            let grokCost = self.status.grokCost
             DispatchQueue.main.async {
                 self.loadingSnapshot = false
                 guard self.accountGeneration == generation else {
@@ -759,12 +762,15 @@ final class AppRuntime {
                     self.model.claude = snapshot.claude
                     self.model.codex = snapshot.codex
                     self.model.gemini = snapshot.gemini
+                    self.model.grok = snapshot.grok
                     self.model.localAccounts = localAccounts
                     self.model.claudeCost = costs.claude
                     self.model.codexCost = costs.codex
                     self.model.geminiCost = costs.gemini
+                    self.model.grokCost = grokCost
                 }
-                self.model.updatedText = Self.updatedText(snapshot.usageFetchedAt)
+                self.model.updatedText = Self.updatedText(
+                    [snapshot.usageFetchedAt, snapshot.grok.usageFetchedAt].compactMap { $0 }.max())
             }
         }
     }
