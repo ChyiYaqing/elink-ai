@@ -361,16 +361,11 @@ final class StatusService {
         guard let from = Self.resumeOffset(size: total, recorded: claudeOffsets[path] ?? 0) else {
             return
         }
-        guard let handle = try? FileHandle(forReadingFrom: file) else { return }
-        defer { try? handle.close() }
-        guard (try? handle.seek(toOffset: from)) != nil,
-              let data = try? handle.readToEnd(), !data.isEmpty,
-              let lastBreak = data.lastIndex(of: 0x0A) else { return }
-        let complete = data[data.startIndex...lastBreak]
-        accumulator.add(lines: complete.split(separator: 0x0A).compactMap {
-            String(data: Data($0), encoding: .utf8)
-        })
-        claudeOffsets[path] = from + UInt64(data.distance(from: data.startIndex, to: lastBreak)) + 1
+        // 中途读失败时不推进偏移量，下一轮重读；累加器会去重
+        guard let end = try? JSONLines.read(file, from: from, containing: ClaudeUsageAccumulator.needles, { line, complete in
+            if complete { accumulator.add(line: line) }
+        }) else { return }
+        claudeOffsets[path] = end
     }
 
     func readCodex(in timeZone: TimeZone,
@@ -411,8 +406,10 @@ final class StatusService {
             if let hit = codexFiles[path], hit.size == size, hit.mtime == mtime {
                 usage = hit.usage
             } else {
-                guard let text = try? String(contentsOf: file, encoding: .utf8) else { continue }
-                usage = Self.codexFileUsage(lines: text.split(separator: "\n").map(String.init))
+                guard let parsed = autoreleasepool(invoking: {
+                    (try? Self.codexUsageLines(of: file)).map(Self.codexFileUsage(lines:))
+                }) else { continue }
+                usage = parsed
                 codexFiles[path] = (size, mtime, usage)
             }
             seen.insert(path)
@@ -760,11 +757,13 @@ final class StatusService {
                 return nil
             }
             guard modified >= cutoff else { continue }
-            guard let text = try? String(contentsOf: file, encoding: .utf8) else {
+            guard (try? JSONLines.read(file, containing: ClaudeUsageAccumulator.needles, { line, _ in
+                _ = try JSONLines.text(line)
+                accumulator.add(line: line)
+            })) != nil else {
                 Log.warning("usage maintenance could not read \(file.path)", category: "storage")
                 return nil
             }
-            accumulator.add(lines: text.split(separator: "\n").map(String.init))
         }
         var codexDaily: [String: DailyUsageTotals] = [:]
         var codexCategories: [String: DayModelCategories] = [:]
@@ -774,12 +773,13 @@ final class StatusService {
                 return nil
             }
             guard modified >= cutoff else { continue }
-            guard let text = try? String(contentsOf: file, encoding: .utf8) else {
+            // 每个文件只做一次 JSON 解析，再按各时区分桶，迁移时不重复解析
+            guard let events = autoreleasepool(invoking: {
+                (try? Self.codexUsageLines(of: file)).map(Self.codexUsageEvents(lines:))
+            }) else {
                 Log.warning("usage maintenance could not read \(file.path)", category: "storage")
                 return nil
             }
-            // 每个文件只做一次 JSON 解析，再按各时区分桶，迁移时不重复解析
-            let events = Self.codexUsageEvents(lines: text.split(separator: "\n").map(String.init))
             for (identifier, dayKey) in dayKeys {
                 var totals = codexDaily[identifier] ?? [:]
                 Self.merge(Self.bucketCodexEvents(events, dayKey: dayKey), into: &totals)
@@ -799,13 +799,14 @@ final class StatusService {
                 return nil
             }
             guard modified >= cutoff else { continue }
-            guard let data = try? Data(contentsOf: file) else {
+            guard let events = autoreleasepool(invoking: {
+                (try? Data(contentsOf: file)).map {
+                    Self.geminiUsageEvents(data: $0, isJSONL: file.pathExtension == "jsonl") ?? []
+                }
+            }) else {
                 Log.warning("usage maintenance could not read \(file.path)", category: "storage")
                 return nil
             }
-            let events = Self.geminiUsageEvents(
-                data: data, isJSONL: file.pathExtension == "jsonl"
-            ) ?? []
             for (identifier, dayKey) in dayKeys {
                 var totals = geminiDaily[identifier] ?? [:]
                 Self.merge(Self.bucketCodexEvents(events, dayKey: dayKey), into: &totals)
@@ -1033,27 +1034,31 @@ final class StatusService {
         private var messages:
             [String: (date: Date, model: String, tokens: Int, categories: [String: Int])] = [:]
 
+        /// 不含这个片段的行不会有用量，读日志时直接跳过。
+        static let needles = ["\"usage\""]
+
         func add(lines: [String]) {
-            for line in lines where line.contains("\"usage\"") {
-                guard let data = line.data(using: .utf8),
-                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                      let timestamp = StatusService.timestamp(object["timestamp"]),
-                      let message = object["message"] as? [String: Any],
-                      let usage = message["usage"] as? [String: Any] else { continue }
-                var categories: [String: Int] = [:]
-                var tokens = 0
-                for (field, category) in StatusService.claudeCategoryFields {
-                    let value = (usage[field] as? NSNumber)?.intValue ?? 0
-                    tokens += value
-                    if value > 0 { categories[category] = value }
-                }
-                guard tokens > 0 else { continue }
-                let identifier = (message["id"] as? String) ?? (object["uuid"] as? String) ?? line
-                if tokens > (messages[identifier]?.tokens ?? -1) {
-                    messages[identifier] = (timestamp,
-                                            StatusService.normalizedModel(message["model"]),
-                                            tokens, categories)
-                }
+            for line in lines { add(line: Data(line.utf8)) }
+        }
+
+        func add(line: Data) {
+            guard let object = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let message = object["message"] as? [String: Any],
+                  let usage = message["usage"] as? [String: Any],
+                  let timestamp = StatusService.timestamp(object["timestamp"]) else { return }
+            var categories: [String: Int] = [:]
+            var tokens = 0
+            for (field, category) in StatusService.claudeCategoryFields {
+                let value = (usage[field] as? NSNumber)?.intValue ?? 0
+                tokens += value
+                if value > 0 { categories[category] = value }
+            }
+            guard tokens > 0 else { return }
+            let identifier = (message["id"] as? String) ?? (object["uuid"] as? String) ?? String(decoding: line, as: UTF8.self)
+            if tokens > (messages[identifier]?.tokens ?? -1) {
+                messages[identifier] = (timestamp,
+                                        StatusService.normalizedModel(message["model"]),
+                                        tokens, categories)
             }
         }
 
@@ -1102,6 +1107,15 @@ final class StatusService {
         var events: [CodexUsageEvent]
         var rateLimits: [String: Any]?
         var rateLimitsTimestamp = ""
+    }
+
+    /// 只取用量解析会用到的行：声明模型的，和累计用量的。
+    static func codexUsageLines(of file: URL) throws -> [String] {
+        var lines: [String] = []
+        try JSONLines.read(file, containing: ["\"token_count\"", "\"model\""]) { line, _ in
+            lines.append(try JSONLines.text(line))
+        }
+        return lines
     }
 
     static func codexFileUsage(lines: [String]) -> CodexFileUsage {
@@ -1315,7 +1329,39 @@ final class StatusService {
 
     static func timestamp(_ value: Any?) -> Date? {
         guard let value = value as? String else { return nil }
-        return fractionalTimestamp.date(from: value) ?? basicTimestamp.date(from: value)
+        return utcTimestamp(value) ?? fractionalTimestamp.date(from: value) ?? basicTimestamp.date(from: value)
+    }
+
+    /// 日志里几乎全是 `2026-12-24T03:19:25.123Z`。系统解析器占历史回填的四成时间，
+    /// 这种固定格式直接换算；其他写法返回 nil，交给系统解析器。
+    static func utcTimestamp(_ value: String) -> Date? {
+        let bytes = Array(value.utf8)
+        guard bytes.count == 24, bytes[4] == 0x2D, bytes[7] == 0x2D, bytes[10] == 0x54, bytes[13] == 0x3A,
+              bytes[16] == 0x3A, bytes[19] == 0x2E, bytes[23] == 0x5A else { return nil }
+        func number(_ range: Range<Int>) -> Int? {
+            var result = 0
+            for byte in bytes[range] {
+                guard (0x30...0x39).contains(byte) else { return nil }
+                result = result * 10 + Int(byte - 0x30)
+            }
+            return result
+        }
+        guard let year = number(0..<4), let month = number(5..<7), let day = number(8..<10),
+              let hour = number(11..<13), let minute = number(14..<16), let second = number(17..<19),
+              let millisecond = number(20..<23),
+              year >= 1970, (1...12).contains(month), (1...28).contains(day) || validDay(day, month, year),
+              hour < 24, minute < 60, second < 60 else { return nil }
+        // 公历日期换算成 1970 年以来的天数，一年从三月算起，闰日落在年末
+        let y = month > 2 ? year : year - 1
+        let dayOfYear = (153 * (month > 2 ? month - 3 : month + 9) + 2) / 5 + day - 1
+        let days = y * 365 + y / 4 - y / 100 + y / 400 + dayOfYear - 719_468
+        let seconds = days * 86_400 + hour * 3600 + minute * 60 + second
+        return Date(timeIntervalSince1970: Double(seconds) + Double(millisecond) / 1000)
+    }
+
+    private static func validDay(_ day: Int, _ month: Int, _ year: Int) -> Bool {
+        let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)
+        return (1...[31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1]).contains(day)
     }
 
     private static let fractionalTimestamp: ISO8601DateFormatter = {

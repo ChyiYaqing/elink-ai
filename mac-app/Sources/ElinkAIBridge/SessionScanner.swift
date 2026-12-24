@@ -30,6 +30,8 @@ final class SessionScanner {
                                     subagents: [String: AntigravitySubagentMeta])
     var geminiCache: [String: (size: Int, mtime: Date, workspaceModified: Date?,
                                        pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
+    /// Codex 文件首行写下后不再变化，解析成功一次就够了。
+    private var codexMetaCache: [String: (number: UInt64, size: UInt64, meta: CodexMeta)] = [:]
     var antigravitySubagentCache: [String: (size: Int, mtime: Date,
                                                     subagents: [String: AntigravitySubagentMeta])] = [:]
     var touchedSubagents = Set<String>()
@@ -39,6 +41,8 @@ final class SessionScanner {
     let stateLock = NSLock()
     var antigravityStepEnds: [String: [Int: Date]] = [:]
     /// 单会话按需详情缓存（仅在打开 SessionDetailView 时写入，关闭或切换时由上层丢弃）
+    /// 打开着的 Claude 会话的解析进度，日志变长时只读新增部分。与详情缓存一起丢弃。
+    var claudeProgress: ClaudeProgress?
     var inspectionCache: (path: String, size: Int, mtime: Date,
                                   pricing: [String: ModelPricing], value: SessionInspection)?
     /// 本轮 scan 用到的路径；scan 结束时据此丢掉已不再扫描的文件
@@ -74,6 +78,7 @@ final class SessionScanner {
             + scanGemini(live: live, cwdCounts: geminiCwdCounts,
                          antigravityLive: antigravityLive, pricing: pricing).filter(recent)
         tailCache = tailCache.filter { touched.contains($0.key) }
+        codexMetaCache = codexMetaCache.filter { touched.contains($0.key) }
         geminiCache = geminiCache.filter { touched.contains($0.key) }
         antigravitySubagentCache = antigravitySubagentCache.filter { touchedSubagents.contains($0.key) }
         stateLock.lock()
@@ -213,19 +218,26 @@ final class SessionScanner {
         return kids.sorted { $0.lastModified > $1.lastModified }
     }
 
-    private func codexMeta(of file: URL) -> (title: String, id: String, parentID: String?, nickname: String?, directory: String?) {
+    private typealias CodexMeta = (title: String, id: String, parentID: String?, nickname: String?, directory: String?)
+
+    private func codexMeta(of file: URL) -> CodexMeta {
+        let identity = JSONLines.identity(of: file)
+        if let hit = codexMetaCache[file.path], let identity,
+           hit.number == identity.number, identity.size >= hit.size { return hit.meta }
         guard let fh = try? FileHandle(forReadingFrom: file) else { return ("Codex", file.path, nil, nil, nil) }
         defer { try? fh.close() }
         let head = fh.readData(ofLength: 262_144)
-        guard let line = String(data: head, encoding: .utf8)?.split(separator: "\n").first,
-              let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+        guard let line = head.split(separator: 0x0A, maxSplits: 1).first,
+              let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
               let payload = obj["payload"] as? [String: Any] else { return ("Codex", file.path, nil, nil, nil) }
         let directory = AgentSession.localDirectory(payload["cwd"] as? String)
         let title = directory.map { ($0 as NSString).lastPathComponent } ?? "Codex"
         let id = (payload["id"] as? String) ?? file.path
         let parentID = payload["parent_thread_id"] as? String
         let nickname = (((payload["source"] as? [String: Any])?["subagent"] as? [String: Any])?["thread_spawn"] as? [String: Any])?["agent_nickname"] as? String
-        return (title, id, parentID, nickname, directory)
+        let meta = (title, id, parentID, nickname, directory)
+        if let identity { codexMetaCache[file.path] = (identity.number, identity.size, meta) }
+        return meta
     }
 
     private static let isoParser: ISO8601DateFormatter = {
@@ -280,7 +292,8 @@ final class SessionScanner {
         let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
         if let hit = tailCache[path], hit.size == size, hit.mtime == mtime,
            hit.pricing == pricing { return hit.info }
-        let info = tailInfo(of: file, kind: kind, pricing: pricing)
+        // 首轮要读几十个文件，每个读完就释放临时内存
+        let info = autoreleasepool { tailInfo(of: file, kind: kind, pricing: pricing) }
         tailCache[path] = (size, mtime, pricing, info)
         return info
     }

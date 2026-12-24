@@ -35,11 +35,21 @@ extension SessionScanner {
            hit.mtime == mtime, hit.pricing == pricing {
             return hit.value
         }
-        let result = Self.inspectFile(file, kind: session.kind, fallbackModel: session.model,
+        let result: SessionInspection
+        var progress: ClaudeProgress?
+        if session.kind == .claude {
+            stateLock.lock()
+            progress = claudeProgress.flatMap { $0.path == session.id ? $0 : nil }
+            stateLock.unlock()
+            (result, progress) = Self.inspectClaude(file, resuming: progress, fallbackModel: session.model, pricing: pricing)
+        } else {
+            result = Self.inspectFile(file, kind: session.kind, fallbackModel: session.model,
                                       mtime: mtime,
                                       observedEnds: observedEnds,
                                       pricing: pricing)
+        }
         stateLock.lock()
+        claudeProgress = progress
         inspectionCache = (session.id, size, mtime, pricing, result)
         stateLock.unlock()
         return result
@@ -48,12 +58,70 @@ extension SessionScanner {
     func clearInspectionCache() {
         stateLock.lock()
         inspectionCache = nil
+        claudeProgress = nil
         stateLock.unlock()
+    }
+
+    struct ClaudeProgress {
+        let path: String
+        var fileNumber: UInt64 = 0
+        var offset: UInt64 = 0
+        /// `offset` 之前的最后几个字节。对不上说明文件被改写过，只能从头读。
+        var mark = Data()
+        var parser = ClaudeStepParser()
+    }
+
+    /// 与整份解析结果相同，但只读上次之后新增的行。
+    static func inspectClaude(_ file: URL, resuming previous: ClaudeProgress? = nil, fallbackModel: String = "",
+                              pricing: [String: ModelPricing]) -> (SessionInspection, ClaudeProgress?) {
+        // 只有同一个文件变长了才续读；改过却没变长，说明旧内容被改写
+        let identity = JSONLines.identity(of: file)
+        var progress = previous.flatMap {
+            identity?.number == $0.fileNumber && (identity?.size ?? 0) > $0.offset
+                && mark(in: file, before: $0.offset) == $0.mark ? $0 : nil
+        } ?? ClaudeProgress(path: file.path, fileNumber: identity?.number ?? 0)
+        var tail: Data?
+        guard let end = try? JSONLines.read(file, from: progress.offset, { line, complete in
+            if complete { progress.parser.add(line) } else { tail = line }
+        }) else { return (SessionInspection(metrics: SessionMetrics(), steps: []), nil) }
+        progress.offset = end
+        progress.mark = mark(in: file, before: end) ?? Data()
+        // 没写完的最后一行只算进这次的结果，写完后再正式计入
+        var parser = progress.parser
+        if let tail { parser.add(tail) }
+        let parsed = parser.result(pricing: pricing)
+        return (inspection(steps: parsed.steps, unpriced: parsed.unpriced, fallbackModel: fallbackModel), progress)
+    }
+
+    private static func mark(in file: URL, before offset: UInt64) -> Data? {
+        guard let handle = try? FileHandle(forReadingFrom: file) else { return nil }
+        defer { try? handle.close() }
+        let count = min(offset, 256)
+        guard (try? handle.seek(toOffset: offset - count)) != nil else { return nil }
+        return count == 0 ? Data() : (try? handle.read(upToCount: Int(count))) ?? nil
+    }
+
+    private static func inspection(steps: [SessionStep], unpriced: Set<String>, fallbackModel: String,
+                                   explicitContextWindow: Int? = nil, currentContextOverride: Int? = nil,
+                                   currentModelOverride: String? = nil,
+                                   hasCurrentContextOverride: Bool = false) -> SessionInspection {
+        var steps = steps
+        annotateAnomalies(&steps)
+        let metrics = summarizeMetrics(steps: steps, fallbackModel: fallbackModel,
+                                       explicitContextWindow: explicitContextWindow,
+                                       hasUnpricedModels: !unpriced.isEmpty,
+                                       currentContextOverride: currentContextOverride,
+                                       currentModelOverride: currentModelOverride,
+                                       hasCurrentContextOverride: hasCurrentContextOverride)
+        return SessionInspection(metrics: metrics, steps: Array(steps.suffix(maxInspectionSteps).reversed()),
+                                 unpricedModels: unpriced.sorted(),
+                                 totalStepCount: steps.count)
     }
 
     static func inspectFile(_ file: URL, kind: AgentKind, fallbackModel: String = "",
                             mtime: Date? = nil, observedEnds: [Int: Date] = [:],
                             pricing: [String: ModelPricing] = Pricing.table()) -> SessionInspection {
+        if kind == .claude { return inspectClaude(file, fallbackModel: fallbackModel, pricing: pricing).0 }
         guard let data = try? Data(contentsOf: file) else {
             return SessionInspection(metrics: SessionMetrics(), steps: [])
         }
@@ -72,11 +140,7 @@ extension SessionScanner {
         var hasCurrentContextOverride = false
         switch kind {
         case .claude:
-            if let text = String(data: data, encoding: .utf8) {
-                let parsed = parseClaudeSteps(text.split(separator: "\n"), pricing: pricing)
-                steps = parsed.steps
-                unpriced = parsed.unpriced
-            }
+            break
         case .codex:
             if let text = String(data: data, encoding: .utf8) {
                 let parsed = parseCodexSteps(text.split(separator: "\n"), pricing: pricing,
@@ -119,17 +183,11 @@ extension SessionScanner {
                 hasCurrentContextOverride = true
             }
         }
-        annotateAnomalies(&steps)
-        let metrics = summarizeMetrics(steps: steps, fallbackModel: fallbackModel,
-                                       explicitContextWindow: explicitWindow,
-                                       hasUnpricedModels: !unpriced.isEmpty,
-                                       currentContextOverride: currentContextOverride,
-                                       currentModelOverride: currentModelOverride,
-                                       hasCurrentContextOverride: hasCurrentContextOverride)
-        let recent = Array(steps.suffix(maxInspectionSteps).reversed())
-        return SessionInspection(metrics: metrics, steps: recent,
-                                 unpricedModels: unpriced.sorted(),
-                                 totalStepCount: steps.count)
+        return inspection(steps: steps, unpriced: unpriced, fallbackModel: fallbackModel,
+                          explicitContextWindow: explicitWindow,
+                          currentContextOverride: currentContextOverride,
+                          currentModelOverride: currentModelOverride,
+                          hasCurrentContextOverride: hasCurrentContextOverride)
     }
 
     static func summarizeMetrics(steps: [SessionStep], fallbackModel: String,
@@ -230,7 +288,14 @@ extension SessionScanner {
 
     static func parseClaudeSteps(_ lines: [Substring], pricing: [String: ModelPricing])
         -> (steps: [SessionStep], unpriced: Set<String>) {
-        struct Entry {
+        var parser = ClaudeStepParser()
+        for line in lines { parser.add(Data(line.utf8)) }
+        return parser.result(pricing: pricing)
+    }
+
+    /// 逐行累加，可以在上次停下的地方接着读。
+    struct ClaudeStepParser {
+        private struct Entry {
             var start: Date?
             var end: Date?
             var model: String
@@ -240,11 +305,12 @@ extension SessionScanner {
             var output: Int
             var final: Bool
         }
-        var lastInput: Date?
-        var byID: [String: Entry] = [:]
-        var order: [String] = []
-        for line in lines {
-            guard let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] else { continue }
+        private var lastInput: Date?
+        private var byID: [String: Entry] = [:]
+        private var order: [String] = []
+
+        mutating func add(_ line: Data) {
+            guard let obj = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { return }
             let type = obj["type"] as? String
             let ts = (obj["timestamp"] as? String).flatMap(StatusService.timestamp)
             if type == "user" {
@@ -275,38 +341,41 @@ extension SessionScanner {
                 }
             }
         }
-        var steps: [SessionStep] = []
-        var unpriced = Set<String>()
-        for id in order {
-            guard let e = byID[id] else { continue }
-            let prompt = e.input + e.cacheRead + e.cacheWrite
-            guard prompt + e.output > 0 else { continue }
-            let duration: TimeInterval? = {
-                guard e.final, let start = e.start, let end = e.end else { return nil }
-                let dt = end.timeIntervalSince(start)
-                return dt > 0 ? dt : nil
-            }()
-            let cost = stepCost(rawModel: e.model, kind: .claude,
-                                input: e.input, cacheRead: e.cacheRead, cacheWrite: e.cacheWrite,
-                                output: e.output, reasoning: 0,
-                                pricing: pricing, unpriced: &unpriced)
-            let displayModel = e.model.replacingOccurrences(of: "claude-", with: "")
-            steps.append(SessionStep(
-                id: "claude:\(id)",
-                index: steps.count + 1,
-                timestamp: e.end,
-                model: displayModel,
-                inputTokens: e.input,
-                cacheReadTokens: e.cacheRead,
-                cacheWriteTokens: e.cacheWrite,
-                outputTokens: e.output,
-                reasoningTokens: 0,
-                contextTokens: prompt > 0 ? prompt : nil,
-                durationSeconds: duration,
-                cost: cost
-            ))
+
+        func result(pricing: [String: ModelPricing]) -> (steps: [SessionStep], unpriced: Set<String>) {
+            var steps: [SessionStep] = []
+            var unpriced = Set<String>()
+            for id in order {
+                guard let e = byID[id] else { continue }
+                let prompt = e.input + e.cacheRead + e.cacheWrite
+                guard prompt + e.output > 0 else { continue }
+                let duration: TimeInterval? = {
+                    guard e.final, let start = e.start, let end = e.end else { return nil }
+                    let dt = end.timeIntervalSince(start)
+                    return dt > 0 ? dt : nil
+                }()
+                let cost = SessionScanner.stepCost(rawModel: e.model, kind: .claude,
+                                    input: e.input, cacheRead: e.cacheRead, cacheWrite: e.cacheWrite,
+                                    output: e.output, reasoning: 0,
+                                    pricing: pricing, unpriced: &unpriced)
+                let displayModel = e.model.replacingOccurrences(of: "claude-", with: "")
+                steps.append(SessionStep(
+                    id: "claude:\(id)",
+                    index: steps.count + 1,
+                    timestamp: e.end,
+                    model: displayModel,
+                    inputTokens: e.input,
+                    cacheReadTokens: e.cacheRead,
+                    cacheWriteTokens: e.cacheWrite,
+                    outputTokens: e.output,
+                    reasoningTokens: 0,
+                    contextTokens: prompt > 0 ? prompt : nil,
+                    durationSeconds: duration,
+                    cost: cost
+                ))
+            }
+            return (steps, unpriced)
         }
-        return (steps, unpriced)
     }
 
     static func parseCodexSteps(_ lines: [Substring], pricing: [String: ModelPricing],
