@@ -133,6 +133,11 @@ struct CloudSync {
                     uploadError = .invalidResponse
                 }
             }
+            // Grok 数据装不下或异常时单独舍弃，不能连累其他服务的额度
+            if live.grok != nil || live.grokDays != nil, (try? Payload.live(status: live).seal(cipher)) == nil {
+                live.grok = nil
+                live.grokDays = nil
+            }
             if let record = prepare(.live(status: live)) { batch.append(record) }
         }
         let keys = pending.descriptors.map(\.key)
@@ -268,9 +273,13 @@ struct CloudSync {
                 guard Self.validName(status.nodeID), Self.validName(status.nodeName), Self.validDate(status.observedAt),
                       let revision = Int64(exactly: (status.observedAt.timeIntervalSince1970 * 1000).rounded()),
                       revision > 0,
-                      [status.claude, status.codex, status.gemini].compactMap({ $0 }).allSatisfy({ agent in
+                      [status.claude, status.codex, status.gemini, status.grok].compactMap({ $0 }).allSatisfy({ agent in
                           Self.validQuota(agent.quota) && (agent.accounts?.allSatisfy { Self.validQuota($0.usage) } ?? true)
-                      }) else { return nil }
+                      }),
+                      status.grokDays?.values.allSatisfy({ models in
+                          Self.validCounts(models.mapValues(\.tokens))
+                              && models.values.allSatisfy { (0...1e9).contains($0.cost) }
+                      }) ?? true else { return nil }
                 return (.live(node: status.nodeID), revision)
             }
         }

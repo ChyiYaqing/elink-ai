@@ -48,7 +48,6 @@ final class StatusService {
     private var geminiFiles: [String: (size: Int, mtime: Date, events: [(date: Date, model: String, tokens: Int, categories: [String: Int])])] = [:]
 
     private var grokFiles: [String: (size: Int, mtime: Date, turns: [GrokUsage.Turn])] = [:]
-    private var storedGrokCost = CostSummary()
 
     private static let claudeRoot = URL(
         fileURLWithPath: ("~/.claude/projects" as NSString).expandingTildeInPath)
@@ -257,11 +256,13 @@ final class StatusService {
         let timeZone = Self.aggregationCalendar.timeZone
         // 两家 provider 共用一次定价表读取：它要落一次盘，读两遍是白读的
         let prices = Pricing.table()
+        let grok = readGrok()
         return BridgeSnapshot(
             claude: readClaude(in: timeZone, prices: prices),
             codex: readCodex(in: timeZone, prices: prices),
             gemini: readGemini(in: timeZone, prices: prices),
-            grok: readGrok(),
+            grok: grok.status,
+            grokDays: grok.days,
             generatedAt: Date(),
             usageFetchedAt: nil
         )
@@ -468,15 +469,11 @@ final class StatusService {
         return status
     }
 
-    /// 今日和近 30 天的费用，随 `readLogs` 更新。
-    var grokCost: CostSummary { logsLock.holding { storedGrokCost } }
-
     /// 费用直接用 xAI 记在日志里的数，不经过定价表，也不进用量库。
-    private func readGrok() -> AgentStatus {
-        guard let home = usage.grokHome else { return AgentStatus() }
-        let calendar = Self.aggregationCalendar
-        let today = calendar.startOfDay(for: Date())
-        let monthStart = calendar.date(byAdding: .day, value: -29, to: today) ?? today
+    private func readGrok() -> (status: AgentStatus, days: GrokUsage.Days) {
+        guard let home = usage.grokHome else { return (AgentStatus(), [:]) }
+        let now = Date()
+        let monthStart = GrokUsage.monthStart(now)
         let files = GrokUsage.sessionFiles(in: home)
         var recent: [String: (size: Int, mtime: Date, turns: [GrokUsage.Turn])] = [:]
         for file in files {
@@ -489,18 +486,15 @@ final class StatusService {
             }
         }
         grokFiles = recent
-        let turns = GrokUsage.unique(recent.values.flatMap(\.turns))
-        let cost = GrokUsage.costSummary(turns, today: today, monthStart: monthStart)
-        storedGrokCost = cost
-        var models: [String: Int] = [:]
-        for turn in turns where turn.date >= today { models[turn.model, default: 0] += turn.tokens }
-        return AgentStatus(
+        let days = GrokUsage.days(GrokUsage.unique(recent.values.flatMap(\.turns)), since: monthStart)
+        let cost = GrokUsage.costSummary(days, now: now)
+        return (AgentStatus(
             state: state(latestModification(files)),
             tokensToday: cost.todayTokens,
-            modelUsageToday: Self.sorted(models),
+            modelUsageToday: Self.sorted((days[Self.dayKey(now)] ?? [:]).mapValues(\.tokens)),
             costToday: cost.todayTokens > 0 ? cost.todayCost : nil,
             unpricedModels: cost.unpricedModels
-        )
+        ), days)
     }
 
     private func readGemini(in timeZone: TimeZone,

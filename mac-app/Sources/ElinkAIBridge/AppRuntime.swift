@@ -751,7 +751,7 @@ final class AppRuntime {
             let snapshot = self.status.snapshot()
             let localAccounts = self.usage.localAccounts
             let costs = Self.costSummaries()
-            let grokCost = self.status.grokCost
+            let grokCost = GrokUsage.costSummary(snapshot.grokDays, now: Date())
             DispatchQueue.main.async {
                 self.loadingSnapshot = false
                 guard self.accountGeneration == generation else {

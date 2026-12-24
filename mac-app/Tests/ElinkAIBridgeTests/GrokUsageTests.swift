@@ -215,7 +215,7 @@ final class GrokUsageTests: XCTestCase {
     }
 
     func testTurnsCountOnceAcrossForksAndKeepReportedCost() throws {
-        let now = Date(), today = Calendar.current.startOfDay(for: now)
+        let now = Date(), today = StatusService.aggregationCalendar.startOfDay(for: now)
         let old = turn("a", at: today.addingTimeInterval(-86_400), tokens: 100, ticks: 10_000_000_000)
         let new = turn("b", at: today.addingTimeInterval(1), tokens: 50, ticks: 5_000_000_000)
         let ancient = turn("c", at: today.addingTimeInterval(-90 * 86_400), tokens: 7, ticks: nil)
@@ -225,12 +225,93 @@ final class GrokUsageTests: XCTestCase {
         let files = GrokUsage.sessionFiles(in: home)
         XCTAssertEqual(files.count, 2)
         let turns = GrokUsage.unique(try files.flatMap { GrokUsage.turns(try Data(contentsOf: $0)) })
-        let cost = GrokUsage.costSummary(turns, today: today, monthStart: today.addingTimeInterval(-29 * 86_400))
+        let cost = GrokUsage.costSummary(GrokUsage.days(turns, since: GrokUsage.monthStart(now)), now: now)
         XCTAssertEqual(cost.todayTokens, 50)
         XCTAssertEqual(cost.todayCost, 0.5, accuracy: 1e-9)
         XCTAssertEqual(cost.monthTokens, 150)
         XCTAssertEqual(cost.monthCost, 1.5, accuracy: 1e-9)
         XCTAssertFalse(cost.hasUnpriced, "窗口外的旧记录不影响提示")
+    }
+
+    func testOtherMacsUnderTheAccountSeeQuotaAndUsage() throws {
+        let now = Date(), day = StatusService.dayKey(now)
+        let calendar = StatusService.aggregationCalendar
+        let yesterday = StatusService.dayKey(try XCTUnwrap(calendar.date(byAdding: .day, value: -1, to: now)))
+        let quota = ProviderUsage(weekly: UsageWindow(percent: 12, resetAt: now.addingTimeInterval(86_400)),
+                                  plan: "SuperGrok", fetchedAt: now.addingTimeInterval(-20))
+        func snapshot(_ tokens: Int) -> BridgeSnapshot {
+            var value = BridgeSnapshot()
+            value.grok = AgentStatus(state: "idle")
+            value.grok.quota = quota
+            value.grok.accounts = [QuotaAccount(id: "grok-1", label: "Grok", usage: quota, email: "me@example.com", plan: "SuperGrok")]
+            value.grokDays = [day: ["grok-4.7-build": .init(tokens: tokens, cost: 0.5)],
+                              yesterday: ["grok-4.7-build": .init(tokens: 1, cost: 0.1, unpriced: true)]]
+            return value
+        }
+        // 走一遍真实的加密、解密
+        let status = ClusterLiveStatus(nodeID: "b", nodeName: "Mini", observedAt: now, local: snapshot(100))
+        let cipher = try AccountCrypto.RecordCipher(.generate(timezone: "UTC"))
+        let record = try CloudSync.Payload.live(status: status).seal(cipher)
+        let data = try cipher.open(record.sealed, recordID: record.recordID, revision: record.revision)
+        guard case .live(let received) = try ClusterCrypto.decoder.decode(CloudSync.Payload.self, from: data) else {
+            return XCTFail("wrong payload")
+        }
+
+        let store = UsageStore(path: ":memory:")
+        let manager = ClusterManager(store: store, credentials: ClusterCredentials(
+            nodeID: "a", nodeName: "Studio", clusterID: "c",
+            clusterSecret: Data(repeating: 1, count: 32).base64EncodedString(), timezone: nil))
+        store.configureClusterStorage(nodeID: "a", nodeName: "Studio", aggregationEnabled: true)
+        let empty = manager.aggregate(local: BridgeSnapshot(), now: now)
+        XCTAssertEqual(empty.grok, AgentStatus(), "没有机器用 Grok 时不出现空卡片")
+
+        MainActor.assumeIsolated { manager.acceptCloudUpdates([received]) }
+        let remoteOnly = manager.aggregate(local: BridgeSnapshot(), now: now)
+        XCTAssertEqual(remoteOnly.grok.accounts?.first?.email, "me@example.com")
+        XCTAssertEqual(remoteOnly.grok.highestWeeklyPercent, 12)
+        XCTAssertEqual(remoteOnly.grok.tokensToday, 100)
+        XCTAssertEqual(GrokUsage.costSummary(remoteOnly.grokDays, now: now).monthTokens, 101)
+
+        let both = manager.aggregate(local: snapshot(50), now: now)
+        XCTAssertEqual(both.grok.accounts?.count, 1, "同一个账号只显示一行")
+        XCTAssertEqual(both.grok.tokensToday, 150)
+        XCTAssertEqual(try XCTUnwrap(both.grok.costToday), 1, accuracy: 1e-9)
+        XCTAssertEqual(both.grok.unpricedModels, ["grok-4.7-build"])
+
+        // 远端机器离线后，昨天的用量不能算进今天
+        let tomorrow = GrokUsage.costSummary(both.grokDays, now: try XCTUnwrap(calendar.date(byAdding: .day, value: 1, to: now)))
+        XCTAssertEqual(tomorrow.todayTokens, 0)
+        XCTAssertEqual(tomorrow.monthTokens, 152)
+    }
+
+    func testMalformedTurnsCannotBlockSync() throws {
+        func line(_ model: String, _ usage: String) -> String {
+            #"{"timestamp":1,"params":{"update":{"sessionUpdate":"turn_completed","prompt_id":"a","usage":{"modelUsage":{"\#(model)":{\#(usage)}}}}}}"# + "\n"
+        }
+        let text = line("", #""totalTokens":5"#) + line("a\\u0000b", #""totalTokens":5"#)
+            + line("m", #""totalTokens":9000000000000000000"#) + line("m", #""totalTokens":-5"#)
+            + line("ok", #""totalTokens":5,"costUsdTicks":-1"#)
+        let turns = GrokUsage.turns(Data(text.utf8))
+        XCTAssertEqual(turns.map(\.model), ["ok"])
+        XCTAssertNil(turns.first?.cost)
+        var local = BridgeSnapshot()
+        local.grokDays = GrokUsage.days(turns, since: .distantPast)
+        XCTAssertNotNil(CloudSync.Payload.live(status: ClusterLiveStatus(
+            nodeID: "a", nodeName: "Mac", observedAt: Date(), local: local)).identity)
+    }
+
+    func testMergeSkipsValuesThatWouldOverflow() {
+        let bad: GrokUsage.Days = ["2026-12-24": ["m": .init(tokens: .max, cost: 1), "n": .init(tokens: -1)]]
+        let good: GrokUsage.Days = ["2026-12-24": ["m": .init(tokens: 5, cost: 1)]]
+        XCTAssertEqual(GrokUsage.merged([bad, good, bad])["2026-12-24"], ["m": .init(tokens: 5, cost: 1)])
+    }
+
+    func testMacWithoutGrokSendsNoGrokFields() throws {
+        let data = try ClusterCrypto.encoder.encode(
+            ClusterLiveStatus(nodeID: "a", nodeName: "Mac", observedAt: Date(), local: BridgeSnapshot()))
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("grok"))
+        // 旧版本发来的状态没有 Grok 字段，也要能读
+        XCTAssertNil(try ClusterCrypto.decoder.decode(ClusterLiveStatus.self, from: data).grok)
     }
 
     func testGrokStaysOutOfDeviceProtocolAndCountsInMenuBar() throws {

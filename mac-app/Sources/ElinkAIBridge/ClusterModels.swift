@@ -77,6 +77,10 @@ struct ClusterLiveStatus: Codable, Equatable {
     let claude: AgentStatus
     let codex: AgentStatus
     let gemini: AgentStatus?
+    /// Grok 只走这两个可选字段，旧版本会忽略它们。不能放进用量快照：
+    /// 旧版本遇到不认识的 provider 会拒绝整页数据，同步就停了。
+    var grok: AgentStatus?
+    var grokDays: GrokUsage.Days?
     /// 云端仅为本轮仍在运行的槽位版本续期，不重复发送对话正文。
     var liveSessionRevisions: [String: Int64]?
 
@@ -88,6 +92,14 @@ struct ClusterLiveStatus: Codable, Equatable {
         self.claude = claude
         self.codex = codex
         self.gemini = gemini
+    }
+
+    init(nodeID: String, nodeName: String, observedAt: Date, local: BridgeSnapshot) {
+        self.init(nodeID: nodeID, nodeName: nodeName, observedAt: observedAt,
+                  claude: local.claude, codex: local.codex, gemini: local.gemini)
+        // 没用过 Grok 的机器不发，否则其他机器会多出一张空卡片
+        if local.grok != AgentStatus() { grok = local.grok }
+        if !local.grokDays.isEmpty { grokDays = local.grokDays }
     }
 }
 
