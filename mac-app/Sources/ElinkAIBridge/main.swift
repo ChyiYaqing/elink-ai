@@ -8,7 +8,7 @@ do {
     Log.warning("refresh launch at login failed: \(error.localizedDescription)", category: "startup")
 }
 let usageStore = UsageStore.shared
-let usage = UsageFetcher(cacheStore: usageStore, accounts: .load())
+let usage = UsageFetcher(cacheStore: usageStore, accounts: .load(), grokHome: GrokUsage.defaultHome)
 let cluster = ClusterManager(store: usageStore)
 let status = StatusService(usage: usage, store: usageStore, cluster: cluster)
 // 出口 NAT 是本机属性，与集群同步无关，因此独立于 ClusterManager 驱动

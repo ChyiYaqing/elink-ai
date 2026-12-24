@@ -12,10 +12,12 @@ final class PanelModel: ObservableObject {
     @Published var claude = AgentStatus()
     @Published var codex = AgentStatus()
     @Published var gemini = AgentStatus()
+    @Published var grok = AgentStatus()
     @Published var localAccounts = UsageFetcher.LocalAccounts()
     @Published var claudeCost: CostSummary?
     @Published var codexCost: CostSummary?
     @Published var geminiCost: CostSummary?
+    @Published var grokCost: CostSummary?
     @Published var updatedText = tr("用量更新中…", "Updating usage…")
     @Published var previewImage: NSImage?
     @Published var deviceSummary = tr("正在连接设备…", "Connecting to device…")
@@ -69,13 +71,18 @@ final class PanelModel: ObservableObject {
     var onSaveClaudeToken: ((String, @escaping (Bool) -> Void) -> Void)?
     var onRemoveClaudeToken: (() -> Bool)?
 
-    var showGeminiCard: Bool {
-        gemini.accounts?.isEmpty == false
-            || gemini.state != "offline"
-            || gemini.primary.percent != nil
-            || gemini.weekly.percent != nil
-            || gemini.tokensToday > 0
-            || gemini.error != nil
+    var showGeminiCard: Bool { Self.hasData(gemini) }
+    var showGrokCard: Bool {
+        Self.hasData(grok) || !grok.scopedLimits.isEmpty || grokCost?.isEmpty == false
+    }
+
+    private static func hasData(_ status: AgentStatus) -> Bool {
+        status.accounts?.isEmpty == false
+            || status.state != "offline"
+            || status.primary.percent != nil
+            || status.weekly.percent != nil
+            || status.tokensToday > 0
+            || status.error != nil
     }
 
     var canRemoveClaudeCredential: Bool {
@@ -386,7 +393,10 @@ struct ProviderCard: View {
     var cost: CostSummary?
     // Code Assist may report a daily quota while Antigravity reports a 5h pool.
     var primaryIsFiveHour = true
-    let onOpenStats: () -> Void
+    /// Grok 只有周额度，用它当主数字。
+    var weeklyOnly = false
+    /// nil 表示没有可打开的统计页，卡片不可点。
+    let onOpenStats: (() -> Void)?
     @State private var hovering = false
 
     var showsLocalAccountHeading: Bool {
@@ -414,7 +424,7 @@ struct ProviderCard: View {
     }
 
     var body: some View {
-        Button(action: onOpenStats) {
+        Button { onOpenStats?() } label: {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 6) {
                     PixelPetView(art: pet, color: accent).frame(width: 24, height: 17)
@@ -426,7 +436,7 @@ struct ProviderCard: View {
                     LiveProviderStatus(status: status, theme: theme)
                     Image(systemName: "chevron.right")
                         .foregroundStyle(theme.textTertiary)
-                        .opacity(hovering ? 1 : 0)
+                        .opacity(hovering && onOpenStats != nil ? 1 : 0)
                 }
                 if let localAccount, showsLocalAccountHeading {
                     accountHeading(localAccount.email, caption: localAccount.caption)
@@ -481,7 +491,7 @@ struct ProviderCard: View {
             .foregroundStyle(theme.textPrimary)
             .padding(14)
             .frame(maxWidth: .infinity, alignment: .topLeading)
-            .background(hovering ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 10))
+            .background(hovering && onOpenStats != nil ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 10))
             .glassCard(theme)
             .contentShape(Rectangle())
         }
@@ -513,7 +523,16 @@ struct ProviderCard: View {
                               isPrimaryAccount: Bool = true, fiveHourPrimary: Bool? = nil) -> some View {
         let isFiveHour = fiveHourPrimary ?? primaryIsFiveHour
         let primaryLabel = isFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary")
-        if status.primary.percent != nil || (isPrimaryAccount && status.weekly.percent != nil) {
+        if weeklyOnly, let percent = status.weekly.percent {
+            HStack(alignment: .firstTextBaseline, spacing: 2) {
+                Text("\(Int(percent))").font(.system(size: 26, weight: .semibold)).contentTransition(.numericText())
+                Text("%").font(.system(size: 14)).foregroundStyle(theme.textSecondary)
+                Spacer(minLength: 3)
+                quotaTitle(tr("7 天", "7d"), owner: owner, primary: true)
+            }
+            UsageBar(percent: percent, theme: theme)
+            footnote(UsagePresentation.quotaResetText(status.weekly.resetMinutes))
+        } else if status.primary.percent != nil || (isPrimaryAccount && status.weekly.percent != nil) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(status.primary.percent.map { String(Int($0)) } ?? "—")
                     .font(.system(size: 26, weight: .semibold))
@@ -536,7 +555,7 @@ struct ProviderCard: View {
             Text(message).foregroundStyle(status.error == nil ? theme.textTertiary : theme.statusWarning)
                 .lineLimit(2).help(message)
         }
-        secondaryWindow(tr("7 天", "7d"), status.weekly, owner: owner)
+        if !weeklyOnly { secondaryWindow(tr("7 天", "7d"), status.weekly, owner: owner) }
         ForEach(status.scopedLimits, id: \.id) { limit in
             secondaryWindow(limit.title, limit.window, owner: owner)
         }

@@ -17,7 +17,17 @@ struct OverviewWorkspaceView: View {
 
     var body: some View {
         GeometryReader { geo in
-            dashboard(columns: model.showGeminiCard && geo.size.width >= 748 ? 3 : 2)
+            dashboard(columns: Self.columns(cards: 2 + (model.showGeminiCard ? 1 : 0) + (model.showGrokCard ? 1 : 0),
+                                            width: geo.size.width))
+        }
+    }
+
+    /// 四张卡片放不下一行时排成两行两列，不留单独一张。
+    static func columns(cards: Int, width: CGFloat) -> Int {
+        switch cards {
+        case 4: return width >= 1000 ? 4 : 2
+        case 3: return width >= 748 ? 3 : 2
+        default: return 2
         }
     }
 
@@ -39,6 +49,11 @@ struct OverviewWorkspaceView: View {
                                          (tr("本机 Antigravity 登录", "Local Antigravity login"), $0)
                                      }, localAccountProduct: "Antigravity", cost: model.geminiCost,
                                      primaryIsFiveHour: false) { selectProvider("gemini") }
+                    }
+                    if model.showGrokCard {
+                        ProviderCard(name: "Grok", pet: PixelPet.grok, accent: PanelTheme.grokColor(dark: theme.dark),
+                                     status: model.grok, theme: theme, cost: model.grokCost, weeklyOnly: true,
+                                     onOpenStats: nil)
                     }
                 }
                 HStack(alignment: .top, spacing: 12) {

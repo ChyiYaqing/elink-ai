@@ -114,6 +114,10 @@ enum UsagePlan {
             return "Standard"
         case "free":
             return "Free"
+        case "supergrok":
+            return "SuperGrok"
+        case "supergrok heavy", "supergrok_heavy", "supergrokheavy":
+            return "SuperGrok Heavy"
         default:
             return tierMax
         }
@@ -304,6 +308,8 @@ struct BridgeSnapshot: Codable {
     var claude = AgentStatus()
     var codex = AgentStatus()
     var gemini = AgentStatus()
+    /// 只在本机显示：设备协议和同步都不带它，旧版本的对端不认识。
+    var grok = AgentStatus()
     var generatedAt = Date()
     var usageFetchedAt: Date?
     var cluster = ClusterSummary()

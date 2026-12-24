@@ -171,6 +171,7 @@ struct CompactPopoverView: View {
             (model.claude, model.claudeCost),
             (model.codex, model.codexCost),
             (model.gemini, model.geminiCost),
+            (model.grok, model.grokCost),
         ])
     }
 
@@ -253,6 +254,9 @@ struct CompactPopoverView: View {
             specs.append(("Gemini", model.mascots.art(for: MascotProvider.gemini), PanelTheme.geminiColor(dark: theme.dark),
                           model.gemini, model.localAccounts.antigravity))
         }
+        if model.showGrokCard {
+            specs.append(("Grok", PixelPet.grok, PanelTheme.grokColor(dark: theme.dark), model.grok, nil))
+        }
         var blocks: [AccountBlock] = []
         for spec in specs {
             let providerKey = spec.name.lowercased()
@@ -324,7 +328,10 @@ struct CompactPopoverView: View {
 
     private func accountBlockRow(_ block: AccountBlock, _ theme: PanelTheme) -> some View {
         let hasMetrics = block.status.quota.hasWindows
-        return Button { open(.usage, provider: block.providerKey) } label: {
+        return Button {
+            // 用量统计页没有 Grok 的数据，改去总览
+            if block.providerKey == "grok" { open(.overview) } else { open(.usage, provider: block.providerKey) }
+        } label: {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 7) {
                     PixelPetView(art: block.pet, color: block.accent)
