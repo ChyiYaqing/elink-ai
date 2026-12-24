@@ -478,6 +478,6 @@ struct PanelTheme {
     static func claudeColor(dark: Bool) -> Color { AppTheme.current.palette(dark: dark).claudeColor }
     static func codexColor(dark: Bool) -> Color { AppTheme.current.palette(dark: dark).codexColor }
     static func geminiColor(dark: Bool) -> Color { AppTheme.current.palette(dark: dark).geminiColor }
-    /// Grok 的标志是黑白的，各主题共用一个中性灰。
-    static func grokColor(dark: Bool) -> Color { Color(white: dark ? 0.82 : 0.28) }
+    /// Grok 的标志是黑白的，各主题共用近黑和近白。灰色看起来像被禁用。
+    static func grokColor(dark: Bool) -> Color { Color(white: dark ? 0.96 : 0.08) }
 }
