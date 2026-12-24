@@ -6,6 +6,29 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc11
+
+### Added
+
+- Grok usage in the macOS menu bar and on the Overview page, once the Grok CLI
+  is signed in: weekly quota, reset time and plan. Overview also shows Grok
+  tokens and API-equivalent cost for today and the last 30 days. The menu bar
+  percentage now includes Grok.
+- Grok usage syncs between Macs signed in to the same Elink AI account. Each Mac
+  needs this version. The e-ink screen and `elink-tui` do not show Grok.
+- Click a tool call in the live transcript to see its input and output, up to
+  2,000 characters each.
+
+### Changed
+
+- Your own messages in the live transcript are now aligned to the right.
+- The session page now says **Model Requests** (`模型请求`) instead of Call Steps
+  (`Token 步骤`), with a tooltip that explains it.
+
+### Fixed
+
+- The live transcript of Codex sessions shows the conversation text again.
+
 ## 0.2.1-rc10
 
 ### Added
