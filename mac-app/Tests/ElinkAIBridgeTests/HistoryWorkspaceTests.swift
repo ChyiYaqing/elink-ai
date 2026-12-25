@@ -182,25 +182,15 @@ final class HistoryWorkspaceTests: XCTestCase {
 
     @MainActor
     func testHistoryViewFitsWorkspaceAtMinimumAndRegularSizes() async throws {
-        let model = try await sampleModel()
+        let model = try await sampleModel(scale: true)
+        XCTAssertEqual(model.allSessions.count, 501)
+        XCTAssertEqual(Set(model.allSessions.compactMap(\.projectDirectory)).count, 46)
         for scheme in [ColorScheme.light, .dark] {
             for size in [NSSize(width: 640, height: 500), NSSize(width: 1000, height: 650)] {
                 let host = host(model, size: size, scheme: scheme)
                 XCTAssertGreaterThan(host.fittingSize.width, 0)
                 XCTAssertLessThanOrEqual(host.fittingSize.width, size.width)
                 XCTAssertGreaterThanOrEqual(host.descendants.filter { $0 is NSScrollView }.count, 2)
-                let popups = host.descendants.compactMap { $0 as? NSPopUpButton }
-                XCTAssertEqual(popups.count, 3)
-                let projects = try XCTUnwrap(popups.first { $0.itemArray.contains { $0.title.hasPrefix("同名工程") } })
-                let duplicates = projects.itemArray.filter { $0.title.hasPrefix("同名工程") }
-                XCTAssertEqual(duplicates.count, 2)
-                XCTAssertEqual(Set(duplicates.map(\.title)).count, 2)
-                XCTAssertTrue(duplicates.allSatisfy { $0.toolTip?.hasPrefix("/demo/") == true })
-                for popup in popups {
-                    let rect = host.convert(popup.bounds, from: popup)
-                    XCTAssertEqual(rect.minX, 76, accuracy: 1)
-                    XCTAssertEqual(rect.maxX, 234, accuracy: 1)
-                }
                 for control in host.descendants where control is NSControl || control is NSScrollView {
                     let frame = host.convert(control.bounds, from: control)
                     XCTAssertGreaterThanOrEqual(frame.minX, -0.5)
@@ -269,6 +259,51 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testHiddenMarkdownLinkHitStillNavigatesWithVisibleExcerpt() async throws {
+        let archive = try archive()
+        let item = session("hidden-link")
+        _ = try archive.save(.init(session: item, messages: messages([
+            "合成提问", "打开 **[可见文字](https://example.test/hidden-path)** 查阅。"
+        ])))
+        let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
+        model.searchText = "hidden-path"
+        await model.listTask?.value
+        XCTAssertEqual(model.rows.first?.hits, 1)
+        XCTAssertEqual(model.rows.first?.snippet, "打开 可见文字 查阅。")
+        model.select(item.key)
+        await model.detailTask?.value
+        XCTAssertEqual(model.currentHit, 1)
+        XCTAssertEqual(model.jump?.sequence, 1)
+    }
+
+    @MainActor
+    func testProjectPopoverKeyboardKeepsNativeTabTraversal() throws {
+        var filter = HistoryWorkspaceModel.Filter()
+        var didClose = false
+        let panel = HistoryFilterPanel(filter: Binding(get: { filter }, set: { filter = $0 }),
+                                       providers: [.claude], devices: [],
+                                       projects: HistoryFilterOption.projects(["/demo/first", "/demo/second"]),
+                                       theme: PanelTheme(.light, .graphite), providerName: { $0.rawValue },
+                                       close: { didClose = true })
+        let host = NSHostingView(rootView: panel)
+        host.frame = NSRect(x: 0, y: 0, width: 268, height: 380)
+        host.layoutSubtreeIfNeeded()
+        let field = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSearchField }.first)
+        let delegate = try XCTUnwrap(field.delegate)
+        let editor = NSTextView()
+        func command(_ selector: Selector) -> Bool {
+            delegate.control?(field, textView: editor, doCommandBy: selector) ?? false
+        }
+        XCTAssertFalse(command(#selector(NSResponder.insertTab(_:))))
+        XCTAssertTrue(command(#selector(NSResponder.moveDown(_:))))
+        XCTAssertTrue(command(#selector(NSResponder.moveDown(_:))))
+        XCTAssertTrue(command(#selector(NSResponder.insertNewline(_:))))
+        XCTAssertEqual(filter.project, "/demo/second")
+        XCTAssertTrue(command(#selector(NSResponder.cancelOperation(_:))))
+        XCTAssertTrue(didClose)
+    }
+
+    @MainActor
     func testHistoryScreenshotsWhenRequested() async throws {
         guard let path = ProcessInfo.processInfo.environment["ELINK_HISTORY_SHOT"], !path.isEmpty else {
             throw XCTSkip("需要设置 ELINK_HISTORY_SHOT")
@@ -276,49 +311,59 @@ final class HistoryWorkspaceTests: XCTestCase {
         let directory = URL(fileURLWithPath: path, isDirectory: true)
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         let browser = try await sampleModel()
+        let filtered = try await sampleModel()
+        filtered.filter.provider = .claude
+        filtered.filter.project = filtered.selectedSession?.projectDirectory
+        await filtered.listTask?.value
         let search = try await sampleModel(keyword: "同步")
-        let empty = try await sampleModel(empty: true)
-        let key = try XCTUnwrap(browser.selected)
-        var answering = HistoryChatCoordinator.Turn(source: key, prompt: "请用两句话列出接下来的工作。")
-        answering.answer = "先确认审阅意见，再更新同步后的草稿。"
-        answering.answerSentAt = answering.sentAt
-        var failed = HistoryChatCoordinator.Turn(source: key, prompt: "继续检查这份草稿。")
-        failed.running = false
-        failed.error = "额度已用完，请稍后再试。"
-        let cases: [(String, HistoryWorkspaceModel, Bool, HistoryChatCoordinator.Turn?)] = [
-            ("list", browser, false, nil), ("search", search, false, nil), ("empty", empty, false, nil),
-            ("chat-input", browser, true, nil), ("chat-replying", browser, true, answering),
-            ("chat-error", browser, true, failed),
-        ]
-        for (name, model, chat, turn) in cases {
-            for scheme in [ColorScheme.light, .dark] {
-                let appearance = scheme == .dark ? "dark" : "light"
-                let view = host(model, size: NSSize(width: 920, height: 580), scheme: scheme,
-                                chat: chat, turn: turn)
+        let empty = try await sampleModel(keyword: "不存在的合成关键词")
+        let markdown = try await sampleModel(markdown: true)
+        for scheme in [ColorScheme.light, .dark] {
+            let appearance = scheme == .dark ? "dark" : "light"
+            let theme = PanelTheme(scheme, .graphite)
+            func save<V: View>(_ view: NSHostingView<V>, as name: String) throws {
                 let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
                 view.cacheDisplay(in: view.bounds, to: image)
                 let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
                 try png.write(to: directory.appendingPathComponent("history-\(name)-\(appearance).png"))
             }
+            for (name, model) in [("default", browser), ("filtered", filtered),
+                                  ("search", search), ("no-results", empty), ("markdown", markdown)] {
+                try save(host(model, size: NSSize(width: 1040, height: 820), scheme: scheme), as: name)
+            }
+            let projects = HistoryFilterOption.projects(HistoryFilterOption.recentProjectPaths(browser.allSessions))
+            let panel = HistoryFilterPanel(filter: .constant(filtered.filter), providers: [.claude, .codex, .grok],
+                                           devices: [.init(id: "local", title: "MacBook"), .init(id: "remote", title: "Mac mini 工作站")],
+                                           projects: projects, theme: theme, providerName: { $0.rawValue.capitalized })
+            let popover = NSHostingView(rootView: panel.environment(\.colorScheme, scheme))
+            popover.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            popover.frame = NSRect(x: 0, y: 0, width: 268, height: 380)
+            popover.layoutSubtreeIfNeeded()
+            try save(popover, as: "popover")
         }
-
     }
 
     @MainActor
-    private func sampleModel(keyword: String = "", empty: Bool = false) async throws -> HistoryWorkspaceModel {
+    private func sampleModel(keyword: String = "", empty: Bool = false, markdown: Bool = false, scale: Bool = false) async throws -> HistoryWorkspaceModel {
         let archive = try archive()
-        let extra = (0..<11).map { n in
+        let extra = (0..<43).map { n in
             session("long-\(n)", project: "/demo/" + String(repeating: "parent-\(n)-", count: 12)
                     + (n < 2 ? "/同名工程" : "/工程-" + String(repeating: "long-", count: 12) + "\(n)"),
                     updated: 1_789_000_000, title: "合成项目 \(n)")
         }
         let main = session("atlas", project: extra[0].projectDirectory ?? "/demo/atlas")
         if !empty {
+            let scaleRows = scale ? (0..<454).map { index in
+                session("scaled-\(index)", project: extra[index % extra.count].projectDirectory ?? "/demo", updated: 1_780_000_000)
+            } : []
             for item in [main, session("dispatch", provider: .codex, device: "mini", project: "/demo/dispatch",
                                        updated: 1_789_920_000, title: "整理导出任务的重试规则"),
                          session("library", provider: .grok, project: "/demo/library",
-                                 updated: 1_789_850_000, title: "列出文档索引的验收步骤")] + extra {
-                let texts = [
+                                 updated: 1_789_850_000, title: "列出文档索引的验收步骤"), session("paper", project: "/demo/paper", updated: 1_780_000_000)] + extra + scaleRows {
+                let texts = markdown && item.key == main.key ? [
+                    "请排版这份文档。", HistoryMarkdownTests.sample,
+                    "长消息还能展开吗？", "~~~~text\n" + String(repeating: "长行", count: 25_000)
+                ] : [
                     "请检查这次同步后，审阅意见和草稿是否还能逐条对应。",
                     "草稿与审阅意见按会话归组。设备恢复联网后，先更新列表，再根据消息序号定位原文。",
                     "同步失败时，能否在下次打开页面时看到最新结果？",

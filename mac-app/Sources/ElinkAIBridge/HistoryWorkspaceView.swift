@@ -48,6 +48,8 @@ struct HistoryWorkspaceView: View {
     @State private var adoptedTurn: UUID?
     @State private var availability: HistoryChatCoordinator.Availability = .checking
     @State private var checkedKey: HistoryKey?
+    @State private var filtersOpen = false
+    @FocusState private var searchFocused: Bool
     @State private var prompt = ""
     @State private var scrollPosition = HistoryChatScrollPosition()
     @State private var followFromOffset: CGFloat?
@@ -112,41 +114,71 @@ struct HistoryWorkspaceView: View {
 
     private var library: some View {
         VStack(alignment: .leading, spacing: 0) {
-            VStack(alignment: .leading, spacing: 7) {
-                HStack(spacing: 7) {
-                    Image(systemName: "magnifyingglass").accessibilityHidden(true)
-                    TextField(tr("搜索对话", "Search conversations"), text: $model.searchText)
-                        .textFieldStyle(.plain)
-                        .foregroundStyle(theme.textPrimary)
-                        .accessibilityLabel(tr("搜索对话", "Search conversations"))
-                        .accessibilityIdentifier("history-search")
-                    if !model.searchText.isEmpty {
-                        Button { model.searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 6) {
+                        Button { searchFocused = true } label: { Image(systemName: "magnifyingglass") }
                             .buttonStyle(WorkspaceButtonStyle())
-                            .accessibilityLabel(tr("清空搜索", "Clear search"))
+                            .keyboardShortcut("f", modifiers: .command)
+                            .accessibilityLabel(tr("聚焦搜索框", "Focus conversation search"))
+                        TextField(tr("搜索对话", "Search conversations"), text: $model.searchText)
+                            .textFieldStyle(.plain)
+                            .focused($searchFocused)
+                            .foregroundStyle(theme.textPrimary)
+                            .accessibilityLabel(tr("搜索对话", "Search conversations"))
+                            .accessibilityIdentifier("history-search")
+                        if !model.searchText.isEmpty {
+                            Button { model.searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
+                                .buttonStyle(WorkspaceButtonStyle())
+                                .accessibilityLabel(tr("清空搜索", "Clear search"))
+                        }
+                    }
+                    .font(.system(size: 13)).foregroundStyle(theme.textSecondary)
+                    .padding(.horizontal, 7).frame(height: 28)
+                    .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 7))
+                    Button { filtersOpen.toggle() } label: {
+                        Image(systemName: "line.3.horizontal.decrease")
+                            .foregroundStyle(model.filter.count > 0 ? theme.statusInfo : theme.textPrimary)
+                            .frame(width: 28, height: 28)
+                            .rowHighlight(theme, selected: model.filter.count > 0)
+                            .overlay(alignment: .topTrailing) {
+                                if model.filter.count > 0 {
+                                    Circle().fill(theme.statusInfo).frame(width: 5, height: 5).padding(4)
+                                }
+                            }
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    .accessibilityLabel(tr("筛选", "Filters"))
+                    .accessibilityValue(tr("已启用 \(model.filter.count) 项", "\(model.filter.count) active filters"))
+                    .accessibilityAddTraits(filtersOpen ? .isSelected : [])
+                    .popover(isPresented: $filtersOpen, arrowEdge: .bottom) {
+                        HistoryFilterPanel(filter: $model.filter, providers: providers,
+                                           devices: devices.map { .init(id: $0, title: deviceName($0)) },
+                                           projects: HistoryFilterOption.projects(projects),
+                                           theme: theme, providerName: providerName, close: { filtersOpen = false })
                     }
                 }
-                .foregroundStyle(theme.textSecondary)
-                .padding(8)
-                .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 7))
-                filterMenu(tr("服务商", "Provider"), all: tr("全部服务商", "All providers"),
-                           choices: providers, selection: $model.filter.provider, title: providerName)
-                filterMenu(tr("设备", "Device"), all: tr("全部设备", "All devices"),
-                           choices: devices, selection: $model.filter.nodeID, title: deviceName)
-                filterMenu(tr("项目", "Project"), all: tr("全部项目", "All projects"),
-                           choices: projects, selection: $model.filter.project, title: { projectTitles[$0] ?? $0 },
-                           tooltip: { $0 })
-
+                if model.filter.count > 0 { filterChips }
             }
-            .font(.system(size: 12))
-            .padding(12)
+            .padding(10)
             PanelDivider(theme: theme)
             if model.rows.isEmpty {
-                Spacer(minLength: 0)
+                if model.emptyState == .noResults && model.filter.count > 0 {
+                    VStack(spacing: 8) {
+                        Image(systemName: "line.3.horizontal.decrease.circle").font(.system(size: 24))
+                            .foregroundStyle(theme.textTertiary).accessibilityHidden(true)
+                        Text(tr("无匹配对话", "No matching conversations")).font(.system(size: 13, weight: .medium))
+                        Button(tr("清除筛选", "Clear filters")) { model.filter = .init() }.controlSize(.small)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else {
+                    Spacer(minLength: 0)
+                }
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 3) {
-                        ForEach(model.rows) { row in sessionRow(row) }
+                    LazyVStack(alignment: .leading, spacing: 2) {
+                        let multipleDevices = devices.count > 1
+                        ForEach(model.rows) { row in sessionRow(row, multipleDevices: multipleDevices) }
                     }
                     .padding(8)
                 }
@@ -163,52 +195,84 @@ struct HistoryWorkspaceView: View {
         .frame(maxHeight: .infinity)
     }
 
-    private func filterMenu<Value: Hashable>(_ label: String, all: String, choices: [Value],
-                                             selection: Binding<Value?>, title: (Value) -> String,
-                                             tooltip: (Value) -> String? = { _ in nil }) -> some View {
-        let titles = [all] + choices.map(title)
-        let tooltips = [nil] + choices.map(tooltip)
-        return HStack(spacing: 8) {
-            Text(label).frame(width: 56, alignment: .leading)
-            GeometryReader { bounds in
-                HistoryFilterPopup(label: label, options: [nil] + choices.map(Optional.some),
-                                   titles: titles, tooltips: tooltips, selection: selection)
-                    .frame(width: bounds.size.width, height: 23)
+    private var filterChips: some View {
+        HistoryChipLayout {
+            if let provider = model.filter.provider {
+                chip(providerName(provider), width: 92) { model.filter.provider = nil }
             }
-            .frame(height: 23)
+            if let node = model.filter.nodeID {
+                chip(deviceName(node), width: 85) { model.filter.nodeID = nil }
+            }
+            if let project = model.filter.project {
+                chip(projectName(project), width: 140) { model.filter.project = nil }.help(project)
+            }
+            if model.filter.count >= 2 { resetChips }
         }
     }
 
-    private func sessionRow(_ row: HistoryWorkspaceModel.Row) -> some View {
+    private var resetChips: some View {
+        Button(tr("清除", "Clear")) { model.filter = .init() }
+            .buttonStyle(WorkspaceButtonStyle()).font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+            .accessibilityLabel(tr("清除筛选", "Clear filters"))
+    }
+
+    private func chip(_ title: String, width: CGFloat, remove: @escaping () -> Void) -> some View {
+        Button(action: remove) {
+            HStack(spacing: 3) {
+                Text(title).lineLimit(1)
+                Image(systemName: "xmark").font(.system(size: 8, weight: .semibold)).frame(minWidth: 12)
+            }
+            .font(.system(size: 11, weight: .medium)).padding(.horizontal, 7)
+            .frame(maxWidth: width).frame(height: 22)
+            .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 6))
+        }
+        .buttonStyle(WorkspaceButtonStyle()).foregroundStyle(theme.textPrimary)
+        .accessibilityLabel(tr("移除 \(title) 筛选", "Remove \(title) filter"))
+    }
+
+    private func sessionRow(_ row: HistoryWorkspaceModel.Row, multipleDevices: Bool) -> some View {
         let selected = row.id == model.selected
         return Button { model.select(row.id) } label: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(row.session.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                Text([providerName(row.id.provider), projectName(row.session.projectDirectory)].joined(separator: " · "))
-                    .lineLimit(1)
-                Text(deviceName(row.id.nodeID)).lineLimit(1)
-                HStack {
-                    Text(row.session.updatedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Text(row.session.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                        .foregroundStyle(selected && !theme.dark ? theme.statusInfo : theme.textPrimary)
+                    Spacer(minLength: 0)
+                    Text(listDate(row.session.updatedAt)).monospacedDigit().fixedSize()
+                }
+                HStack(spacing: 6) {
+                    Text(([providerName(row.id.provider), projectName(row.session.projectDirectory)]
+                        + (multipleDevices ? [deviceName(row.id.nodeID)] : [])).joined(separator: " · "))
+                        .lineLimit(1)
                     if let count = row.hits {
-                        Spacer(minLength: 6)
-                        Text(tr("\(count) 条命中", "\(count) matches")).foregroundStyle(theme.statusInfo)
+                        Spacer(minLength: 0)
+                        Text(tr("\(count) 匹配", "\(count) matches")).foregroundStyle(theme.statusInfo).fixedSize()
                     }
                 }
                 if let snippet = row.snippet {
-                    highlighted(snippet, keyword: model.keyword)
-                        .foregroundStyle(theme.textSecondary)
-                        .lineLimit(2)
+                    highlighted(snippet, keyword: model.keyword).lineLimit(2)
                 }
             }
             .font(.system(size: 11))
-            .foregroundStyle(selected ? theme.selectionForeground : theme.textPrimary)
-            .padding(.horizontal, 9).padding(.vertical, 8)
+            .foregroundStyle(theme.textSecondary)
+            .padding(.horizontal, 10).padding(.vertical, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
             .rowHighlight(theme, selected: selected)
         }
         .buttonStyle(WorkspaceButtonStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])
         .accessibilityIdentifier("history-session")
+    }
+
+    private func listDate(_ date: Date) -> String {
+        let calendar = Calendar.current
+        let locale = Locale(identifier: tr("zh_CN", "en_US"))
+        if calendar.isDateInToday(date) { return date.formatted(.dateTime.locale(locale).hour(.twoDigits(amPM: .omitted)).minute(.twoDigits)) }
+        let format = Date.FormatStyle(locale: locale)
+        if calendar.isDate(date, equalTo: Date(), toGranularity: .year) {
+            return format.month(AppLanguage.resolved == .chinese ? .twoDigits : .abbreviated).day().format(date)
+        }
+        return format.year().month(.twoDigits).day().format(date)
     }
 
     private func conversation(_ session: HistorySession) -> some View {
@@ -307,9 +371,8 @@ struct HistoryWorkspaceView: View {
                                    theme: theme, content: Text(String(turn.prompt.prefix(1_500))), sentAt: turn.sentAt)
         }
         if !turn.answer.isEmpty && (!stored || !turn.archivedAssistant) && !recordedAssistant {
-            ConversationMessageRow(label: providerName(turn.target?.provider ?? session.key.provider),
-                                   color: theme.statusInfo, isUser: false, theme: theme,
-                                   content: Text(turn.answer), sentAt: turn.answerSentAt)
+            HistoryMarkdownMessage(label: providerName(turn.target?.provider ?? session.key.provider),
+                                   sentAt: turn.answerSentAt, bodyText: turn.answer, keyword: "", theme: theme)
         }
         if turn.running {
             HStack(spacing: 8) {
@@ -434,21 +497,7 @@ struct HistoryWorkspaceView: View {
         Set(model.allSessions.map(\.key.nodeID)).sorted { deviceName($0) < deviceName($1) }
     }
 
-    private var projects: [String] { Set(model.allSessions.compactMap(\.projectDirectory)).sorted() }
-
-    private var projectTitles: [String: String] {
-        let groups = Dictionary(grouping: projects) { URL(fileURLWithPath: $0).lastPathComponent }
-        var titles: [String: String] = [:]
-        for (name, paths) in groups {
-            let parents = paths.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
-            let counts = Dictionary(grouping: parents, by: \.lastPathComponent)
-            for (path, parent) in zip(paths, parents) {
-                let label = counts[parent.lastPathComponent]?.count == 1 ? parent.lastPathComponent : parent.path
-                titles[path] = paths.count > 1 ? "\(name) — \(label)" : name
-            }
-        }
-        return titles
-    }
+    private var projects: [String] { HistoryFilterOption.recentProjectPaths(model.allSessions) }
 
     private func deviceName(_ id: String) -> String {
         if id == localID { return localName.isEmpty ? tr("本机", "This Mac") : localName }
@@ -474,54 +523,6 @@ struct HistoryWorkspaceView: View {
     }
 }
 
-private struct HistoryFilterPopup<Value: Hashable>: NSViewRepresentable {
-    let label: String
-    let options: [Value?]
-    let titles: [String]
-    let tooltips: [String?]
-    @Binding var selection: Value?
-
-    func makeCoordinator() -> Coordinator { Coordinator() }
-
-    func makeNSView(context: Context) -> NSPopUpButton {
-        let popup = NSPopUpButton(frame: .zero, pullsDown: false)
-        popup.controlSize = .small
-        popup.setContentHuggingPriority(.defaultLow, for: .horizontal)
-        popup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        popup.cell?.lineBreakMode = .byTruncatingTail
-        popup.target = context.coordinator
-        popup.action = #selector(Coordinator.change(_:))
-        return popup
-    }
-
-    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
-        proposal.width.map { CGSize(width: $0, height: proposal.height ?? 23) }
-    }
-
-    func updateNSView(_ popup: NSPopUpButton, context: Context) {
-        popup.setAccessibilityLabel(label)
-        context.coordinator.select = { index in
-            if options.indices.contains(index) { selection = options[index] }
-        }
-        if popup.itemTitles != titles {
-            popup.removeAllItems()
-            for (index, title) in titles.enumerated() {
-                let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
-                item.tag = index
-                popup.menu?.addItem(item)
-            }
-        }
-        for (item, tooltip) in zip(popup.itemArray, tooltips) { item.toolTip = tooltip }
-        popup.selectItem(at: options.firstIndex(of: selection) ?? 0)
-    }
-
-    final class Coordinator: NSObject {
-        var select: ((Int) -> Void)?
-
-        @objc func change(_ button: NSPopUpButton) { select?(button.indexOfSelectedItem) }
-    }
-}
-
 private struct HistoryMessageRow: View {
     let row: HistoryWorkspaceModel.Message
     let excerpt: String?
@@ -536,11 +537,14 @@ private struct HistoryMessageRow: View {
         let shortened = row.shortened != nil && !expanded
         let text = shortened ? (excerpt ?? row.shortened ?? "") : row.message.text
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-            ConversationMessageRow(label: isUser ? tr("你", "You") : providerLabel,
-                                   color: isUser ? theme.selectionForeground : theme.statusInfo,
-                                   isUser: isUser, theme: theme,
-                                   content: historyHighlighted(text, keyword: keyword, theme: theme),
-                                   sentAt: row.message.sentAt)
+            if isUser {
+                ConversationMessageRow(label: tr("你", "You"), color: theme.selectionForeground,
+                                       isUser: true, theme: theme, content: historyHighlighted(text, keyword: keyword, theme: theme),
+                                       sentAt: row.message.sentAt)
+            } else {
+                HistoryMarkdownMessage(label: providerLabel, sentAt: row.message.sentAt,
+                                       bodyText: row.message.text, keyword: keyword, theme: theme, collapsed: shortened)
+            }
             if row.shortened != nil {
                 let label = expanded ? tr("折叠正文", "Collapse message") : tr("展开全文", "Expand full message")
                 Button(label) { expanded.toggle() }

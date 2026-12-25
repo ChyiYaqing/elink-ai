@@ -1,0 +1,388 @@
+import AppKit
+import SwiftUI
+
+final class HistoryMarkdown {
+    enum Block {
+        case prose(AttributedString)
+        case heading(Int, AttributedString)
+        case item(Int, String, AttributedString)
+        case quote(AttributedString)
+        case code(String, String)
+        case table([[AttributedString]])
+        case rule
+
+        var visible: String {
+            switch self {
+            case let .prose(text), let .heading(_, text), let .quote(text): return String(text.characters)
+            case let .item(_, marker, text): return marker + " " + String(text.characters)
+            case let .code(_, text): return text
+            case let .table(rows): return rows.map { $0.map { String($0.characters) }.joined(separator: " ") }.joined(separator: "\n")
+            case .rule: return ""
+            }
+        }
+    }
+
+    private static let cache: NSCache<NSString, HistoryMarkdown> = {
+        let cache = NSCache<NSString, HistoryMarkdown>()
+        cache.countLimit = 700
+        cache.totalCostLimit = 24 * 1024 * 1024
+        return cache
+    }()
+
+    static func cached(_ source: String) -> HistoryMarkdown {
+        let key = source as NSString
+        if let cached = cache.object(forKey: key) { return cached }
+        let value = HistoryMarkdown(source)
+        cache.setObject(value, forKey: key, cost: source.utf8.count)
+        return value
+    }
+
+    let blocks: [Block]
+    let visible: String
+    private let lengths: [Int]
+
+    private static let literals = try! NSRegularExpression(
+        pattern: #"!\[([^\]\n]*)\](?:\((?:[^()\n]|\([^()\n]*\))*\)|\[[^\]\n]*\])|<\/?[A-Za-z][A-Za-z0-9-]*(?:[\s/][^>\n]*)?>|<!--[^>\n]*-->"#)
+
+    static func inline(_ source: String) -> AttributedString {
+        let matches = literals.matches(in: source, range: NSRange(source.startIndex..., in: source))
+        let protected = NSMutableString(string: source)
+        let replacements = matches.compactMap { match -> (NSRange, String)? in
+            let range = match.range(at: 1).location == NSNotFound ? match.range : match.range(at: 1)
+            guard let swiftRange = Range(range, in: source) else { return nil }
+            return (match.range, String(source[swiftRange]))
+        }
+        // 行内解析前保护 HTML 和图片替代文字，解析后作为普通文字放回原位。
+        var marker = "\u{E000}"
+        while source.contains(marker) { marker += "\u{E000}" }
+        for (index, item) in replacements.enumerated().reversed() {
+            protected.replaceCharacters(in: item.0, with: marker + String(index) + "\u{E001}")
+        }
+        let options = AttributedString.MarkdownParsingOptions(interpretedSyntax: .inlineOnlyPreservingWhitespace)
+        var rich = (try? AttributedString(markdown: protected as String, options: options)) ?? AttributedString(protected as String)
+        for (index, item) in replacements.enumerated() {
+            if let range = rich.range(of: marker + String(index) + "\u{E001}") {
+                let attributes = rich[range].runs.first?.attributes ?? AttributeContainer()
+                rich.replaceSubrange(range, with: AttributedString(item.1, attributes: attributes))
+            }
+        }
+        // 只保留 Text 需要的属性，图片或其他 Markdown 附件属性不会进入视图。
+        var safe = AttributedString()
+        for run in rich.runs {
+            var span = AttributedString(String(rich[run.range].characters))
+            span.inlinePresentationIntent = run.inlinePresentationIntent
+            if let link = run.link, canUse(link) { span.link = link }
+            safe += span
+        }
+        return safe
+    }
+
+    static func canUse(_ url: URL) -> Bool {
+        switch url.scheme?.lowercased() {
+        case "http", "https": return url.host?.isEmpty == false
+        case "file": return fileTarget(url) != nil
+        default: return false
+        }
+    }
+
+    static func fileTarget(_ url: URL) -> URL? {
+        guard url.isFileURL, url.host == nil || url.host == "" || url.host == "localhost",
+              url.path.hasPrefix("/") else { return nil }
+        return URL(fileURLWithPath: url.path)
+    }
+
+    private init(_ source: String) {
+        let lines = source.replacingOccurrences(of: "\r\n", with: "\n").components(separatedBy: .newlines)
+        var parsed: [Block] = []
+        var paragraph: [String] = []
+        func flush() {
+            if !paragraph.isEmpty { parsed.append(.prose(Self.inline(paragraph.joined(separator: "\n")))) }
+            paragraph.removeAll(keepingCapacity: true)
+        }
+        var i = 0
+        while i < lines.count {
+            let line = lines[i]
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            let fenceSize = trimmed.prefix { $0 == trimmed.first }.count
+            if fenceSize >= 3, let fence = trimmed.first,
+               fence == "~" || (fence == "`" && !trimmed.dropFirst(fenceSize).contains("`")) {
+                flush()
+                let language = String(trimmed.dropFirst(fenceSize)).trimmingCharacters(in: .whitespaces)
+                var code: [String] = []
+                i += 1
+                while i < lines.count {
+                    let line = lines[i]
+                    let stripped = line.trimmingCharacters(in: .whitespaces)
+                    if stripped.count >= fenceSize, stripped.allSatisfy({ $0 == fence }) { break }
+                    code.append(line)
+                    i += 1
+                }
+                parsed.append(.code(language, code.joined(separator: "\n")))
+            } else if trimmed.isEmpty {
+                flush()
+            } else if let level = Self.heading(trimmed) {
+                flush()
+                parsed.append(.heading(level, Self.inline(String(trimmed.dropFirst(level + 1)))))
+            } else if i + 1 < lines.count, trimmed.contains("|"), Self.tableDelimiter(lines[i + 1]) {
+                flush()
+                var rows = [Self.cells(line)]
+                i += 2
+                while i < lines.count, lines[i].contains("|"), !lines[i].trimmingCharacters(in: .whitespaces).isEmpty {
+                    rows.append(Self.cells(lines[i]))
+                    i += 1
+                }
+                parsed.append(.table(rows))
+                continue
+            } else if trimmed.count >= 3, let separator = trimmed.first,
+                      "-*_".contains(separator), trimmed.allSatisfy({ $0 == separator || $0.isWhitespace }) {
+                flush()
+                parsed.append(.rule)
+            } else if trimmed.hasPrefix(">") {
+                flush()
+                var quote: [String] = []
+                while i < lines.count {
+                    let line = lines[i].drop(while: { $0 == " " || $0 == "\t" })
+                    guard line.hasPrefix(">") else { break }
+                    let body = line.dropFirst()
+                    quote.append(String(body.hasPrefix(" ") ? body.dropFirst() : body))
+                    i += 1
+                }
+                parsed.append(.quote(Self.inline(quote.joined(separator: "\n"))))
+                continue
+            } else if let space = trimmed.firstIndex(of: " "), Self.listMarker(trimmed[..<space]) {
+                flush()
+                let marker = String(trimmed[..<space])
+                let spaces = line.prefix { $0 == " " || $0 == "\t" }.reduce(0) { $0 + ($1 == "\t" ? 4 : 1) }
+                parsed.append(.item(min(3, spaces / 2), marker.count == 1 ? "•" : marker,
+                                    Self.inline(String(trimmed[trimmed.index(after: space)...]))))
+            } else {
+                paragraph.append(line)
+            }
+            i += 1
+        }
+        flush()
+        self.blocks = parsed
+        let text = parsed.map(\.visible)
+        self.visible = text.joined(separator: "\n")
+        self.lengths = text.map(\.count)
+    }
+
+    private static func heading(_ line: String) -> Int? {
+        let count = line.prefix { $0 == "#" }.count
+        return (1...6).contains(count) && line.dropFirst(count).hasPrefix(" ") ? count : nil
+    }
+
+    private static func listMarker(_ marker: Substring) -> Bool {
+        if ["-", "+", "*"].contains(marker) { return true }
+        return marker.count > 1 && [".", ")"].contains(marker.last) && marker.dropLast().allSatisfy(\.isNumber)
+    }
+
+    private static func cellStrings(_ line: String) -> [String] {
+        var cells = [""]
+        var escaped = false
+        var tick: Int = 0
+        var pendingTicks = 0
+        for character in line {
+            if character == "`", !escaped {
+                pendingTicks += 1
+                cells[cells.count - 1].append(character)
+                continue
+            }
+            if pendingTicks > 0 {
+                if tick == 0 { tick = pendingTicks } else if tick == pendingTicks { tick = 0 }
+                pendingTicks = 0
+            }
+            if character == "|", !escaped, tick == 0 { cells.append("") }
+            else { cells[cells.count - 1].append(character) }
+            escaped = character == "\\" && !escaped
+        }
+        cells = cells.map { $0.trimmingCharacters(in: .whitespaces) }
+        if line.trimmingCharacters(in: .whitespaces).hasPrefix("|") && cells.first == "" { cells.removeFirst() }
+        if line.trimmingCharacters(in: .whitespaces).hasSuffix("|"), cells.last == "" { cells.removeLast() }
+        return cells
+    }
+
+    private static func cells(_ line: String) -> [AttributedString] { cellStrings(line).map(inline) }
+
+    private static func tableDelimiter(_ line: String) -> Bool {
+        let columns = cellStrings(line)
+        return line.contains("|") && !columns.isEmpty && columns.allSatisfy { column in
+            let core = column.trimmingCharacters(in: CharacterSet(charactersIn: ":"))
+            return !core.isEmpty && core.allSatisfy { $0 == "-" }
+        }
+    }
+
+    func excerpt(_ keyword: String) -> String {
+        guard !keyword.isEmpty, let hit = visible.range(of: keyword, options: [.caseInsensitive, .literal]) else {
+            return String(visible.prefix(120))
+        }
+        let start = visible.index(hit.lowerBound, offsetBy: -60, limitedBy: visible.startIndex) ?? visible.startIndex
+        let end = visible.index(hit.upperBound, offsetBy: 60, limitedBy: visible.endIndex) ?? visible.endIndex
+        return String(visible[start..<end])
+    }
+
+    func preview(limit: Int = 1500) -> [Block] {
+        var remaining = limit
+        var preview: [Block] = []
+        for (block, count) in zip(blocks, lengths) {
+            if count > remaining {
+                if preview.isEmpty {
+                    if case let .code(language, code) = block { return [.code(language, String(code.prefix(limit)))] }
+                    if case let .table(rows) = block {
+                        var left = limit
+                        var limited: [[AttributedString]] = []
+                        for row in rows {
+                            guard left > 0 else { break }
+                            limited.append(row.map { cell in
+                                let prefix = cell.characters.prefix(left)
+                                left -= prefix.count
+                                return AttributedString(cell[prefix.startIndex..<prefix.endIndex])
+                            })
+                        }
+                        return [.table(limited)]
+                    }
+                    switch block {
+                    case let .prose(text), let .heading(_, text), let .item(_, _, text), let .quote(text):
+                        let prefix = text.characters.prefix(limit)
+                        return [.prose(AttributedString(text[prefix.startIndex..<prefix.endIndex]))]
+                    default: break
+                    }
+                }
+                break
+            }
+            preview.append(block)
+            remaining -= count
+        }
+        return preview
+    }
+}
+
+struct HistoryMarkdownMessage: View {
+    let label: String
+    let sentAt: Date?
+    let bodyText: String
+    let keyword: String
+    let theme: PanelTheme
+    var collapsed = false
+
+    var body: some View {
+        let document = HistoryMarkdown.cached(bodyText)
+        let preview = collapsed ? document.preview() : document.blocks
+        let containsHit = preview.contains { $0.visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil }
+        let blocks: [HistoryMarkdown.Block] = collapsed && !keyword.isEmpty && !containsHit
+            && document.visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil
+            ? [.prose(AttributedString(document.excerpt(keyword)))] : preview
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 6) {
+                Text(label).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.statusInfo)
+                if let sentAt {
+                    Text(HistoryMessageTime.label(sentAt)).font(.system(size: 10))
+                        .foregroundStyle(theme.textTertiary).help(HistoryMessageTime.full(sentAt))
+                }
+            }
+            ForEach(blocks.indices, id: \.self) { index in
+                block(blocks[index], first: index == 0)
+            }
+        }
+        .padding(.horizontal, 24).padding(.vertical, 8)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .textSelection(.enabled)
+        .environment(\.openURL, OpenURLAction { url in
+            if url.isFileURL {
+                if let file = HistoryMarkdown.fileTarget(url), FileManager.default.fileExists(atPath: file.path) {
+                    NSWorkspace.shared.activateFileViewerSelecting([file])
+                }
+                return .handled
+            }
+            return HistoryMarkdown.canUse(url) ? .systemAction : .discarded
+        })
+    }
+
+    @ViewBuilder
+    private func block(_ block: HistoryMarkdown.Block, first: Bool) -> some View {
+        switch block {
+        case let .prose(text):
+            readable(rich(text).font(.system(size: 13)).lineSpacing(4))
+        case let .heading(level, text):
+            readable(rich(text).font(.system(size: level == 1 ? 17 : level == 2 ? 15 : level == 3 ? 14 : 13,
+                                              weight: level == 1 ? .bold : .semibold)))
+                .padding(.top, first ? 0 : CGFloat(max(10, 18 - level * 2)))
+        case let .item(level, marker, text):
+            readable(HStack(alignment: .firstTextBaseline, spacing: 4) {
+                Text(marker).frame(minWidth: 16, alignment: .leading).foregroundStyle(theme.textSecondary)
+                rich(text).lineSpacing(4)
+            }.font(.system(size: 13)).padding(.leading, CGFloat(level * 18)))
+        case let .quote(text):
+            readable(HStack(spacing: 12) {
+                Rectangle().fill(theme.textTertiary).frame(width: 3)
+                rich(text).font(.system(size: 13)).foregroundStyle(theme.textSecondary).lineSpacing(4)
+            }.fixedSize(horizontal: false, vertical: true))
+        case let .code(language, text):
+            VStack(alignment: .leading, spacing: 0) {
+                if !language.isEmpty {
+                    Text(language).font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                        .padding(.horizontal, 12).frame(height: 26)
+                }
+                ScrollView(.horizontal) {
+                    rich(AttributedString(text)).font(.system(size: 12, design: .monospaced))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .padding(.horizontal, 12).padding(.vertical, 10)
+                }
+            }
+            .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 8))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.glassBorder))
+        case let .table(rows):
+            ScrollView(.horizontal) {
+                Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
+                    ForEach(rows.indices, id: \.self) { i in
+                        GridRow {
+                            ForEach(rows[i].indices, id: \.self) { j in
+                                rich(rows[i][j]).font(.system(size: 12, weight: i == 0 ? .semibold : .regular))
+                                    .frame(minWidth: 56, maxWidth: 260, alignment: .leading)
+                                    .fixedSize(horizontal: false, vertical: true)
+                                    .padding(.horizontal, 10).padding(.vertical, 6)
+                            }
+                        }
+                        .background(i == 0 ? theme.selectionFill : Color.clear)
+                        if i < rows.count - 1 { Rectangle().fill(theme.glassBorder).frame(height: 1) }
+                    }
+                }
+                .clipShape(RoundedRectangle(cornerRadius: 6))
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(theme.glassBorder))
+            }
+        case .rule:
+            Rectangle().fill(theme.glassBorder).frame(height: 1).padding(.vertical, 12)
+        }
+    }
+
+    private func readable<V: View>(_ content: V) -> some View {
+        content.frame(maxWidth: 720, alignment: .leading).frame(maxWidth: .infinity, alignment: .leading)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func rich(_ value: AttributedString) -> some View {
+        var value = value
+        let runs = Array(value.runs)
+        let paths = runs.compactMap { run -> String? in
+            if let url = run.link {
+                value[run.range].foregroundColor = theme.statusInfo
+                return HistoryMarkdown.fileTarget(url)?.path ?? url.absoluteString
+            }
+            return nil
+        }
+        for run in runs where run.inlinePresentationIntent?.contains(.code) == true {
+            value[run.range].font = .system(size: 12, design: .monospaced)
+            value[run.range].backgroundColor = theme.selectionFill
+        }
+        if !keyword.isEmpty {
+            var start = value.startIndex
+            while start != value.endIndex,
+                  let range = value[start...].range(of: keyword, options: [.caseInsensitive, .literal]),
+                  !range.isEmpty {
+                value[range].backgroundColor = theme.statusWarning.opacity(0.34)
+                start = range.upperBound
+            }
+        }
+        return Text(value).help(Array(Set(paths)).sorted().joined(separator: "\n"))
+    }
+}

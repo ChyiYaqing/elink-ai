@@ -135,7 +135,16 @@ final class UsageStore {
     var onLocalDetailsChange: (() -> Void)?
     var onClusterUsageChange: (([ClusterSnapshotDescriptor]) -> Void)?
 
+    private static let testDatabasePath = FileManager.default.temporaryDirectory
+        .appendingPathComponent("elink-xctest-\(UUID().uuidString).sqlite").path
+
     static var defaultPath: String {
+        // SwiftPM 与 Xcode 的测试运行器都可能间接初始化 shared。
+        if NSClassFromString("XCTestCase") != nil
+            || ProcessInfo.processInfo.arguments.contains(where: { $0.hasSuffix(".xctest") })
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return testDatabasePath
+        }
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ElinkAI", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

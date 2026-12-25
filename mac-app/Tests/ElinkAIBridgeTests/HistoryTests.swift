@@ -332,7 +332,7 @@ final class HistoryTests: XCTestCase {
         try FileManager.default.removeItem(at: old)
         try archive.store.writeHistory { db in
             try HistorySQLite.execute(db, """
-                UPDATE history_extraction_version SET version = 0;
+                UPDATE history_extraction_version SET version = 1;
                 UPDATE history_sessions SET title = '旧版标题' WHERE session_id = 'unchanged';
                 """)
         }

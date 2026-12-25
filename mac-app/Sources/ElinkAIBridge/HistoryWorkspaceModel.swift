@@ -8,6 +8,8 @@ final class HistoryWorkspaceModel: ObservableObject {
         var nodeID: String?
         var project: String?
 
+        var count: Int { [provider != nil, nodeID != nil, project != nil].filter { $0 }.count }
+
         func includes(_ session: HistorySession) -> Bool {
             (provider == nil || provider == session.key.provider)
                 && (nodeID == nil || nodeID == session.key.nodeID)
@@ -68,8 +70,13 @@ final class HistoryWorkspaceModel: ObservableObject {
                         rows = sessions.filter(filter.includes).map { Row(session: $0) }
                     } else {
                         rows = try archive.sessionHits(keyword, nodeID: filter.nodeID, provider: filter.provider,
-                                                       projectDirectory: filter.project)
-                            .map { Row(session: $0.session, hits: $0.count, snippet: $0.snippet) }
+                                                       projectDirectory: filter.project, includeAssistantSource: true)
+                            .map { hit in
+                                let snippet = hit.assistantSource.map {
+                                    HistoryMarkdown.cached($0).excerpt(keyword)
+                                } ?? hit.snippet
+                                return Row(session: hit.session, hits: hit.count, snippet: snippet)
+                            }
                     }
                     return Listing(allSessions: sessions, rows: rows)
                 }.value

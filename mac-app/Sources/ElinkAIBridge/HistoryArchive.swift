@@ -71,6 +71,7 @@ struct HistorySessionHit {
     let session: HistorySession
     let count: Int
     let snippet: String
+    var assistantSource: String? = nil
 }
 
 struct HistorySource: Equatable {
@@ -124,7 +125,7 @@ struct HistoryArchive {
         );
         """
 
-    private static let extractionVersion: Int64 = 1
+    private static let extractionVersion: Int64 = 2
 
     static func invalidateOldExtraction(in db: OpaquePointer) throws {
         func storedVersion() throws -> Int64? {
@@ -177,7 +178,7 @@ struct HistoryArchive {
     }
 
     func sessionHits(_ keyword: String, nodeID: String? = nil, provider: HistoryProvider? = nil,
-                     projectDirectory: String? = nil) throws -> [HistorySessionHit] {
+                     projectDirectory: String? = nil, includeAssistantSource: Bool = false) throws -> [HistorySessionHit] {
         guard !keyword.isEmpty else { return [] }
         let filter = Self.filter(nodeID, provider, projectDirectory)
         return try read { db in
@@ -188,14 +189,15 @@ struct HistoryArchive {
                     WHERE m.text LIKE ?2 ESCAPE '\\' \(filter.sql)
                     GROUP BY m.node_id, m.provider, m.session_id
                 )
-                SELECT \(Self.sessionColumns), hits.hit_count, \(Self.snippet)
+                SELECT \(Self.sessionColumns), hits.hit_count, \(Self.snippet),
+                       \(includeAssistantSource ? "CASE WHEN m.role = 'assistant' THEN m.text END" : "NULL")
                 FROM hits JOIN history_sessions s USING (node_id, provider, session_id)
                 JOIN history_messages m USING (node_id, provider, session_id)
                 WHERE m.seq = hits.first_seq
                 ORDER BY s.updated_at DESC, s.node_id, s.provider, s.session_id
                 """, Self.searchBindings(keyword) + filter.values) { row -> HistorySessionHit? in
                 guard let session = Self.session(row), let snippet = row.text(10) else { return nil }
-                return HistorySessionHit(session: session, count: Int(row.integer(9)), snippet: snippet)
+                return HistorySessionHit(session: session, count: Int(row.integer(9)), snippet: snippet, assistantSource: row.text(11))
             }.compactMap { $0 }
         }
     }
