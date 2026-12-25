@@ -327,3 +327,113 @@ final class HistoryScanner {
         }
     }
 }
+
+extension HistoryScanner {
+    private struct ChatSource {
+        let file: URL
+        var codexThread: HistoryCodex.Thread?
+    }
+
+    func hasChatSource(_ key: HistoryKey) throws -> Bool {
+        try chatSourceModifiedAt(key) != nil
+    }
+
+    func chatSourceModifiedAt(_ key: HistoryKey) throws -> Date? {
+        guard let source = try chatSource(key) else { return nil }
+        return HistorySource.read(source.file)?.date
+    }
+
+    func recordContinuation(_ key: HistoryKey, from origin: HistoryKey) throws {
+        try archive.store.writeHistory { db in
+            try HistorySQLite.run(db, """
+                INSERT OR IGNORE INTO history_continuations
+                    (provider, session_id, from_node_id, from_session_id) VALUES (?, ?, ?, ?)
+                """, [.text(key.provider.rawValue), .text(key.sessionID), .text(origin.nodeID), .text(origin.sessionID)])
+        }
+    }
+
+    func archiveChat(_ key: HistoryKey, notify: Bool = true) throws -> HistoryArchive.Conversation? {
+        try queue.sync {
+            let (conversation, result) = try archive.read { db -> (HistoryArchive.Conversation?, HistoryScanResult) in
+                var round = Round(archive: archive, db: db, nodeID: nodeID, sources: [:],
+                                  origins: try HistoryArchive.continuations(db, nodeID: nodeID), pending: [])
+                if let source = try chatSource(key), let version = HistorySource.read(source.file) {
+                    let origin = round.originLookup(key.provider)
+                    let draft: HistoryDraft?
+                    switch key.provider {
+                    case .claude: draft = try HistoryExtractors.claude(source.file, origin: origin)
+                    case .antigravity:
+                        draft = try HistoryExtractors.antigravity(source.file, id: key.sessionID, origin: origin)
+                    case .grok:
+                        let summary = source.file.deletingLastPathComponent().appendingPathComponent("summary.json")
+                        draft = try HistoryExtractors.grok(source.file, summary: summary, origin: origin)
+                    case .codex:
+                        let root = home.appendingPathComponent(".codex")
+                        let history = root.appendingPathComponent("thread_history_1.sqlite")
+                        let projected = source.codexThread.flatMap { thread in
+                            try? HistoryCodex.project(history, threads: [thread], extract: [thread.id], origin: origin)
+                                .drafts.first
+                        }
+                        let raw = source.file.pathExtension == "jsonl"
+                            ? try HistoryCodex.rollout(source.file, thread: source.codexThread, origin: origin) : nil
+                        // CLI 刚退出时投影可能尚未追上 rollout。两份来源选正文更完整的一份。
+                        if let raw, raw.messages.count > projected?.messages.count ?? 0 { draft = raw }
+                        else { draft = projected ?? raw }
+                    case .gemini: draft = nil
+                    }
+                    if let draft, draft.id == key.sessionID, HistorySource.read(source.file) == version {
+                        // Codex 的 SQLite 进度仍由全量扫描提交，否则会跳过其他线程的更新。
+                        try round.save(draft, provider: key.provider, modified: version.date,
+                                       changed: key.provider == .codex ? [:] : [source.file.path: version])
+                    }
+                }
+                return (try HistoryArchive.existing(db, for: key), round.result)
+            }
+            if notify && result.writes > 0 { announceChatArchive() }
+            return conversation
+        }
+    }
+
+    func announceChatArchive() {
+        queue.async { [weak self] in
+            guard let self else { return }
+            var notification = self.scans.value ?? HistoryScanResult()
+            notification.writes = 1
+            self.scans.send(notification)
+        }
+    }
+
+    private func chatSource(_ key: HistoryKey) throws -> ChatSource? {
+        guard key.nodeID == nodeID, HistoryChatCLI.validID(key.sessionID) else { return nil }
+        let id = key.sessionID
+        func existing(_ files: [URL]) -> URL? { files.first { HistorySource.read($0) != nil } }
+        let file: URL?
+        switch key.provider {
+        case .claude:
+            file = existing(children(home.appendingPathComponent(".claude/projects")).map {
+                $0.appendingPathComponent(id + ".jsonl")
+            })
+        case .grok:
+            file = existing(children(home.appendingPathComponent(".grok/sessions")).map {
+                $0.appendingPathComponent("\(id)/chat_history.jsonl")
+            })
+        case .antigravity:
+            let logs = home.appendingPathComponent(".gemini/antigravity-cli/brain/\(id)/.system_generated/logs")
+            file = existing(["transcript_full.jsonl", "transcript.jsonl"].map { logs.appendingPathComponent($0) })
+        case .codex:
+            let root = home.appendingPathComponent(".codex")
+            let state = root.appendingPathComponent("state_5.sqlite")
+            let thread = HistorySource.read(state) == nil ? nil : try HistoryCodex.threads(state, id: id).first
+            if let path = Self.rolloutURL(thread?.rollout, in: root) {
+                let raw = path.pathExtension == "zst" ? path.deletingPathExtension() : path
+                if let file = existing([raw, raw.appendingPathExtension("zst")]) {
+                    return ChatSource(file: file, codexThread: thread)
+                }
+            }
+            return codexRollouts(root).first { Self.rolloutID($0) == id.lowercased() }
+                .map { ChatSource(file: $0, codexThread: thread) }
+        case .gemini: return nil
+        }
+        return file.map { ChatSource(file: $0) }
+    }
+}

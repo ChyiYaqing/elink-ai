@@ -221,6 +221,25 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testStreamingFollowsGrowthButDoesNotOverrideUpwardScroll() throws {
+        let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 250, height: 100))
+        let document = NSView(frame: NSRect(x: 0, y: 0, width: 250, height: 300))
+        let probe = NSView()
+        document.addSubview(probe)
+        scroll.documentView = document
+        let position = HistoryChatScrollPosition()
+        position.probe = probe
+        scroll.contentView.scroll(to: .zero)
+        let bottomOffset = try XCTUnwrap(position.followOffset)
+        document.setFrameSize(NSSize(width: 250, height: 350))
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 50))
+        XCTAssertNil(position.followOffset)
+        XCTAssertEqual(position.stillFollowing(bottomOffset), bottomOffset)
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: 150))
+        XCTAssertNil(position.stillFollowing(bottomOffset))
+    }
+
+    @MainActor
     func testHistoryScreenshotsWhenRequested() async throws {
         guard let path = ProcessInfo.processInfo.environment["ELINK_HISTORY_SHOT"], !path.isEmpty else {
             throw XCTSkip("需要设置 ELINK_HISTORY_SHOT")
@@ -230,16 +249,29 @@ final class HistoryWorkspaceTests: XCTestCase {
         let browser = try await sampleModel()
         let search = try await sampleModel(keyword: "同步")
         let empty = try await sampleModel(empty: true)
-        for (name, model) in [("list", browser), ("search", search), ("empty", empty)] {
+        let key = try XCTUnwrap(browser.selected)
+        var answering = HistoryChatCoordinator.Turn(source: key, prompt: "请用两句话列出接下来的工作。")
+        answering.answer = "先确认审阅意见，再更新同步后的草稿。"
+        var failed = HistoryChatCoordinator.Turn(source: key, prompt: "继续检查这份草稿。")
+        failed.running = false
+        failed.error = "额度已用完，请稍后再试。"
+        let cases: [(String, HistoryWorkspaceModel, Bool, HistoryChatCoordinator.Turn?)] = [
+            ("list", browser, false, nil), ("search", search, false, nil), ("empty", empty, false, nil),
+            ("chat-input", browser, true, nil), ("chat-replying", browser, true, answering),
+            ("chat-error", browser, true, failed),
+        ]
+        for (name, model, chat, turn) in cases {
             for scheme in [ColorScheme.light, .dark] {
                 let appearance = scheme == .dark ? "dark" : "light"
-                let view = host(model, size: NSSize(width: 920, height: 580), scheme: scheme)
+                let view = host(model, size: NSSize(width: 920, height: 580), scheme: scheme,
+                                chat: chat, turn: turn)
                 let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
                 view.cacheDisplay(in: view.bounds, to: image)
                 let png = try XCTUnwrap(image.representation(using: .png, properties: [:]))
                 try png.write(to: directory.appendingPathComponent("history-\(name)-\(appearance).png"))
             }
         }
+
     }
 
     @MainActor
@@ -270,11 +302,13 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
-    private func host(_ model: HistoryWorkspaceModel, size: NSSize, scheme: ColorScheme)
+    private func host(_ model: HistoryWorkspaceModel, size: NSSize, scheme: ColorScheme,
+                      chat: Bool = false, turn: HistoryChatCoordinator.Turn? = nil)
         -> NSHostingView<some View> {
         let theme = PanelTheme(scheme, .graphite)
         let view = HistoryWorkspaceView(model: model, theme: theme, localID: "local", localName: "MacBook",
-                                        nodes: [.init(nodeID: "mini", name: "Mac mini")])
+                                        nodes: [.init(nodeID: "mini", name: "Mac mini")],
+                                        showChatPreview: chat, previewTurn: turn)
             .environment(\.colorScheme, scheme)
         let host = NSHostingView(rootView: view)
         host.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)

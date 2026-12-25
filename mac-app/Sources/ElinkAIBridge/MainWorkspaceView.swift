@@ -12,12 +12,14 @@ struct MainWorkspaceView: View {
     let settingsModel: SettingsWindowModel
     let updater: UpdateChecker
     private let historyScanner: HistoryScanner?
+    private let historyChat: HistoryChatCoordinator?
     @Environment(\.colorScheme) private var scheme
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
 
     init(model: PanelModel, operations: AsyncOperationStore, windowModel: MainWindowModel, cluster: ClusterManager,
          mesh: MeshMonitor, kiwi: KiwiVMMonitor, settingsModel: SettingsWindowModel, updater: UpdateChecker,
-         receiptSessionCounter: ((Date, Date) -> Int)? = nil, historyScanner: HistoryScanner? = nil) {
+         receiptSessionCounter: ((Date, Date) -> Int)? = nil, historyScanner: HistoryScanner? = nil,
+         historyChat: HistoryChatCoordinator? = nil) {
         self.model = model
         self.operations = operations
         self.windowModel = windowModel
@@ -29,6 +31,7 @@ struct MainWorkspaceView: View {
         self.settingsModel = settingsModel
         self.updater = updater
         self.historyScanner = historyScanner
+        self.historyChat = historyChat
     }
 
     var body: some View {
@@ -200,9 +203,9 @@ struct MainWorkspaceView: View {
             SessionsWorkspaceView(model: model, windowModel: windowModel, theme: theme)
         case .history:
             HistoryWorkspacePage(archive: historyScanner?.archive ?? HistoryArchive(store: cluster.store),
-                                 scanner: historyScanner, theme: theme, localID: cluster.nodeID,
+                                 scanner: historyScanner, chat: historyChat, theme: theme, localID: cluster.nodeID,
                                  localName: cluster.nodeName, nodes: cluster.nodes,
-                                 destination: windowModel.destination.historyKey)
+                                 destination: windowModel.destination.historyKey, windowVisible: windowModel.isVisible)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
                         layout: .regular, language: model.language,

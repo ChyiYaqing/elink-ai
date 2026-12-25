@@ -24,7 +24,7 @@ enum HistoryCodex {
         var human: Bool { source == "cli" || source == "vscode" }
     }
 
-    static func threads(_ file: URL) throws -> [Thread] {
+    static func threads(_ file: URL, id: String? = nil) throws -> [Thread] {
         try HistorySQLite.withReader(file, external: true) { db in
             let columns = Set(try HistorySQLite.query(db, "PRAGMA table_info(threads)") { $0.text(1) })
             func date(_ key: String) -> String {
@@ -35,8 +35,8 @@ enum HistoryCodex {
             return try HistorySQLite.query(db, """
                 SELECT id, source, \(column("rollout_path")), \(column("title")), \(column("cwd")), \(column("model")),
                     \(date("created_at")), \(date("updated_at"))
-                FROM threads
-                """) { row -> Thread? in
+                FROM threads \(id == nil ? "" : "WHERE id = ?")
+                """, id.map { [.text($0)] } ?? []) { row -> Thread? in
                 guard let id = row.text(0), let source = row.text(1) else { return nil }
                 return Thread(id: id, source: source, rollout: row.text(2), title: row.text(3), cwd: row.text(4),
                               model: row.text(5), started: row.isNull(6) ? nil : row.date(6),

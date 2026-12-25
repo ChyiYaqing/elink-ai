@@ -172,6 +172,26 @@ final class HistoryWorkspaceModel: ObservableObject {
         requestDetail(key, jumpToFirst: true)
     }
 
+    func adoptChat(_ session: HistorySession, detail: Detail, replacing source: HistoryKey, follow: Bool = true) {
+        guard selected == source || selected == session.key else { return }
+        if session.key != source {
+            filter = Filter()
+        }
+        searchText = ""
+        keyword = ""
+        listTask?.cancel()
+        detailTask?.cancel()
+        shouldJumpToFirst = false
+        var updated = rows.filter { $0.id != session.key }
+        updated.append(Row(session: session))
+        rows = updated.sorted { $0.session.updatedAt > $1.session.updatedAt }
+        selected = session.key
+        self.detail = detail
+        currentHit = nil
+        jump = follow ? detail.messages.last.map { Jump(sequence: $0.id) } : nil
+        requestList()
+    }
+
     func moveHit(by offset: Int) {
         guard let hitIndex, let hits = detail?.hitSequences, hits.indices.contains(hitIndex + offset) else { return }
         let seq = hits[hitIndex + offset]

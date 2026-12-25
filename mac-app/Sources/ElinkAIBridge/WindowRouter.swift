@@ -251,6 +251,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
 
     func applicationWillTerminate(_ notification: Notification) {
         terminating = true
+        runtime.historyChat?.shutdown()
         inputSourceChanges = nil
         hotKeyManager.unregister()
         Log.flush()

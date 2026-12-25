@@ -15,6 +15,7 @@ final class AppRuntime {
     let port: UInt16
     let sessionMonitor: AgentSessionMonitor
     let historyScanner: HistoryScanner?
+    let historyChat: HistoryChatCoordinator?
     var isSettingsWindowOpen: () -> Bool = { false }
     private(set) var activeSurfaces: Set<UISurfaceID> = []
     private(set) var uiPollTimer: Timer?
@@ -87,6 +88,7 @@ final class AppRuntime {
         self.vpsStore = vpsStore
         self.sessionMonitor = sessionMonitor
         self.historyScanner = historyScanner
+        historyChat = historyScanner.map { HistoryChatCoordinator(scanner: $0, localID: cluster.nodeID) }
         self.hooks = hooks
         model.vpsServers = vpsStore.servers()
         model.agentSessionsEnabled = AgentSessionMonitor.isEnabled

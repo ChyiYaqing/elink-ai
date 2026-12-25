@@ -10,3 +10,6 @@ ts	phase	decision	why	evidence	result
 2026-12-25T07:31:52Z	H3	Codex 聊天必须加 approval_policy=never	只加 -s read-only 时，用户配置里的自动审批放行了写文件	/private/tmp/claude-501/s/104909375057/scratchpad/deny/codex.out, cx1.out	加上后写入被拒
 2026-12-25T07:55:54Z	H1	首轮退回 6 处问题，第二轮通过	用独立提取脚本逐条比对，抓到斜杠命令丢内容、系统通知混入等	commit 9424e76, /private/tmp/claude-501/s/104909375057/scratchpad/judge.py	845 项测试零失败；504 个对照会话仅 3 条无害差异
 2026-12-25T08:11:23Z	H2	历史页一轮通过	真实归档上 6 个关键词命中数与逐行扫描一致，中位耗时 8 到 14 毫秒；明暗截图正常	/private/tmp/claude-501/s/104909375057/scratchpad/shot, /private/tmp/claude-501/s/104909375057/scratchpad/h2-test.log	852 项测试零失败；真实 App 手动操作待测
+2026-12-25T08:41:04Z	H3	聊天子进程要继承 macOS 系统代理	图形应用没有终端的代理变量，Claude 返回 403，Codex 超时；带上代理后两家通过	/private/tmp/claude-501/s/104909375057/scratchpad/live-claude.log, /private/tmp/claude-501/s/104909375057/scratchpad/live-codex.log	四家真机测试通过，自动读取系统代理待实现
+2026-12-25T08:41:04Z	H3	首轮退回 8 处问题	代理、PATH、终端占用误判、超长消息丢历史、流式开头消失等	/private/tmp/claude-501/s/104909375057/scratchpad/fix-h3.md	open
+2026-12-25T08:49:12Z	H3	第二轮通过	869 项测试零失败；四家真机通过恢复、拒绝写文件和 65 KB 历史开新会话；无代理变量时能读取系统代理	/private/tmp/claude-501/s/104909375057/scratchpad/h3-test.log, /private/tmp/claude-501/s/104909375057/scratchpad/live-*.log	图形界面手动操作待用户试用
