@@ -240,6 +240,56 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testOpeningConversationShowsNewestMessageAndRefreshKeepsPosition() async throws {
+        let archive = try archive()
+        let item = session("newest"), other = session("other")
+        let markdown = "## 标题\n\n- 第一项\n- 第二项\n\n```swift\nlet a = 1\nlet b = 2\n```\n\n| 列 | 值 |\n|---|---|\n| 甲 | 乙 |"
+        let bodies = (0..<1_100).map { $0 % 3 == 0 ? markdown : String(repeating: "长短不一的合成消息。", count: 1 + $0 % 40) }
+        _ = try archive.save(.init(session: item, messages: messages(bodies)))
+        _ = try archive.save(.init(session: other, messages: messages(bodies.reversed())))
+        let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
+        model.refresh()
+        await model.listTask?.value
+        let size = NSSize(width: 920, height: 580)
+        let view = host(model, size: size, scheme: .light)
+        let window = NSWindow(contentRect: NSRect(origin: .zero, size: size), styleMask: [.titled],
+                              backing: .buffered, defer: false)
+        window.contentView = view
+        defer { window.contentView = nil }
+        func transcript() throws -> NSScrollView {
+            try XCTUnwrap(view.descendants.compactMap { $0 as? NSScrollView }
+                .filter { $0.frame.height > 200 }.max { $0.frame.width < $1.frame.width })
+        }
+        func gap(_ scroll: NSScrollView) -> CGFloat {
+            (scroll.documentView?.bounds.maxY ?? 0) - scroll.documentVisibleRect.maxY
+        }
+        for key in [item.key, other.key, item.key] {
+            model.select(key)
+            await model.detailTask?.value
+            for _ in 0..<40 {
+                view.layoutSubtreeIfNeeded()
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+            let scroll = try transcript()
+            XCTAssertGreaterThan(scroll.documentVisibleRect.minY, 1_000)
+            XCTAssertLessThanOrEqual(gap(scroll), 24)
+        }
+        // 用户往上翻后，后台刷新不能把位置拉回末尾。
+        let scroll = try transcript()
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: scroll.documentVisibleRect.minY - 900))
+        scroll.reflectScrolledClipView(scroll.contentView)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let jump = model.jump
+        model.refresh()
+        await model.listTask?.value
+        await model.detailTask?.value
+        view.layoutSubtreeIfNeeded()
+        try await Task.sleep(nanoseconds: 100_000_000)
+        XCTAssertEqual(model.jump, jump)
+        XCTAssertGreaterThan(gap(scroll), 300)
+    }
+
+    @MainActor
     func testStreamingFollowsGrowthButDoesNotOverrideUpwardScroll() throws {
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 250, height: 100))
         let document = NSView(frame: NSRect(x: 0, y: 0, width: 250, height: 300))

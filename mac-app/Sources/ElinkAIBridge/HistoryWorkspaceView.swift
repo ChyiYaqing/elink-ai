@@ -58,6 +58,7 @@ struct HistoryWorkspaceView: View {
         let visible: Bool
     }
     private static let pendingAnchor = "history-chat-pending"
+    private static let endAnchor = "history-end"
 
     private var turn: HistoryChatCoordinator.Turn? { showChatPreview ? previewTurn : observedTurn }
 
@@ -321,6 +322,7 @@ struct HistoryWorkspaceView: View {
                                     .id(row.id)
                             }
                             if let turn { pendingRows(turn, session: session).id(Self.pendingAnchor) }
+                            Color.clear.frame(height: 1).id(Self.endAnchor)
                         }
                         .padding(14)
                         .background(HistoryChatScrollProbe(position: scrollPosition))
@@ -443,7 +445,9 @@ struct HistoryWorkspaceView: View {
         guard let jump else { return }
         // 等这一轮布局接收消息标识再滚动，避免查询刚完成时找不到目标。
         DispatchQueue.main.async {
-            if model.jump == jump { proxy.scrollTo(jump.sequence, anchor: .top) }
+            guard model.jump == jump else { return }
+            if jump.toEnd { proxy.scrollTo(Self.endAnchor, anchor: .bottom) }
+            else { proxy.scrollTo(jump.sequence, anchor: .top) }
         }
     }
 

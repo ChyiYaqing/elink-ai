@@ -93,6 +93,7 @@ final class HistoryWorkspaceModel: ObservableObject {
 
     struct Jump: Equatable {
         let sequence: Int
+        var toEnd = false
         let id = UUID()
     }
 
@@ -195,7 +196,7 @@ final class HistoryWorkspaceModel: ObservableObject {
         selected = session.key
         self.detail = detail
         currentHit = nil
-        jump = follow ? detail.messages.last.map { Jump(sequence: $0.id) } : nil
+        jump = follow ? detail.messages.last.map { Jump(sequence: $0.id, toEnd: true) } : nil
         requestList()
     }
 
@@ -253,13 +254,18 @@ final class HistoryWorkspaceModel: ObservableObject {
             do {
                 let detail = try await reader.detail(key, keyword)
                 guard let self, !Task.isCancelled else { return }
+                let opening = self.detail == nil
                 self.detail = detail
                 let shouldJump = self.shouldJumpToFirst
                 self.shouldJumpToFirst = false
                 if shouldJump || !detail.hitSequences.contains(where: { $0 == self.currentHit }) {
                     self.currentHit = detail.hitSequences.first
                 }
-                if shouldJump, let seq = self.currentHit { self.jump = Jump(sequence: seq) }
+                if shouldJump, let seq = self.currentHit {
+                    self.jump = Jump(sequence: seq)
+                } else if opening, let last = detail.messages.last {
+                    self.jump = Jump(sequence: last.id, toEnd: true)
+                }
             } catch {
                 guard !Task.isCancelled else { return }
                 self?.detailFailed = true
