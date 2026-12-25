@@ -340,11 +340,11 @@ struct HistoryWorkspaceView: View {
                 }
             }
             if chat != nil || showChatPreview {
-                PanelDivider(theme: theme)
                 HistoryChatInput(text: $prompt,
                                  availability: showChatPreview ? .ready(resume: true) :
                                     (checkedKey == session.key ? availability : .checking),
-                                 turn: turn, theme: theme, send: { send(from: session) },
+                                 turn: turn, provider: providerName(session.key.provider), theme: theme,
+                                 send: { send(from: session) },
                                  stop: { chat?.stop(session.key) })
             }
         }

@@ -289,6 +289,18 @@ final class HistoryWorkspaceTests: XCTestCase {
         XCTAssertGreaterThan(gap(scroll), 300)
     }
 
+    func testChatInputGrowsToSixLinesThenScrolls() {
+        let one = ChatPromptEditor.height(for: "", width: 500)
+        let two = ChatPromptEditor.height(for: "第一行\n", width: 500)
+        let six = ChatPromptEditor.height(for: String(repeating: "行\n", count: 5) + "行", width: 500)
+        XCTAssertEqual(one, ChatPromptEditor.height(for: "一行", width: 500))
+        XCTAssertGreaterThan(two, one)
+        XCTAssertGreaterThan(six, two)
+        XCTAssertEqual(ChatPromptEditor.height(for: String(repeating: "长", count: 50_000), width: 500), six, accuracy: 1)
+        XCTAssertGreaterThan(ChatPromptEditor.height(for: String(repeating: "长", count: 60), width: 200),
+                             ChatPromptEditor.height(for: String(repeating: "长", count: 60), width: 900))
+    }
+
     @MainActor
     func testStreamingFollowsGrowthButDoesNotOverrideUpwardScroll() throws {
         let scroll = NSScrollView(frame: NSRect(x: 0, y: 0, width: 250, height: 100))
@@ -390,6 +402,24 @@ final class HistoryWorkspaceTests: XCTestCase {
             popover.frame = NSRect(x: 0, y: 0, width: 268, height: 380)
             popover.layoutSubtreeIfNeeded()
             try save(popover, as: "popover")
+            func input(_ text: String, _ status: HistoryChatCoordinator.Availability = .ready(resume: true),
+                       running: Bool = false) -> some View {
+                HistoryChatInput(text: .constant(text), availability: status,
+                                 turn: running ? .init(source: filtered.rows[0].id, prompt: "问题") : nil,
+                                 provider: "Claude", theme: theme, send: {}, stop: {})
+            }
+            let inputs = NSHostingView(rootView: VStack(spacing: 6) {
+                input("")
+                input("这份草稿还差哪一步？")
+                input(String(repeating: "较长的提问会自动换行，输入框随之变高。", count: 9))
+                input(String(repeating: "超过六行后在框内滚动。\n", count: 20))
+                input("", running: true)
+                input("", .terminal)
+            }.frame(width: 780).background(theme.backgroundGradient).environment(\.colorScheme, scheme))
+            inputs.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
+            inputs.frame = NSRect(x: 0, y: 0, width: 780, height: 700)
+            inputs.layoutSubtreeIfNeeded()
+            try save(inputs, as: "input")
         }
     }
 
