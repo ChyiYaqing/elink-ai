@@ -13,3 +13,5 @@ ts	phase	decision	why	evidence	result
 2026-12-25T08:41:04Z	H3	聊天子进程要继承 macOS 系统代理	图形应用没有终端的代理变量，Claude 返回 403，Codex 超时；带上代理后两家通过	/private/tmp/claude-501/s/104909375057/scratchpad/live-claude.log, /private/tmp/claude-501/s/104909375057/scratchpad/live-codex.log	四家真机测试通过，自动读取系统代理待实现
 2026-12-25T08:41:04Z	H3	首轮退回 8 处问题	代理、PATH、终端占用误判、超长消息丢历史、流式开头消失等	/private/tmp/claude-501/s/104909375057/scratchpad/fix-h3.md	open
 2026-12-25T08:49:12Z	H3	第二轮通过	869 项测试零失败；四家真机通过恢复、拒绝写文件和 65 KB 历史开新会话；无代理变量时能读取系统代理	/private/tmp/claude-501/s/104909375057/scratchpad/h3-test.log, /private/tmp/claude-501/s/104909375057/scratchpad/live-*.log	图形界面手动操作待用户试用
+2026-12-25T09:04:26Z	H3	用户试用后退回 6 处	筛选框溢出、消息缺时间、终端占用时不能输入、Codex 占用误判、Antigravity 的 /plan 前缀、提取规则变更后需重扫	用户截图；/private/tmp/claude-501/s/104909375057/scratchpad/fix-h3c.md	open；截图样本名称过短，验收时漏掉了溢出
+2026-12-25T09:12:31Z	H3	试用反馈 6 处修复通过	874 项零失败；真实归档副本升级后 0 会话丢失、Grok 62 条时间补齐、/plan 前缀 139→0；近 5 天 12 个 Codex 会话判为占用 3 个	/private/tmp/claude-501/s/104909375057/scratchpad/h3-test.log, /private/tmp/claude-501/s/104909375057/scratchpad/up/, /private/tmp/claude-501/s/104909375057/scratchpad/shot4/	待用户复试

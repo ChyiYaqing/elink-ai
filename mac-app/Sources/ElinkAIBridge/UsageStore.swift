@@ -226,8 +226,13 @@ final class UsageStore {
             Self.createClusterTables(in: db)
             cloudGeneration = metadataValueLocked("cloud_generation").value
             Self.createLinkTables(in: db)
-            if sqlite3_exec(db, HistoryArchive.schema, nil, nil, nil) != SQLITE_OK {
-                Log.error("history tables create failed", category: "storage")
+            if let db {
+                do {
+                    try HistorySQLite.execute(db, HistoryArchive.schema)
+                    try HistoryArchive.invalidateOldExtraction(in: db)
+                } catch {
+                    Log.error("history tables setup failed", category: "storage")
+                }
             }
             Self.protectDatabaseFiles(at: path)
         }

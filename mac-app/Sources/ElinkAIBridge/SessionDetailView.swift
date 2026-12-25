@@ -635,18 +635,45 @@ struct SessionDetailView: View {
     }
 }
 
+enum HistoryMessageTime {
+    static func label(_ date: Date, now: Date = Date(), calendar: Calendar = .current,
+                      locale: Locale = Locale(identifier: tr("zh", "en"))) -> String {
+        var style = Date.FormatStyle(locale: locale, calendar: calendar, timeZone: calendar.timeZone).hour().minute()
+        if !calendar.isDate(date, inSameDayAs: now) {
+            style = style.month(.abbreviated).day()
+            if !calendar.isDate(date, equalTo: now, toGranularity: .year) { style = style.year() }
+        }
+        return style.format(date)
+    }
+
+    static func full(_ date: Date) -> String {
+        let locale = Locale(identifier: tr("zh", "en"))
+        return date.formatted(.dateTime.locale(locale).year().month(.wide).day().hour().minute().second().timeZone())
+    }
+}
+
 struct ConversationMessageRow: View {
     let label: String
     let color: Color
     let isUser: Bool
     let theme: PanelTheme
     let content: Text
+    var sentAt: Date?
 
     var body: some View {
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-            Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(color)
+            HStack(spacing: 6) {
+                Text(label)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(color)
+                if let sentAt {
+                    Text(HistoryMessageTime.label(sentAt))
+                        .font(.system(size: 10))
+                        .foregroundStyle(theme.textTertiary)
+                        .help(HistoryMessageTime.full(sentAt))
+                        .accessibilityLabel(HistoryMessageTime.full(sentAt))
+                }
+            }
             content
                 .font(.system(size: 13))
                 .foregroundStyle(theme.textPrimary)

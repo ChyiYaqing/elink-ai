@@ -337,7 +337,17 @@ extension ProcessDiscovery {
         }
         guard !terminals.isEmpty else { return false }
         let identity = key.sessionID.lowercased()
-        let chunks = cli == .claude || cli == .codex ? loadChunks(terminals.map(\.0)) : [:]
+        let servers: [String] = cli == .codex ? psOutput.split(whereSeparator: \.isNewline).compactMap { line in
+            let fields = line.split(maxSplits: 3, whereSeparator: \.isWhitespace)
+            guard fields.count == 4, fields[1] == "??" else { return nil }
+            let command = fields[3].split(whereSeparator: \.isWhitespace)
+            let binary = command.first?.split(separator: "/").last
+            return binary == "codex-app-server" || (isCodex(String(fields[3])) && command.contains("app-server"))
+                ? String(fields[0]) : nil
+        } : []
+        let chunks = cli == .claude || cli == .codex ? loadChunks(terminals.map(\.0) + servers) : [:]
+        let serverSessions = Set(servers.compactMap { chunks[$0] }.flatMap(Self.codexServerSessions))
+        let hasServerHandles = !servers.isEmpty && servers.allSatisfy { chunks[$0] != nil }
         for (pid, elapsed, command) in terminals {
             let known: [String]
             if cli == .claude, let record = claudeRecord(pid) {
@@ -356,10 +366,28 @@ extension ProcessDiscovery {
             }
             if known.contains(where: { $0.lowercased() == identity }) { return true }
             // 身份未知时，只把进程启动以来改动过的记录视为可能被它占用。
-            if known.isEmpty, let seconds = Self.elapsedSeconds(elapsed),
-               modifiedAt >= now.addingTimeInterval(-seconds) { return true }
+            if known.isEmpty {
+                if serverSessions.contains(identity) { return true }
+                if !hasServerHandles, let seconds = Self.elapsedSeconds(elapsed),
+                   modifiedAt >= now.addingTimeInterval(-seconds) { return true }
+            }
         }
         return false
+    }
+
+    private static func codexServerSessions(_ chunk: String) -> [String] {
+        chunk.split(whereSeparator: \.isNewline).compactMap { line in
+            guard line.first == "n" else { return nil }
+            let path = line.dropFirst()
+            let name = URL(fileURLWithPath: String(path)).deletingPathExtension().lastPathComponent
+            let id: String
+            if path.contains("/.codex/thread-writer-locks/"), path.hasSuffix(".lock") {
+                id = name
+            } else if path.contains("/.codex/sessions/"), path.hasSuffix(".jsonl"), name.hasPrefix("rollout-") {
+                id = String(name.suffix(36))
+            } else { return nil }
+            return UUID(uuidString: id) == nil ? nil : id.lowercased()
+        }
     }
 
     private static func historyCommandID(_ command: String, cli: HistoryChatCLI) -> String? {

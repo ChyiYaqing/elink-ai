@@ -126,7 +126,7 @@ final class HistoryScanner {
             for session in children(project) {
                 let file = session.appendingPathComponent("chat_history.jsonl")
                 let summary = session.appendingPathComponent("summary.json")
-                round.read(file, provider: .grok, id: session.lastPathComponent, dependencies: [summary]) { origin in
+                round.read(file, provider: .grok, id: session.lastPathComponent, dependencies: [summary, session.appendingPathComponent("updates.jsonl")]) { origin in
                     try HistoryExtractors.grok(file, summary: summary, origin: origin)
                 }
             }
@@ -384,7 +384,7 @@ extension HistoryScanner {
                     if let draft, draft.id == key.sessionID, HistorySource.read(source.file) == version {
                         // Codex 的 SQLite 进度仍由全量扫描提交，否则会跳过其他线程的更新。
                         try round.save(draft, provider: key.provider, modified: version.date,
-                                       changed: key.provider == .codex ? [:] : [source.file.path: version])
+                                       changed: key.provider == .codex || key.provider == .grok ? [:] : [source.file.path: version])
                     }
                 }
                 return (try HistoryArchive.existing(db, for: key), round.result)

@@ -163,6 +163,23 @@ final class HistoryWorkspaceTests: XCTestCase {
         XCTAssertEqual(model.emptyState, .noResults)
     }
 
+    func testHistoryMessageTimeUsesCalendarDayAndYear() throws {
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = try XCTUnwrap(TimeZone(secondsFromGMT: 0))
+        func date(_ year: Int, _ day: Int) throws -> Date {
+            try XCTUnwrap(calendar.date(from: DateComponents(year: year, month: 9, day: day, hour: 14, minute: 37)))
+        }
+        let now = try date(2026, 25)
+        func label(_ date: Date) -> String {
+            HistoryMessageTime.label(date, now: now, calendar: calendar, locale: Locale(identifier: "en_US"))
+        }
+        XCTAssertTrue(label(now).contains(":37"))
+        XCTAssertFalse(label(now).contains("Sep"))
+        XCTAssertTrue(label(try date(2026, 24)).contains("Sep"))
+        XCTAssertFalse(label(try date(2026, 24)).contains("2026"))
+        XCTAssertTrue(label(try date(2025, 24)).contains("2025"))
+    }
+
     @MainActor
     func testHistoryViewFitsWorkspaceAtMinimumAndRegularSizes() async throws {
         let model = try await sampleModel()
@@ -172,6 +189,18 @@ final class HistoryWorkspaceTests: XCTestCase {
                 XCTAssertGreaterThan(host.fittingSize.width, 0)
                 XCTAssertLessThanOrEqual(host.fittingSize.width, size.width)
                 XCTAssertGreaterThanOrEqual(host.descendants.filter { $0 is NSScrollView }.count, 2)
+                let popups = host.descendants.compactMap { $0 as? NSPopUpButton }
+                XCTAssertEqual(popups.count, 3)
+                let projects = try XCTUnwrap(popups.first { $0.itemArray.contains { $0.title.hasPrefix("同名工程") } })
+                let duplicates = projects.itemArray.filter { $0.title.hasPrefix("同名工程") }
+                XCTAssertEqual(duplicates.count, 2)
+                XCTAssertEqual(Set(duplicates.map(\.title)).count, 2)
+                XCTAssertTrue(duplicates.allSatisfy { $0.toolTip?.hasPrefix("/demo/") == true })
+                for popup in popups {
+                    let rect = host.convert(popup.bounds, from: popup)
+                    XCTAssertEqual(rect.minX, 76, accuracy: 1)
+                    XCTAssertEqual(rect.maxX, 234, accuracy: 1)
+                }
                 for control in host.descendants where control is NSControl || control is NSScrollView {
                     let frame = host.convert(control.bounds, from: control)
                     XCTAssertGreaterThanOrEqual(frame.minX, -0.5)
@@ -252,6 +281,7 @@ final class HistoryWorkspaceTests: XCTestCase {
         let key = try XCTUnwrap(browser.selected)
         var answering = HistoryChatCoordinator.Turn(source: key, prompt: "请用两句话列出接下来的工作。")
         answering.answer = "先确认审阅意见，再更新同步后的草稿。"
+        answering.answerSentAt = answering.sentAt
         var failed = HistoryChatCoordinator.Turn(source: key, prompt: "继续检查这份草稿。")
         failed.running = false
         failed.error = "额度已用完，请稍后再试。"
@@ -277,18 +307,30 @@ final class HistoryWorkspaceTests: XCTestCase {
     @MainActor
     private func sampleModel(keyword: String = "", empty: Bool = false) async throws -> HistoryWorkspaceModel {
         let archive = try archive()
-        let main = session("atlas")
+        let extra = (0..<11).map { n in
+            session("long-\(n)", project: "/demo/" + String(repeating: "parent-\(n)-", count: 12)
+                    + (n < 2 ? "/同名工程" : "/工程-" + String(repeating: "long-", count: 12) + "\(n)"),
+                    updated: 1_789_000_000, title: "合成项目 \(n)")
+        }
+        let main = session("atlas", project: extra[0].projectDirectory ?? "/demo/atlas")
         if !empty {
             for item in [main, session("dispatch", provider: .codex, device: "mini", project: "/demo/dispatch",
                                        updated: 1_789_920_000, title: "整理导出任务的重试规则"),
                          session("library", provider: .grok, project: "/demo/library",
-                                 updated: 1_789_850_000, title: "列出文档索引的验收步骤")] {
-                _ = try archive.save(.init(session: item, messages: messages([
+                                 updated: 1_789_850_000, title: "列出文档索引的验收步骤")] + extra {
+                let texts = [
                     "请检查这次同步后，审阅意见和草稿是否还能逐条对应。",
                     "草稿与审阅意见按会话归组。设备恢复联网后，先更新列表，再根据消息序号定位原文。",
                     "同步失败时，能否在下次打开页面时看到最新结果？",
                     "可以。归档完成后会刷新列表，当前会话会保持选中。"
-                ])))
+                ]
+                let now = Date()
+                let stamps = [now, Calendar.current.date(byAdding: .day, value: -1, to: now),
+                              Date(timeIntervalSince1970: 1_700_000_000), nil]
+                let rows = zip(messages(texts), stamps).map { message, stamp in
+                    HistoryMessage(seq: message.seq, role: message.role, sentAt: stamp, text: message.text)
+                }
+                _ = try archive.save(.init(session: item, messages: rows))
             }
         }
         let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
@@ -307,7 +349,7 @@ final class HistoryWorkspaceTests: XCTestCase {
         -> NSHostingView<some View> {
         let theme = PanelTheme(scheme, .graphite)
         let view = HistoryWorkspaceView(model: model, theme: theme, localID: "local", localName: "MacBook",
-                                        nodes: [.init(nodeID: "mini", name: "Mac mini")],
+                                        nodes: [.init(nodeID: "mini", name: String(repeating: "Long Mac mini device name ", count: 8))],
                                         showChatPreview: chat, previewTurn: turn)
             .environment(\.colorScheme, scheme)
         let host = NSHostingView(rootView: view)

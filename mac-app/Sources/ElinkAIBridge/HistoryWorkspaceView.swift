@@ -134,7 +134,8 @@ struct HistoryWorkspaceView: View {
                 filterMenu(tr("设备", "Device"), all: tr("全部设备", "All devices"),
                            choices: devices, selection: $model.filter.nodeID, title: deviceName)
                 filterMenu(tr("项目", "Project"), all: tr("全部项目", "All projects"),
-                           choices: projects, selection: $model.filter.project, title: { $0 })
+                           choices: projects, selection: $model.filter.project, title: { projectTitles[$0] ?? $0 },
+                           tooltip: { $0 })
 
             }
             .font(.system(size: 12))
@@ -163,13 +164,15 @@ struct HistoryWorkspaceView: View {
     }
 
     private func filterMenu<Value: Hashable>(_ label: String, all: String, choices: [Value],
-                                             selection: Binding<Value?>, title: (Value) -> String) -> some View {
+                                             selection: Binding<Value?>, title: (Value) -> String,
+                                             tooltip: (Value) -> String? = { _ in nil }) -> some View {
         let titles = [all] + choices.map(title)
+        let tooltips = [nil] + choices.map(tooltip)
         return HStack(spacing: 8) {
             Text(label).frame(width: 56, alignment: .leading)
             GeometryReader { bounds in
                 HistoryFilterPopup(label: label, options: [nil] + choices.map(Optional.some),
-                                   titles: titles, selection: selection)
+                                   titles: titles, tooltips: tooltips, selection: selection)
                     .frame(width: bounds.size.width, height: 23)
             }
             .frame(height: 23)
@@ -301,12 +304,12 @@ struct HistoryWorkspaceView: View {
         let recordedAssistant = persisted?.contains { $0.message.role == .assistant } == true
         if (!stored || !turn.archivedUser) && !recordedUser {
             ConversationMessageRow(label: tr("你", "You"), color: theme.selectionForeground, isUser: true,
-                                   theme: theme, content: Text(String(turn.prompt.prefix(1_500))))
+                                   theme: theme, content: Text(String(turn.prompt.prefix(1_500))), sentAt: turn.sentAt)
         }
         if !turn.answer.isEmpty && (!stored || !turn.archivedAssistant) && !recordedAssistant {
             ConversationMessageRow(label: providerName(turn.target?.provider ?? session.key.provider),
                                    color: theme.statusInfo, isUser: false, theme: theme,
-                                   content: Text(turn.answer))
+                                   content: Text(turn.answer), sentAt: turn.answerSentAt)
         }
         if turn.running {
             HStack(spacing: 8) {
@@ -433,6 +436,20 @@ struct HistoryWorkspaceView: View {
 
     private var projects: [String] { Set(model.allSessions.compactMap(\.projectDirectory)).sorted() }
 
+    private var projectTitles: [String: String] {
+        let groups = Dictionary(grouping: projects) { URL(fileURLWithPath: $0).lastPathComponent }
+        var titles: [String: String] = [:]
+        for (name, paths) in groups {
+            let parents = paths.map { URL(fileURLWithPath: $0).deletingLastPathComponent() }
+            let counts = Dictionary(grouping: parents, by: \.lastPathComponent)
+            for (path, parent) in zip(paths, parents) {
+                let label = counts[parent.lastPathComponent]?.count == 1 ? parent.lastPathComponent : parent.path
+                titles[path] = paths.count > 1 ? "\(name) — \(label)" : name
+            }
+        }
+        return titles
+    }
+
     private func deviceName(_ id: String) -> String {
         if id == localID { return localName.isEmpty ? tr("本机", "This Mac") : localName }
         return nodes.first { $0.nodeID == id }?.name ?? id
@@ -461,6 +478,7 @@ private struct HistoryFilterPopup<Value: Hashable>: NSViewRepresentable {
     let label: String
     let options: [Value?]
     let titles: [String]
+    let tooltips: [String?]
     @Binding var selection: Value?
 
     func makeCoordinator() -> Coordinator { Coordinator() }
@@ -468,9 +486,16 @@ private struct HistoryFilterPopup<Value: Hashable>: NSViewRepresentable {
     func makeNSView(context: Context) -> NSPopUpButton {
         let popup = NSPopUpButton(frame: .zero, pullsDown: false)
         popup.controlSize = .small
+        popup.setContentHuggingPriority(.defaultLow, for: .horizontal)
+        popup.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+        popup.cell?.lineBreakMode = .byTruncatingTail
         popup.target = context.coordinator
         popup.action = #selector(Coordinator.change(_:))
         return popup
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        proposal.width.map { CGSize(width: $0, height: proposal.height ?? 23) }
     }
 
     func updateNSView(_ popup: NSPopUpButton, context: Context) {
@@ -486,6 +511,7 @@ private struct HistoryFilterPopup<Value: Hashable>: NSViewRepresentable {
                 popup.menu?.addItem(item)
             }
         }
+        for (item, tooltip) in zip(popup.itemArray, tooltips) { item.toolTip = tooltip }
         popup.selectItem(at: options.firstIndex(of: selection) ?? 0)
     }
 
@@ -513,7 +539,8 @@ private struct HistoryMessageRow: View {
             ConversationMessageRow(label: isUser ? tr("你", "You") : providerLabel,
                                    color: isUser ? theme.selectionForeground : theme.statusInfo,
                                    isUser: isUser, theme: theme,
-                                   content: historyHighlighted(text, keyword: keyword, theme: theme))
+                                   content: historyHighlighted(text, keyword: keyword, theme: theme),
+                                   sentAt: row.message.sentAt)
             if row.shortened != nil {
                 let label = expanded ? tr("折叠正文", "Collapse message") : tr("展开全文", "Expand full message")
                 Button(label) { expanded.toggle() }

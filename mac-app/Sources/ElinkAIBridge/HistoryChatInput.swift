@@ -10,16 +10,10 @@ struct HistoryChatInput: View {
     let stop: () -> Void
 
     private var canSend: Bool {
-        if case .ready = availability {
-            return turn?.running != true && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        }
-        return false
+        editable && availability.resumeOnSend != nil && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
     }
 
-    private var editable: Bool {
-        if case .ready = availability { return turn?.running != true }
-        return false
-    }
+    private var editable: Bool { turn?.running != true }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 7) {

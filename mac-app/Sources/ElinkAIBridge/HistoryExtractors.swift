@@ -198,7 +198,9 @@ enum HistoryExtractors {
                 }
                 let wrapped = start.dropFirst("<USER_REQUEST>".count)[..<closing.lowerBound]
                 let body = unwrapLines(wrapped)
-                draft.appendUser(body, at: date, origin: origin(id))
+                let request = body.dropFirst("/plan ".count)
+                let cleaned = body.hasPrefix("/plan ") && !request.allSatisfy(\.isWhitespace) ? String(request) : body
+                draft.appendUser(cleaned, at: date, origin: origin(id))
             case "PLANNER_RESPONSE":
                 draft.model = record["model"] as? String ?? draft.model
                 draft.append(.assistant, content, at: date)
@@ -279,6 +281,59 @@ enum HistoryExtractors {
         }.joined()
     }
 
+    private struct GrokText: Hashable {
+        let role: HistoryMessage.Role
+        let text: String
+
+        init(_ role: HistoryMessage.Role, _ text: String) {
+            self.role = role
+            self.text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
+
+    private static func grokUpdateDates(_ file: URL, sessionID: String) -> [GrokText: [Date]] {
+        var dates: [GrokText: [Date]] = [:]
+        var assistant: (prompt: String, chunk: String?, text: String, date: Date?)?
+        func flush() {
+            if let assistant, let date = assistant.date, !assistant.text.isEmpty {
+                dates[GrokText(.assistant, assistant.text), default: []].append(date)
+            }
+            assistant = nil
+        }
+
+        // ACP 的正文片段由 promptId/chunkId 标识。仅合并连续片段，再按完整正文唯一匹配。
+        try? lines(file) { record in
+            guard let params = record["params"] as? Object, params["sessionId"] as? String == sessionID,
+                  let update = params["update"] as? Object,
+                  let body = update["content"] as? Object, body["type"] as? String == "text",
+                  let text = body["text"] as? String else { flush(); return }
+            let date: Date?
+            if let micros = record["timestamp_us"] as? Double, micros > 0 {
+                date = Date(timeIntervalSince1970: micros / 1_000_000)
+            } else {
+                date = (record["timestamp"] as? Double).flatMap { $0 > 0 ? Date(timeIntervalSince1970: $0) : nil }
+            }
+            switch update["sessionUpdate"] as? String {
+            case "user_message_chunk":
+                flush()
+                if let date { dates[GrokText(.user, text), default: []].append(date) }
+            case "agent_message_chunk":
+                let meta = params["_meta"] as? Object
+                guard let prompt = meta?["promptId"] as? String else { flush(); return }
+                let chunk = meta?["chunkId"] as? String
+                if let current = assistant, current.prompt == prompt, current.chunk == chunk, chunk != nil {
+                    assistant?.text += text
+                } else {
+                    flush()
+                    assistant = (prompt, chunk, text, date)
+                }
+            default: flush()
+            }
+        }
+        flush()
+        return dates
+    }
+
     static func grok(_ file: URL, summary: URL, origin: OriginLookup) throws -> HistoryDraft {
         let meta = try? object(Data(contentsOf: summary))
         let info = meta?["info"] as? Object
@@ -289,26 +344,37 @@ enum HistoryExtractors {
         draft.model = meta?["current_model_id"] as? String
         draft.startedAt = StatusService.timestamp(meta?["created_at"])
         draft.updatedAt = StatusService.timestamp(meta?["updated_at"])
+        var messages: [(HistoryMessage.Role, String, Date?)] = []
         try lines(file, containing: ["\"user\"", "\"user_query\"", "\"assistant\""]) { record in
-            guard record["synthetic_reason"] == nil || record["synthetic_reason"] is NSNull else { return }
+            guard record["synthetic_reason"] == nil || record["synthetic_reason"] is NSNull,
+                  let content = text(record["content"]) else { return }
             let date = StatusService.timestamp(record["timestamp"])
-            let content = text(record["content"])
             switch record["type"] as? String {
             case "user", "user_query":
-                guard let content, leadingBlock(content, tag: "user_info") == nil else { return }
+                guard leadingBlock(content, tag: "user_info") == nil else { return }
                 let start = content.drop(while: \.isWhitespace)
                 if start.hasPrefix("<user_query>"),
                    let closing = start.range(of: "</user_query>", options: .backwards) {
                     let body = start.dropFirst("<user_query>".count)[..<closing.lowerBound]
-                    draft.appendUser(unwrapLines(body), at: date, origin: origin(id))
+                    messages.append((.user, unwrapLines(body), date))
                 } else {
-                    draft.appendUser(content, at: date, origin: origin(id))
+                    messages.append((.user, content, date))
                 }
             case "assistant":
                 draft.model = record["model_id"] as? String ?? draft.model
-                draft.append(.assistant, content, at: date)
+                messages.append((.assistant, content, date))
             default: break
             }
+        }
+        let counts = Dictionary(grouping: messages) { GrokText($0.0, $0.1) }
+        let updates = file.deletingLastPathComponent().appendingPathComponent("updates.jsonl")
+        let dates = grokUpdateDates(updates, sessionID: id)
+        for (role, body, timestamp) in messages {
+            let key = GrokText(role, body)
+            let matches = dates[key]
+            let date = timestamp ?? (counts[key]?.count == 1 && matches?.count == 1 ? matches?.first : nil)
+            if role == .user { draft.appendUser(body, at: date, origin: origin(id)) }
+            else { draft.append(role, body, at: date) }
         }
         return draft
     }

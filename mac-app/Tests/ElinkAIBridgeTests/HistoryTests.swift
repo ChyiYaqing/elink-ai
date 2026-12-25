@@ -284,6 +284,70 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(try texts(.antigravity, "full"), [userText, "<USER_REQUEST>未闭合的原文", "完整版"])
     }
 
+    func testAntigravityPlanPrefixAndContinuedTitle() throws {
+        let file = ".gemini/antigravity-cli/brain/plan/.system_generated/logs/transcript_full.jsonl"
+        try jsonl(file, [
+            ["type": "USER_INPUT", "content": "<USER_REQUEST>/plan <elink-history>旧内容</elink-history>\n\n新问题</USER_REQUEST>"],
+            ["type": "USER_INPUT", "content": "<USER_REQUEST>/other 保留</USER_REQUEST>"],
+        ])
+        try scanner.recordContinuation(key(.antigravity, "plan"), from: key(.antigravity, "origin"))
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.antigravity, "plan"), ["新问题", "/other 保留"])
+        XCTAssertEqual(try archive.sessions().first?.title, "新问题")
+    }
+
+    func testGrokMatchesUpdateTextAndLeavesAmbiguousTimesEmpty() throws {
+        let folder = ".grok/sessions/project/timed/"
+        try jsonl(folder + "chat_history.jsonl", [
+            ["type": "user", "content": "<user_query>确切问题</user_query>"],
+            ["type": "assistant", "content": "分块答案"],
+            ["type": "assistant", "content": "重复正文"],
+            ["type": "assistant", "content": "没有来源"],
+        ])
+        func row(_ type: String, _ text: String, _ second: Int, micros: Int? = nil, chunk: String = "a") -> [String: Any] {
+            var row: [String: Any] = ["timestamp": second, "params": ["sessionId": "timed",
+                "update": ["sessionUpdate": type, "content": ["type": "text", "text": text]],
+                "_meta": ["promptId": "p", "chunkId": chunk]]]
+            if let micros { row["timestamp_us"] = micros }
+            return row
+        }
+        try jsonl(folder + "updates.jsonl", [
+            row("user_message_chunk", "确切问题", 10),
+            row("agent_message_chunk", "分块", 11, micros: 11_250_000),
+            row("agent_message_chunk", "答案", 12),
+            row("agent_message_chunk", "重复正文", 15, chunk: "b"),
+            row("agent_message_chunk", "重复正文", 16, chunk: "c"),
+        ])
+        _ = try scanner.scan()
+        XCTAssertEqual(try archive.messages(for: key(.grok, "timed")).map(\.sentAt),
+                       [Date(timeIntervalSince1970: 10), Date(timeIntervalSince1970: 11.25), nil, nil])
+    }
+
+    func testExtractionVersionRescansUnchangedSourceAndRetainsDeletedArchive() throws {
+        let old = try jsonl(".claude/projects/project/removed.jsonl",
+                            [claude("removed", "one", "user", "cli", "已归档的提问")])
+        try jsonl(".claude/projects/project/unchanged.jsonl",
+                  [claude("unchanged", "two", "user", "cli", "重新提取的提问")])
+        _ = try scanner.scan()
+        try FileManager.default.removeItem(at: old)
+        try archive.store.writeHistory { db in
+            try HistorySQLite.execute(db, """
+                UPDATE history_extraction_version SET version = 0;
+                UPDATE history_sessions SET title = '旧版标题' WHERE session_id = 'unchanged';
+                """)
+        }
+        XCTAssertEqual(try scanner.scan().writes, 0)
+        scanner = nil
+        archive = nil
+        archive = HistoryArchive(store: UsageStore(path: root.appendingPathComponent("usage.db").path))
+        XCTAssertTrue(try archive.read { try HistoryArchive.sources($0) }.isEmpty)
+        scanner = HistoryScanner(archive: archive, home: root, nodeID: "test-node")
+        XCTAssertGreaterThan(try scanner.scan().writes, 0)
+        XCTAssertEqual(try archive.sessions().first { $0.key.sessionID == "unchanged" }?.title, "重新提取的提问")
+        XCTAssertEqual(try texts(.claude, "removed"), ["已归档的提问"])
+        XCTAssertEqual(try scanner.scan().writes, 0)
+    }
+
     func testGeminiReplaysUpdatesDeduplicatesAndSkipsUnansweredSessions() throws {
         let base = ".gemini/tmp/synthetic/chats/"
         let user = gemini("u", "user", "<session_context>用户例子</session_context>")

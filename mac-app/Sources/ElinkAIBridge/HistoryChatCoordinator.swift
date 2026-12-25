@@ -12,6 +12,8 @@ final class HistoryChatCoordinator: ObservableObject {
         let source: HistoryKey
         let prompt: String
         var answer = ""
+        let sentAt = Date()
+        var answerSentAt: Date?
         var running = true
         var stopping = false
         var error: String?
@@ -100,7 +102,9 @@ final class HistoryChatCoordinator: ObservableObject {
                         self.directories[target] = directory
                         if chosenDirectory { self.remember(directory, for: target) }
                     case let .baseline(count): turn.baseline = count
-                    case let .answer(answer): turn.answer = answer
+                    case let .answer(answer):
+                        if turn.answerSentAt == nil, !answer.isEmpty { turn.answerSentAt = Date() }
+                        turn.answer = answer
                     case let .complete(error, archived, baseline):
                         self.processes[key] = nil
                         turn.running = false
@@ -163,7 +167,9 @@ final class HistoryChatCoordinator: ObservableObject {
         guard let binary = executable(cli) else { return Preparation(availability: .missingCLI(cli.rawValue)) }
         do {
             let modifiedAt = key.nodeID == localID && key.provider != .gemini ? try scanner.chatSourceModifiedAt(key) : nil
-            if let modifiedAt, terminalActive(key, modifiedAt) { return Preparation(availability: .terminal) }
+            if let modifiedAt, terminalActive(key, modifiedAt) {
+                return Preparation(availability: .terminal, binary: binary)
+            }
             return Preparation(availability: .ready(resume: modifiedAt != nil), binary: binary)
         } catch {
             return Preparation(availability: .unavailable(error.localizedDescription))
@@ -187,7 +193,7 @@ final class HistoryChatCoordinator: ObservableObject {
                             terminalActive: (HistoryKey, Date) -> Bool, receive: @escaping (Update) -> Void) {
         let preparation = prepare(key, scanner: scanner, localID: localID,
                                   executable: executable, terminalActive: terminalActive)
-        guard case let .ready(resume) = preparation.availability, let binary = preparation.binary else {
+        guard let resume = preparation.availability.resumeOnSend, let binary = preparation.binary else {
             receive(.complete(preparation.availability.text, nil, 0))
             return
         }
@@ -266,10 +272,19 @@ final class HistoryChatCoordinator: ObservableObject {
 }
 
 extension HistoryChatCoordinator.Availability {
+    var resumeOnSend: Bool? {
+        switch self {
+        case let .ready(resume): return resume
+        case .terminal: return false
+        default: return nil
+        }
+    }
+
     var text: String? {
         switch self {
         case .checking: return tr("正在检查会话…", "Checking conversation…")
-        case .terminal: return tr("会话正在终端中运行", "The conversation is open in a terminal")
+        case .terminal: return tr("会话正在终端中打开，发送后会带上对话文字另开新会话",
+                                  "This conversation is open in a terminal. Sending will start a new conversation with its history.")
         case let .missingCLI(cli): return tr("请先安装 \(cli) CLI", "Install the \(cli) CLI first")
         case let .unavailable(error): return error
         case .ready: return nil

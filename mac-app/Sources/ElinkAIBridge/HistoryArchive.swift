@@ -115,11 +115,32 @@ struct HistoryArchive {
             from_node_id TEXT NOT NULL, from_session_id TEXT NOT NULL,
             PRIMARY KEY (provider, session_id)
         );
+        CREATE TABLE IF NOT EXISTS history_extraction_version (
+            id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS history_sources (
             path TEXT PRIMARY KEY NOT NULL, file_id INTEGER NOT NULL,
             size INTEGER NOT NULL, modified_at REAL NOT NULL
         );
         """
+
+    private static let extractionVersion: Int64 = 1
+
+    static func invalidateOldExtraction(in db: OpaquePointer) throws {
+        func storedVersion() throws -> Int64? {
+            try HistorySQLite.query(db, "SELECT version FROM history_extraction_version WHERE id = 1") {
+                $0.integer(0)
+            }.first
+        }
+        guard try storedVersion() != extractionVersion else { return }
+        // 只失效文件指纹。源文件已经消失的历史仍能浏览。
+        _ = try HistorySQLite.transaction(db) {
+            guard try storedVersion() != extractionVersion else { return }
+            try HistorySQLite.execute(db, "DELETE FROM history_sources")
+            try HistorySQLite.run(db, "INSERT OR REPLACE INTO history_extraction_version VALUES (1, ?)",
+                                  [.integer(extractionVersion)])
+        }
+    }
 
     func sessions(nodeID: String? = nil, provider: HistoryProvider? = nil,
                   projectDirectory: String? = nil) throws -> [HistorySession] {

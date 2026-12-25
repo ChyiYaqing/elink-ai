@@ -290,26 +290,32 @@ final class HistoryChatTests: XCTestCase {
             args=sys.argv[1:]
             resume='--resume' in args
             prompt=sys.stdin.read()
-            if resume:
+            fork='另开问题' in prompt
+            ident='test-fork' if fork else 'test-new'
+            if fork:
+                assert not resume and '第一问' in prompt and prompt.endswith('另开问题')
+            elif resume:
                 assert args[args.index('--resume')+1]=='test-new' and prompt=='继续追问'
             else:
                 assert prompt.startswith('<elink-history>') and '远端历史' in prompt and prompt.endswith('第一问')
-            print(json.dumps({'type':'system','subtype':'init','session_id':'test-new'}),flush=True)
-            if not resume:
+            print(json.dumps({'type':'system','subtype':'init','session_id':ident}),flush=True)
+            if not resume and not fork:
                 end=time.monotonic()+5
                 while not pathlib.Path('allow-finish').exists() and time.monotonic()<end:time.sleep(.02)
                 assert pathlib.Path('allow-finish').exists()
-            p=pathlib.Path('.claude/projects/demo/test-new.jsonl')
+            p=pathlib.Path('.claude/projects/demo/'+ident+'.jsonl')
             p.parent.mkdir(parents=True,exist_ok=True)
             answer='第二个答案' if resume else '第一个答案'
             with p.open('a') as f:
                 for role,text in [('user',prompt),('assistant',answer)]:
-                    row={'type':role,'entrypoint':'sdk-cli','sessionId':'test-new','message':{'content':text}}
+                    row={'type':role,'entrypoint':'sdk-cli','sessionId':ident,'message':{'content':text}}
                     f.write(json.dumps(row)+'\\n')
-            print(json.dumps({'type':'assistant','session_id':'test-new','message':{'id':'m','content':[{'type':'text','text':answer}]}}),flush=True)
+            print(json.dumps({'type':'assistant','session_id':ident,'message':{'id':'m','content':[{'type':'text','text':answer}]}}),flush=True)
             """, in: root)
         let chat = HistoryChatCoordinator(scanner: scanner, localID: "local", executable: { _ in fake },
-                                          terminalActive: { _, _ in false }, defaults: nil)
+                                          terminalActive: { _, _ in
+            FileManager.default.fileExists(atPath: root.appendingPathComponent("terminal").path)
+        }, defaults: nil)
         defer { chat.shutdown() }
         chat.send("第一问", from: remote, directory: root)
         chat.send("不应并发执行", from: remote, directory: root)
@@ -339,6 +345,35 @@ final class HistoryChatTests: XCTestCase {
         try await wait { chat.turn(for: target)?.running == false }
         XCTAssertNil(chat.turn(for: target)?.error)
         XCTAssertEqual(try archive.messages(for: target).map(\.text), ["第一问", "第一个答案", "继续追问", "第二个答案"])
+        try Data().write(to: root.appendingPathComponent("terminal"))
+        let availability = await chat.availability(for: target)
+        XCTAssertEqual(availability, .terminal)
+        XCTAssertEqual(availability.resumeOnSend, false)
+        chat.send("另开问题", from: local, directory: root)
+        try await wait { chat.turn(for: target)?.running == false }
+        XCTAssertNil(chat.turn(for: target)?.error)
+        let fork = try XCTUnwrap(chat.turn(for: target)?.session)
+        XCTAssertEqual(fork.key.sessionID, "test-fork")
+        XCTAssertEqual(fork.continuedFrom, HistoryOrigin(nodeID: "local", sessionID: "test-new"))
+        XCTAssertEqual(try archive.messages(for: target).count, 4)
+
+    }
+
+    func testTerminalCodexUsesDaemonWriterLocksInsteadOfMtime() {
+        let active = "abcdef00-0000-0000-0000-000000000001"
+        let idle = "abcdef00-0000-0000-0000-000000000002"
+        let now = Date()
+        let ps = "20 ttys001 4-01:00:00 codex\n21 ?? 4-01:00:00 codex app-server"
+        let discovery = ProcessDiscovery(claudeRecord: { _ in nil })
+        func occupied(_ id: String, _ chunks: [String: String]) -> Bool {
+            discovery.historyTerminalActive(HistoryKey(nodeID: "local", provider: .codex, sessionID: id),
+                                             modifiedAt: now, psOutput: ps, now: now, loadChunks: { _ in chunks })
+        }
+        XCTAssertTrue(occupied(active, ["21": "n/home/.codex/thread-writer-locks/\(active).lock"]))
+        XCTAssertTrue(occupied(active, ["21": "n/home/.codex/sessions/2026/rollout-2026-12-25-\(active).jsonl"]))
+        XCTAssertFalse(occupied(idle, ["21": "n/home/.codex/thread-writer-locks/\(active).lock"]))
+        XCTAssertFalse(occupied(idle, ["21": "n/home/.codex/other"]))
+        XCTAssertTrue(occupied(idle, [:]))
     }
 
     func testLiveCLIWhenRequested() throws {
