@@ -11,12 +11,13 @@ struct MainWorkspaceView: View {
     var receiptSessionCounter: ((Date, Date) -> Int)? = nil
     let settingsModel: SettingsWindowModel
     let updater: UpdateChecker
+    private let historyScanner: HistoryScanner?
     @Environment(\.colorScheme) private var scheme
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
 
     init(model: PanelModel, operations: AsyncOperationStore, windowModel: MainWindowModel, cluster: ClusterManager,
          mesh: MeshMonitor, kiwi: KiwiVMMonitor, settingsModel: SettingsWindowModel, updater: UpdateChecker,
-         receiptSessionCounter: ((Date, Date) -> Int)? = nil) {
+         receiptSessionCounter: ((Date, Date) -> Int)? = nil, historyScanner: HistoryScanner? = nil) {
         self.model = model
         self.operations = operations
         self.windowModel = windowModel
@@ -27,6 +28,7 @@ struct MainWorkspaceView: View {
         self.receiptSessionCounter = receiptSessionCounter
         self.settingsModel = settingsModel
         self.updater = updater
+        self.historyScanner = historyScanner
     }
 
     var body: some View {
@@ -40,7 +42,7 @@ struct MainWorkspaceView: View {
                     Text("Elink AI").font(.system(size: 13, weight: .semibold))
                 }
                 .padding(.horizontal, 10)
-                group(tr("工作区", "Workspace"), [.overview, .usage, .sessions, .receipt], theme)
+                group(tr("工作区", "Workspace"), [.overview, .usage, .sessions, .history, .receipt], theme)
                 group(tr("设备与网络", "Devices & Network"), [.screen, .mesh, .vps], theme)
                 group(tr("系统", "System"), [.settings], theme)
                 Spacer(minLength: 0)
@@ -196,6 +198,11 @@ struct MainWorkspaceView: View {
                 .glassCard(theme)
         case .sessions:
             SessionsWorkspaceView(model: model, windowModel: windowModel, theme: theme)
+        case .history:
+            HistoryWorkspacePage(archive: historyScanner?.archive ?? HistoryArchive(store: cluster.store),
+                                 scanner: historyScanner, theme: theme, localID: cluster.nodeID,
+                                 localName: cluster.nodeName, nodes: cluster.nodes,
+                                 destination: windowModel.destination.historyKey)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
                         layout: .regular, language: model.language,
@@ -224,6 +231,7 @@ extension WorkspaceSection {
         case .overview: return "square.grid.2x2"
         case .usage: return "chart.bar.xaxis"
         case .sessions: return "terminal"
+        case .history: return "clock.arrow.circlepath"
         case .receipt: return "printer"
         case .mesh: return "network"
         case .vps: return "server.rack"

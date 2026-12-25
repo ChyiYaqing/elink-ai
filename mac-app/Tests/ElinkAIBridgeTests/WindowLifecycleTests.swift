@@ -213,8 +213,8 @@ final class WindowLifecycleTests: XCTestCase {
             router.selectWorkspaceSection(item)
         }
         router.selectWorkspaceSection(nil)
-        XCTAssertEqual(controller.model.destination.section, .screen)
-        XCTAssertEqual(mainPresentations.count, 7)
+        XCTAssertEqual(controller.model.destination.section, WorkspaceSection.workspaceCases.last)
+        XCTAssertEqual(mainPresentations.count, WorkspaceSection.workspaceCases.count)
     }
 
     func testEmbeddedSettingsRefreshExternalStateAndPreserveDrafts() {

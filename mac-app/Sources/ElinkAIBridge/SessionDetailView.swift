@@ -410,21 +410,7 @@ struct SessionDetailView: View {
     }
 
     private func message(_ text: String, label: String, color: Color, isUser: Bool = false) -> some View {
-        VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-            Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(color)
-            Text(text)
-                .font(.system(size: 13))
-                .foregroundStyle(theme.textPrimary)
-                .textSelection(.enabled)
-                .fixedSize(horizontal: false, vertical: true)
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, isUser ? 10 : 8)
-        .background(isUser ? theme.selectionFill.opacity(0.6) : .clear, in: RoundedRectangle(cornerRadius: 8))
-        .padding(.leading, isUser ? 60 : 0)
-        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
+        ConversationMessageRow(label: label, color: color, isUser: isUser, theme: theme, content: Text(text))
     }
 
     private func toolRow(_ entry: TranscriptEntry) -> some View {
@@ -646,5 +632,31 @@ struct SessionDetailView: View {
             parts.append(UsageFormat.money(cost))
         }
         return parts.isEmpty ? "—" : parts.joined(separator: " · ")
+    }
+}
+
+struct ConversationMessageRow: View {
+    let label: String
+    let color: Color
+    let isUser: Bool
+    let theme: PanelTheme
+    let content: Text
+
+    var body: some View {
+        VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(color)
+            content
+                .font(.system(size: 13))
+                .foregroundStyle(theme.textPrimary)
+                .textSelection(.enabled)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(.horizontal, 10)
+        .padding(.vertical, isUser ? 10 : 8)
+        .background(isUser ? theme.selectionFill.opacity(0.6) : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .padding(.leading, isUser ? 60 : 0)
+        .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     }
 }

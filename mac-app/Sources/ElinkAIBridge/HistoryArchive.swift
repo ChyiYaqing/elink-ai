@@ -67,6 +67,12 @@ struct HistoryMatch: Equatable {
     let message: HistoryMessage
 }
 
+struct HistorySessionHit {
+    let session: HistorySession
+    let count: Int
+    let snippet: String
+}
+
 struct HistorySource: Equatable {
     let fileID: Int64
     let size: Int64
@@ -134,24 +140,69 @@ struct HistoryArchive {
     func search(_ keyword: String, nodeID: String? = nil, provider: HistoryProvider? = nil,
                 projectDirectory: String? = nil, limit: Int = 200) throws -> [HistoryMatch] {
         guard !keyword.isEmpty, limit > 0 else { return [] }
-        let pattern = keyword.replacingOccurrences(of: "\\", with: "\\\\")
-            .replacingOccurrences(of: "%", with: "\\%")
-            .replacingOccurrences(of: "_", with: "\\_")
         let filter = Self.filter(nodeID, provider, projectDirectory)
-        let position = "instr(lower(m.text), lower(?1))"
-        let snippet = "substr(m.text, max(1, \(position) - 60), length(?1) + 60 + min(60, \(position) - 1))"
         return try read { db in
             try HistorySQLite.query(db, """
-                SELECT \(Self.sessionColumns), m.seq, m.role, m.sent_at, \(snippet)
+                SELECT \(Self.sessionColumns), m.seq, m.role, m.sent_at, \(Self.snippet)
                 FROM history_messages m JOIN history_sessions s USING (node_id, provider, session_id)
                 WHERE m.text LIKE ?2 ESCAPE '\\' \(filter.sql)
                 ORDER BY s.updated_at DESC, s.node_id, s.provider, s.session_id, m.seq
                 LIMIT ?
-                """, [.text(keyword), .text("%" + pattern + "%")] + filter.values + [.integer(Int64(limit))]) { row -> HistoryMatch? in
+                """, Self.searchBindings(keyword) + filter.values + [.integer(Int64(limit))]) { row -> HistoryMatch? in
                 guard let session = Self.session(row), let message = Self.message(row, offset: 9) else { return nil }
                 return HistoryMatch(session: session, message: message)
             }.compactMap { $0 }
         }
+    }
+
+    func sessionHits(_ keyword: String, nodeID: String? = nil, provider: HistoryProvider? = nil,
+                     projectDirectory: String? = nil) throws -> [HistorySessionHit] {
+        guard !keyword.isEmpty else { return [] }
+        let filter = Self.filter(nodeID, provider, projectDirectory)
+        return try read { db in
+            try HistorySQLite.query(db, """
+                WITH hits AS (
+                    SELECT m.node_id, m.provider, m.session_id, count(*) AS hit_count, min(m.seq) AS first_seq
+                    FROM history_messages m JOIN history_sessions s USING (node_id, provider, session_id)
+                    WHERE m.text LIKE ?2 ESCAPE '\\' \(filter.sql)
+                    GROUP BY m.node_id, m.provider, m.session_id
+                )
+                SELECT \(Self.sessionColumns), hits.hit_count, \(Self.snippet)
+                FROM hits JOIN history_sessions s USING (node_id, provider, session_id)
+                JOIN history_messages m USING (node_id, provider, session_id)
+                WHERE m.seq = hits.first_seq
+                ORDER BY s.updated_at DESC, s.node_id, s.provider, s.session_id
+                """, Self.searchBindings(keyword) + filter.values) { row -> HistorySessionHit? in
+                guard let session = Self.session(row), let snippet = row.text(10) else { return nil }
+                return HistorySessionHit(session: session, count: Int(row.integer(9)), snippet: snippet)
+            }.compactMap { $0 }
+        }
+    }
+
+    func detail(for key: HistoryKey, keyword: String) throws -> (messages: [HistoryMessage], hits: [Int: String]) {
+        try read { db in
+            // 正文和命中序号使用同一快照，避免归档事务在两次读取间重排序号。
+            try HistorySQLite.execute(db, "BEGIN")
+            let messages = try Self.messages(db, for: key)
+            let hits = try keyword.isEmpty ? [] : HistorySQLite.query(db, """
+                SELECT m.seq, \(Self.snippet) FROM history_messages m
+                WHERE m.text LIKE ?2 ESCAPE '\\' AND node_id = ? AND provider = ? AND session_id = ? ORDER BY m.seq
+                """, Self.searchBindings(keyword) + key.bindings) { (Int($0.integer(0)), $0.text(1) ?? "") }
+            try HistorySQLite.execute(db, "COMMIT")
+            return (messages, Dictionary(uniqueKeysWithValues: hits))
+        }
+    }
+
+    private static let snippet: String = {
+        let position = "instr(lower(m.text), lower(?1))"
+        return "substr(m.text, max(1, \(position) - 60), length(?1) + 60 + min(60, \(position) - 1))"
+    }()
+
+    private static func searchBindings(_ keyword: String) -> [HistorySQLite.Value] {
+        let pattern = keyword.replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "%", with: "\\%")
+            .replacingOccurrences(of: "_", with: "\\_")
+        return [.text(keyword), .text("%" + pattern + "%")]
     }
 
     func read<T>(_ body: (OpaquePointer) throws -> T) throws -> T {

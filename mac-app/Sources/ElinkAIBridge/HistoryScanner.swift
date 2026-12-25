@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 
 struct HistoryScanResult {
@@ -8,6 +9,8 @@ struct HistoryScanResult {
 
 final class HistoryScanner {
     let archive: HistoryArchive
+    private let scans = CurrentValueSubject<HistoryScanResult?, Never>(nil)
+    var scanResults: AnyPublisher<HistoryScanResult?, Never> { scans.eraseToAnyPublisher() }
     private let home: URL
     private let nodeID: String
     private let queue = DispatchQueue(label: "elink.history-scan", qos: .background)
@@ -33,10 +36,12 @@ final class HistoryScanner {
                 guard let self else { return }
                 do {
                     let result = try self.scanOnQueue()
+                    self.scans.send(result)
                     if result.failedSources > 0 {
                         Log.warning("history scan will retry \(result.failedSources) sources", category: "storage")
                     }
                 } catch {
+                    self.scans.send(HistoryScanResult(failedSources: 1))
                     Log.warning("history scan failed", category: "storage")
                 }
             }
@@ -46,7 +51,11 @@ final class HistoryScanner {
     }
 
     func scan() throws -> HistoryScanResult {
-        try queue.sync { try scanOnQueue() }
+        try queue.sync {
+            let result = try scanOnQueue()
+            scans.send(result)
+            return result
+        }
     }
 
     private func scanOnQueue() throws -> HistoryScanResult {

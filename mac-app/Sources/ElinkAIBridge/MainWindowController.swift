@@ -87,7 +87,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
         let host = NSHostingView(rootView: MainWorkspaceView(
             model: runtime.model, operations: runtime.operations, windowModel: model, cluster: runtime.cluster,
-            mesh: runtime.mesh, kiwi: runtime.kiwi, settingsModel: settingsModel, updater: runtime.updater
+            mesh: runtime.mesh, kiwi: runtime.kiwi, settingsModel: settingsModel, updater: runtime.updater,
+            historyScanner: runtime.historyScanner
         ))
         host.sizingOptions = []
         window.contentView = host
