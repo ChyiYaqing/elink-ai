@@ -7,3 +7,4 @@ ts	phase	decision	why	evidence	result
 2026-12-25T07:29:40Z	frame	在 elink 里直接聊，用四家的无界面模式	用户选择；四家恢复会话均答对暗号	/private/tmp/claude-501/s/104909375057/scratchpad/chat/out	可行
 2026-12-25T07:29:40Z	frame	聊天只读运行，需要授权的操作一律拒绝	没有权限确认界面，不能替用户批准改文件	docs/session-history-plan.md	待 H3 实测
 2026-12-25T07:29:40Z	frame	Codex 实现，Claude 审查和验收	用户指定	docs/session-history-plan.md	open
+2026-12-25T07:31:52Z	H3	Codex 聊天必须加 approval_policy=never	只加 -s read-only 时，用户配置里的自动审批放行了写文件	/private/tmp/claude-501/s/104909375057/scratchpad/deny/codex.out, cx1.out	加上后写入被拒

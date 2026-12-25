@@ -14,6 +14,7 @@ final class AppRuntime {
     let kiwi: KiwiVMMonitor
     let port: UInt16
     let sessionMonitor: AgentSessionMonitor
+    let historyScanner: HistoryScanner?
     var isSettingsWindowOpen: () -> Bool = { false }
     private(set) var activeSurfaces: Set<UISurfaceID> = []
     private(set) var uiPollTimer: Timer?
@@ -73,7 +74,8 @@ final class AppRuntime {
     init(status: StatusService, usage: UsageFetcher, cluster: ClusterManager,
          link: LinkMonitor, mesh: MeshMonitor, kiwi: KiwiVMMonitor, port: UInt16,
          updater: UpdateChecker = UpdateChecker(), vpsStore: KiwiVMCredentialStore = .shared,
-         sessionMonitor: AgentSessionMonitor = AgentSessionMonitor(), hooks: Hooks = Hooks()) {
+         sessionMonitor: AgentSessionMonitor = AgentSessionMonitor(), hooks: Hooks = Hooks(),
+         historyScanner: HistoryScanner? = nil) {
         self.status = status
         self.usage = usage
         self.cluster = cluster
@@ -84,6 +86,7 @@ final class AppRuntime {
         self.updater = updater
         self.vpsStore = vpsStore
         self.sessionMonitor = sessionMonitor
+        self.historyScanner = historyScanner
         self.hooks = hooks
         model.vpsServers = vpsStore.servers()
         model.agentSessionsEnabled = AgentSessionMonitor.isEnabled
@@ -124,6 +127,7 @@ final class AppRuntime {
 
     func startBackgroundSessionPolling(interval: TimeInterval = 5) {
         guard backgroundSessionTimer == nil else { return }
+        historyScanner?.start()
         pollBackgroundSessions()
         backgroundSessionTimer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
             self?.pollBackgroundSessions()

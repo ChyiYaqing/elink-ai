@@ -76,7 +76,7 @@ history_uploads(provider, session_id, chunk, revision, hash)      本机上传�
 | 服务商 | 恢复会话 | 新会话 | 正文事件 |
 |---|---|---|---|
 | Claude | `claude -p --resume ID --output-format stream-json --verbose --include-partial-messages` | 去掉 `--resume` | `stream_event` 的 `text_delta` |
-| Codex | `codex exec -s read-only resume --json ID -` | `codex exec --json -s read-only -` | `item.completed` 的 `agent_message`，整条返回 |
+| Codex | `codex exec -s read-only -c approval_policy='"never"' resume --json ID -` | 去掉 `resume ID` | `item.completed` 的 `agent_message`，整条返回 |
 | Antigravity | `agy --conversation ID --output-format stream-json` | 去掉 `--conversation` | `step_update` 的 `text_delta`，仅 `agent_response` |
 | Grok | `grok --resume ID --output-format stream-json --prompt-file 文件` | 去掉 `--resume` | `assistant` 正文 |
 
@@ -85,6 +85,11 @@ history_uploads(provider, session_id, chunk, revision, hash)      本机上传�
 - **本机会话且原记录还在**：恢复原会话。会话正在终端里运行时不允许继续，避免两边同时写。
 - **其他机器的会话，或原记录已删**：用同一家 CLI 开新会话，首条消息带上历史对话，过长时保留最近部分并注明省略条数。模型看不到当初的工具输出。
 - **只问答，不改动**：elink 里没有权限确认界面，所以以只读方式运行，需要授权的操作一律拒绝，绝不使用跳过权限的参数。
+- 只读参数必须显式指定，默认值不可靠。实测 `codex exec -s read-only` 在 `approvals_reviewer = "auto_review"` 的配置下仍写成了文件，`agy` 默认模式也会写。验证有效的组合：
+  - Claude：`--permission-mode manual --permission-prompts none`
+  - Codex：`-s read-only -c approval_policy='"never"'`
+  - Antigravity：`--mode plan --sandbox`
+  - Grok：`--permission-mode plan --sandbox read-only`
 - 提问内容通过标准输入或仅本人可读的临时文件传入，不放在命令行参数里。
 - 历史放在 `<elink-history>` 标签内，归档时去掉。新会话的 ID 从输出流取得，存入 `history_continuations`，因此不会被当作自动化会话排除。
 - 工作目录用原项目目录。目录在本机不存在时，让用户选择。

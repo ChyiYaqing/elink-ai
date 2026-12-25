@@ -470,7 +470,7 @@ final class SessionScanner {
     }
 
     /// 用户回答 Codex 的提问时，正文是标签包着的 JSON，只取其中的答案。
-    private static func questionReply(_ text: String) -> String? {
+    static func questionReply(_ text: String) -> String? {
         let tag = "send_user_message_question_reply>"
         guard let open = text.range(of: "<" + tag),
               let close = text.range(of: "</" + tag, options: .backwards, range: open.upperBound..<text.endIndex),

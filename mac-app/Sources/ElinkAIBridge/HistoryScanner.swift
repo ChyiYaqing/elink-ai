@@ -1,0 +1,320 @@
+import Foundation
+
+struct HistoryScanResult {
+    fileprivate(set) var writes = 0
+    fileprivate(set) var skippedCompressedCodex = 0
+    fileprivate(set) var failedSources = 0
+}
+
+final class HistoryScanner {
+    let archive: HistoryArchive
+    private let home: URL
+    private let nodeID: String
+    private let queue = DispatchQueue(label: "elink.history-scan", qos: .background)
+    private var timer: DispatchSourceTimer?
+    private var codexIndex: CodexIndex?
+    private var attemptedContinuations: [HistoryKey: HistoryOrigin] = [:]
+    private let fm = FileManager.default
+
+    init(archive: HistoryArchive, home: URL, nodeID: String) {
+        self.archive = archive
+        self.home = home
+        self.nodeID = nodeID
+    }
+
+    deinit { timer?.cancel() }
+
+    func start(interval: TimeInterval = 300) {
+        queue.async { [weak self] in
+            guard let self, self.timer == nil else { return }
+            let timer = DispatchSource.makeTimerSource(queue: self.queue)
+            timer.schedule(deadline: .now(), repeating: interval, leeway: .seconds(15))
+            timer.setEventHandler { [weak self] in
+                guard let self else { return }
+                do {
+                    let result = try self.scanOnQueue()
+                    if result.failedSources > 0 {
+                        Log.warning("history scan will retry \(result.failedSources) sources", category: "storage")
+                    }
+                } catch {
+                    Log.warning("history scan failed", category: "storage")
+                }
+            }
+            self.timer = timer
+            timer.resume()
+        }
+    }
+
+    func scan() throws -> HistoryScanResult {
+        try queue.sync { try scanOnQueue() }
+    }
+
+    private func scanOnQueue() throws -> HistoryScanResult {
+        try archive.read { db in
+            let sources = try HistoryArchive.sources(db)
+            let origins = try HistoryArchive.continuations(db, nodeID: nodeID)
+            let pending = try origins.filter { key, origin in
+                guard attemptedContinuations[key] != origin else { return false }
+                return try HistoryArchive.existingSession(db, for: key)?.continuedFrom != origin
+            }
+            var round = Round(archive: archive, db: db, nodeID: nodeID, sources: sources,
+                              origins: origins, pending: Set(pending.keys))
+            scanTranscripts(&round)
+            do {
+                try scanCodex(&round)
+            } catch {
+                round.result.failedSources += 1
+            }
+            if round.result.failedSources == 0 && !round.retry {
+                attemptedContinuations = origins
+            }
+            return round.result
+        }
+    }
+
+    private func scanTranscripts(_ round: inout Round) {
+        for project in children(home.appendingPathComponent(".claude/projects")) {
+            for file in children(project) where file.pathExtension == "jsonl" {
+                round.read(file, provider: .claude, id: file.deletingPathExtension().lastPathComponent) { origin in
+                    try HistoryExtractors.claude(file, origin: origin)
+                }
+            }
+        }
+
+        for conversation in children(home.appendingPathComponent(".gemini/antigravity-cli/brain")) {
+            let logs = conversation.appendingPathComponent(".system_generated/logs")
+            let full = logs.appendingPathComponent("transcript_full.jsonl")
+            let hasFull = HistorySource.read(full) != nil
+            // 完整归档已经写入时，旧的截断版不能覆盖它。
+            if !hasFull, round.sources[full.path] != nil { continue }
+            let file = hasFull ? full : logs.appendingPathComponent("transcript.jsonl")
+            let id = conversation.lastPathComponent
+            let workspace = AntigravityWorkspace.database(for: file)
+            round.read(file, provider: .antigravity, id: id, dependencies: sqliteFiles(workspace)) { origin in
+                try HistoryExtractors.antigravity(file, id: id, origin: origin)
+            }
+        }
+
+        for project in children(home.appendingPathComponent(".gemini/tmp")) {
+            let projectFile = project.appendingPathComponent(".project_root")
+            let version = HistorySource.read(projectFile)
+            let chats = children(project.appendingPathComponent("chats")).filter { ["json", "jsonl"].contains($0.pathExtension) }
+            var stable = true
+            for file in chats {
+                let read = round.read(file, provider: .gemini, dependencies: [projectFile], sharedDependency: true) { origin in
+                    try HistoryExtractors.gemini(file, projectFile: projectFile, origin: origin)
+                }
+                stable = stable && read
+            }
+            // 项目文件供多份会话共用，所有会话都处理完才能记下这个版本。
+            if stable, !chats.isEmpty, let version, HistorySource.read(projectFile) == version {
+                do { try round.checkpoint([projectFile.path: version]) }
+                catch { round.result.failedSources += 1 }
+            }
+        }
+
+        for project in children(home.appendingPathComponent(".grok/sessions")) {
+            for session in children(project) {
+                let file = session.appendingPathComponent("chat_history.jsonl")
+                let summary = session.appendingPathComponent("summary.json")
+                round.read(file, provider: .grok, id: session.lastPathComponent, dependencies: [summary]) { origin in
+                    try HistoryExtractors.grok(file, summary: summary, origin: origin)
+                }
+            }
+        }
+    }
+
+    private struct CodexIndex {
+        let versions: [String: HistorySource]
+        let continuations: Set<String>
+        let threads: [HistoryCodex.Thread]
+        let covered: Set<String>
+    }
+
+    private func scanCodex(_ round: inout Round) throws {
+        let root = home.appendingPathComponent(".codex")
+        let state = root.appendingPathComponent("state_5.sqlite")
+        let history = root.appendingPathComponent("thread_history_1.sqlite")
+        let databaseFiles = sqliteFiles(state) + sqliteFiles(history)
+        let versions = Self.versions(databaseFiles)
+        let changed = databaseFiles.contains { versions[$0.path] != round.sources[$0.path] }
+        let continuations = Set(round.origins.keys.filter { $0.provider == .codex }.map(\.sessionID))
+        let pending = Set(round.pending.filter { $0.provider == .codex }.map(\.sessionID))
+        let index: CodexIndex
+        if let cached = codexIndex, cached.versions == versions, cached.continuations == continuations,
+           !changed, pending.isEmpty {
+            index = cached
+        } else {
+            let threads = versions[state.path] == nil ? [] : try HistoryCodex.threads(state)
+            let humans = threads.filter { $0.human || continuations.contains($0.id) }
+            let extract = changed ? Set(humans.map(\.id)) : pending
+            let projection = versions[history.path] == nil ? HistoryCodex.Projection(covered: [], drafts: [])
+                : try HistoryCodex.project(history, threads: humans, extract: extract,
+                                           origin: round.originLookup(.codex))
+            let modified = versions[history.path]?.date ?? versions[state.path]?.date ?? Date()
+            for draft in projection.drafts {
+                try round.save(draft, provider: .codex, modified: modified)
+            }
+            if versions == Self.versions(databaseFiles) {
+                let removed = databaseFiles.map(\.path).filter { versions[$0] == nil && round.sources[$0] != nil }
+                try round.checkpoint(versions, removing: removed)
+            } else {
+                round.retry = true
+            }
+            index = CodexIndex(versions: versions, continuations: continuations, threads: threads,
+                               covered: projection.covered)
+            codexIndex = index
+        }
+
+        let humans = index.threads.filter { $0.human || continuations.contains($0.id) }
+        let rollouts = codexRollouts(root)
+        let byID = Dictionary(grouping: rollouts.compactMap { file -> (String, URL)? in
+            Self.rolloutID(file).map { ($0, file) }
+        }, by: { $0.0 })
+        var knownPaths = Set<String>()
+        let knownIDs = Set(index.threads.map { $0.id.lowercased() })
+        for thread in index.threads {
+            if let file = Self.rolloutURL(thread.rollout, in: root) { knownPaths.insert(file.path) }
+        }
+        for thread in humans where !index.covered.contains(thread.id) {
+            var candidates = byID[thread.id.lowercased()]?.map(\.1) ?? []
+            if let file = Self.rolloutURL(thread.rollout, in: root) {
+                let raw = file.pathExtension == "zst" ? file.deletingPathExtension() : file
+                candidates.insert(raw, at: 0)
+                candidates.append(raw.appendingPathExtension("zst"))
+            }
+            if let file = candidates.first(where: { $0.pathExtension == "jsonl" && HistorySource.read($0) != nil }) {
+                round.read(file, provider: .codex, id: thread.id) { origin in
+                    try HistoryCodex.rollout(file, thread: thread, origin: origin)
+                }
+            } else if candidates.contains(where: { $0.pathExtension == "zst" && HistorySource.read($0) != nil }),
+                      try HistoryArchive.existingSession(round.db, for: round.key(.codex, thread.id)) == nil {
+                round.result.skippedCompressedCodex += 1
+            }
+        }
+        for file in rollouts where file.pathExtension == "jsonl" && !knownPaths.contains(file.standardizedFileURL.path) {
+            let id = Self.rolloutID(file)
+            if let id, knownIDs.contains(id) { continue }
+            round.read(file, provider: .codex, id: id) { origin in
+                let draft = try HistoryCodex.rollout(file, thread: nil, origin: origin)
+                return draft.flatMap { knownIDs.contains($0.id.lowercased()) ? nil : $0 }
+            }
+        }
+    }
+
+    private static func rolloutURL(_ path: String?, in root: URL) -> URL? {
+        guard let path, path.hasPrefix("/") else { return nil }
+        let file = URL(fileURLWithPath: path).standardizedFileURL
+        return file.path.hasPrefix(root.path + "/") ? file : nil
+    }
+
+    private static func rolloutID(_ file: URL) -> String? {
+        let file = file.pathExtension == "zst" ? file.deletingPathExtension() : file
+        let suffix = String(file.deletingPathExtension().lastPathComponent.suffix(36))
+        return UUID(uuidString: suffix)?.uuidString.lowercased()
+    }
+
+    private func codexRollouts(_ root: URL) -> [URL] {
+        var files: [URL] = []
+        for name in ["sessions", "archived_sessions"] {
+            guard let walker = fm.enumerator(at: root.appendingPathComponent(name),
+                                             includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else { continue }
+            for case let file as URL in walker where file.lastPathComponent.hasPrefix("rollout-") {
+                if file.pathExtension == "jsonl" || file.lastPathComponent.hasSuffix(".jsonl.zst") {
+                    files.append(file)
+                }
+            }
+        }
+        return files.sorted { $0.path < $1.path }
+    }
+
+    private func children(_ directory: URL) -> [URL] {
+        ((try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
+                                     options: [.skipsHiddenFiles])) ?? []).sorted { $0.path < $1.path }
+    }
+
+    private func sqliteFiles(_ file: URL) -> [URL] {
+        [file, URL(fileURLWithPath: file.path + "-wal")]
+    }
+
+    private static func versions(_ files: [URL]) -> [String: HistorySource] {
+        Dictionary(uniqueKeysWithValues: files.compactMap { file in HistorySource.read(file).map { (file.path, $0) } })
+    }
+
+    private struct Round {
+        let archive: HistoryArchive
+        let db: OpaquePointer
+        let nodeID: String
+        var sources: [String: HistorySource]
+        let origins: [HistoryKey: HistoryOrigin]
+        let pending: Set<HistoryKey>
+        var result = HistoryScanResult()
+        var retry = false
+
+        func key(_ provider: HistoryProvider, _ id: String) -> HistoryKey {
+            HistoryKey(nodeID: nodeID, provider: provider, sessionID: id)
+        }
+
+        func originLookup(_ provider: HistoryProvider) -> HistoryExtractors.OriginLookup {
+            let origins = origins
+            let nodeID = nodeID
+            return { origins[HistoryKey(nodeID: nodeID, provider: provider, sessionID: $0)] }
+        }
+
+        @discardableResult
+        mutating func read(_ file: URL, provider: HistoryProvider, id: String? = nil, dependencies: [URL] = [],
+                           sharedDependency: Bool = false,
+                           parse: (HistoryExtractors.OriginLookup) throws -> HistoryDraft?) -> Bool {
+            let files = [file] + dependencies
+            let versions = HistoryScanner.versions(files)
+            guard let source = versions[file.path] else { return false }
+            var changed = versions.filter { sources[$0.key] != $0.value }
+            let forced = id.map { pending.contains(key(provider, $0)) }
+                ?? pending.contains { $0.provider == provider }
+            guard !changed.isEmpty || forced else { return true }
+            if sharedDependency { changed = changed.filter { $0.key == file.path } }
+            do {
+                let draft = try parse(originLookup(provider))
+                guard versions == HistoryScanner.versions(files) else {
+                    retry = true
+                    return false
+                }
+                if let draft {
+                    try save(draft, provider: provider, modified: source.date, changed: changed)
+                } else {
+                    try checkpoint(changed)
+                }
+                return true
+            } catch {
+                result.failedSources += 1
+                return false
+            }
+        }
+
+        mutating func save(_ draft: HistoryDraft, provider: HistoryProvider, modified: Date,
+                           changed: [String: HistorySource] = [:]) throws {
+            let key = key(provider, draft.id)
+            let origin = origins[key]
+            let previous = try HistoryArchive.existing(db, for: key)
+            var conversation = draft.conversation(key: key, origin: origin, modified: modified)
+            var remove: HistoryKey?
+            if provider == .gemini, !draft.messages.contains(where: { $0.role == .assistant }) {
+                // Gemini 的回退可能撤销最后一个回答，整段会话随之不再符合导入条件。
+                conversation = nil
+                if previous != nil { remove = key }
+            }
+            let messagesChanged = conversation?.messages != previous?.messages
+            if !messagesChanged, conversation?.session == previous?.session { conversation = nil }
+            result.writes += try archive.save(conversation, sources: changed, remove: remove,
+                                              replaceMessages: messagesChanged)
+            sources.merge(changed) { $1 }
+        }
+
+        mutating func checkpoint(_ versions: [String: HistorySource], removing: [String] = []) throws {
+            let changed = versions.filter { sources[$0.key] != $0.value }
+            result.writes += try archive.save(nil, sources: changed, removedSources: removing)
+            sources.merge(changed) { $1 }
+            for path in removing { sources.removeValue(forKey: path) }
+        }
+    }
+}
