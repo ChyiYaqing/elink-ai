@@ -406,7 +406,8 @@ final class HistoryWorkspaceTests: XCTestCase {
                        running: Bool = false) -> some View {
                 HistoryChatInput(text: .constant(text), availability: status,
                                  turn: running ? .init(source: filtered.rows[0].id, prompt: "问题") : nil,
-                                 provider: "Claude", theme: theme, send: {}, stop: {})
+                                 provider: "Claude", models: [.init(id: "opus", name: "Opus")],
+                                 model: text.isEmpty ? nil : "opus", theme: theme, send: {}, stop: {})
             }
             let inputs = NSHostingView(rootView: VStack(spacing: 6) {
                 input("")

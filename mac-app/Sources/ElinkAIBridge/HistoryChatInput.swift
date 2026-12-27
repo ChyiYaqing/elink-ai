@@ -6,7 +6,10 @@ struct HistoryChatInput: View {
     let availability: HistoryChatCoordinator.Availability
     let turn: HistoryChatCoordinator.Turn?
     let provider: String
+    var models: [HistoryChatModel] = []
+    var model: String? = nil
     let theme: PanelTheme
+    var chooseModel: (String?) -> Void = { _ in }
     let send: () -> Void
     let stop: () -> Void
     @State private var focused = false
@@ -41,6 +44,7 @@ struct HistoryChatInput: View {
                         }
                     }
                     .padding(.vertical, 7)
+                if !models.isEmpty || model != nil { modelMenu.padding(.vertical, 6) }
                 actionButton.padding(6)
             }
             .padding(.leading, 8)
@@ -56,6 +60,34 @@ struct HistoryChatInput: View {
         .frame(maxWidth: 760)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 24).padding(.top, 8).padding(.bottom, 10)
+    }
+
+    private var modelMenu: some View {
+        let name = model.map { id in models.first { $0.id == id }?.name ?? id } ?? tr("默认模型", "Default model")
+        return Menu {
+            Picker(tr("模型", "Model"), selection: Binding(get: { model }, set: chooseModel)) {
+                Text(tr("默认模型", "Default model")).tag(String?.none)
+                ForEach(models) { Text($0.name).tag(Optional($0.id)) }
+                // 已选模型可能不在最新列表里，仍要能看到当前选择。
+                if let model, !models.contains(where: { $0.id == model }) { Text(model).tag(Optional(model)) }
+            }
+            .pickerStyle(.inline).labelsHidden()
+        } label: {
+            HStack(spacing: 4) {
+                Text(name).font(.system(size: 12)).lineLimit(1).truncationMode(.middle)
+                Image(systemName: "chevron.down").font(.system(size: 9, weight: .semibold))
+            }
+            .foregroundStyle(theme.textSecondary)
+            .frame(maxWidth: 170, alignment: .trailing)
+            .frame(height: 30)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button).buttonStyle(.plain).menuIndicator(.hidden)
+        .fixedSize()
+        .disabled(!editable)
+        .help(tr("选择回答用的模型", "Choose the model for replies"))
+        .accessibilityLabel(tr("模型", "Model"))
+        .accessibilityValue(name)
     }
 
     @ViewBuilder

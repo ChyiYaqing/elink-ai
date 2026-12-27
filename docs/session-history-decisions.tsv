@@ -20,3 +20,4 @@ ts	phase	decision	why	evidence	result
 2026-12-25T09:36:15Z	H3	筛选重做、Markdown 排版和重扫修复通过	882 项零失败；真实归档副本中 9597 条回答的可见字母数字无一丢失，平均解析 0.4 毫秒；副本 /plan 清零；测试前后真实库版本号不变	/private/tmp/claude-501/s/104909375057/scratchpad/h3-test.log, /private/tmp/claude-501/s/104909375057/scratchpad/shot5/	真实库待用户启动新测试版后核对
 2026-12-25T09:52:54Z	H3	打开会话停在最新一条，搜索时仍跳到第一个命中	用户要求；883 项零失败，1,100 条混合长度消息停在末尾，后台刷新不拉回	HistoryWorkspaceTests.testOpeningConversationShowsNewestMessageAndRefreshKeepsPosition	另核对：真实归档规则版本 2，/plan 标题和消息均为 0
 2026-12-25T10:41:44Z	H3	输入框改为居中悬浮胶囊	用户给出 Gemini 输入框作参考；一到六行自适应，发送和停止在框内；没有对应功能的加号、模型切换、麦克风不放	/private/tmp/claude-501/s/104909375057/scratchpad/shot6/history-input-*.png；884 项零失败	待用户试用
+2026-12-27T03:19:48Z	H3	输入框加模型切换，按服务商记住，默认不传 --model	用户要求；默认行为保持不变	四家用非默认模型真机跑新建、恢复、拒绝写文件	Claude/Codex/agy 与 grok-4.6 通过；Grok 的非 Grok 模型因账号额度被拒，界面显示原因

@@ -17,7 +17,7 @@ final class HistoryChatProcess {
     private var cancelled = false
     private var promptFile: URL?
 
-    func run(cli: HistoryChatCLI, binary: String, resume: String?, directory: URL, prompt: String,
+    func run(cli: HistoryChatCLI, binary: String, resume: String?, directory: URL, prompt: String, model: String? = nil,
              event: @escaping (HistoryChatEvent) -> Void) throws -> Outcome {
         let input: FileHandle
         if cli == .grok {
@@ -59,7 +59,7 @@ final class HistoryChatProcess {
         }
         let child = try lock.holding {
             guard !cancelled else { throw CancellationError() }
-            let args = cli.arguments(resume: resume, promptFile: promptFile?.path)
+            let args = cli.arguments(resume: resume, promptFile: promptFile?.path, model: model)
             let child = try Self.spawn(binary, args: args, cwd: directory.path, input: input, output: output, errors: errors)
             pid = child
             return child

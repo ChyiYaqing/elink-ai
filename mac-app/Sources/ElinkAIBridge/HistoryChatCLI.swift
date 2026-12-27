@@ -41,20 +41,21 @@ enum HistoryChatCLI: String, CaseIterable {
         }
     }
 
-    func arguments(resume: String?, promptFile: String?) -> [String] {
+    func arguments(resume: String?, promptFile: String?, model: String? = nil) -> [String] {
+        let model = model.map { ["--model", $0] } ?? []
         func flag(_ name: String) -> [String] { resume.map { [name, $0] } ?? [] }
         switch self {
         case .claude:
-            return ["-p"] + flag("--resume") + ["--output-format", "stream-json", "--verbose",
+            return ["-p"] + model + flag("--resume") + ["--output-format", "stream-json", "--verbose",
                 "--include-partial-messages", "--permission-mode", "manual", "--permission-prompts", "none"]
         case .codex:
-            return ["exec", "-s", "read-only", "-c", "approval_policy=\"never\""]
+            return ["exec", "-s", "read-only", "-c", "approval_policy=\"never\""] + model
                 + (resume.map { ["resume", "--json", $0] } ?? ["--json"]) + ["-"]
         case .agy:
-            return flag("--conversation") + ["--output-format", "stream-json", "--input-format", "stream-json",
+            return model + flag("--conversation") + ["--output-format", "stream-json", "--input-format", "stream-json",
                                              "--mode", "plan", "--sandbox"]
         case .grok:
-            return flag("--resume") + ["--output-format", "stream-json", "--prompt-file", promptFile ?? "",
+            return model + flag("--resume") + ["--output-format", "stream-json", "--prompt-file", promptFile ?? "",
                                       "--permission-mode", "plan", "--sandbox", "read-only"]
         }
     }
@@ -89,6 +90,12 @@ enum HistoryChatCLI: String, CaseIterable {
         !id.isEmpty && id.utf8.count <= 128 && id.first != "-" && id.first != "."
             && id.utf8.allSatisfy { (48...57).contains($0) || (65...90).contains($0)
                 || (97...122).contains($0) || [45, 46, 95].contains($0) }
+    }
+
+    /// 错误前可能有多行警告（如 Grok），界面只显示几行，从“Error:”那行开始取。
+    static func failureText(_ stderr: String) -> String {
+        guard let range = stderr.range(of: #"(?m)^Error: "#, options: .regularExpression) else { return stderr }
+        return String(stderr[range.upperBound...])
     }
 
     private typealias JSON = HistoryExtractors.Object

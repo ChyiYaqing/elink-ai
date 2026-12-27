@@ -51,6 +51,8 @@ struct HistoryWorkspaceView: View {
     @State private var filtersOpen = false
     @FocusState private var searchFocused: Bool
     @State private var prompt = ""
+    @State private var chatModels: [HistoryChatModel] = []
+    @State private var chatModel: String?
     @State private var scrollPosition = HistoryChatScrollPosition()
     @State private var followFromOffset: CGFloat?
     private struct AvailabilityCheck: Equatable {
@@ -111,6 +113,16 @@ struct HistoryWorkspaceView: View {
                 try? await Task.sleep(for: .seconds(10))
             }
         }
+        .task(id: AvailabilityCheck(key: model.selected, visible: windowVisible)) { await loadModels() }
+    }
+
+    private func loadModels() async {
+        chatModels = []
+        chatModel = nil
+        guard windowVisible, let chat, let provider = model.selected?.provider else { return }
+        chatModel = chat.model(for: provider)
+        let list = await chat.models(for: provider)
+        if !Task.isCancelled { chatModels = list }
     }
 
     private var library: some View {
@@ -343,7 +355,12 @@ struct HistoryWorkspaceView: View {
                 HistoryChatInput(text: $prompt,
                                  availability: showChatPreview ? .ready(resume: true) :
                                     (checkedKey == session.key ? availability : .checking),
-                                 turn: turn, provider: providerName(session.key.provider), theme: theme,
+                                 turn: turn, provider: providerName(session.key.provider),
+                                 models: chatModels, model: chatModel, theme: theme,
+                                 chooseModel: {
+                                     chat?.chooseModel($0, for: session.key.provider)
+                                     chatModel = $0
+                                 },
                                  send: { send(from: session) },
                                  stop: { chat?.stop(session.key) })
             }

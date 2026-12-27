@@ -34,6 +34,9 @@ final class HistoryChatCoordinator: ObservableObject {
     private let terminalActive: (HistoryKey, Date) -> Bool
     private let defaults: UserDefaults?
     private static let directoriesKey = "history_chat_directories"
+    private static let modelsKey = "history_chat_models"
+    private var chosenModels: [String: String]
+    private var modelLists: [HistoryChatCLI: [HistoryChatModel]] = [:]
     private var processes: [HistoryKey: HistoryChatProcess] = [:]
     private var directories: [HistoryKey: URL] = [:]
     private var shuttingDown = false
@@ -47,11 +50,32 @@ final class HistoryChatCoordinator: ObservableObject {
         self.executable = executable
         self.terminalActive = terminalActive
         self.defaults = defaults
+        chosenModels = (defaults?.dictionary(forKey: Self.modelsKey) as? [String: String] ?? [:])
+            .filter { HistoryChatCLI.validID($0.value) }
     }
 
     func turn(for key: HistoryKey) -> Turn? {
         if let turn = turns[key] { return turn }
         return turns.values.first { $0.target == key }
+    }
+
+    /// 按服务商记住的模型；nil 表示不指定，由 CLI 自己决定。
+    func model(for provider: HistoryProvider) -> String? {
+        chosenModels[HistoryChatCLI(provider: provider).rawValue]
+    }
+
+    func chooseModel(_ model: String?, for provider: HistoryProvider) {
+        chosenModels[HistoryChatCLI(provider: provider).rawValue] = model
+        defaults?.set(chosenModels, forKey: Self.modelsKey)
+    }
+
+    @MainActor
+    func models(for provider: HistoryProvider) async -> [HistoryChatModel] {
+        let cli = HistoryChatCLI(provider: provider)
+        if let known = modelLists[cli] { return known }
+        let list = await Task.detached(priority: .utility) { cli.models() }.value
+        if !list.isEmpty { modelLists[cli] = list }
+        return list
     }
 
     func workingDirectory(for session: HistorySession) -> URL? {
@@ -87,12 +111,13 @@ final class HistoryChatCoordinator: ObservableObject {
         let process = HistoryChatProcess()
         processes[key] = process
         turns[key] = Turn(source: key, prompt: prompt)
+        let model = model(for: key.provider)
         let scanner = scanner
         let localID = localID
         let executable = executable
         let terminalActive = terminalActive
         DispatchQueue.global(qos: .utility).async { [weak self] in
-            Self.run(key: key, localID: localID, directory: directory, prompt: prompt, scanner: scanner,
+            Self.run(key: key, localID: localID, directory: directory, prompt: prompt, model: model, scanner: scanner,
                      process: process, executable: executable, terminalActive: terminalActive) { update in
                 DispatchQueue.main.async { [weak self] in
                     guard let self, var turn = self.turns[key], self.processes[key] === process else { return }
@@ -188,7 +213,7 @@ final class HistoryChatCoordinator: ObservableObject {
         case complete(String?, Archived?, Int)
     }
 
-    private static func run(key: HistoryKey, localID: String, directory: URL, prompt: String, scanner: HistoryScanner,
+    private static func run(key: HistoryKey, localID: String, directory: URL, prompt: String, model: String?, scanner: HistoryScanner,
                             process: HistoryChatProcess, executable: (HistoryChatCLI) -> String?,
                             terminalActive: (HistoryKey, Date) -> Bool, receive: @escaping (Update) -> Void) {
         let preparation = prepare(key, scanner: scanner, localID: localID,
@@ -211,7 +236,7 @@ final class HistoryChatCoordinator: ObservableObject {
             receive(.baseline(baseline))
             let input = resume ? prompt : HistoryChatContext.prompt(prompt, history: messages)
             let outcome = try process.run(cli: cli, binary: binary, resume: resume ? key.sessionID : nil,
-                                          directory: directory, prompt: input) { event in
+                                          directory: directory, prompt: input, model: model) { event in
                 switch event {
                 case let .session(id) where target == nil:
                     let next = HistoryKey(nodeID: localID, provider: cli.provider, sessionID: id)
@@ -240,7 +265,8 @@ final class HistoryChatCoordinator: ObservableObject {
             else if outcome.cancelled { error = nil }
             else if outcome.exit != 0, error == nil {
                 error = outcome.stderr.isEmpty
-                    ? tr("CLI 已退出（\(outcome.exit)）", "The CLI exited (\(outcome.exit))") : outcome.stderr
+                    ? tr("CLI 已退出（\(outcome.exit)）", "The CLI exited (\(outcome.exit))")
+                    : HistoryChatCLI.failureText(outcome.stderr)
             }
             if !resume, target == nil, !outcome.cancelled, error == nil {
                 error = tr("CLI 未返回会话标识", "The CLI did not return a conversation ID")

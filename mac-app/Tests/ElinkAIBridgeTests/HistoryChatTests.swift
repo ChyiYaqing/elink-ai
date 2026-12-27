@@ -38,6 +38,48 @@ final class HistoryChatTests: XCTestCase {
              "--permission-mode", "plan", "--sandbox", "read-only"])
     }
 
+    func testChosenModelIsPassedWhereEachCLIAcceptsIt() {
+        XCTAssertEqual(HistoryChatCLI.codex.arguments(resume: "id", promptFile: nil, model: "m"),
+            ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "--model", "m", "resume", "--json", "id", "-"])
+        for cli in HistoryChatCLI.allCases {
+            let plain = cli.arguments(resume: "id", promptFile: "f")
+            var chosen = cli.arguments(resume: "id", promptFile: "f", model: "m")
+            XCTAssertFalse(plain.contains("--model"))
+            guard let index = chosen.firstIndex(of: "--model") else { XCTFail("\(cli) 缺少 --model"); continue }
+            XCTAssertEqual(chosen[index + 1], "m")
+            chosen.removeSubrange(index...(index + 1))
+            XCTAssertEqual(chosen, plain)
+        }
+    }
+
+    func testFailureTextSkipsWarningsBeforeTheError() {
+        XCTAssertEqual(HistoryChatCLI.failureText("warning: a\nHooks loaded\nError: 模型不在额度内"), "模型不在额度内")
+        XCTAssertEqual(HistoryChatCLI.failureText("panic: no Error: prefix"), "panic: no Error: prefix")
+    }
+
+    func testModelListsParseEachFormatAndChoicePersistsPerProvider() throws {
+        XCTAssertEqual(HistoryChatCLI.codexModels(Data(#"{"models":[{"slug":"a","display_name":"A","visibility":"list"},{"slug":"b","visibility":"hide"},{"slug":"-x","visibility":"list"}]}"#.utf8)),
+                       [.init(id: "a", name: "A")])
+        XCTAssertEqual(HistoryChatCLI.codexModels(Data("坏数据".utf8)), [])
+        XCTAssertEqual(HistoryChatCLI.agyModels("Fetching available models...\ngem-high\tGem (High)\n"),
+                       [.init(id: "gem-high", name: "Gem (High)")])
+        XCTAssertEqual(HistoryChatCLI.grokModels("Default model: g\n\nAvailable models:\n  - default\n  * g-2 (default)\n  - g-1\n"),
+                       [.init(id: "g-2", name: "g-2"), .init(id: "g-1", name: "g-1")])
+
+        let root = try directory()
+        let suite = "chat-models-\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let scanner = HistoryScanner(archive: HistoryArchive(store: UsageStore(path: root.appendingPathComponent("usage.db").path)),
+                                     home: root, nodeID: "local")
+        func coordinator() -> HistoryChatCoordinator { .init(scanner: scanner, localID: "local", defaults: defaults) }
+        coordinator().chooseModel("opus", for: .claude)
+        XCTAssertEqual(coordinator().model(for: .claude), "opus")
+        XCTAssertNil(coordinator().model(for: .codex))
+        coordinator().chooseModel(nil, for: .claude)
+        XCTAssertNil(coordinator().model(for: .claude))
+    }
+
     func testProviderParsersUseOnlyAssistantTextAndDontDuplicateClaude() {
         func events(_ cli: HistoryChatCLI, _ string: String) -> [HistoryChatEvent] { cli.parse(Data(string.utf8)) }
         let claude: [HistoryChatEvent] = [
@@ -292,6 +334,7 @@ final class HistoryChatTests: XCTestCase {
             prompt=sys.stdin.read()
             fork='另开问题' in prompt
             ident='test-fork' if fork else 'test-new'
+            assert ('--model' in args)==(resume or fork)
             if fork:
                 assert not resume and '第一问' in prompt and prompt.endswith('另开问题')
             elif resume:
@@ -341,6 +384,7 @@ final class HistoryChatTests: XCTestCase {
         let local = try XCTUnwrap(completed.session)
         XCTAssertEqual(local.key, target)
         XCTAssertEqual(completed.snapshot?.messages.map(\.message.text), ["第一问", "第一个答案"])
+        chat.chooseModel("opus", for: .claude)
         chat.send("继续追问", from: local, directory: root)
         try await wait { chat.turn(for: target)?.running == false }
         XCTAssertNil(chat.turn(for: target)?.error)
@@ -382,6 +426,9 @@ final class HistoryChatTests: XCTestCase {
         }
         let cli = try XCTUnwrap(HistoryChatCLI(rawValue: name.lowercased() == "antigravity" ? "agy" : name.lowercased()))
         let binary = try XCTUnwrap(cli.executable())
+        // 填 list 则取本机列表的最后一个，验证列表里的标识 CLI 确实认。
+        let requested = ProcessInfo.processInfo.environment["ELINK_CHAT_MODEL"]
+        let model = requested == "list" ? try XCTUnwrap(cli.models().last?.id) : requested
         let root = try directory()
         if cli == .codex { _ = ProcessDiscovery().run("/usr/bin/git", ["init", root.path], timeout: 5) }
         func run(_ prompt: String, resume: String?) throws -> (id: String?, answer: String) {
@@ -392,7 +439,7 @@ final class HistoryChatTests: XCTestCase {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 120, execute: timer)
             defer { timer.cancel() }
             var cliError: String?
-            let result = try process.run(cli: cli, binary: binary, resume: resume, directory: root, prompt: prompt) {
+            let result = try process.run(cli: cli, binary: binary, resume: resume, directory: root, prompt: prompt, model: model) {
                 if case let .session(session) = $0 { id = session }
                 if case let .error(message) = $0 { cliError = message }
                 answer.apply($0)
