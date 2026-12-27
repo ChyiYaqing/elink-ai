@@ -513,6 +513,86 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(try texts(.gemini, "clean"), ["问", "答", "再问"])
     }
 
+    private func grokHost(_ id: String, _ records: [[String: Any]], meta: [String: Any] = [:],
+                          files: [String: String] = [:]) throws {
+        try jsonl(".grok/agent-host/projects/demo/agent-transcripts/\(id)/\(id).jsonl", records)
+        let base: [String: Any] = ["sessionId": id, "origin": "host-native", "title": "标题",
+                                   "workspacePaths": ["/synthetic/grok"],
+                                   "createdAtMs": 1_798_000_000_000, "updatedAtMs": 1_798_100_000_000]
+        try json(".grok/agent-host/sessions/\(id)/meta.json", base.merging(meta) { $1 })
+        for (name, body) in files { try write(".grok/agent-host/sessions/\(id)/\(name)", Data(body.utf8)) }
+    }
+
+    private func grokHost(_ role: String, _ parts: String...) -> [String: Any] {
+        ["role": role, "message": ["content": parts.map { ["type": "text", "text": $0] }]]
+    }
+
+    func testGrokHostTranscriptKeepsOnlyRealPromptsAndAnswers() throws {
+        let stamp = "<timestamp>Sunday, Dec 27, 2026, 7:15 PM (UTC+8)</timestamp>\n"
+        let repeated = grokHost("user", stamp + "<user_query>\n继续\n</user_query>")
+        var answer = grokHost("assistant", "第一答")
+        answer["message"] = ["content": [["type": "text", "text": "第一答"],
+                                         ["type": "tool_use", "id": "t", "name": "exclude", "input": ["text": "exclude"]]]]
+        try grokHost("host", [
+            grokHost("user", stamp + "<user_query>\n看看 </user_query> 标签\n</user_query>\n<manually_attached_skills>\nexclude\n</user_query>\n</manually_attached_skills>"),
+            answer,
+            ["role": "assistant", "message": ["content": [["type": "tool_use", "id": "t", "name": "exclude", "input": [:]]]]],
+            grokHost("user", stamp + "子代理状态 exclude"),
+            grokHost("user", stamp + "\n<user_query>Perform any necessary follow-up actions. exclude</user_query>"),
+            repeated, repeated,
+            // 压缩上下文后会重写环境说明和当前这条提问。
+            grokHost("user", "<available_subagent_types>exclude</available_subagent_types>"), repeated,
+            grokHost("assistant", "第二答"),
+        ], files: ["grok-session-model": "grok-test\n"])
+        XCTAssertEqual(try scanner.scan().failedSources, 0)
+        XCTAssertEqual(try texts(.grok, "host"), ["看看 </user_query> 标签", "第一答", "继续", "继续", "第二答"])
+        let session = try XCTUnwrap(try archive.sessions().first)
+        XCTAssertEqual(session.title, "标题")
+        XCTAssertEqual(session.projectDirectory, "/synthetic/grok")
+        XCTAssertEqual(session.model, "grok-test")
+        XCTAssertEqual(session.startedAt, Date(timeIntervalSince1970: 1_798_000_000))
+        XCTAssertEqual(try archive.messages(for: key(.grok, "host")).first?.sentAt,
+                       ISO8601DateFormatter().date(from: "2026-12-27T19:15:00+08:00"))
+        XCTAssertEqual(try scanner.scan().writes, 0)
+    }
+
+    func testGrokHostSkipsHeadlessUnlessContinuedInElink() throws {
+        let records = [grokHost("user", "<user_query>\n问\n</user_query>"), grokHost("assistant", "答")]
+        for id in ["script", "continued", "chatted"] { try grokHost(id, records, files: ["grok-headless": ""]) }
+        try scanner.recordContinuation(key(.grok, "continued"), from: key(.claude, "source"))
+        _ = try scanner.scan()
+        XCTAssertEqual(try archive.sessions().map(\.key.sessionID), ["continued"])
+        XCTAssertNotNil(try scanner.archiveChat(key(.grok, "chatted"), notify: false))
+        let more = records + [grokHost("user", "<user_query>\n再问\n</user_query>")]
+        for id in ["script", "chatted"] { try grokHost(id, more, files: ["grok-headless": ""]) }
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.grok, "chatted"), ["问", "答", "再问"])
+        XCTAssertEqual(Set(try archive.sessions().map(\.key.sessionID)), ["continued", "chatted"])
+    }
+
+    func testMigratedGrokSessionExtendsArchiveWithoutLosingOldMessages() throws {
+        let old = ".grok/sessions/project/moved/"
+        try json(old + "summary.json", ["info": ["id": "moved"], "created_at": timestamp])
+        try jsonl(old + "chat_history.jsonl", [["type": "user", "content": "旧问"], ["type": "assistant", "content": "旧答"]])
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.grok, "moved"), ["旧问", "旧答"])
+
+        let query = { (text: String) in self.grokHost("user", "<user_query>\n\(text)\n</user_query>") }
+        let origin = ["origin": "migrated-from-renderer-cas"]
+        // 迁移后的日志若没带上旧内容，保留归档。
+        try grokHost("moved", [query("新问"), grokHost("assistant", "新答")], meta: origin,
+                     files: ["grok-imported-created-at": "2026-12-20T03:00:00+00:00"])
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.grok, "moved"), ["旧问", "旧答"])
+        try grokHost("moved", [query("旧问"), grokHost("assistant", "旧答"), query("新问"), grokHost("assistant", "新答")], meta: origin)
+        XCTAssertEqual(try scanner.archiveChat(key(.grok, "moved"), notify: false)?.messages.count, 4)
+        // 旧文件不再更新，改动它也不会覆盖迁移后的内容。
+        try json(old + "summary.json", ["info": ["id": "moved"], "created_at": timestamp, "generated_title": "改名"])
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.grok, "moved"), ["旧问", "旧答", "新问", "新答"])
+        XCTAssertEqual(try archive.sessions().first?.startedAt, ISO8601DateFormatter().date(from: "2026-12-20T03:00:00Z"))
+    }
+
     func testGrokCleansMessagesAndUpdatesSummary() throws {
         let base = ".grok/sessions/project/grok/"
         try jsonl(base + "chat_history.jsonl", [

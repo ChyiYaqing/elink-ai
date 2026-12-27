@@ -40,6 +40,7 @@
 | Antigravity | `USER_INPUT` 中的 `USER_REQUEST`、`PLANNER_RESPONSE` 的 `content` | `GENERIC`、`SYSTEM_MESSAGE`、`CHECKPOINT`、思考 |
 | Gemini CLI | `user`、`gemini` 消息正文 | 工具调用、思考、没有回答的会话 |
 | Grok | `user_query`、`assistant` 正文 | `synthetic_reason`、系统提示、推理、工具结果 |
+| Grok 2（`~/.grok/agent-host`） | `agent-transcripts` 里的 `<user_query>` 和回答正文 | 环境说明、技能附件、注入的后续指令、压缩后重写的提问、子代理、脚本用 `-p` 新建的会话 |
 
 `<system-reminder>` 等注入标签一律去掉。正文不截断。对话里粘贴过的密钥会原样保留并同步，与原始日志一样。
 

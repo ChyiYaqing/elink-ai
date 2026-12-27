@@ -7,7 +7,7 @@ struct HistoryDraft {
     var model: String?
     var startedAt: Date?
     var updatedAt: Date?
-    /// 日志有坏行或比上次归档时短，缺少的消息不代表用户撤销了它们。
+    /// 日志有坏行、比上次归档时短，或由别的格式迁移而来，缺少的消息不代表用户撤销了它们。
     var isDamaged = false
     private(set) var messages: [HistoryMessage] = []
     private var hasUser = false
@@ -338,6 +338,60 @@ enum HistoryExtractors {
         }
         flush()
         return dates
+    }
+
+    /// Grok 2 的会话：正文在 agent-transcripts，标题、目录和时间在 agent-host/sessions/<ID>。
+    static func grokHost(_ file: URL, session: URL, origin: OriginLookup) throws -> HistoryDraft {
+        func value(_ name: String) -> String? {
+            (try? String(contentsOf: session.appendingPathComponent(name), encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        func date(_ milliseconds: Any?) -> Date? {
+            (milliseconds as? Double).map { Date(timeIntervalSince1970: $0 / 1000) }
+        }
+        let meta = try? object(Data(contentsOf: session.appendingPathComponent("meta.json")))
+        let id = session.lastPathComponent
+        var draft = HistoryDraft(id: id)
+        draft.title = meta?["title"] as? String
+        draft.directory = AgentSession.localDirectory((meta?["workspacePaths"] as? [String])?.first)
+        draft.model = value("grok-session-model")
+        draft.startedAt = StatusService.timestamp(value("grok-imported-created-at")) ?? date(meta?["createdAtMs"])
+        draft.updatedAt = date(meta?["updatedAtMs"])
+        draft.isDamaged = (meta?["origin"] as? String).map { $0 != "host-native" } ?? false
+
+        let sent = DateFormatter()
+        sent.locale = Locale(identifier: "en_US_POSIX")
+        sent.dateFormat = "EEEE, MMM d, yyyy, h:mm a (O)"
+        var lastQuery: String?
+        var afterContext = false
+        try lines(file) { record in
+            guard let content = text((record["message"] as? Object)?["content"]) else { return }
+            guard record["role"] as? String == "user" else {
+                if record["role"] as? String == "assistant" { draft.append(.assistant, content, at: nil) }
+                afterContext = false
+                return
+            }
+            let stamp = leadingBlock(content, tag: "timestamp")
+            let query = (stamp.map { String($0.remainder) } ?? content).drop(while: \.isWhitespace)
+            // 真人提问的标签各占一行。CLI 注入的后续指令写在同一行，环境说明没有这个标签。
+            let opening = "<user_query>\n", closing = "\n</user_query>"
+            guard query.hasPrefix(opening) else { afterContext = stamp == nil; return }
+            defer { lastQuery = content; afterContext = false }
+            // 压缩上下文后，CLI 在环境说明后面重写一遍当前提问。
+            if afterContext, content == lastQuery { return }
+            let body = query.dropFirst(opening.count)
+            // 后面可能附有技能正文，取第一个后面没有内容或另起标签的结束标记。
+            var end = body.range(of: closing)
+            while let found = end, !body[found.upperBound...].allSatisfy(\.isWhitespace),
+                  !body[found.upperBound...].hasPrefix("\n<") {
+                end = body.range(of: closing, range: found.upperBound..<body.endIndex)
+            }
+            guard let end else { return }
+            draft.appendUser(String(body[..<end.lowerBound]),
+                             at: stamp.flatMap { sent.date(from: $0.body.replacingOccurrences(of: "UTC", with: "GMT")) },
+                             origin: origin(id))
+        }
+        return draft
     }
 
     static func grok(_ file: URL, summary: URL, origin: OriginLookup) throws -> HistoryDraft {

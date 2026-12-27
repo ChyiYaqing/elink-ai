@@ -122,8 +122,22 @@ final class HistoryScanner {
             }
         }
 
+        let transcripts = grokTranscripts()
+        for file in transcripts {
+            let id = file.deletingPathExtension().lastPathComponent
+            let session = grokHostSession(id)
+            let names = ["meta.json", "grok-session-model"].map(session.appendingPathComponent)
+            round.read(file, provider: .grok, id: id, dependencies: names) { [key = round.key(.grok, id), round] origin in
+                // 脚本用 -p 新建的会话不是真人对话，在 elink 里继续过的除外。
+                if HistorySource.read(session.appendingPathComponent("grok-headless")) != nil, origin(id) == nil,
+                   try HistoryArchive.existingSession(round.db, for: key) == nil { return nil }
+                return try HistoryExtractors.grokHost(file, session: session, origin: origin)
+            }
+        }
+        // 用新版续聊过的旧会话已迁走，旧文件不再更新。
+        let moved = Set(transcripts.map { $0.deletingPathExtension().lastPathComponent })
         for project in children(home.appendingPathComponent(".grok/sessions")) {
-            for session in children(project) {
+            for session in children(project) where !moved.contains(session.lastPathComponent) {
                 let file = session.appendingPathComponent("chat_history.jsonl")
                 let summary = session.appendingPathComponent("summary.json")
                 round.read(file, provider: .grok, id: session.lastPathComponent, dependencies: [summary, session.appendingPathComponent("updates.jsonl")]) { origin in
@@ -240,6 +254,19 @@ final class HistoryScanner {
     private func children(_ directory: URL) -> [URL] {
         ((try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
                                      options: [.skipsHiddenFiles])) ?? []).sorted { $0.path < $1.path }
+    }
+
+    private func grokTranscripts() -> [URL] {
+        children(home.appendingPathComponent(".grok/agent-host/projects")).flatMap { project in
+            // 子代理的日志在各会话的 subagents 目录里，不会被列出。
+            children(project.appendingPathComponent("agent-transcripts")).map {
+                $0.appendingPathComponent($0.lastPathComponent + ".jsonl")
+            }
+        }.filter { HistorySource.read($0) != nil }
+    }
+
+    private func grokHostSession(_ id: String) -> URL {
+        home.appendingPathComponent(".grok/agent-host/sessions/\(id)")
     }
 
     private func sqliteFiles(_ file: URL) -> [URL] {
@@ -376,6 +403,9 @@ extension HistoryScanner {
                     case .claude: draft = try HistoryExtractors.claude(source.file, origin: origin)
                     case .antigravity:
                         draft = try HistoryExtractors.antigravity(source.file, id: key.sessionID, origin: origin)
+                    case .grok where source.file.lastPathComponent != "chat_history.jsonl":
+                        draft = try HistoryExtractors.grokHost(source.file, session: grokHostSession(key.sessionID),
+                                                               origin: origin)
                     case .grok:
                         let summary = source.file.deletingLastPathComponent().appendingPathComponent("summary.json")
                         draft = try HistoryExtractors.grok(source.file, summary: summary, origin: origin)
@@ -427,9 +457,10 @@ extension HistoryScanner {
                 $0.appendingPathComponent(id + ".jsonl")
             })
         case .grok:
-            file = existing(children(home.appendingPathComponent(".grok/sessions")).map {
-                $0.appendingPathComponent("\(id)/chat_history.jsonl")
-            })
+            file = grokTranscripts().first { $0.lastPathComponent == id + ".jsonl" }
+                ?? existing(children(home.appendingPathComponent(".grok/sessions")).map {
+                    $0.appendingPathComponent("\(id)/chat_history.jsonl")
+                })
         case .antigravity:
             let logs = home.appendingPathComponent(".gemini/antigravity-cli/brain/\(id)/.system_generated/logs")
             if let full = existing([logs.appendingPathComponent("transcript_full.jsonl")]) { return ChatSource(file: full) }
