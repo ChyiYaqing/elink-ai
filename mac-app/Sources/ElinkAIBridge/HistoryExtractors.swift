@@ -365,8 +365,9 @@ enum HistoryExtractors {
         var lastQuery: String?
         var afterContext = false
         try JSONLines.read(file) { data, complete in
-            guard complete, let record = try? object(data) else { draft.isDamaged = true; return }
-            guard let content = text((record["message"] as? Object)?["content"]) else { return }
+            guard complete, let record = try? object(data), record["role"] is String,
+                  let message = record["message"] as? Object else { draft.isDamaged = true; return }
+            guard let content = text(message["content"]) else { return }
             guard record["role"] as? String == "user" else {
                 if record["role"] as? String == "assistant" { draft.append(.assistant, content, at: nil) }
                 afterContext = false
@@ -383,7 +384,8 @@ enum HistoryExtractors {
             let body = query.dropFirst(opening.count)
             // 提问里可以有同名标签，因此取最后一个结束标记。后面附有技能正文等内容时，取紧跟着附件的那个。
             guard let last = body.range(of: closing, options: .backwards) else { return }
-            let end = body[last.upperBound...].allSatisfy(\.isWhitespace) ? last : body.range(of: closing + "\n<") ?? last
+            let end = body[last.upperBound...].allSatisfy(\.isWhitespace) ? last
+                : body.range(of: closing + "\n<manually_attached_skills>") ?? body.range(of: closing + "\n<") ?? last
             draft.appendUser(String(body[..<end.lowerBound]),
                              at: stamp.flatMap { sent.date(from: $0.body.replacingOccurrences(of: "UTC", with: "GMT")) },
                              origin: origin(id))

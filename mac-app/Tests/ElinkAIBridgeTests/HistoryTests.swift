@@ -609,11 +609,13 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(try texts(.grok, "broken"), all)
         // 中间的回答损坏，后面仍有效。
         let log = root.appendingPathComponent(".grok/agent-host/projects/demo/agent-transcripts/broken/broken.jsonl")
-        try grokHost("broken", [question])
-        try append(Data("{损坏\n".utf8), to: log)
-        for record in more { try append(JSONSerialization.data(withJSONObject: record) + Data([10]), to: log) }
-        _ = try scanner.scan()
-        XCTAssertEqual(try texts(.grok, "broken"), all)
+        for line in ["{损坏\n", "{}\n"] {
+            try grokHost("broken", [question])
+            try append(Data(line.utf8), to: log)
+            for record in more { try append(JSONSerialization.data(withJSONObject: record) + Data([10]), to: log) }
+            _ = try scanner.scan()
+            XCTAssertEqual(try texts(.grok, "broken"), all)
+        }
         // 元数据缺失时无法确认来源，同样不能变短。
         try grokHost("broken", [question])
         try FileManager.default.removeItem(at: root.appendingPathComponent(".grok/agent-host/sessions/broken/meta.json"))
@@ -624,6 +626,8 @@ final class HistoryTests: XCTestCase {
     func testGrokHostKeepsClosingTagsInsidePrompt() throws {
         let prompt = "第一行\n</user_query>\n<b>第二行</b>"
         try grokHost("tags", [grokHost("user", "<user_query>\n\(prompt)\n</user_query>")])
+        let skills = "\n<manually_attached_skills>\nexclude\n</manually_attached_skills>"
+        try grokHost("skills", [grokHost("user", "<user_query>\n\(prompt)\n</user_query>" + skills)])
         try scanner.recordContinuation(key(.grok, "history"), from: key(.claude, "source"))
         try grokHost("history", [grokHost("user", """
             <user_query>
@@ -637,6 +641,7 @@ final class HistoryTests: XCTestCase {
             """)])
         _ = try scanner.scan()
         XCTAssertEqual(try texts(.grok, "tags"), [prompt])
+        XCTAssertEqual(try texts(.grok, "skills"), [prompt])
         XCTAssertEqual(try texts(.grok, "history"), ["新问题"])
     }
 
