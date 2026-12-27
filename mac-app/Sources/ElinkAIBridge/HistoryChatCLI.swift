@@ -47,9 +47,12 @@ enum HistoryChatCLI: String, CaseIterable {
         switch self {
         case .claude:
             return ["-p"] + model + flag("--resume") + ["--output-format", "stream-json", "--verbose",
-                "--include-partial-messages", "--permission-mode", "manual", "--permission-prompts", "none"]
+                "--include-partial-messages", "--permission-mode", "manual", "--permission-prompts", "none",
+                // 用户预先允许的规则、MCP 工具和 hook 都不会询问，只读只能靠限定工具。
+                "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--strict-mcp-config",
+                "--settings", #"{"disableAllHooks":true}"#]
         case .codex:
-            return ["exec", "-s", "read-only", "-c", "approval_policy=\"never\""] + model
+            return ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "-c", "features.hooks=false"] + model
                 + (resume.map { ["resume", "--json", $0] } ?? ["--json"]) + ["-"]
         case .agy:
             return model + flag("--conversation") + ["--output-format", "stream-json", "--input-format", "stream-json",

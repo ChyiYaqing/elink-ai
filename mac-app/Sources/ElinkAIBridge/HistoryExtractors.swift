@@ -7,6 +7,8 @@ struct HistoryDraft {
     var model: String?
     var startedAt: Date?
     var updatedAt: Date?
+    /// 有未写完或损坏的行，缺少的消息不代表用户撤销了它们。
+    var incomplete = false
     private(set) var messages: [HistoryMessage] = []
     private var hasUser = false
 
@@ -219,6 +221,7 @@ enum HistoryExtractors {
 
     static func gemini(_ file: URL, projectFile: URL, origin: OriginLookup) throws -> HistoryDraft {
         var records: [Object] = []
+        var incomplete = false
         if file.pathExtension == "json" {
             var root = try object(Data(contentsOf: file))
             // 补齐旧 .json 未提供的消息 ID，保留顺序并使用同一套重放规则。
@@ -233,11 +236,14 @@ enum HistoryExtractors {
             root["sessionId"] = root["sessionId"] as? String ?? file.deletingPathExtension().lastPathComponent
             records = [root]
         } else {
-            try lines(file) { records.append($0) }
+            try JSONLines.read(file) { data, complete in
+                if complete, let record = try? object(data) { records.append(record) } else { incomplete = true }
+            }
         }
         let (meta, messages) = SessionScanner.replayGeminiLog(records)
         let id = meta["sessionId"] as? String ?? file.deletingPathExtension().lastPathComponent
         var draft = HistoryDraft(id: id)
+        draft.incomplete = incomplete
         draft.title = meta["summary"] as? String ?? meta["title"] as? String
         draft.startedAt = StatusService.timestamp(meta["startTime"])
         draft.updatedAt = StatusService.timestamp(meta["lastUpdated"])

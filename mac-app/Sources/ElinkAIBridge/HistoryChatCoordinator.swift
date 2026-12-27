@@ -309,8 +309,8 @@ extension HistoryChatCoordinator.Availability {
     var text: String? {
         switch self {
         case .checking: return tr("正在检查会话…", "Checking conversation…")
-        case .terminal: return tr("会话正在终端中打开，发送后会带上对话文字另开新会话",
-                                  "This conversation is open in a terminal. Sending will start a new conversation with its history.")
+        case .terminal: return tr("会话正在别处打开，发送后会带上对话文字另开新会话",
+                                  "This conversation is open elsewhere. Sending will start a new conversation with its history.")
         case let .missingCLI(cli): return tr("请先安装 \(cli) CLI", "Install the \(cli) CLI first")
         case let .unavailable(error): return error
         case .ready: return nil

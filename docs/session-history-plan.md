@@ -86,10 +86,11 @@ history_uploads(provider, session_id, chunk, revision, hash)      本机上传�
 - **其他机器的会话，或原记录已删**：用同一家 CLI 开新会话，首条消息带上历史对话，过长时保留最近部分并注明省略条数。模型看不到当初的工具输出。
 - **只问答，不改动**：elink 里没有权限确认界面，所以以只读方式运行，需要授权的操作一律拒绝，绝不使用跳过权限的参数。
 - 只读参数必须显式指定，默认值不可靠。实测 `codex exec -s read-only` 在 `approvals_reviewer = "auto_review"` 的配置下仍写成了文件，`agy` 默认模式也会写。验证有效的组合：
-  - Claude：`--permission-mode manual --permission-prompts none`
-  - Codex：`-s read-only -c approval_policy='"never"'`
+  - Claude：`--permission-mode manual --permission-prompts none --tools Read,Grep,Glob,WebSearch,WebFetch --strict-mcp-config --settings '{"disableAllHooks":true}'`。用户设置里预先允许的工具和 hook 不会询问，只靠权限模式拦不住
+  - Codex：`-s read-only -c approval_policy='"never"' -c features.hooks=false`
   - Antigravity：`--mode plan --sandbox`
   - Grok：`--permission-mode plan --sandbox read-only`
+  - Antigravity 和 Grok 没有关闭 hook 的参数，用户自己配置的 hook 仍会运行
 - 提问内容通过标准输入或仅本人可读的临时文件传入，不放在命令行参数里。
 - 历史放在 `<elink-history>` 标签内，归档时去掉。新会话的 ID 从输出流取得，存入 `history_continuations`，因此不会被当作自动化会话排除。
 - 工作目录用原项目目录。目录在本机不存在时，让用户选择。
@@ -101,7 +102,7 @@ history_uploads(provider, session_id, chunk, revision, hash)      本机上传�
 
 | 步骤 | 内容 | 验收 |
 |---|---|---|
-| H0 | Python 提取脚本和脱敏样本，作为对照基准 | 覆盖四家五种格式，记录当前会话数和消息数 |
+| H0 | 一次性的 Python 提取脚本，在真实日志上作对照基准，不随仓库提交 | 覆盖四家五种格式，记录当前会话数和消息数；仓库内由 Swift 测试的合成样本覆盖这些格式 |
 | H1 | 四家的 Swift 提取器、归档表、增量扫描 | 完成标准 1；二次扫描不产生写入；首次扫描不阻塞界面 |
 | H2 | “历史”页：按设备、服务商、项目筛选，搜索并定位到消息 | 完成标准 3；真实 App 截图 |
 | H3 | 继续对话 | 四家各实测恢复、带 60 KB 历史的新会话、取消和拒绝写文件，完成标准 4 |

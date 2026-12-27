@@ -134,10 +134,10 @@ struct HistoryArchive {
             }.first
         }
         guard try storedVersion() != extractionVersion else { return }
-        // 只失效文件指纹。源文件已经消失的历史仍能浏览。
+        // 只失效文件指纹，保留路径：扫描靠它得知完整版日志曾经归档过。源文件已经消失的历史仍能浏览。
         _ = try HistorySQLite.transaction(db) {
             guard try storedVersion() != extractionVersion else { return }
-            try HistorySQLite.execute(db, "DELETE FROM history_sources")
+            try HistorySQLite.execute(db, "UPDATE history_sources SET size = -1")
             try HistorySQLite.run(db, "INSERT OR REPLACE INTO history_extraction_version VALUES (1, ?)",
                                   [.integer(extractionVersion)])
         }

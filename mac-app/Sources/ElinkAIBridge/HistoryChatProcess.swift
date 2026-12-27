@@ -69,11 +69,12 @@ final class HistoryChatProcess {
 
         let collectors = DispatchGroup()
         let diagnostics = Diagnostics()
+        let ended = Ended()
         DispatchQueue.global(qos: .utility).async(group: collectors) {
-            Self.read(output.fileHandleForReading) { line in cli.parse(line).forEach(event) }
+            Self.read(output.fileHandleForReading, ended: ended) { line in cli.parse(line).forEach(event) }
         }
         DispatchQueue.global(qos: .utility).async(group: collectors) {
-            Self.drain(errors.fileHandleForReading) { chunk in diagnostics.append(chunk) }
+            Self.drain(errors.fileHandleForReading, ended: ended) { chunk in diagnostics.append(chunk) }
         }
 
         // 先等退出，清理进程组之后才收割组长，避免组号在发信号前被复用。
@@ -97,6 +98,7 @@ final class HistoryChatProcess {
         while waitpid(child, &status, 0) < 0 {
             if errno != EINTR { status = 1 << 8; break }
         }
+        ended.set()
         collectors.wait()
         let signal = status & 0x7f
         return Outcome(exit: signal == 0 ? (status >> 8) & 0xff : 128 + signal,
@@ -189,10 +191,15 @@ final class HistoryChatProcess {
         return child
     }
 
-    private static func drain(_ handle: FileHandle, _ receive: (Data) -> Void) {
+    private static func drain(_ handle: FileHandle, ended: Ended, _ receive: (Data) -> Void) {
         defer { try? handle.close() }
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
+            // CLI 留下的常驻进程可能继承管道，永远等不到 EOF。CLI 退出后读空即结束。
+            var state = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
+            let ready = poll(&state, 1, 250)
+            if ready == 0, ended.value { return }
+            if ready == 0 || (ready < 0 && errno == EINTR) { continue }
             let count = buffer.withUnsafeMutableBytes { Darwin.read(handle.fileDescriptor, $0.baseAddress, $0.count) }
             if count < 0, errno == EINTR { continue }
             guard count > 0 else { return }
@@ -200,9 +207,9 @@ final class HistoryChatProcess {
         }
     }
 
-    private static func read(_ handle: FileHandle, _ receive: (Data) -> Void) {
+    private static func read(_ handle: FileHandle, ended: Ended, _ receive: (Data) -> Void) {
         var line = Data()
-        drain(handle) { chunk in
+        drain(handle, ended: ended) { chunk in
             var start = chunk.startIndex
             while let newline = chunk[start...].firstIndex(of: 10) {
                 line.append(contentsOf: chunk[start..<newline])
@@ -213,6 +220,13 @@ final class HistoryChatProcess {
             line.append(contentsOf: chunk[start...])
         }
         if !line.isEmpty { receive(line) }
+    }
+
+    private final class Ended {
+        private let lock = NSLock()
+        private var ended = false
+        var value: Bool { lock.holding { ended } }
+        func set() { lock.holding { ended = true } }
     }
 
     private final class Diagnostics {

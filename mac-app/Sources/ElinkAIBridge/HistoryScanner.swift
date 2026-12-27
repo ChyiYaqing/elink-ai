@@ -162,7 +162,7 @@ final class HistoryScanner {
                                            origin: round.originLookup(.codex))
             let modified = versions[history.path]?.date ?? versions[state.path]?.date ?? Date()
             for draft in projection.drafts {
-                try round.save(draft, provider: .codex, modified: modified)
+                try round.save(draft, provider: .codex, modified: modified, mayLag: true)
             }
             if versions == Self.versions(databaseFiles) {
                 let removed = databaseFiles.map(\.path).filter { versions[$0] == nil && round.sources[$0] != nil }
@@ -301,16 +301,19 @@ final class HistoryScanner {
         }
 
         mutating func save(_ draft: HistoryDraft, provider: HistoryProvider, modified: Date,
-                           changed: [String: HistorySource] = [:]) throws {
+                           changed: [String: HistorySource] = [:], mayLag: Bool = false) throws {
             let key = key(provider, draft.id)
             let origin = origins[key]
             let previous = try HistoryArchive.existing(db, for: key)
+            // Codex 投影可能还没追上已归档的 rollout，正文只是前缀时保留较长的归档。
+            if mayLag, let archived = previous?.messages, archived.count > draft.messages.count,
+               zip(archived, draft.messages).allSatisfy({ $0.role == $1.role && $0.text == $1.text }) { return }
             var conversation = draft.conversation(key: key, origin: origin, modified: modified)
             var remove: HistoryKey?
             if provider == .gemini, !draft.messages.contains(where: { $0.role == .assistant }) {
                 // Gemini 的回退可能撤销最后一个回答，整段会话随之不再符合导入条件。
                 conversation = nil
-                if previous != nil { remove = key }
+                if previous != nil, !draft.incomplete { remove = key }
             }
             let messagesChanged = conversation?.messages != previous?.messages
             if !messagesChanged, conversation?.session == previous?.session { conversation = nil }
@@ -363,7 +366,12 @@ extension HistoryScanner {
                     switch key.provider {
                     case .claude: draft = try HistoryExtractors.claude(source.file, origin: origin)
                     case .antigravity:
-                        draft = try HistoryExtractors.antigravity(source.file, id: key.sessionID, origin: origin)
+                        // 与定时扫描一致：完整版归档过，就不能再用截断版覆盖。
+                        // 目录枚举返回的路径可能已解析符号链接，因此只比较会话目录以下的部分。
+                        let full = "/brain/\(key.sessionID)/.system_generated/logs/transcript_full.jsonl"
+                        let truncated = try !source.file.path.hasSuffix(full)
+                            && HistoryArchive.sources(db).keys.contains { $0.hasSuffix(full) }
+                        draft = truncated ? nil : try HistoryExtractors.antigravity(source.file, id: key.sessionID, origin: origin)
                     case .grok:
                         let summary = source.file.deletingLastPathComponent().appendingPathComponent("summary.json")
                         draft = try HistoryExtractors.grok(source.file, summary: summary, origin: origin)

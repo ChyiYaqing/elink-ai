@@ -16,7 +16,8 @@ enum HistoryChatEnvironment {
         let sessionKeys: Set<String> = ["ENTRYPOINT", "SSE_PORT", "SDK_CLIENT_TYPE", "IS_SUBPROCESS", "IS_COWORK",
                                         "REMOTE", "PARENT_PID", "TASK_LIST_ID", "BRIDGE_SESSION_ID"]
         let environment = base.filter { key, _ in
-            guard key != "CLAUDECODE" else { return false }
+            // 历史只从默认目录扫描，CLI 必须读写同一份，否则找不到会话或用错配置。
+            guard !["CLAUDECODE", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GROK_HOME"].contains(key) else { return false }
             guard key.hasPrefix("CLAUDE_CODE_") else { return true }
             let name = String(key.dropFirst("CLAUDE_CODE_".count))
             return !sessionKeys.contains(name) && !name.split(separator: "_").contains("SESSION")

@@ -259,6 +259,30 @@ final class HistoryTests: XCTestCase {
         let repeated = try scanner.scan()
         XCTAssertEqual(repeated.writes, 0)
         XCTAssertEqual(repeated.skippedCompressedCodex, 1)
+
+        // 续聊从 rollout 归档了新一轮，投影还停在上一轮时不能倒退；投影追上后照常更新。
+        func turn(_ role: String, _ text: String) -> [String: Any] {
+            ["type": "event_msg", "timestamp": timestamp, "payload": ["type": role, "message": text]]
+        }
+        try jsonl(".codex/sessions/2026/rollout-projected.jsonl", [
+            ["type": "session_meta", "payload": ["id": "projected", "source": "cli"]],
+            turn("user_message", "回答甲\n回答乙"), turn("agent_message", "投影回答"),
+            ["type": "event_msg", "payload": ["type": "task_complete"]],
+            turn("user_message", "新问题"), turn("agent_message", "新回答"),
+        ])
+        let grown = ["回答甲\n回答乙", "投影回答", "新问题", "新回答"]
+        XCTAssertEqual(try scanner.archiveChat(key(.codex, "projected"))?.messages.map(\.text), grown)
+        try HistorySQLite.execute(state, "UPDATE threads SET updated_at_ms = 30500")
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.codex, "projected"), grown)
+        try HistorySQLite.execute(history, """
+            INSERT INTO thread_items VALUES ('projected', 'next', 'c', 3, 'userMessage',
+                '{"type":"userMessage","content":[{"type":"text","text":"新问题"}]}', 16000);
+            INSERT INTO thread_items VALUES ('projected', 'next', 'd', 4, 'agentMessage',
+                '{"type":"agentMessage","text":"新回答（投影）"}', 17000);
+            """)
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.codex, "projected").last, "新回答（投影）")
     }
 
     func testAntigravityPrefersFullAndKeepsMarkupInsideUserRequest() throws {
@@ -282,6 +306,16 @@ final class HistoryTests: XCTestCase {
         try FileManager.default.removeItem(at: full)
         XCTAssertEqual(try scanner.scan().writes, 0)
         XCTAssertEqual(try texts(.antigravity, "full"), [userText, "<USER_REQUEST>未闭合的原文", "完整版"])
+
+        // 规则升级和续聊后的定向归档，都不能让截断版盖掉完整版。
+        try archive.store.writeHistory { try HistorySQLite.execute($0, "UPDATE history_extraction_version SET version = 1") }
+        scanner = nil
+        archive = nil
+        archive = HistoryArchive(store: UsageStore(path: root.appendingPathComponent("usage.db").path))
+        scanner = HistoryScanner(archive: archive, home: root, nodeID: "test-node")
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.antigravity, "full").last, "完整版")
+        XCTAssertEqual(try scanner.archiveChat(key(.antigravity, "full"))?.messages.last?.text, "完整版")
     }
 
     func testAntigravityPlanPrefixAndContinuedTitle() throws {
@@ -340,7 +374,7 @@ final class HistoryTests: XCTestCase {
         scanner = nil
         archive = nil
         archive = HistoryArchive(store: UsageStore(path: root.appendingPathComponent("usage.db").path))
-        XCTAssertTrue(try archive.read { try HistoryArchive.sources($0) }.isEmpty)
+        XCTAssertTrue(try archive.read { try HistoryArchive.sources($0) }.values.allSatisfy { $0.size == -1 })
         scanner = HistoryScanner(archive: archive, home: root, nodeID: "test-node")
         XCTAssertGreaterThan(try scanner.scan().writes, 0)
         XCTAssertEqual(try archive.sessions().first { $0.key.sessionID == "unchanged" }?.title, "重新提取的提问")
@@ -376,6 +410,17 @@ final class HistoryTests: XCTestCase {
         try append(try JSONSerialization.data(withJSONObject: ["$rewindTo": "a"]) + Data([10]), to: log)
         XCTAssertGreaterThan(try scanner.scan().writes, 0)
         XCTAssertEqual(try archive.sessions().map(\.key.sessionID), ["plain"])
+
+        // 回答那一行没写完或已损坏，不等于用户撤销了回答。
+        let meta: [String: Any] = ["sessionId": "partial", "startTime": timestamp]
+        let partial = try jsonl(base + "partial.jsonl", [meta, user, answer])
+        _ = try scanner.scan()
+        let archived = try texts(.gemini, "partial")
+        XCTAssertEqual(archived.last, "最终回答")
+        try jsonl(base + "partial.jsonl", [meta, user])
+        try append(JSONSerialization.data(withJSONObject: answer), to: partial)
+        XCTAssertEqual(try scanner.scan().failedSources, 0)
+        XCTAssertEqual(try texts(.gemini, "partial"), archived)
     }
 
     func testGrokCleansMessagesAndUpdatesSummary() throws {

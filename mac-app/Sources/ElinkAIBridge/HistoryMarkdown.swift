@@ -141,7 +141,7 @@ final class HistoryMarkdown {
                 flush()
                 var quote: [String] = []
                 while i < lines.count {
-                    let line = lines[i].drop(while: { $0 == " " || $0 == "\t" })
+                    let line = lines[i].trimmingCharacters(in: .whitespaces)
                     guard line.hasPrefix(">") else { break }
                     let body = line.dropFirst()
                     quote.append(String(body.hasPrefix(" ") ? body.dropFirst() : body))

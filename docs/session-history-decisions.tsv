@@ -21,3 +21,4 @@ ts	phase	decision	why	evidence	result
 2026-12-25T09:52:54Z	H3	打开会话停在最新一条，搜索时仍跳到第一个命中	用户要求；883 项零失败，1,100 条混合长度消息停在末尾，后台刷新不拉回	HistoryWorkspaceTests.testOpeningConversationShowsNewestMessageAndRefreshKeepsPosition	另核对：真实归档规则版本 2，/plan 标题和消息均为 0
 2026-12-25T10:41:44Z	H3	输入框改为居中悬浮胶囊	用户给出 Gemini 输入框作参考；一到六行自适应，发送和停止在框内；没有对应功能的加号、模型切换、麦克风不放	/private/tmp/claude-501/s/104909375057/scratchpad/shot6/history-input-*.png；884 项零失败	待用户试用
 2026-12-27T03:19:48Z	H3	输入框加模型切换，按服务商记住，默认不传 --model	用户要求；默认行为保持不变	四家用非默认模型真机跑新建、恢复、拒绝写文件	Claude/Codex/agy 与 grok-4.6 通过；Grok 的非 Grok 模型因账号额度被拒，界面显示原因
+2026-12-27T03:31:37Z	H3	PR 首轮外部审查提出 10 条，修复 8 条	归档可能被截断版、残缺文件或落后的投影覆盖；引用缩进用全角空格会死循环；hook 能绕过只读；常驻子进程占住管道	889 项零失败；四家真机复测；带写文件 hook 的项目新旧参数对比	来源不含服务商的一条不修（需两家会话 UUID 相同）；对照脚本不入库，方案措辞已改

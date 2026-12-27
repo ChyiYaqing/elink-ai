@@ -3,6 +3,12 @@ import XCTest
 @testable import ElinkAIBridge
 
 final class HistoryMarkdownTests: XCTestCase {
+    func testQuoteIndentedWithWideSpacesTerminates() {
+        for space in ["\u{3000}", "\u{00A0}"] {
+            XCTAssertEqual(HistoryMarkdown.cached("\(space)> 引用\n正文").visible, "引用\n正文")
+        }
+    }
+
     static let sample = [
         "# 同步与审阅",
         "## 待办事项",

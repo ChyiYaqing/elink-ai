@@ -26,11 +26,12 @@ final class HistoryChatTests: XCTestCase {
     func testReadOnlyArgumentVectors() {
         XCTAssertEqual(HistoryChatCLI.claude.arguments(resume: "id", promptFile: nil),
             ["-p", "--resume", "id", "--output-format", "stream-json", "--verbose", "--include-partial-messages",
-             "--permission-mode", "manual", "--permission-prompts", "none"])
+             "--permission-mode", "manual", "--permission-prompts", "none",
+             "--tools", "Read,Grep,Glob,WebSearch,WebFetch", "--strict-mcp-config", "--settings", #"{"disableAllHooks":true}"#])
         XCTAssertEqual(HistoryChatCLI.codex.arguments(resume: "id", promptFile: nil),
-            ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "resume", "--json", "id", "-"])
+            ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "-c", "features.hooks=false", "resume", "--json", "id", "-"])
         XCTAssertEqual(HistoryChatCLI.codex.arguments(resume: nil, promptFile: nil),
-            ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "--json", "-"])
+            ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "-c", "features.hooks=false", "--json", "-"])
         XCTAssertEqual(HistoryChatCLI.agy.arguments(resume: "id", promptFile: nil),
             ["--conversation", "id", "--output-format", "stream-json", "--input-format", "stream-json", "--mode", "plan", "--sandbox"])
         XCTAssertEqual(HistoryChatCLI.grok.arguments(resume: "id", promptFile: "/tmp/grok-fixture"),
@@ -40,7 +41,7 @@ final class HistoryChatTests: XCTestCase {
 
     func testChosenModelIsPassedWhereEachCLIAcceptsIt() {
         XCTAssertEqual(HistoryChatCLI.codex.arguments(resume: "id", promptFile: nil, model: "m"),
-            ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "--model", "m", "resume", "--json", "id", "-"])
+            ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "-c", "features.hooks=false", "--model", "m", "resume", "--json", "id", "-"])
         for cli in HistoryChatCLI.allCases {
             let plain = cli.arguments(resume: "id", promptFile: "f")
             var chosen = cli.arguments(resume: "id", promptFile: "f", model: "m")
@@ -165,6 +166,28 @@ final class HistoryChatTests: XCTestCase {
         XCTAssertTrue(result.stderr.hasSuffix("quota exhausted"))
     }
 
+    func testDetachedChildHoldingThePipeDoesNotBlockCompletion() throws {
+        let root = try directory()
+        let binary = try executable("""
+            import os, time
+            os.write(1, b'{"type":"thread.started","thread_id":"kept"}\\n')
+            if os.fork()==0:
+                os.setsid()
+                open('child','w').write(str(os.getpid()))
+                time.sleep(30)
+                os._exit(0)
+            while not os.path.exists('child') or not open('child').read(): time.sleep(.01)
+            """, in: root)
+        let started = Date()
+        var events: [HistoryChatEvent] = []
+        let result = try HistoryChatProcess().run(cli: .codex, binary: binary, resume: nil, directory: root,
+                                                  prompt: "问题") { events.append($0) }
+        if let pid = Int32(try String(contentsOf: root.appendingPathComponent("child"), encoding: .utf8)) { kill(pid, SIGKILL) }
+        XCTAssertEqual(result.exit, 0, result.stderr)
+        XCTAssertEqual(events, [.session("kept")])
+        XCTAssertLessThan(Date().timeIntervalSince(started), 10)
+    }
+
     func testCancelInterruptsThenTerminatesProcessGroup() throws {
         let root = try directory()
         let binary = try executable("""
@@ -215,7 +238,7 @@ final class HistoryChatTests: XCTestCase {
                                     "ExceptionsList": ["*.internal", "localhost"], "ProxyAutoConfigEnable": 1]
         let base = ["PATH": "/custom/bin:/opt/homebrew/bin", "CLAUDECODE": "1",
                     "CLAUDE_CODE_ENTRYPOINT": "cli", "CLAUDE_CODE_SESSION_ID": "fixture",
-                    "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token", "CLAUDE_CONFIG_DIR": "/custom/config",
+                    "CLAUDE_CODE_OAUTH_TOKEN": "fixture-token", "CLAUDE_CONFIG_DIR": "/custom/config", "CODEX_HOME": "/custom/codex",
                     "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "1234", "no_proxy": "already.test"]
         let env = HistoryChatEnvironment.make(base, systemProxy: system, home: "/home/test")
         for (key, value) in ["HTTP_PROXY": "http://proxy.test:8080", "HTTPS_PROXY": "http://secure.test:3128",
@@ -224,8 +247,8 @@ final class HistoryChatTests: XCTestCase {
             XCTAssertEqual(env[key.lowercased()], value)
         }
         XCTAssertEqual(env["PATH"], "/custom/bin:/opt/homebrew/bin:/home/test/.local/bin:/usr/local/bin:/usr/bin:/bin")
-        for key in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID"] { XCTAssertNil(env[key]) }
-        for key in ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CONFIG_DIR", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"] {
+        for key in ["CLAUDECODE", "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_SESSION_ID", "CLAUDE_CONFIG_DIR", "CODEX_HOME"] { XCTAssertNil(env[key]) }
+        for key in ["CLAUDE_CODE_OAUTH_TOKEN", "CLAUDE_CODE_MAX_OUTPUT_TOKENS"] {
             XCTAssertEqual(env[key], base[key])
         }
         let inherited = HistoryChatEnvironment.make(["https_proxy": "custom", "NO_PROXY": "existing"],
@@ -418,6 +441,13 @@ final class HistoryChatTests: XCTestCase {
         XCTAssertFalse(occupied(idle, ["21": "n/home/.codex/thread-writer-locks/\(active).lock"]))
         XCTAssertFalse(occupied(idle, ["21": "n/home/.codex/other"]))
         XCTAssertTrue(occupied(idle, [:]))
+        // 没有终端，或终端明确打开的是别的会话，服务进程的写锁照样算占用。
+        let lock = ["21": "n/home/.codex/thread-writer-locks/\(active).lock"]
+        for ps in ["21 ?? 4-01:00:00 codex app-server",
+                   "20 ttys001 01:00 codex resume \(idle)\n21 ?? 4-01:00:00 codex app-server"] {
+            XCTAssertTrue(discovery.historyTerminalActive(HistoryKey(nodeID: "local", provider: .codex, sessionID: active),
+                                                          modifiedAt: now, psOutput: ps, now: now, loadChunks: { _ in lock }))
+        }
     }
 
     func testLiveCLIWhenRequested() throws {

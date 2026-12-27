@@ -335,7 +335,6 @@ extension ProcessDiscovery {
             }
             return matches ? (String(fields[0]), fields[2], command) : nil
         }
-        guard !terminals.isEmpty else { return false }
         let identity = key.sessionID.lowercased()
         let servers: [String] = cli == .codex ? psOutput.split(whereSeparator: \.isNewline).compactMap { line in
             let fields = line.split(maxSplits: 3, whereSeparator: \.isWhitespace)
@@ -345,8 +344,11 @@ extension ProcessDiscovery {
             return binary == "codex-app-server" || (isCodex(String(fields[3])) && command.contains("app-server"))
                 ? String(fields[0]) : nil
         } : []
+        guard !terminals.isEmpty || !servers.isEmpty else { return false }
         let chunks = cli == .claude || cli == .codex ? loadChunks(terminals.map(\.0) + servers) : [:]
         let serverSessions = Set(servers.compactMap { chunks[$0] }.flatMap(Self.codexServerSessions))
+        // 桌面版等没有终端的程序也由服务进程持有写锁。
+        if serverSessions.contains(identity) { return true }
         let hasServerHandles = !servers.isEmpty && servers.allSatisfy { chunks[$0] != nil }
         for (pid, elapsed, command) in terminals {
             let known: [String]
@@ -366,11 +368,8 @@ extension ProcessDiscovery {
             }
             if known.contains(where: { $0.lowercased() == identity }) { return true }
             // 身份未知时，只把进程启动以来改动过的记录视为可能被它占用。
-            if known.isEmpty {
-                if serverSessions.contains(identity) { return true }
-                if !hasServerHandles, let seconds = Self.elapsedSeconds(elapsed),
-                   modifiedAt >= now.addingTimeInterval(-seconds) { return true }
-            }
+            if known.isEmpty, !hasServerHandles, let seconds = Self.elapsedSeconds(elapsed),
+               modifiedAt >= now.addingTimeInterval(-seconds) { return true }
         }
         return false
     }
