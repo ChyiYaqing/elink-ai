@@ -1,0 +1,275 @@
+import Combine
+import Foundation
+
+@MainActor
+final class HistoryWorkspaceModel: ObservableObject {
+    struct Filter: Equatable {
+        var provider: HistoryProvider?
+        var nodeID: String?
+        var project: String?
+
+        var count: Int { [provider != nil, nodeID != nil, project != nil].filter { $0 }.count }
+
+        func includes(_ session: HistorySession) -> Bool {
+            (provider == nil || provider == session.key.provider)
+                && (nodeID == nil || nodeID == session.key.nodeID)
+                && (project == nil || project == session.projectDirectory)
+        }
+    }
+
+    struct Row: Identifiable {
+        let session: HistorySession
+        var hits: Int? = nil
+        var snippet: String? = nil
+        var id: HistoryKey { session.key }
+    }
+
+    struct Listing {
+        let allSessions: [HistorySession]
+        let rows: [Row]
+    }
+
+    struct Message: Identifiable {
+        let message: HistoryMessage
+        let shortened: String?
+        var id: Int { message.seq }
+    }
+
+    struct Detail {
+        let messages: [Message]
+        let excerpts: [Int: String]
+        let hitSequences: [Int]
+
+        init(messages: [HistoryMessage], excerpts: [Int: String]) {
+            self.messages = messages.map { message in
+                let end = message.text.index(message.text.startIndex, offsetBy: 1_500, limitedBy: message.text.endIndex)
+                let shortened = end.flatMap { $0 == message.text.endIndex ? nil : String(message.text[..<$0]) }
+                return Message(message: message, shortened: shortened)
+            }
+            self.excerpts = excerpts
+            hitSequences = excerpts.keys.sorted()
+        }
+    }
+
+    struct Reader {
+        let list: (String, Filter) async throws -> Listing
+        let detail: (HistoryKey, String) async throws -> Detail
+
+        init(list: @escaping (String, Filter) async throws -> Listing,
+             detail: @escaping (HistoryKey, String) async throws -> Detail) {
+            self.list = list
+            self.detail = detail
+        }
+
+        init(archive: HistoryArchive) {
+            self.init(list: { keyword, filter in
+                try await Task.detached(priority: .utility) {
+                    let sessions = try archive.sessions()
+                    let rows: [Row]
+                    if keyword.isEmpty {
+                        rows = sessions.filter(filter.includes).map { Row(session: $0) }
+                    } else {
+                        rows = try archive.sessionHits(keyword, nodeID: filter.nodeID, provider: filter.provider,
+                                                       projectDirectory: filter.project, includeAssistantSource: true)
+                            .map { hit in
+                                let snippet = hit.assistantSource.map {
+                                    HistoryMarkdown.cached($0).excerpt(keyword)
+                                } ?? hit.snippet
+                                return Row(session: hit.session, hits: hit.count, snippet: snippet)
+                            }
+                    }
+                    return Listing(allSessions: sessions, rows: rows)
+                }.value
+            }, detail: { key, keyword in
+                try await Task.detached(priority: .utility) {
+                    let snapshot = try archive.detail(for: key, keyword: keyword)
+                    return Detail(messages: snapshot.messages, excerpts: snapshot.hits)
+                }.value
+            })
+        }
+    }
+
+    enum EmptyState: Equatable { case loading, firstScan, noSessions, noResults, unavailable }
+
+    struct Jump: Equatable {
+        let sequence: Int
+        var toEnd = false
+        let id = UUID()
+    }
+
+    @Published var searchText = "" {
+        didSet { if searchText != oldValue { requestList(debounce: true) } }
+    }
+    @Published var filter = Filter() {
+        didSet { if filter != oldValue { requestList() } }
+    }
+    @Published private(set) var rows: [Row] = []
+    @Published private(set) var allSessions: [HistorySession] = []
+    @Published private(set) var selected: HistoryKey?
+    @Published private(set) var detail: Detail?
+    @Published private(set) var detailFailed = false
+    @Published private(set) var currentHit: Int?
+    @Published private(set) var jump: Jump?
+    @Published private(set) var keyword = ""
+    @Published private(set) var unimported = 0
+    @Published private var firstScanRunning: Bool
+    @Published private var loaded = false
+    @Published private var listFailed = false
+
+    private let reader: Reader
+    private let debounceNanoseconds: UInt64
+    private var scanSubscription: AnyCancellable?
+    private var requestedSelection: HistoryKey?
+    private var shouldJumpToFirst = false
+    private(set) var listTask: Task<Void, Never>?
+    private(set) var detailTask: Task<Void, Never>?
+
+    init(reader: Reader, scans: AnyPublisher<HistoryScanResult?, Never>? = nil,
+         selection: HistoryKey? = nil, debounceNanoseconds: UInt64 = 200_000_000) {
+        self.reader = reader
+        self.debounceNanoseconds = debounceNanoseconds
+        self.requestedSelection = selection
+        firstScanRunning = scans != nil
+        scanSubscription = scans?.receive(on: DispatchQueue.main).sink { [weak self] result in
+            guard let self, let result else { return }
+            let first = self.firstScanRunning
+            self.firstScanRunning = false
+            self.unimported = result.skippedCompressedCodex
+            if first || result.writes > 0 { self.refresh() }
+        }
+    }
+
+    deinit {
+        listTask?.cancel()
+        detailTask?.cancel()
+    }
+
+    var emptyState: EmptyState? {
+        guard rows.isEmpty else { return nil }
+        if listFailed { return .unavailable }
+        if allSessions.isEmpty, firstScanRunning { return .firstScan }
+        if !loaded { return .loading }
+        return allSessions.isEmpty ? .noSessions : .noResults
+    }
+
+    var selectedSession: HistorySession? { rows.first { $0.id == selected }?.session }
+    var hitIndex: Int? {
+        guard let currentHit else { return nil }
+        return detail?.hitSequences.firstIndex(of: currentHit)
+    }
+
+    func refresh() {
+        requestList(debounce: searchText.trimmingCharacters(in: .whitespacesAndNewlines) != keyword)
+    }
+
+    func navigate(to key: HistoryKey) {
+        if rows.contains(where: { $0.id == key }) { select(key) }
+        else {
+            requestedSelection = key
+            requestList()
+        }
+    }
+
+    func select(_ key: HistoryKey) {
+        if selected != key {
+            selected = key
+            detail = nil
+            currentHit = nil
+            jump = nil
+        }
+        requestDetail(key, jumpToFirst: true)
+    }
+
+    func adoptChat(_ session: HistorySession, detail: Detail, replacing source: HistoryKey, follow: Bool = true) {
+        guard selected == source || selected == session.key else { return }
+        if session.key != source {
+            filter = Filter()
+        }
+        searchText = ""
+        keyword = ""
+        listTask?.cancel()
+        detailTask?.cancel()
+        shouldJumpToFirst = false
+        var updated = rows.filter { $0.id != session.key }
+        updated.append(Row(session: session))
+        rows = updated.sorted { $0.session.updatedAt > $1.session.updatedAt }
+        selected = session.key
+        self.detail = detail
+        currentHit = nil
+        jump = follow ? detail.messages.last.map { Jump(sequence: $0.id, toEnd: true) } : nil
+        requestList()
+    }
+
+    func moveHit(by offset: Int) {
+        guard let hitIndex, let hits = detail?.hitSequences, hits.indices.contains(hitIndex + offset) else { return }
+        let seq = hits[hitIndex + offset]
+        currentHit = seq
+        jump = Jump(sequence: seq)
+    }
+
+    private func requestList(debounce: Bool = false) {
+        listTask?.cancel()
+        detailTask?.cancel()
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filter = filter
+        let delay = debounce ? debounceNanoseconds : 0
+        let reader = reader
+        listTask = Task { [weak self] in
+            do {
+                if delay > 0 { try await Task.sleep(nanoseconds: delay) }
+                let listing = try await reader.list(query, filter)
+                guard let self, !Task.isCancelled else { return }
+                let changedQuery = self.keyword != query
+                self.keyword = query
+                self.allSessions = listing.allSessions
+                self.rows = listing.rows
+                self.loaded = true
+                self.listFailed = false
+                if let requested = self.requestedSelection, listing.rows.contains(where: { $0.id == requested }) {
+                    self.requestedSelection = nil
+                    self.select(requested)
+                } else if let key = self.selected, listing.rows.contains(where: { $0.id == key }) {
+                    self.requestDetail(key, jumpToFirst: changedQuery)
+                } else {
+                    self.selected = nil
+                    self.detail = nil
+                    self.currentHit = nil
+                    self.jump = nil
+                    self.shouldJumpToFirst = false
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.listFailed = true
+            }
+        }
+    }
+
+    private func requestDetail(_ key: HistoryKey, jumpToFirst: Bool) {
+        detailTask?.cancel()
+        shouldJumpToFirst = shouldJumpToFirst || jumpToFirst
+        detailFailed = false
+        let keyword = keyword
+        let reader = reader
+        detailTask = Task { [weak self] in
+            do {
+                let detail = try await reader.detail(key, keyword)
+                guard let self, !Task.isCancelled else { return }
+                let opening = self.detail == nil
+                self.detail = detail
+                let shouldJump = self.shouldJumpToFirst
+                self.shouldJumpToFirst = false
+                if shouldJump || !detail.hitSequences.contains(where: { $0 == self.currentHit }) {
+                    self.currentHit = detail.hitSequences.first
+                }
+                if shouldJump, let seq = self.currentHit {
+                    self.jump = Jump(sequence: seq)
+                } else if opening, let last = detail.messages.last {
+                    self.jump = Jump(sequence: last.id, toEnd: true)
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.detailFailed = true
+            }
+        }
+    }
+}

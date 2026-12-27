@@ -2069,10 +2069,16 @@ final class UsageFetcher {
         pathEnv: String? = ProcessInfo.processInfo.environment["PATH"],
         isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }
     ) -> String? {
+        cliBinary("agy", candidates: candidates, pathEnv: pathEnv, isExecutable: isExecutable)
+    }
+
+    static func cliBinary(_ name: String, candidates: [String],
+                          pathEnv: String? = ProcessInfo.processInfo.environment["PATH"],
+                          isExecutable: (String) -> Bool = { FileManager.default.isExecutableFile(atPath: $0) }) -> String? {
         var paths: [String] = []
         if let pathEnv {
             for dir in pathEnv.split(separator: ":") where !dir.isEmpty {
-                paths.append((String(dir) as NSString).appendingPathComponent("agy"))
+                paths.append((String(dir) as NSString).appendingPathComponent(name))
             }
         }
         paths.append(contentsOf: candidates.map { ($0 as NSString).expandingTildeInPath })

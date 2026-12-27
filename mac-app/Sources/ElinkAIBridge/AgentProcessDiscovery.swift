@@ -309,3 +309,118 @@ private final class Reaped {
 }
 
 // MARK: - 会话扫描
+
+extension ProcessDiscovery {
+    func historyTerminalActive(_ key: HistoryKey, modifiedAt: Date) -> Bool {
+        let now = Date()
+        guard let output = run("/bin/ps", ["-Ao", "pid=,tty=,etime=,command="], timeout: Self.psTimeout) else { return true }
+        return historyTerminalActive(key, modifiedAt: modifiedAt, psOutput: output, now: now, loadChunks: lsofChunks)
+    }
+
+    func historyTerminalActive(_ key: HistoryKey, modifiedAt: Date, psOutput: String, now: Date,
+                               loadChunks: ([String]) -> [String: String]) -> Bool {
+        let cli = HistoryChatCLI(provider: key.provider)
+        let terminals = psOutput.split(whereSeparator: \.isNewline).compactMap { line -> (String, Substring, String)? in
+            let fields = line.split(maxSplits: 3, whereSeparator: \.isWhitespace)
+            guard fields.count == 4, fields[1] != "??" else { return nil }
+            let command = String(fields[3])
+            let matches: Bool
+            switch cli {
+            case .claude: matches = isClaude(command)
+            case .codex: matches = isCodex(command)
+            case .agy: matches = isAntigravity(command)
+            case .grok:
+                let first = command.split(separator: " ").first ?? ""
+                matches = first == "grok" || first.hasSuffix("/grok")
+            }
+            return matches ? (String(fields[0]), fields[2], command) : nil
+        }
+        let identity = key.sessionID.lowercased()
+        let servers: [(pid: String, elapsed: Substring)] = cli == .codex ? psOutput.split(whereSeparator: \.isNewline).compactMap { line in
+            let fields = line.split(maxSplits: 3, whereSeparator: \.isWhitespace)
+            guard fields.count == 4, fields[1] == "??" else { return nil }
+            let command = fields[3].split(whereSeparator: \.isWhitespace)
+            let binary = command.first?.split(separator: "/").last
+            return binary == "codex-app-server" || (isCodex(String(fields[3])) && command.contains("app-server"))
+                ? (String(fields[0]), fields[2]) : nil
+        } : []
+        guard !terminals.isEmpty || !servers.isEmpty else { return false }
+        let chunks = cli == .claude || cli == .codex ? loadChunks(terminals.map(\.0) + servers.map(\.pid)) : [:]
+        let serverSessions = Set(servers.compactMap { chunks[$0.pid] }.flatMap(Self.codexServerSessions))
+        // 桌面版等没有终端的程序也由服务进程持有写锁。
+        if serverSessions.contains(identity) { return true }
+        let hasServerHandles = !servers.isEmpty && servers.allSatisfy { chunks[$0.pid] != nil }
+        // 查不到服务进程的句柄时占用状态未知，它启动以来改动过的会话按占用处理。
+        for server in servers where chunks[server.pid] == nil {
+            if let seconds = Self.elapsedSeconds(server.elapsed), modifiedAt >= now.addingTimeInterval(-seconds) { return true }
+        }
+        for (pid, elapsed, command) in terminals {
+            let known: [String]
+            if cli == .claude, let record = claudeRecord(pid) {
+                known = [record.sessionID]
+            } else if let explicit = Self.historyCommandID(command, cli: cli) {
+                known = [explicit]
+            } else if let chunk = chunks[pid] {
+                let fragment = cli == .claude ? "/.claude/projects/" : "/.codex/"
+                known = paths(in: chunk, containing: fragment).compactMap { path in
+                    let name = URL(fileURLWithPath: path).deletingPathExtension().lastPathComponent
+                    let id = cli == .codex ? String(name.suffix(36)) : name
+                    return UUID(uuidString: id) != nil ? id : nil
+                }
+            } else {
+                known = []
+            }
+            if known.contains(where: { $0.lowercased() == identity }) { return true }
+            // 身份未知时，只把进程启动以来改动过的记录视为可能被它占用。
+            if known.isEmpty, !hasServerHandles, let seconds = Self.elapsedSeconds(elapsed),
+               modifiedAt >= now.addingTimeInterval(-seconds) { return true }
+        }
+        return false
+    }
+
+    private static func codexServerSessions(_ chunk: String) -> [String] {
+        chunk.split(whereSeparator: \.isNewline).compactMap { line in
+            guard line.first == "n" else { return nil }
+            let path = line.dropFirst()
+            let name = URL(fileURLWithPath: String(path)).deletingPathExtension().lastPathComponent
+            let id: String
+            if path.contains("/.codex/thread-writer-locks/"), path.hasSuffix(".lock") {
+                id = name
+            } else if path.contains("/.codex/sessions/"), path.hasSuffix(".jsonl"), name.hasPrefix("rollout-") {
+                id = String(name.suffix(36))
+            } else { return nil }
+            return UUID(uuidString: id) == nil ? nil : id.lowercased()
+        }
+    }
+
+    private static func historyCommandID(_ command: String, cli: HistoryChatCLI) -> String? {
+        let flags: [String]
+        switch cli {
+        case .claude: flags = ["--resume", "-r", "--session-id"]
+        case .codex: flags = ["resume"]
+        case .agy: flags = ["--resume", "--conversation", "-r"]
+        case .grok: flags = ["--resume", "-r"]
+        }
+        let tokens = command.split(whereSeparator: \.isWhitespace).map(String.init)
+        for (index, token) in tokens.enumerated().dropFirst() {
+            if flags.contains(token), tokens.indices.contains(index + 1), HistoryChatCLI.validID(tokens[index + 1]) {
+                return tokens[index + 1]
+            }
+            for flag in flags where token.hasPrefix(flag + "=") {
+                let id = String(token.dropFirst(flag.count + 1))
+                if HistoryChatCLI.validID(id) { return id }
+            }
+        }
+        return nil
+    }
+
+    private static func elapsedSeconds(_ value: Substring) -> TimeInterval? {
+        let dayAndTime = value.split(separator: "-", omittingEmptySubsequences: false)
+        guard (1...2).contains(dayAndTime.count), let time = dayAndTime.last else { return nil }
+        let components = time.split(separator: ":", omittingEmptySubsequences: false)
+        let numbers = components.compactMap(Double.init)
+        guard (2...3).contains(components.count), numbers.count == components.count,
+              let days = dayAndTime.count == 2 ? Double(dayAndTime[0]) : 0 else { return nil }
+        return days * 86_400 + numbers.reduce(0) { $0 * 60 + $1 }
+    }
+}

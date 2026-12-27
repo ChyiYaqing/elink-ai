@@ -59,8 +59,11 @@ server.onRequest = { path, ip in
 Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in
     DeviceClient.healPairingIfNeeded(port: port)
 }
+let historyScanner = HistoryScanner(archive: HistoryArchive(store: usageStore),
+                                    home: FileManager.default.homeDirectoryForCurrentUser, nodeID: cluster.nodeID)
 let runtime = AppRuntime(status: status, usage: usage, cluster: cluster,
-                         link: linkMonitor, mesh: meshMonitor, kiwi: kiwiMonitor, port: port)
+                         link: linkMonitor, mesh: meshMonitor, kiwi: kiwiMonitor, port: port,
+                         historyScanner: historyScanner)
 runtime.startBackgroundSessionPolling()
 // 回填历史用量到 SQLite（时区标记不一致时先完成重分桶迁移）；
 // 此后每 5 分钟落一次今日数据，即使没有设备轮询也持续记录

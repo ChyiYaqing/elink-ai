@@ -135,7 +135,16 @@ final class UsageStore {
     var onLocalDetailsChange: (() -> Void)?
     var onClusterUsageChange: (([ClusterSnapshotDescriptor]) -> Void)?
 
+    private static let testDatabasePath = FileManager.default.temporaryDirectory
+        .appendingPathComponent("elink-xctest-\(UUID().uuidString).sqlite").path
+
     static var defaultPath: String {
+        // SwiftPM 与 Xcode 的测试运行器都可能间接初始化 shared。
+        if NSClassFromString("XCTestCase") != nil
+            || ProcessInfo.processInfo.arguments.contains(where: { $0.hasSuffix(".xctest") })
+            || ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+            return testDatabasePath
+        }
         let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("ElinkAI", isDirectory: true)
         try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
@@ -226,11 +235,28 @@ final class UsageStore {
             Self.createClusterTables(in: db)
             cloudGeneration = metadataValueLocked("cloud_generation").value
             Self.createLinkTables(in: db)
+            if let db {
+                do {
+                    try HistorySQLite.execute(db, HistoryArchive.schema)
+                    try HistoryArchive.invalidateOldExtraction(in: db)
+                } catch {
+                    Log.error("history tables setup failed", category: "storage")
+                }
+            }
             Self.protectDatabaseFiles(at: path)
         }
     }
 
     deinit { sqlite3_close(db) }
+
+    var historyDatabasePath: String { databasePath }
+
+    func writeHistory<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try queue.sync {
+            guard let db else { throw HistorySQLite.Failure(code: SQLITE_CANTOPEN) }
+            return try body(db)
+        }
+    }
 
     /// 覆盖写入某天某 provider 的各模型用量（值为当日重算的总量而非增量）。
     /// 空集只会来自暂时读不到日志的场景，直接忽略，避免清掉已有数据并向集群广播空快照。

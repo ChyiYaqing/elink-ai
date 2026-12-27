@@ -1,0 +1,118 @@
+# 对话历史同步计划
+
+状态：已确认。H0 到 H3 由 Codex 实现，Claude 审查和验收；H4 部署前再单独确认。数据为 2026-12-25 在 MacBook Air M2（下称本机）和 Mac mini M4 上的只读实测。
+
+## 目标
+
+任一台已登录的 Mac 都能浏览和搜索所有 Mac 上与 Claude、Codex、Gemini（含 Antigravity）、Grok 的历史对话，并从任意一条继续提问。
+
+完成标准，全部满足才算完成：
+
+1. 抽样 40 个会话（每家 10 个，不足则全取），库中的消息与独立的 Python 提取脚本逐条相同，没有工具输出、思考过程和系统注入内容。
+2. A 机的对话在 B 机上可见。两端按会话比较消息哈希，结果一致。重复同步和中途断网后重试，结果不变。
+3. 搜索“同步”这样的两字中文词，命中数与逐行扫描相同，单次查询低于 100 毫秒。
+4. 在 elink 里直接继续：本机会话恢复原会话，其他机器的会话带着上下文开新会话，四家各实测一次。要求写文件时文件不被改动。
+5. 对话历史占满配额时，用量同步仍然正常。
+
+## 实测结果
+
+| 事实 | 数据 | 对方案的影响 |
+|---|---|---|
+| Claude 本地只剩约 30 天 | 136 个文件，最早 30 天前，未设置 `cleanupPeriodDays` | 先做本地归档；原文件消失时不删归档 |
+| Codex 大多是自动化会话 | 1,463 个中，744 个 `exec`、629 个子代理，真人对话 90 个 | 只收真人对话 |
+| Codex 旧日志已压成 `.zst` | 1,082 个；系统 Compression 框架不支持 zstd | 改读 Codex 自己的 `thread_history_1.sqlite` |
+| Codex 库可能缺会话 | 本机 90 个真人对话缺 4 个 | 缺失时读 JSONL；只有 `.zst` 的计入“未导入”并显示 |
+| M4 上 `mode=ro` 打不开 Codex 库 | 改用 `immutable=1` 可读，当时没有 `-wal` 文件 | 没有 `-wal` 时用 `immutable=1`，否则用 `mode=ro` |
+| Claude 也有自动化会话 | 66 个 `sdk-cli`，文本 3.8 MB，超过真人对话的 2.5 MB | 按 `entrypoint` 排除 |
+| Antigravity 的 `transcript.jsonl` 会截断内容 | 完整版在同目录的 `transcript_full.jsonl` | 读完整版 |
+| 清理后体积 | 本机原始日志约 1.3 GB，真人对话约 9 MB，zlib 后约 3.7 MB | 单会话压缩后分块上传 |
+| 子串扫描够快 | 8,526 行、9 MB，`LIKE` 约 10 毫秒（内存库） | 不建全文索引 |
+| FTS5 不适合中文短词 | `unicode61` 把 1,674 条“同步”搜成 93 条，`trigram` 搜成 0 条 | 同上 |
+
+## 清理规则
+
+只保留用户输入和助手的正文。
+
+| 来源 | 保留 | 排除 |
+|---|---|---|
+| Claude | `user`、`assistant` 的 `text` | 工具调用与结果、思考、附件、`isMeta`、`isSidechain`、压缩摘要、`sdk-*` 会话 |
+| Codex | `userMessage`、`agentMessage` | 命令、推理、文件改动；来源为 `exec` 或子代理的会话 |
+| Antigravity | `USER_INPUT` 中的 `USER_REQUEST`、`PLANNER_RESPONSE` 的 `content` | `GENERIC`、`SYSTEM_MESSAGE`、`CHECKPOINT`、思考 |
+| Gemini CLI | `user`、`gemini` 消息正文 | 工具调用、思考、没有回答的会话 |
+| Grok | `user_query`、`assistant` 正文 | `synthetic_reason`、系统提示、推理、工具结果 |
+
+`<system-reminder>` 等注入标签一律去掉。正文不截断。对话里粘贴过的密钥会原样保留并同步，与原始日志一样。
+
+## 数据结构
+
+放在现有 `usage.db`，因为云游标也在这个库里，对话和游标要在同一事务里提交。
+
+```text
+history_sessions(node_id, provider, session_id, title, project_dir, model,
+                 started_at, updated_at, continued_from,
+                 PRIMARY KEY(node_id, provider, session_id))
+history_messages(node_id, provider, session_id, seq, role, sent_at, text,
+                 PRIMARY KEY(node_id, provider, session_id, seq))
+history_continuations(provider, session_id, from_node_id, from_session_id,
+                 PRIMARY KEY(provider, session_id))               elink 里新开的会话
+history_sources(path PRIMARY KEY, file_id, size, modified_at)     本机扫描进度
+history_uploads(provider, session_id, chunk, revision, hash)      本机上传进度
+```
+
+正文在本地存明文，否则无法搜索；压缩只用于上传。界面查询走单独的只读连接，不占用写队列。
+
+## 同步
+
+- 复用端到端加密的 `/v1/sync`，新增 `history` 流。旧客户端没有订阅，不会收到。
+- 内容先 zlib 压缩，再切成密文不超过 60 KB 的块。`record_id = HMAC(idKey, "history\0机器\0服务商\0会话\0块号")`。
+- 会话停止更新 5 分钟后才上传，只传哈希有变化的块。块全部到齐才写入对话表。
+- 新开关“同步对话历史”，默认关闭。打开时把游标归零，补拉旧记录；关闭后用空内容覆盖本机上传过的块。
+- 服务端为 `history` 流单设 100 MB 配额，不占现有的 20 MB。需要部署到 VPS，磁盘现有 11 GB 可用。每日备份保留 14 天，单账户用满时最多再占约 1.4 GB。
+
+## 继续对话
+
+在 elink 里直接聊。每次提问启动一次对应 CLI 的无界面模式，流式显示回答，结束后重新归档这个会话。
+
+| 服务商 | 恢复会话 | 新会话 | 正文事件 |
+|---|---|---|---|
+| Claude | `claude -p --resume ID --output-format stream-json --verbose --include-partial-messages` | 去掉 `--resume` | `stream_event` 的 `text_delta` |
+| Codex | `codex exec -s read-only -c approval_policy='"never"' resume --json ID -` | 去掉 `resume ID` | `item.completed` 的 `agent_message`，整条返回 |
+| Antigravity | `agy --conversation ID --output-format stream-json` | 去掉 `--conversation` | `step_update` 的 `text_delta`，仅 `agent_response` |
+| Grok | `grok --resume ID --output-format stream-json --prompt-file 文件` | 去掉 `--resume` | `assistant` 正文 |
+
+2026-12-25 已用合成对话验证：四家都能恢复会话并答出上一轮的暗号。
+
+- **本机会话且原记录还在**：恢复原会话。会话正在终端里运行时，改为带上历史另开新会话，避免两边同时写。
+- **其他机器的会话，或原记录已删**：用同一家 CLI 开新会话，首条消息带上历史对话，过长时保留最近部分并注明省略条数。模型看不到当初的工具输出。
+- **只问答，不改动**：elink 里没有权限确认界面，所以以只读方式运行，需要授权的操作一律拒绝，绝不使用跳过权限的参数。
+- 只读参数必须显式指定，默认值不可靠。实测 `codex exec -s read-only` 在 `approvals_reviewer = "auto_review"` 的配置下仍写成了文件，`agy` 默认模式也会写。验证有效的组合：
+  - Claude：`--permission-mode manual --permission-prompts none --tools Read,Grep,Glob,WebSearch,WebFetch --strict-mcp-config --settings '{"disableAllHooks":true}'`。用户设置里预先允许的工具和 hook 不会询问，只靠权限模式拦不住
+  - Codex：`-s read-only -c approval_policy='"never"' -c features.hooks=false`
+  - Antigravity：`--mode plan --sandbox`
+  - Grok：`--permission-mode plan --sandbox read-only`
+  - Antigravity 和 Grok 没有关闭 hook 的参数，用户自己配置的 hook 仍会运行。组织托管策略强制的 Claude hook 也关不掉
+- 提问内容通过标准输入或仅本人可读的临时文件传入，不放在命令行参数里。
+- 历史放在 `<elink-history>` 标签内，归档时去掉。新会话的 ID 从输出流取得，存入 `history_continuations`，因此不会被当作自动化会话排除。
+- 工作目录用原项目目录。目录在本机不存在时，让用户选择。
+- Gemini CLI 的旧会话用 Antigravity 开新会话。
+
+## 分步交付
+
+每步一个 PR，验证通过后再做下一步。
+
+| 步骤 | 内容 | 验收 |
+|---|---|---|
+| H0 | 一次性的 Python 提取脚本，在真实日志上作对照基准，不随仓库提交 | 覆盖四家五种格式，记录当前会话数和消息数；仓库内由 Swift 测试的合成样本覆盖这些格式 |
+| H1 | 四家的 Swift 提取器、归档表、增量扫描 | 完成标准 1；二次扫描不产生写入；首次扫描不阻塞界面 |
+| H2 | “历史”页：按设备、服务商、项目筛选，搜索并定位到消息 | 完成标准 3；真实 App 截图 |
+| H3 | 继续对话 | 四家各实测恢复、带 60 KB 历史的新会话、取消和拒绝写文件，完成标准 4 |
+| H4 | 服务端 `history` 配额 | 旧客户端回归；占满历史配额后用量仍可写入；部署前单独确认 |
+| H5 | 客户端同步和开关 | 完成标准 2 和 5；M2 与 M4 双机实测 |
+
+H1 至 H3 只在单机上生效，不依赖服务器，可以先发布，尽早留住快被 Claude 清理的对话。
+
+## 不包含
+
+- Linux TUI：它还没有云账户同步（[cloud-sync-plan.md](cloud-sync-plan.md) 的 P6 暂停中），要先完成 P6。
+- 自动化会话、子代理对话、工具输出、图片和附件。
+- 语义搜索、AI 摘要、单条对话删除。
