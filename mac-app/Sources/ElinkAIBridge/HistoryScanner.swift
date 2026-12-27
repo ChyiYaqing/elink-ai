@@ -134,8 +134,9 @@ final class HistoryScanner {
                 return try HistoryExtractors.grokHost(file, session: session, origin: origin)
             }
         }
-        // 用新版续聊过的旧会话已迁走，旧文件不再更新。
-        let moved = Set(transcripts.map { $0.deletingPathExtension().lastPathComponent })
+        // 用新版续聊过的旧会话已迁走，旧文件不再更新。新日志归档过就不能退回旧文件。
+        let archived = round.sources.keys.filter { $0.contains("/agent-transcripts/") }.map { URL(fileURLWithPath: $0) }
+        let moved = Set((transcripts + archived).map { $0.deletingPathExtension().lastPathComponent })
         for project in children(home.appendingPathComponent(".grok/sessions")) {
             for session in children(project) where !moved.contains(session.lastPathComponent) {
                 let file = session.appendingPathComponent("chat_history.jsonl")
@@ -425,8 +426,9 @@ extension HistoryScanner {
                     }
                     if let draft, draft.id == key.sessionID, HistorySource.read(source.file) == version {
                         // Codex 的 SQLite 进度仍由全量扫描提交，否则会跳过其他线程的更新。
+                        let partial = key.provider == .codex || source.file.lastPathComponent == "chat_history.jsonl"
                         try round.save(draft, provider: key.provider, modified: version.date,
-                                       changed: key.provider == .codex || key.provider == .grok ? [:] : [source.file.path: version],
+                                       changed: partial ? [:] : [source.file.path: version],
                                        mayLag: key.provider == .codex)
                     }
                 }
@@ -457,10 +459,14 @@ extension HistoryScanner {
                 $0.appendingPathComponent(id + ".jsonl")
             })
         case .grok:
-            file = grokTranscripts().first { $0.lastPathComponent == id + ".jsonl" }
-                ?? existing(children(home.appendingPathComponent(".grok/sessions")).map {
-                    $0.appendingPathComponent("\(id)/chat_history.jsonl")
-                })
+            let name = id + ".jsonl"
+            if let file = grokTranscripts().first(where: { $0.lastPathComponent == name }) { return ChatSource(file: file) }
+            // 与定时扫描一致：新日志归档过，就不能再用迁移前的旧文件。
+            let suffix = "/agent-transcripts/\(id)/\(name)"
+            if try archive.read({ try HistoryArchive.sources($0) }).keys.contains(where: { $0.hasSuffix(suffix) }) { return nil }
+            file = existing(children(home.appendingPathComponent(".grok/sessions")).map {
+                $0.appendingPathComponent("\(id)/chat_history.jsonl")
+            })
         case .antigravity:
             let logs = home.appendingPathComponent(".gemini/antigravity-cli/brain/\(id)/.system_generated/logs")
             if let full = existing([logs.appendingPathComponent("transcript_full.jsonl")]) { return ChatSource(file: full) }

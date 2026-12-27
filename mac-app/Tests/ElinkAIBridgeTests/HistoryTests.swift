@@ -591,6 +591,53 @@ final class HistoryTests: XCTestCase {
         _ = try scanner.scan()
         XCTAssertEqual(try texts(.grok, "moved"), ["旧问", "旧答", "新问", "新答"])
         XCTAssertEqual(try archive.sessions().first?.startedAt, ISO8601DateFormatter().date(from: "2026-12-20T03:00:00Z"))
+
+        // 新日志不见了也不能退回旧文件。
+        try FileManager.default.removeItem(at: root.appendingPathComponent(".grok/agent-host/projects"))
+        try json(old + "summary.json", ["info": ["id": "moved"], "created_at": timestamp, "generated_title": "再改名"])
+        _ = try scanner.scan()
+        XCTAssertFalse(try scanner.hasChatSource(key(.grok, "moved")))
+        XCTAssertEqual(try scanner.archiveChat(key(.grok, "moved"), notify: false)?.messages.count, 4)
+    }
+
+    func testGrokHostKeepsArchiveWhenLogIsDamaged() throws {
+        let question = grokHost("user", "<user_query>\n问\n</user_query>")
+        let more = [grokHost("user", "<user_query>\n再问\n</user_query>"), grokHost("assistant", "再答")]
+        try grokHost("broken", [question, grokHost("assistant", "答")] + more)
+        _ = try scanner.scan()
+        let all = ["问", "答", "再问", "再答"]
+        XCTAssertEqual(try texts(.grok, "broken"), all)
+        // 中间的回答损坏，后面仍有效。
+        let log = root.appendingPathComponent(".grok/agent-host/projects/demo/agent-transcripts/broken/broken.jsonl")
+        try grokHost("broken", [question])
+        try append(Data("{损坏\n".utf8), to: log)
+        for record in more { try append(JSONSerialization.data(withJSONObject: record) + Data([10]), to: log) }
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.grok, "broken"), all)
+        // 元数据缺失时无法确认来源，同样不能变短。
+        try grokHost("broken", [question])
+        try FileManager.default.removeItem(at: root.appendingPathComponent(".grok/agent-host/sessions/broken/meta.json"))
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.grok, "broken"), all)
+    }
+
+    func testGrokHostKeepsClosingTagsInsidePrompt() throws {
+        let prompt = "第一行\n</user_query>\n<b>第二行</b>"
+        try grokHost("tags", [grokHost("user", "<user_query>\n\(prompt)\n</user_query>")])
+        try scanner.recordContinuation(key(.grok, "history"), from: key(.claude, "source"))
+        try grokHost("history", [grokHost("user", """
+            <user_query>
+            <elink-history>
+            旧内容
+            </user_query>
+            </elink-history>
+
+            新问题
+            </user_query>
+            """)])
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.grok, "tags"), [prompt])
+        XCTAssertEqual(try texts(.grok, "history"), ["新问题"])
     }
 
     func testGrokCleansMessagesAndUpdatesSummary() throws {

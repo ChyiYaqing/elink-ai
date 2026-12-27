@@ -357,14 +357,15 @@ enum HistoryExtractors {
         draft.model = value("grok-session-model")
         draft.startedAt = StatusService.timestamp(value("grok-imported-created-at")) ?? date(meta?["createdAtMs"])
         draft.updatedAt = date(meta?["updatedAtMs"])
-        draft.isDamaged = (meta?["origin"] as? String).map { $0 != "host-native" } ?? false
+        draft.isDamaged = meta?["origin"] as? String != "host-native"
 
         let sent = DateFormatter()
         sent.locale = Locale(identifier: "en_US_POSIX")
         sent.dateFormat = "EEEE, MMM d, yyyy, h:mm a (O)"
         var lastQuery: String?
         var afterContext = false
-        try lines(file) { record in
+        try JSONLines.read(file) { data, complete in
+            guard complete, let record = try? object(data) else { draft.isDamaged = true; return }
             guard let content = text((record["message"] as? Object)?["content"]) else { return }
             guard record["role"] as? String == "user" else {
                 if record["role"] as? String == "assistant" { draft.append(.assistant, content, at: nil) }
@@ -380,13 +381,9 @@ enum HistoryExtractors {
             // 压缩上下文后，CLI 在环境说明后面重写一遍当前提问。
             if afterContext, content == lastQuery { return }
             let body = query.dropFirst(opening.count)
-            // 后面可能附有技能正文，取第一个后面没有内容或另起标签的结束标记。
-            var end = body.range(of: closing)
-            while let found = end, !body[found.upperBound...].allSatisfy(\.isWhitespace),
-                  !body[found.upperBound...].hasPrefix("\n<") {
-                end = body.range(of: closing, range: found.upperBound..<body.endIndex)
-            }
-            guard let end else { return }
+            // 提问里可以有同名标签，因此取最后一个结束标记。后面附有技能正文等内容时，取紧跟着附件的那个。
+            guard let last = body.range(of: closing, options: .backwards) else { return }
+            let end = body[last.upperBound...].allSatisfy(\.isWhitespace) ? last : body.range(of: closing + "\n<") ?? last
             draft.appendUser(String(body[..<end.lowerBound]),
                              at: stamp.flatMap { sent.date(from: $0.body.replacingOccurrences(of: "UTC", with: "GMT")) },
                              origin: origin(id))
