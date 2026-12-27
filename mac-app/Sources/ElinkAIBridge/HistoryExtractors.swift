@@ -7,8 +7,8 @@ struct HistoryDraft {
     var model: String?
     var startedAt: Date?
     var updatedAt: Date?
-    /// 日志没有撤回记录或残缺，比归档短时不代表用户撤销了消息。
-    var mayLag = false
+    /// 日志有坏行或比上次归档时短，缺少的消息不代表用户撤销了它们。
+    var isDamaged = false
     private(set) var messages: [HistoryMessage] = []
     private var hasUser = false
 
@@ -221,7 +221,7 @@ enum HistoryExtractors {
 
     static func gemini(_ file: URL, projectFile: URL, origin: OriginLookup) throws -> HistoryDraft {
         var records: [Object] = []
-        var mayLag = false
+        var isDamaged = false
         if file.pathExtension == "json" {
             var root = try object(Data(contentsOf: file))
             // 补齐旧 .json 未提供的消息 ID，保留顺序并使用同一套重放规则。
@@ -237,15 +237,13 @@ enum HistoryExtractors {
             records = [root]
         } else {
             try JSONLines.read(file) { data, complete in
-                if complete, let record = try? object(data) { records.append(record) } else { mayLag = true }
+                if complete, let record = try? object(data) { records.append(record) } else { isDamaged = true }
             }
-            // 日志只追加。没有撤回或整体改写消息的记录时，变短只能是文件残缺。
-            mayLag = mayLag || !records.contains { $0["$rewindTo"] != nil || ($0["$set"] as? Object)?["messages"] != nil }
         }
         let (meta, messages) = SessionScanner.replayGeminiLog(records)
         let id = meta["sessionId"] as? String ?? file.deletingPathExtension().lastPathComponent
         var draft = HistoryDraft(id: id)
-        draft.mayLag = mayLag
+        draft.isDamaged = isDamaged
         draft.title = meta["summary"] as? String ?? meta["title"] as? String
         draft.startedAt = StatusService.timestamp(meta["startTime"])
         draft.updatedAt = StatusService.timestamp(meta["lastUpdated"])

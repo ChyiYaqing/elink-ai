@@ -283,10 +283,14 @@ final class HistoryScanner {
             guard !changed.isEmpty || forced else { return true }
             if sharedDependency { changed = changed.filter { $0.key == file.path } }
             do {
-                let draft = try parse(originLookup(provider))
+                var draft = try parse(originLookup(provider))
                 guard versions == HistoryScanner.versions(files) else {
                     retry = true
                     return false
+                }
+                // Gemini 的 .jsonl 只追加，撤回也是追加一条记录，变短只能是文件残缺。
+                if provider == .gemini, file.pathExtension == "jsonl", let old = sources[file.path], source.size < old.size {
+                    draft?.isDamaged = true
                 }
                 if let draft {
                     try save(draft, provider: provider, modified: source.date, changed: changed)
@@ -305,9 +309,12 @@ final class HistoryScanner {
             let key = key(provider, draft.id)
             let origin = origins[key]
             let previous = try HistoryArchive.existing(db, for: key)
-            // Codex 投影可能还没追上已归档的 rollout，日志也可能残缺。正文只是前缀时保留较长的归档。
-            if mayLag || draft.mayLag, let archived = previous?.messages, archived.count > draft.messages.count,
-               zip(archived, draft.messages).allSatisfy({ $0.role == $1.role && $0.text == $1.text }) {
+            func same(_ a: HistoryMessage, _ b: HistoryMessage) -> Bool { a.role == b.role && a.text == b.text }
+            // 残缺的日志只能在归档后面续写。不记指纹，下次仍与上次完整的版本比较。
+            if draft.isDamaged, let archived = previous?.messages, !draft.messages.starts(with: archived, by: same) { return }
+            // Codex 投影可能还没追上已归档的 rollout。正文只是前缀时保留较长的归档。
+            if mayLag, let archived = previous?.messages, archived.count > draft.messages.count,
+               archived.starts(with: draft.messages, by: same) {
                 return try checkpoint(changed)
             }
             var conversation = draft.conversation(key: key, origin: origin, modified: modified)
@@ -315,7 +322,7 @@ final class HistoryScanner {
             if provider == .gemini, !draft.messages.contains(where: { $0.role == .assistant }) {
                 // Gemini 的回退可能撤销最后一个回答，整段会话随之不再符合导入条件。
                 conversation = nil
-                if previous != nil, !draft.mayLag { remove = key }
+                if previous != nil { remove = key }
             }
             let messagesChanged = conversation?.messages != previous?.messages
             if !messagesChanged, conversation?.session == previous?.session { conversation = nil }

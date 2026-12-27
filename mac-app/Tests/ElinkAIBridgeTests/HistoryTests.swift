@@ -381,7 +381,7 @@ final class HistoryTests: XCTestCase {
         scanner = nil
         archive = nil
         archive = HistoryArchive(store: UsageStore(path: root.appendingPathComponent("usage.db").path))
-        XCTAssertTrue(try archive.read { try HistoryArchive.sources($0) }.values.allSatisfy { $0.size == -1 })
+        XCTAssertTrue(try archive.read { try HistoryArchive.sources($0) }.values.allSatisfy { $0.modifiedAt == -1 && $0.size > 0 })
         scanner = HistoryScanner(archive: archive, home: root, nodeID: "test-node")
         XCTAssertGreaterThan(try scanner.scan().writes, 0)
         XCTAssertEqual(try archive.sessions().first { $0.key.sessionID == "unchanged" }?.title, "重新提取的提问")
@@ -442,6 +442,75 @@ final class HistoryTests: XCTestCase {
         _ = try scanner.scan()
         XCTAssertEqual(try texts(.gemini, "partial"), both)
         XCTAssertEqual(try scanner.scan().writes, 0)
+    }
+
+    func testGeminiKeepsArchiveWhenLogIsDamagedButAppliesRemovals() throws {
+        let path = ".gemini/tmp/synthetic/chats/log.jsonl"
+        let rounds = (1...3).map {
+            [gemini("u\($0)", "user", "第\($0)问"), gemini("a\($0)", "gemini", "第\($0)答")]
+        }
+        let meta: [String: Any] = ["sessionId": "log", "startTime": timestamp]
+        // 开头有过一次整体改写和撤回，之后又聊了三轮。
+        let start: [[String: Any]] = [meta, gemini("old", "user", "撤回的提问"), ["$rewindTo": "old"],
+                                      ["$set": ["messages": rounds[0]]]]
+        let log = try jsonl(path, start + rounds[1] + rounds[2])
+        _ = try scanner.scan()
+        let all = ["第1问", "第1答", "第2问", "第2答", "第3问", "第3答"]
+        XCTAssertEqual(try texts(.gemini, "log"), all)
+
+        // 截断在完整行之后。规则版本变化后重新提取，也不能让残缺日志覆盖归档。
+        try jsonl(path, start + rounds[1])
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "log"), all)
+        try archive.store.writeHistory { db in
+            try HistorySQLite.execute(db, "UPDATE history_extraction_version SET version = 0")
+            try HistoryArchive.invalidateOldExtraction(in: db)
+        }
+        scanner = HistoryScanner(archive: archive, home: root, nodeID: "test-node")
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "log"), all)
+
+        // 中间的回答损坏，后面仍有有效消息。
+        try jsonl(path, start + [rounds[1][0]])
+        try append(Data(("{损坏" + String(repeating: "x", count: 500) + "\n").utf8), to: log)
+        for record in rounds[2] {
+            try append(JSONSerialization.data(withJSONObject: record) + Data([10]), to: log)
+        }
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "log"), all)
+
+        // 日志恢复完整后，删除末尾回答是有效操作。
+        try jsonl(path, start + rounds[1] + rounds[2] + [["$patch": ["removeIds": ["a3"]]]])
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "log"), Array(all.dropLast()))
+        try append(JSONSerialization.data(withJSONObject: ["$patch": ["removeIds": ["a1", "a2"]]]) + Data([10]), to: log)
+        _ = try scanner.scan()
+        XCTAssertTrue(try archive.sessions().isEmpty)
+    }
+
+    func testGeminiKeepsUpdatingAfterAnOldDamagedLine() throws {
+        let path = ".gemini/tmp/synthetic/chats/bad.jsonl"
+        let log = try jsonl(path, [["sessionId": "bad", "startTime": timestamp],
+                                   gemini("u1", "user", "问"), gemini("a1", "gemini", "答")])
+        try append(Data("{损坏\n".utf8), to: log)
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "bad"), ["问", "答"])
+        for record in [gemini("u2", "user", "再问"), gemini("a2", "gemini", "再答")] {
+            try append(JSONSerialization.data(withJSONObject: record) + Data([10]), to: log)
+        }
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "bad"), ["问", "答", "再问", "再答"])
+    }
+
+    func testGeminiRemovesLastAnswerFromLogWithoutRewinds() throws {
+        let log = try jsonl(".gemini/tmp/synthetic/chats/clean.jsonl", [
+            ["sessionId": "clean", "startTime": timestamp], gemini("u1", "user", "问"), gemini("a1", "gemini", "答"),
+            gemini("u2", "user", "再问"), gemini("a2", "gemini", "再答"),
+        ])
+        _ = try scanner.scan()
+        try append(JSONSerialization.data(withJSONObject: ["$patch": ["removeIds": ["a2"]]]) + Data([10]), to: log)
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "clean"), ["问", "答", "再问"])
     }
 
     func testGrokCleansMessagesAndUpdatesSummary() throws {
