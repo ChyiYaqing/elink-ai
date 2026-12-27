@@ -336,20 +336,24 @@ extension ProcessDiscovery {
             return matches ? (String(fields[0]), fields[2], command) : nil
         }
         let identity = key.sessionID.lowercased()
-        let servers: [String] = cli == .codex ? psOutput.split(whereSeparator: \.isNewline).compactMap { line in
+        let servers: [(pid: String, elapsed: Substring)] = cli == .codex ? psOutput.split(whereSeparator: \.isNewline).compactMap { line in
             let fields = line.split(maxSplits: 3, whereSeparator: \.isWhitespace)
             guard fields.count == 4, fields[1] == "??" else { return nil }
             let command = fields[3].split(whereSeparator: \.isWhitespace)
             let binary = command.first?.split(separator: "/").last
             return binary == "codex-app-server" || (isCodex(String(fields[3])) && command.contains("app-server"))
-                ? String(fields[0]) : nil
+                ? (String(fields[0]), fields[2]) : nil
         } : []
         guard !terminals.isEmpty || !servers.isEmpty else { return false }
-        let chunks = cli == .claude || cli == .codex ? loadChunks(terminals.map(\.0) + servers) : [:]
-        let serverSessions = Set(servers.compactMap { chunks[$0] }.flatMap(Self.codexServerSessions))
+        let chunks = cli == .claude || cli == .codex ? loadChunks(terminals.map(\.0) + servers.map(\.pid)) : [:]
+        let serverSessions = Set(servers.compactMap { chunks[$0.pid] }.flatMap(Self.codexServerSessions))
         // 桌面版等没有终端的程序也由服务进程持有写锁。
         if serverSessions.contains(identity) { return true }
-        let hasServerHandles = !servers.isEmpty && servers.allSatisfy { chunks[$0] != nil }
+        let hasServerHandles = !servers.isEmpty && servers.allSatisfy { chunks[$0.pid] != nil }
+        // 查不到服务进程的句柄时占用状态未知，它启动以来改动过的会话按占用处理。
+        for server in servers where chunks[server.pid] == nil {
+            if let seconds = Self.elapsedSeconds(server.elapsed), modifiedAt >= now.addingTimeInterval(-seconds) { return true }
+        }
         for (pid, elapsed, command) in terminals {
             let known: [String]
             if cli == .claude, let record = claudeRecord(pid) {

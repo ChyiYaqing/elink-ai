@@ -275,6 +275,11 @@ final class HistoryTests: XCTestCase {
         try HistorySQLite.execute(state, "UPDATE threads SET updated_at_ms = 30500")
         _ = try scanner.scan()
         XCTAssertEqual(try texts(.codex, "projected"), grown)
+        // rollout 压缩后只剩落后的投影，定向归档也不能倒退。
+        let zipped = URL(fileURLWithPath: projected.path + ".zst")
+        try FileManager.default.moveItem(at: projected, to: zipped)
+        XCTAssertEqual(try scanner.archiveChat(key(.codex, "projected"))?.messages.map(\.text), grown)
+        try FileManager.default.moveItem(at: zipped, to: projected)
         try HistorySQLite.execute(history, """
             INSERT INTO thread_items VALUES ('projected', 'next', 'c', 3, 'userMessage',
                 '{"type":"userMessage","content":[{"type":"text","text":"新问题"}]}', 16000);
@@ -316,6 +321,8 @@ final class HistoryTests: XCTestCase {
         _ = try scanner.scan()
         XCTAssertEqual(try texts(.antigravity, "full").last, "完整版")
         XCTAssertEqual(try scanner.archiveChat(key(.antigravity, "full"))?.messages.last?.text, "完整版")
+        XCTAssertFalse(try scanner.hasChatSource(key(.antigravity, "full")))
+        XCTAssertTrue(try scanner.hasChatSource(key(.antigravity, "short")))
     }
 
     func testAntigravityPlanPrefixAndContinuedTitle() throws {
@@ -421,6 +428,20 @@ final class HistoryTests: XCTestCase {
         try append(JSONSerialization.data(withJSONObject: answer), to: partial)
         XCTAssertEqual(try scanner.scan().failedSources, 0)
         XCTAssertEqual(try texts(.gemini, "partial"), archived)
+        // 恰好截在完整的提问之后，或多轮时只坏了最后一个回答，也一样。
+        try jsonl(base + "partial.jsonl", [meta, user])
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "partial"), archived)
+        let later = [gemini("u3", "user", "第二问"), gemini("a3", "gemini", "第二答")]
+        try jsonl(base + "partial.jsonl", [meta, user, answer] + later)
+        _ = try scanner.scan()
+        let both = archived + ["第二问", "第二答"]
+        XCTAssertEqual(try texts(.gemini, "partial"), both)
+        try jsonl(base + "partial.jsonl", [meta, user, answer, later[0]])
+        try append(Data("{损坏\n".utf8), to: partial)
+        _ = try scanner.scan()
+        XCTAssertEqual(try texts(.gemini, "partial"), both)
+        XCTAssertEqual(try scanner.scan().writes, 0)
     }
 
     func testGrokCleansMessagesAndUpdatesSummary() throws {

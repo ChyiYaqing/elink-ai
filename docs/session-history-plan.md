@@ -90,7 +90,7 @@ history_uploads(provider, session_id, chunk, revision, hash)      本机上传�
   - Codex：`-s read-only -c approval_policy='"never"' -c features.hooks=false`
   - Antigravity：`--mode plan --sandbox`
   - Grok：`--permission-mode plan --sandbox read-only`
-  - Antigravity 和 Grok 没有关闭 hook 的参数，用户自己配置的 hook 仍会运行
+  - Antigravity 和 Grok 没有关闭 hook 的参数，用户自己配置的 hook 仍会运行。组织托管策略强制的 Claude hook 也关不掉
 - 提问内容通过标准输入或仅本人可读的临时文件传入，不放在命令行参数里。
 - 历史放在 `<elink-history>` 标签内，归档时去掉。新会话的 ID 从输出流取得，存入 `history_continuations`，因此不会被当作自动化会话排除。
 - 工作目录用原项目目录。目录在本机不存在时，让用户选择。

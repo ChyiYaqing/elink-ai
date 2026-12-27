@@ -305,15 +305,17 @@ final class HistoryScanner {
             let key = key(provider, draft.id)
             let origin = origins[key]
             let previous = try HistoryArchive.existing(db, for: key)
-            // Codex 投影可能还没追上已归档的 rollout，正文只是前缀时保留较长的归档。
-            if mayLag, let archived = previous?.messages, archived.count > draft.messages.count,
-               zip(archived, draft.messages).allSatisfy({ $0.role == $1.role && $0.text == $1.text }) { return }
+            // Codex 投影可能还没追上已归档的 rollout，日志也可能残缺。正文只是前缀时保留较长的归档。
+            if mayLag || draft.mayLag, let archived = previous?.messages, archived.count > draft.messages.count,
+               zip(archived, draft.messages).allSatisfy({ $0.role == $1.role && $0.text == $1.text }) {
+                return try checkpoint(changed)
+            }
             var conversation = draft.conversation(key: key, origin: origin, modified: modified)
             var remove: HistoryKey?
             if provider == .gemini, !draft.messages.contains(where: { $0.role == .assistant }) {
                 // Gemini 的回退可能撤销最后一个回答，整段会话随之不再符合导入条件。
                 conversation = nil
-                if previous != nil, !draft.incomplete { remove = key }
+                if previous != nil, !draft.mayLag { remove = key }
             }
             let messagesChanged = conversation?.messages != previous?.messages
             if !messagesChanged, conversation?.session == previous?.session { conversation = nil }
@@ -366,12 +368,7 @@ extension HistoryScanner {
                     switch key.provider {
                     case .claude: draft = try HistoryExtractors.claude(source.file, origin: origin)
                     case .antigravity:
-                        // 与定时扫描一致：完整版归档过，就不能再用截断版覆盖。
-                        // 目录枚举返回的路径可能已解析符号链接，因此只比较会话目录以下的部分。
-                        let full = "/brain/\(key.sessionID)/.system_generated/logs/transcript_full.jsonl"
-                        let truncated = try !source.file.path.hasSuffix(full)
-                            && HistoryArchive.sources(db).keys.contains { $0.hasSuffix(full) }
-                        draft = truncated ? nil : try HistoryExtractors.antigravity(source.file, id: key.sessionID, origin: origin)
+                        draft = try HistoryExtractors.antigravity(source.file, id: key.sessionID, origin: origin)
                     case .grok:
                         let summary = source.file.deletingLastPathComponent().appendingPathComponent("summary.json")
                         draft = try HistoryExtractors.grok(source.file, summary: summary, origin: origin)
@@ -392,7 +389,8 @@ extension HistoryScanner {
                     if let draft, draft.id == key.sessionID, HistorySource.read(source.file) == version {
                         // Codex 的 SQLite 进度仍由全量扫描提交，否则会跳过其他线程的更新。
                         try round.save(draft, provider: key.provider, modified: version.date,
-                                       changed: key.provider == .codex || key.provider == .grok ? [:] : [source.file.path: version])
+                                       changed: key.provider == .codex || key.provider == .grok ? [:] : [source.file.path: version],
+                                       mayLag: key.provider == .codex)
                     }
                 }
                 return (try HistoryArchive.existing(db, for: key), round.result)
@@ -427,7 +425,12 @@ extension HistoryScanner {
             })
         case .antigravity:
             let logs = home.appendingPathComponent(".gemini/antigravity-cli/brain/\(id)/.system_generated/logs")
-            file = existing(["transcript_full.jsonl", "transcript.jsonl"].map { logs.appendingPathComponent($0) })
+            if let full = existing([logs.appendingPathComponent("transcript_full.jsonl")]) { return ChatSource(file: full) }
+            // 与定时扫描一致：完整版归档过，就不能再用截断版，续聊改为带历史另开会话。
+            // 目录枚举返回的路径可能已解析符号链接，因此只比较会话目录以下的部分。
+            let suffix = "/brain/\(id)/.system_generated/logs/transcript_full.jsonl"
+            if try archive.read({ try HistoryArchive.sources($0) }).keys.contains(where: { $0.hasSuffix(suffix) }) { return nil }
+            file = existing([logs.appendingPathComponent("transcript.jsonl")])
         case .codex:
             let root = home.appendingPathComponent(".codex")
             let state = root.appendingPathComponent("state_5.sqlite")

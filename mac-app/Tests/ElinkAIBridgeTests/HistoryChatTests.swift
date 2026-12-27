@@ -174,7 +174,10 @@ final class HistoryChatTests: XCTestCase {
             if os.fork()==0:
                 os.setsid()
                 open('child','w').write(str(os.getpid()))
-                time.sleep(30)
+                end=time.monotonic()+30
+                while time.monotonic()<end:
+                    os.write(2, b'noise')
+                    time.sleep(.05)
                 os._exit(0)
             while not os.path.exists('child') or not open('child').read(): time.sleep(.01)
             """, in: root)
@@ -447,6 +450,11 @@ final class HistoryChatTests: XCTestCase {
                    "20 ttys001 01:00 codex resume \(idle)\n21 ?? 4-01:00:00 codex app-server"] {
             XCTAssertTrue(discovery.historyTerminalActive(HistoryKey(nodeID: "local", provider: .codex, sessionID: active),
                                                           modifiedAt: now, psOutput: ps, now: now, loadChunks: { _ in lock }))
+            // 句柄查询失败时，只放行服务进程启动前就没再改动的会话。
+            for (age, busy) in [(0.0, true), (400_000, false)] {
+                XCTAssertEqual(discovery.historyTerminalActive(HistoryKey(nodeID: "local", provider: .codex, sessionID: active),
+                    modifiedAt: now.addingTimeInterval(-age), psOutput: ps, now: now, loadChunks: { _ in [:] }), busy)
+            }
         }
     }
 

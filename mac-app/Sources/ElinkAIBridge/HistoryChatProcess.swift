@@ -195,10 +195,10 @@ final class HistoryChatProcess {
         defer { try? handle.close() }
         var buffer = [UInt8](repeating: 0, count: 65_536)
         while true {
-            // CLI 留下的常驻进程可能继承管道，永远等不到 EOF。CLI 退出后读空即结束。
+            // CLI 留下的常驻进程可能继承管道，永远等不到 EOF。CLI 退出后读空即结束，最多再读两秒。
             var state = pollfd(fd: handle.fileDescriptor, events: Int16(POLLIN), revents: 0)
             let ready = poll(&state, 1, 250)
-            if ready == 0, ended.value { return }
+            if let end = ended.time, ready == 0 || end.duration(to: .now) > .seconds(2) { return }
             if ready == 0 || (ready < 0 && errno == EINTR) { continue }
             let count = buffer.withUnsafeMutableBytes { Darwin.read(handle.fileDescriptor, $0.baseAddress, $0.count) }
             if count < 0, errno == EINTR { continue }
@@ -224,9 +224,9 @@ final class HistoryChatProcess {
 
     private final class Ended {
         private let lock = NSLock()
-        private var ended = false
-        var value: Bool { lock.holding { ended } }
-        func set() { lock.holding { ended = true } }
+        private var ended: ContinuousClock.Instant?
+        var time: ContinuousClock.Instant? { lock.holding { ended } }
+        func set() { lock.holding { ended = .now } }
     }
 
     private final class Diagnostics {
