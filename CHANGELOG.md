@@ -6,6 +6,19 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc14
+
+### Added
+
+- Sync conversation history between Macs signed in to the same Elink AI account,
+  then browse, search and continue any conversation on either Mac. It is off by
+  default: turn on **Sync conversation history** (`同步对话历史`) in Settings on
+  each Mac. A conversation uploads once it has been unchanged for 5 minutes.
+- Conversation text is end-to-end encrypted before it is uploaded, including any
+  keys you pasted into it. Turning the setting off deletes this Mac's cloud
+  copies and the history downloaded from other Macs, and keeps this Mac's own
+  history.
+
 ## 0.2.1-rc13
 
 ### Added
