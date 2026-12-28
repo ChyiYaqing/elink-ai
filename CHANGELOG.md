@@ -6,6 +6,20 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc15
+
+### Added
+
+- History shows which device a conversation came from: always in the open
+  conversation, and in the list once it holds conversations from more than one
+  device.
+
+### Fixed
+
+- Conversation titles in History no longer show shell prompts, leading skill
+  names or unreadable prompt icons in most cases. Only the displayed title
+  changes; the saved conversation stays as it was.
+
 ## 0.2.1-rc14
 
 ### Added
