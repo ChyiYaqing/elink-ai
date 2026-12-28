@@ -155,6 +155,7 @@ curl -fsS https://cloud.example.com/v1/health
 The previous stream-aware server can use the upgraded database directly
 because it only checks `sealed_bytes`, and the upgraded triggers keep history
 bytes in `history_bytes`, preserving the 20 MiB quota for usage and other streams.
+That server does not enforce the 100 MiB history limit.
 
 ### Roll back to a server without stream support
 

@@ -53,7 +53,7 @@ devices(account_id, id, name, token_hash, created_at, last_seen_at, PRIMARY KEY(
 records(account_id, record_id, revision, sealed, seq, stream, PRIMARY KEY(account_id, record_id))
 ```
 
-- `history_bytes` 统计 `history` 流的当前密文字节数，独享 100 MiB。未标记记录、`sessions` 和其他流共用 `sealed_bytes` 的 20 MiB，均按解码后的大小计算。升级时按实际记录回填，之后由触发器在同一事务内维护。批末任一配额超限，整批回滚并返回 `quota_exceeded`。
+- `history_bytes` 统计 `history` 流的当前密文字节数，独享 100 MiB。未标记记录、`sessions` 和其他流共用 `sealed_bytes` 的 20 MiB，均按解码后的大小计算。升级时按实际记录回填，之后由触发器在同一事务内维护。批末任一项超限且比批前增长，整批回滚并返回 `quota_exceeded`。
 - 账户内不单独删除记录，因此最新的 `seq` 始终保留在表中。写事务从该账户的最大 `seq` 开始分配序号。
 - `record_id = HMAC-SHA256(idKey, "usage\0机器\0日期\0服务商")`。服务器不知道某条记录属于哪天或哪家服务商。
 - 实时状态也是一条记录：`record_id = HMAC-SHA256(idKey, "live\0机器")`，`revision` 是毫秒时间戳。不另设接口。

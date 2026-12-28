@@ -227,7 +227,8 @@ markers.
 
 Conversation history uses the `history` stream. Clients request it with
 `"streams":["history"]` and use the same tagged-write endpoint after the server
-advertises `history`. As with sessions, pull from zero when first enabling it.
+advertises `history`. As with sessions, pull from zero when first enabling it,
+and keep requesting every enabled stream, such as `["sessions","history"]`.
 All streams share the account sequence.
 
 For usage, live status and agent session slots, the encrypted plaintext is
