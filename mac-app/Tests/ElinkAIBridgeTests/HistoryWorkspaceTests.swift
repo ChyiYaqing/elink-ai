@@ -423,6 +423,31 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testProjectSearchReportsFinalFocus() throws {
+        var focused: Bool?
+        let search = HistoryProjectSearch(query: .constant(""), theme: PanelTheme(.light, .graphite), up: {}, down: {},
+                                          submit: {}, close: {}, focusChanged: { focused = $0 })
+        let window = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 300, height: 60), styleMask: .titled, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        let host = NSHostingView(rootView: search)
+        window.contentView = host
+        host.layoutSubtreeIfNeeded()
+        func settle() { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        let field = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSearchField }.first)
+        let deadline = Date().addingTimeInterval(5)
+        while focused != true, Date() < deadline { settle() }
+        XCTAssertEqual(focused, true)
+        // 鼠标点回搜索框时，AppKit 会在字段编辑器仍活动时发出一次结束编辑。
+        field.delegate?.controlTextDidEndEditing?(Notification(name: NSControl.textDidEndEditingNotification, object: field))
+        settle()
+        XCTAssertNotNil(field.currentEditor())
+        XCTAssertEqual(focused, true)
+        window.makeFirstResponder(nil)
+        settle()
+        XCTAssertEqual(focused, false)
+    }
+
+    @MainActor
     func testHistoryScreenshotsWhenRequested() async throws {
         guard let path = ProcessInfo.processInfo.environment["ELINK_HISTORY_SHOT"], !path.isEmpty else {
             throw XCTSkip("需要设置 ELINK_HISTORY_SHOT")

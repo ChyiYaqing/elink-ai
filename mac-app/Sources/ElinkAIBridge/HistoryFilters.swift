@@ -266,7 +266,7 @@ struct HistoryChipLayout: Layout {
     }
 }
 
-private struct HistoryProjectSearch: NSViewRepresentable {
+struct HistoryProjectSearch: NSViewRepresentable {
     @Binding var query: String
     let theme: PanelTheme
     let up: () -> Void
@@ -279,7 +279,7 @@ private struct HistoryProjectSearch: NSViewRepresentable {
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = FocusedSearchField()
-        field.focused = { [weak coordinator = context.coordinator] in coordinator?.parent.focusChanged(true) }
+        field.focused = { [weak coordinator = context.coordinator, weak field] in coordinator?.reportFocus(of: field) }
         field.delegate = context.coordinator
         field.font = .systemFont(ofSize: 12)
         field.isBezeled = false
@@ -305,7 +305,12 @@ private struct HistoryProjectSearch: NSViewRepresentable {
             if let field = notification.object as? NSTextField { parent.query = field.stringValue }
         }
 
-        func controlTextDidEndEditing(_ notification: Notification) { parent.focusChanged(false) }
+        func controlTextDidEndEditing(_ notification: Notification) { reportFocus(of: notification.object as? NSControl) }
+
+        /// 点回搜索框时会先后收到得到焦点和结束编辑，等事件处理完再看最终状态。
+        func reportFocus(of field: NSControl?) {
+            DispatchQueue.main.async { [weak self, weak field] in self?.parent.focusChanged(field?.currentEditor() != nil) }
+        }
 
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
             guard !textView.hasMarkedText() else { return false }
