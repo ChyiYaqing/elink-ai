@@ -351,17 +351,29 @@ final class HistoryWorkspaceTests: XCTestCase {
         XCTAssertEqual(model.jump?.sequence, 1)
     }
 
+    func testFilterCountsFollowOtherFiltersButIgnoreTheirOwn() {
+        let sessions = [session("a", project: "/demo/x"), session("b", project: "/demo/y"),
+                        session("c", provider: .codex, project: "/demo/x"),
+                        session("d", provider: .codex, device: "mini", project: "/demo/x")]
+        let local = sessions[0].key.nodeID
+        let filter = HistoryWorkspaceModel.Filter(provider: .codex, nodeID: local)
+        XCTAssertEqual(filter.counts(sessions, for: \.provider) { $0.key.provider }, [.claude: 2, .codex: 1])
+        XCTAssertEqual(filter.counts(sessions, for: \.nodeID) { $0.key.nodeID }, [local: 1, "mini": 1])
+        XCTAssertEqual(filter.counts(sessions, for: \.project) { $0.projectDirectory }, ["/demo/x": 1])
+    }
+
     @MainActor
     func testProjectPopoverKeyboardKeepsNativeTabTraversal() throws {
         var filter = HistoryWorkspaceModel.Filter()
         var didClose = false
         let panel = HistoryFilterPanel(filter: Binding(get: { filter }, set: { filter = $0 }),
+                                       sessions: [session("one", project: "/demo/first"), session("two", project: "/demo/second")],
                                        providers: [.claude], devices: [],
                                        projects: HistoryFilterOption.projects(["/demo/first", "/demo/second"]),
                                        theme: PanelTheme(.light, .graphite), providerName: { $0.rawValue },
                                        close: { didClose = true })
         let host = NSHostingView(rootView: panel)
-        host.frame = NSRect(x: 0, y: 0, width: 268, height: 380)
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: 500)
         host.layoutSubtreeIfNeeded()
         let field = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSearchField }.first)
         let delegate = try XCTUnwrap(field.delegate)
@@ -407,12 +419,15 @@ final class HistoryWorkspaceTests: XCTestCase {
                 try save(host(model, size: NSSize(width: 1040, height: 820), scheme: scheme), as: name)
             }
             let projects = HistoryFilterOption.projects(HistoryFilterOption.recentProjectPaths(browser.allSessions))
-            let panel = HistoryFilterPanel(filter: .constant(filtered.filter), providers: [.claude, .codex, .grok],
-                                           devices: [.init(id: "local", title: "MacBook"), .init(id: "remote", title: "Mac mini 工作站")],
+            let panel = HistoryFilterPanel(filter: .constant(filtered.filter), sessions: browser.allSessions,
+                                           providers: [.antigravity, .claude, .codex, .gemini, .grok],
+                                           devices: [.init(id: "local", title: "MacBook", suffix: "本机", symbol: "laptopcomputer"),
+                                                     .init(id: "mini", title: "Mac mini 工作站", symbol: "desktopcomputer"),
+                                                     .init(id: "third", title: "someone-long-name’s MacBook Pro", symbol: "desktopcomputer")],
                                            projects: projects, theme: theme, providerName: { $0.rawValue.capitalized })
             let popover = NSHostingView(rootView: panel.environment(\.colorScheme, scheme))
             popover.appearance = NSAppearance(named: scheme == .dark ? .darkAqua : .aqua)
-            popover.frame = NSRect(x: 0, y: 0, width: 268, height: 380)
+            popover.frame = NSRect(x: 0, y: 0, width: 300, height: 500)
             popover.layoutSubtreeIfNeeded()
             try save(popover, as: "popover")
             func input(_ text: String, _ status: HistoryChatCoordinator.Availability = .ready(resume: true),

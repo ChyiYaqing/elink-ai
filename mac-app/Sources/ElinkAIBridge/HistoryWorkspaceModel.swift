@@ -15,6 +15,14 @@ final class HistoryWorkspaceModel: ObservableObject {
                 && (nodeID == nil || nodeID == session.key.nodeID)
                 && (project == nil || project == session.projectDirectory)
         }
+
+        /// 某一项各选项的对话数。其他筛选条件照常生效，这一项已选的值不计入。
+        func counts<Value: Hashable>(_ sessions: [HistorySession], for option: WritableKeyPath<Self, Value?>,
+                                     value: (HistorySession) -> Value?) -> [Value: Int] {
+            var others = self
+            others[keyPath: option] = nil
+            return sessions.filter(others.includes).compactMap(value).reduce(into: [:]) { $0[$1, default: 0] += 1 }
+        }
     }
 
     struct Row: Identifiable {

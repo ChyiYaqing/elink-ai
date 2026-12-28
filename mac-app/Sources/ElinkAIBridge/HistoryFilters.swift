@@ -6,6 +6,7 @@ struct HistoryFilterOption: Identifiable {
     let title: String
     var path: String? = nil
     var suffix: String? = nil
+    var symbol: String? = nil
 
     static func recentProjectPaths(_ sessions: [HistorySession]) -> [String] {
         var seen = Set<String>()
@@ -40,6 +41,7 @@ struct HistoryFilterOption: Identifiable {
 
 struct HistoryFilterPanel: View {
     @Binding var filter: HistoryWorkspaceModel.Filter
+    let sessions: [HistorySession]
     let providers: [HistoryProvider]
     let devices: [HistoryFilterOption]
     let projects: [HistoryFilterOption]
@@ -49,83 +51,102 @@ struct HistoryFilterPanel: View {
     @State private var query = ""
     @State private var cursor: String?
 
-    private var matches: [HistoryFilterOption] { projects.filter { $0.matches(query) } }
+    private var projectCounts: [String: Int] { filter.counts(sessions, for: \.project) { $0.projectDirectory } }
+
+    /// 其他筛选条件下没有对话的项目不列出，已选中的除外。
+    private var matches: [HistoryFilterOption] {
+        let counts = projectCounts
+        return projects.filter { $0.matches(query) && (counts[$0.id] != nil || $0.id == filter.project) }
+    }
 
     var body: some View {
-        ScrollView {
-            VStack(alignment: .leading, spacing: 8) {
-                HStack {
-                    Text(tr("筛选", "Filters")).font(.system(size: 13, weight: .semibold))
-                    Spacer()
-                    Button(tr("重置", "Reset")) { filter = .init() }
-                        .buttonStyle(.plain).foregroundStyle(theme.statusInfo).disabled(filter.count == 0).focusable(filter.count > 0)
-                }
-                heading(tr("服务商", "Provider"))
-                LazyVGrid(columns: [GridItem(.adaptive(minimum: 74), spacing: 4)], alignment: .leading, spacing: 4) {
-                    ForEach(providers, id: \.self) { provider in
-                        option(providerName(provider), selected: filter.provider == provider) {
-                            filter.provider = filter.provider == provider ? nil : provider
-                        }
-                    }
-                }
-                if devices.count > 1 {
-                    heading(tr("设备", "Device"))
-                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 110), spacing: 4)], alignment: .leading, spacing: 4) {
-                        ForEach(devices) { device in
-                            option(device.title, selected: filter.nodeID == device.id) {
-                                filter.nodeID = filter.nodeID == device.id ? nil : device.id
-                            }.help(device.title)
-                        }
-                    }
-                }
-                heading(tr("项目（\(projects.count)）", "Projects (\(projects.count))"))
-                HistoryProjectSearch(query: $query, theme: theme, up: { move(.up) }, down: { move(.down) },
-                                     submit: { if let id = cursor ?? matches.first?.id { toggleProject(id) } },
-                                     close: close)
-                    .frame(height: 24)
-                    .onChange(of: query) { _ in cursor = nil }
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(spacing: 2) {
-                            ForEach(matches) { project in
-                                Button { toggleProject(project.id) } label: {
-                                    HStack(spacing: 5) {
-                                        Image(systemName: "checkmark").opacity(filter.project == project.id ? 1 : 0)
-                                            .foregroundStyle(theme.statusInfo)
-                                            .accessibilityHidden(true)
-                                        Text(project.title).lineLimit(1).layoutPriority(1)
-                                        Spacer(minLength: 2)
-                                        if let suffix = project.suffix {
-                                            Text(suffix).lineLimit(1).truncationMode(.middle)
-                                                .foregroundStyle(theme.textSecondary)
-                                        }
-                                    }
-                                    .padding(.horizontal, 5)
-                                    .frame(height: 26)
-                                    .rowHighlight(theme, selected: cursor == project.id || filter.project == project.id)
-                                }
-                                .buttonStyle(WorkspaceButtonStyle())
-                                .focusable()
-                                .accessibilityAddTraits(filter.project == project.id ? .isSelected : [])
-                                .help(project.path ?? "")
-                                .id(project.id)
-                            }
-                        }
-                    }
-                    .frame(height: min(180, CGFloat(matches.count * 28)))
-                    .onChange(of: cursor) { if let id = $0 { proxy.scrollTo(id) } }
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(tr("筛选", "Filters")).font(.system(size: 13, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer()
+                if filter.count > 0 {
+                    Button(tr("全部清除", "Clear all")) { filter = .init() }
+                        .buttonStyle(WorkspaceButtonStyle()).foregroundStyle(theme.statusInfo).focusable()
                 }
             }
-            .padding(12)
+            .frame(height: 16)
+            providerSection
+            if devices.count > 1 { deviceSection }
+            projectSection
         }
-        .frame(width: 268)
-        .frame(maxHeight: 380)
+        .padding(14)
+        .frame(width: 300)
         .fixedSize(horizontal: false, vertical: true)
-        .font(.system(size: 11))
+        .font(.system(size: 12))
         .foregroundStyle(theme.textPrimary)
         .background(theme.sidebarBackground)
         .onExitCommand(perform: close)
         .onMoveCommand(perform: move)
+    }
+
+    private var providerSection: some View {
+        let counts = filter.counts(sessions, for: \.provider) { $0.key.provider }
+        return VStack(alignment: .leading, spacing: 6) {
+            heading(tr("服务商", "Provider"))
+            HistoryChipLayout {
+                ForEach(providers, id: \.self) { provider in
+                    chip(providerName(provider), count: counts[provider] ?? 0, selected: filter.provider == provider) {
+                        filter.provider = filter.provider == provider ? nil : provider
+                    }
+                }
+            }
+        }
+    }
+
+    private var deviceSection: some View {
+        let counts = filter.counts(sessions, for: \.nodeID) { $0.key.nodeID }
+        return VStack(alignment: .leading, spacing: 4) {
+            heading(tr("设备", "Device"))
+            VStack(spacing: 2) {
+                ForEach(devices) { device in
+                    row(device, count: counts[device.id] ?? 0, selected: filter.nodeID == device.id) {
+                        filter.nodeID = filter.nodeID == device.id ? nil : device.id
+                    }
+                }
+            }
+            .padding(.horizontal, -6)
+        }
+    }
+
+    private var projectSection: some View {
+        let counts = projectCounts
+        let matches = matches
+        return VStack(alignment: .leading, spacing: 6) {
+            heading(tr("项目", "Project"))
+            HistoryProjectSearch(query: $query, theme: theme, up: { move(.up) }, down: { move(.down) },
+                                 submit: { if let id = cursor ?? matches.first?.id { toggleProject(id) } },
+                                 close: close)
+                .padding(.horizontal, 6).frame(height: 28)
+                .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 7))
+                .onChange(of: query) { _ in cursor = nil }
+            ScrollViewReader { proxy in
+                ScrollView {
+                    LazyVStack(spacing: 2) {
+                        ForEach(matches) { project in
+                            row(project, count: counts[project.id] ?? 0, selected: filter.project == project.id) {
+                                toggleProject(project.id)
+                            }
+                            .id(project.id)
+                        }
+                    }
+                }
+                .onChange(of: cursor) { if let id = $0 { proxy.scrollTo(id) } }
+            }
+            // 高度只随项目总数变化，输入时弹窗不会跳动。
+            .frame(height: min(196, CGFloat(max(projects.count, 1) * 30)))
+            .overlay {
+                if matches.isEmpty {
+                    Text(tr("没有匹配的项目", "No matching projects")).foregroundStyle(theme.textSecondary)
+                }
+            }
+            .padding(.horizontal, -6)
+        }
     }
 
     private func move(_ direction: MoveCommandDirection) {
@@ -146,17 +167,65 @@ struct HistoryFilterPanel: View {
             .accessibilityAddTraits(.isHeader)
     }
 
-    private func option(_ label: String, selected: Bool, action: @escaping () -> Void) -> some View {
+    private func chip(_ label: String, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
         Button(action: action) {
-            Text(label).fontWeight(.medium).lineLimit(1)
-                .foregroundStyle(selected ? theme.statusInfo : theme.textPrimary)
-                .frame(maxWidth: .infinity).frame(height: 22)
-                .rowHighlight(theme, selected: selected, radius: 6)
+            HStack(spacing: 4) {
+                Text(label).fontWeight(.medium)
+                Text("\(count)").font(.system(size: 10)).monospacedDigit()
+                    .foregroundStyle(selected ? theme.statusInfo : theme.textSecondary)
+            }
+            .fixedSize()
+            .foregroundStyle(selected ? theme.statusInfo : theme.textPrimary)
+            .padding(.horizontal, 8).frame(height: 22)
+            .rowHighlight(theme, selected: selected, radius: 6)
+            .overlay(RoundedRectangle(cornerRadius: 6)
+                .strokeBorder(selected ? theme.statusInfo : theme.textSecondary.opacity(0.3)))
+            .opacity(count > 0 || selected ? 1 : 0.5)
         }
         .buttonStyle(WorkspaceButtonStyle())
         .focusable()
+        .accessibilityLabel(label)
+        .accessibilityValue(countLabel(count))
         .accessibilityAddTraits(selected ? .isSelected : [])
     }
+
+    private func row(_ option: HistoryFilterOption, count: Int, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 6) {
+                if let symbol = option.symbol {
+                    Image(systemName: symbol).font(.system(size: 11)).frame(width: 16)
+                        .foregroundStyle(selected ? theme.statusInfo : theme.textSecondary)
+                }
+                Text(option.title).lineLimit(1).layoutPriority(1)
+                    .foregroundStyle(selected ? theme.statusInfo : theme.textPrimary)
+                if let suffix = option.suffix {
+                    Text(suffix).font(.system(size: 10)).lineLimit(1).truncationMode(.middle)
+                        .foregroundStyle(theme.textSecondary)
+                }
+                Spacer(minLength: 4)
+                if selected {
+                    Image(systemName: "checkmark").font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(theme.statusInfo)
+                }
+                Text("\(count)").font(.system(size: 11)).monospacedDigit().fixedSize()
+                    .foregroundStyle(theme.textSecondary)
+            }
+            .padding(.horizontal, 6).frame(height: 28)
+            .rowHighlight(theme, selected: selected)
+            .background(cursor == option.id ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .opacity(count > 0 || selected ? 1 : 0.5)
+        }
+        .buttonStyle(WorkspaceButtonStyle())
+        .focusable()
+        .help(option.path ?? option.title)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel([option.title, option.suffix].compactMap { $0 }.joined(separator: ", "))
+        .accessibilityValue(countLabel(count))
+        .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+        .accessibilityAction(.default, action)
+    }
+
+    private func countLabel(_ count: Int) -> String { tr("\(count) 个对话", "\(count) conversations") }
 }
 
 
@@ -199,7 +268,10 @@ private struct HistoryProjectSearch: NSViewRepresentable {
     func makeNSView(context: Context) -> NSSearchField {
         let field = FocusedSearchField()
         field.delegate = context.coordinator
-        field.font = .systemFont(ofSize: 11)
+        field.font = .systemFont(ofSize: 12)
+        field.isBezeled = false
+        field.drawsBackground = false
+        field.focusRingType = .none
         field.placeholderString = tr("筛选项目…", "Find a project…")
         field.setAccessibilityLabel(field.placeholderString)
         return field
