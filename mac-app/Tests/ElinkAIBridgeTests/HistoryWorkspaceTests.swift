@@ -391,6 +391,38 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testReturnIgnoresCursorOnProjectHiddenByAnotherFilter() throws {
+        final class Box: ObservableObject { @Published var filter = HistoryWorkspaceModel.Filter() }
+        struct Host: View {
+            @ObservedObject var box: Box
+            let sessions: [HistorySession]
+            var body: some View {
+                HistoryFilterPanel(filter: $box.filter, sessions: sessions, providers: [.claude, .codex], devices: [],
+                                   projects: HistoryFilterOption.projects(["/demo/first", "/demo/second"]),
+                                   theme: PanelTheme(.light, .graphite), providerName: { $0.rawValue })
+            }
+        }
+        let box = Box()
+        let host = NSHostingView(rootView: Host(box: box, sessions: [
+            session("one", project: "/demo/first"), session("two", provider: .codex, project: "/demo/second")
+        ]))
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: 500)
+        host.layoutSubtreeIfNeeded()
+        let field = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSearchField }.first)
+        func command(_ selector: Selector) {
+            _ = field.delegate?.control?(field, textView: NSTextView(), doCommandBy: selector)
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+            host.layoutSubtreeIfNeeded()
+        }
+        command(#selector(NSResponder.moveDown(_:)))
+        box.filter.provider = .codex
+        RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        host.layoutSubtreeIfNeeded()
+        command(#selector(NSResponder.insertNewline(_:)))
+        XCTAssertEqual(box.filter.project, "/demo/second")
+    }
+
+    @MainActor
     func testHistoryScreenshotsWhenRequested() async throws {
         guard let path = ProcessInfo.processInfo.environment["ELINK_HISTORY_SHOT"], !path.isEmpty else {
             throw XCTSkip("需要设置 ELINK_HISTORY_SHOT")

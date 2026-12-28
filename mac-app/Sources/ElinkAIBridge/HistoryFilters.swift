@@ -50,6 +50,7 @@ struct HistoryFilterPanel: View {
     var close: () -> Void = {}
     @State private var query = ""
     @State private var cursor: String?
+    @State private var searchFocused = false
 
     private var projectCounts: [String: Int] { filter.counts(sessions, for: \.project) { $0.projectDirectory } }
 
@@ -120,10 +121,18 @@ struct HistoryFilterPanel: View {
         return VStack(alignment: .leading, spacing: 6) {
             heading(tr("项目", "Project"))
             HistoryProjectSearch(query: $query, theme: theme, up: { move(.up) }, down: { move(.down) },
-                                 submit: { if let id = cursor ?? matches.first?.id { toggleProject(id) } },
-                                 close: close)
+                                 submit: {
+                                     // 其他筛选条件变化后，光标所在的项目可能已不在列表里。
+                                     if let project = matches.first(where: { $0.id == cursor }) ?? matches.first {
+                                         toggleProject(project.id)
+                                     }
+                                 },
+                                 close: close, focusChanged: { searchFocused = $0 })
                 .padding(.horizontal, 6).frame(height: 28)
                 .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 7))
+                .overlay {
+                    if searchFocused { RoundedRectangle(cornerRadius: 7).strokeBorder(theme.statusInfo) }
+                }
                 .onChange(of: query) { _ in cursor = nil }
             ScrollViewReader { proxy in
                 ScrollView {
@@ -212,7 +221,9 @@ struct HistoryFilterPanel: View {
             }
             .padding(.horizontal, 6).frame(height: 28)
             .rowHighlight(theme, selected: selected)
-            .background(cursor == option.id ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                if cursor == option.id { RoundedRectangle(cornerRadius: 7).strokeBorder(theme.statusInfo.opacity(0.6)) }
+            }
             .opacity(count > 0 || selected ? 1 : 0.5)
         }
         .buttonStyle(WorkspaceButtonStyle())
@@ -262,11 +273,13 @@ private struct HistoryProjectSearch: NSViewRepresentable {
     let down: () -> Void
     let submit: () -> Void
     let close: () -> Void
+    let focusChanged: (Bool) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
 
     func makeNSView(context: Context) -> NSSearchField {
         let field = FocusedSearchField()
+        field.focused = { [weak coordinator = context.coordinator] in coordinator?.parent.focusChanged(true) }
         field.delegate = context.coordinator
         field.font = .systemFont(ofSize: 12)
         field.isBezeled = false
@@ -292,6 +305,8 @@ private struct HistoryProjectSearch: NSViewRepresentable {
             if let field = notification.object as? NSTextField { parent.query = field.stringValue }
         }
 
+        func controlTextDidEndEditing(_ notification: Notification) { parent.focusChanged(false) }
+
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
             guard !textView.hasMarkedText() else { return false }
             switch selector {
@@ -306,6 +321,14 @@ private struct HistoryProjectSearch: NSViewRepresentable {
     }
 
     private final class FocusedSearchField: NSSearchField {
+        var focused: () -> Void = {}
+
+        override func becomeFirstResponder() -> Bool {
+            let accepted = super.becomeFirstResponder()
+            if accepted { focused() }
+            return accepted
+        }
+
         override func viewDidMoveToWindow() {
             super.viewDidMoveToWindow()
             guard let window else { return }
