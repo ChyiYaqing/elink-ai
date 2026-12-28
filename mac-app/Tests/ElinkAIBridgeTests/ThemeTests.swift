@@ -134,6 +134,16 @@ final class ThemeTests: XCTestCase {
                             let ratio = Self.contrast(flatten(text, over: surface), surface)
                             XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(theme.rawValue) dark=\(dark) \(name)文字对比只有 \(ratio)")
                         }
+                        // 状态徽章：系统正文色压在状态色浅底上
+                        let label = dark ? Color.white.opacity(0.85) : Color.black.opacity(0.85)
+                        for (name, color) in [("健康", palette.statusHealthy), ("告警", palette.statusWarning),
+                                              ("超限", palette.statusCritical), ("进行中", palette.statusInfo)] {
+                            let ratio = {
+                                let fill = flatten(color.opacity(StateBadge.tint), over: surface)
+                                return Self.contrast(flatten(label, over: fill), fill)
+                            }()
+                            XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(theme.rawValue) dark=\(dark) \(name)徽章对比只有 \(ratio)")
+                        }
                     }
                 }
             }

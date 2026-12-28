@@ -372,7 +372,7 @@ struct LiveProviderStatus: View {
         if status.needsInput || status.state == "working" {
             let text = status.needsInput ? tr("等输入", "Needs Input") : tr("运行中", "Working")
             let dot = Circle().fill(status.needsInput ? theme.statusWarning : theme.statusHealthy).frame(width: 5, height: 5)
-            // 窄卡片放不下文字时只留状态点，不截成「Wo…」。
+            // 窄卡片放不下文字时换成图标，不截成「Wo…」；两种状态形状不同，不只靠颜色区分。
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 4) {
                     dot
@@ -381,7 +381,9 @@ struct LiveProviderStatus: View {
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                 }
-                dot
+                Image(systemName: status.needsInput ? "exclamationmark.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(status.needsInput ? theme.statusWarning : theme.statusHealthy)
             }
             .help(text)
             .accessibilityElement(children: .ignore)
@@ -778,7 +780,9 @@ struct UsageBar: View {
     }
 }
 
+/// 状态色只做底色，文字用正文色：状态色直接写字时，多个主题下都达不到 4.5:1。
 struct StateBadge: View {
+    static let tint = 0.18
     let text: String
     let color: Color
 
@@ -786,10 +790,10 @@ struct StateBadge: View {
         Text(text)
             .font(.system(size: 11, weight: .medium))
             .monospacedDigit()
-            .foregroundStyle(color)
+            .foregroundStyle(.primary)
             .padding(.horizontal, 8)
             .padding(.vertical, 2)
-            .background(color.opacity(0.10), in: Capsule())
+            .background(color.opacity(Self.tint), in: Capsule())
     }
 }
 

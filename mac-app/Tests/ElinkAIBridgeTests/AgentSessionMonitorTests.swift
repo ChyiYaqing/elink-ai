@@ -1759,8 +1759,9 @@ final class AgentSessionMonitorTests: XCTestCase {
     }
 
     func testRelativeTimeFormatting() {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
         UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.defaultsKey)
-        defer { UserDefaults.standard.removeObject(forKey: AppLanguage.defaultsKey) }
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
         let now = Date()
         XCTAssertEqual(AgentSessionsCard.relativeTime(now.addingTimeInterval(-5), now: now), "now")
         XCTAssertEqual(AgentSessionsCard.relativeTime(now.addingTimeInterval(-300), now: now), "5m")

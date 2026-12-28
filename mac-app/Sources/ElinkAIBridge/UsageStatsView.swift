@@ -373,7 +373,8 @@ enum UsageStats {
         let before = previous.reduce(0) { $0 + $1.total }
         guard before > 0, let start = previous.first?.id else { return nil }
         let covered = Set(rows.filter { $0.day <= start }.map(\.nodeID))
-        guard rows.allSatisfy({ covered.contains($0.nodeID) }) else { return nil }
+        // 只看参与两期合计的设备；很久没用过的设备不影响比较。
+        guard rows.allSatisfy({ $0.day < start || covered.contains($0.nodeID) }) else { return nil }
         return Double(current.reduce(0) { $0 + $1.total } - before) / Double(before)
     }
 

@@ -193,11 +193,11 @@ struct SessionDetailView: View {
                            detail: tr("最近响应均值", "Recent average"), valueColor: theme.textPrimary,
                            shortTitle: tr("速率", "Speed"), shortDetail: "tok/s", unit: " tok/s")
                 metricTile(title: tr("当前上下文", "Context"), value: ctxText,
-                           detail: activeMetrics.contextWindow == nil
+                           detail: activeMetrics.contextRatio == nil
                                ? Self.contextSubtext(activeMetrics) : tr("占窗口上限", "Of window limit"),
                            valueColor: Self.contextColor(activeMetrics, theme: theme),
                            shortTitle: tr("上下文", "Context"),
-                           shortDetail: activeMetrics.contextWindow == nil ? "—" : tr("已占用", "Used"))
+                           shortDetail: activeMetrics.contextRatio == nil ? "—" : tr("已占用", "Used"))
             }
             HStack(spacing: 8) {
                 metricTile(title: tr("缓存命中率", "Cache Hit"), value: cacheText,

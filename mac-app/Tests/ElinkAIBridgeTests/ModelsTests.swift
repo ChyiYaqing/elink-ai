@@ -1029,6 +1029,10 @@ final class ModelsTests: XCTestCase {
         newcomer.nodeID = "new"
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(13, 60), newcomer], range: .week, now: now),
                      "刚加入的设备没有上期记录")
+        var dormant = row(40, 60)
+        dormant.nodeID = "dormant"
+        XCTAssertEqual(UsageStats.trend(rows: [row(0, 100), row(13, 50), dormant], range: .week, now: now)!,
+                       1, accuracy: 0.0001, "很久没用的设备不影响比较")
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(400, 60)], range: .year, now: now))
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(1, 60)], range: .day, now: now))
     }
