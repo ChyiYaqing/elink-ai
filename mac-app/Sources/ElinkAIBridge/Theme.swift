@@ -101,12 +101,8 @@ protocol PanelPaletteSpec {
     var codexColor: Color { get }
     var geminiColor: Color { get }
 
-    /// 堆叠条按模型着色的色位，按顺序取用
-    var dataPalette: [Color] { get }
-    /// 设备身份色。与模型配色分开，落在不同视觉位置，不会互相冒充。
+    /// 设备身份色，只用在设备图标和占比徽章上。
     var devicePalette: [Color] { get }
-    /// Token 分类色，顺序对应 输入 / 输出 / 缓存读取 / 缓存写入 / 推理
-    var categoryPalette: [Color] { get }
 }
 
 extension PanelPaletteSpec {
@@ -134,8 +130,8 @@ struct GraphitePalette: PanelPaletteSpec {
     var glassBorder: Color { rgb(dark ? 0x2A2F3A : 0xE1E4EA) }
     var sidebarBackground: Color { rgb(dark ? 0x17191F : 0xF7F8FA) }
     var textPrimary: Color { rgb(dark ? 0xF2F4F8 : 0x111318) }
-    var textSecondary: Color { rgb(dark ? 0xA6AFC0 : 0x49505E) }
-    var textTertiary: Color { rgb(dark ? 0x7B8497 : 0x6D7586) }
+    var textSecondary: Color { rgb(dark ? 0xB4BCCB : 0x49505E) }
+    var textTertiary: Color { rgb(dark ? 0x9CA5B7 : 0x5C6474) }
     var progressTrack: Color { rgb(dark ? 0x282D37 : 0xE6E9EF) }
 
     var statusHealthy: Color { rgb(dark ? 0x65C69A : 0x176744) }
@@ -153,14 +149,8 @@ struct GraphitePalette: PanelPaletteSpec {
     var codexColor: Color { rgb(dark ? 0x61C7BF : 0x116B69) }
     var geminiColor: Color { rgb(dark ? 0x89A8FF : 0x3459B5) }
 
-    var dataPalette: [Color] {
-        [0xBD6A4B, 0x348983, 0x826DB8, 0x4779C4, 0xBC8B36, 0xB65E82, 0x698F58, 0x777F90].map(rgb)
-    }
     var devicePalette: [Color] {
         [0x526BB2, 0x2F8975, 0xB6753C, 0x905FA6, 0x4186A6, 0xB85668].map(rgb)
-    }
-    var categoryPalette: [Color] {
-        [0x507AC2, 0x39947D, 0x8970BD, 0xC08A3E, 0xC26360].map(rgb)
     }
 }
 
@@ -168,12 +158,11 @@ struct GraphitePalette: PanelPaletteSpec {
 
 /// 「和纸墨」的基础色板：暖白的纸与黑灰的墨，中间只有暖灰过渡，没有第三个色相。
 ///
-/// 六个值取自参考稿的 COLOR PALETTE。底色偏暖、文字中性是这套配色的关键：
+/// 五个值取自参考稿的 COLOR PALETTE。底色偏暖、文字中性是这套配色的关键：
 /// 纸带黄调、墨不带任何色偏，两者叠在一起才是纸墨而不是「灰蓝界面」。
 private enum Washi {
     static let ink = Color(red: 0.067, green: 0.067, blue: 0.067)    // #111111 墨
     static let sumi = Color(red: 0.200, green: 0.200, blue: 0.200)   // #333333 淡墨
-    static let stone = Color(red: 0.467, green: 0.467, blue: 0.467)  // #777777 石
     static let clay = Color(red: 0.745, green: 0.722, blue: 0.678)   // #BEB8AD 砂灰
     static let sand = Color(red: 0.902, green: 0.882, blue: 0.843)   // #E6E1D7 砂
     static let paper = Color(red: 0.965, green: 0.957, blue: 0.933)  // #F6F4EE 纸
@@ -203,8 +192,8 @@ struct WashiPalette: PanelPaletteSpec {
     var glassBackground: Color { dark ? Washi.sand.opacity(0.08) : .white.opacity(0.60) }
     var glassBorder: Color { dark ? Washi.clay.opacity(0.20) : Washi.clay.opacity(0.55) }
     var textPrimary: Color { dark ? Washi.paper.opacity(0.95) : Washi.ink }
-    var textSecondary: Color { dark ? Washi.sand.opacity(0.72) : Washi.sumi }
-    var textTertiary: Color { dark ? Washi.clay.opacity(0.55) : Washi.stone }
+    var textSecondary: Color { dark ? Washi.sand.opacity(0.92) : Washi.sumi }
+    var textTertiary: Color { dark ? Washi.sand.opacity(0.82) : Color(red: 0.36, green: 0.36, blue: 0.36) }
     var progressTrack: Color { dark ? Washi.clay.opacity(0.16) : Washi.clay.opacity(0.45) }
 
     /// 状态色是这套配色里仅有的三个色相，因此压到最低饱和：苔绿、山吹、弁柄。
@@ -250,19 +239,6 @@ struct WashiPalette: PanelPaletteSpec {
         dark ? Color(red: 0.56, green: 0.68, blue: 0.90) : Color(red: 0.25, green: 0.39, blue: 0.64)
     }
 
-    /// 八个色位排在一起要互相分得开，因此保留通用色轮的八个色相，只统一降到
-    /// 中明度低饱和——鲜艳的原色堆在纸底上会盖过内容，而堆叠条本身才是主角。
-    var dataPalette: [Color] {
-        [Color(red: 0.72, green: 0.40, blue: 0.28),  // 柿
-         Color(red: 0.28, green: 0.50, blue: 0.48),  // 青磁
-         Color(red: 0.48, green: 0.43, blue: 0.60),  // 藤
-         Color(red: 0.29, green: 0.40, blue: 0.56),  // 藍
-         Color(red: 0.72, green: 0.55, blue: 0.22),  // 山吹
-         Color(red: 0.68, green: 0.42, blue: 0.48),  // 梅
-         Color(red: 0.44, green: 0.54, blue: 0.34),  // 苔
-         Color(red: 0.55, green: 0.53, blue: 0.49)]  // 鼠
-    }
-
     var devicePalette: [Color] {
         [Color(red: 0.26, green: 0.34, blue: 0.52),  // 紺
          Color(red: 0.22, green: 0.47, blue: 0.42),  // 松
@@ -270,14 +246,6 @@ struct WashiPalette: PanelPaletteSpec {
          Color(red: 0.50, green: 0.40, blue: 0.62),  // 桔梗
          Color(red: 0.32, green: 0.52, blue: 0.62),  // 浅葱
          Color(red: 0.62, green: 0.32, blue: 0.38)]  // 蘇芳
-    }
-
-    var categoryPalette: [Color] {
-        [Color(red: 0.31, green: 0.44, blue: 0.62),
-         Color(red: 0.36, green: 0.53, blue: 0.38),
-         Color(red: 0.52, green: 0.44, blue: 0.64),
-         Color(red: 0.74, green: 0.54, blue: 0.24),
-         Color(red: 0.74, green: 0.38, blue: 0.30)]
     }
 }
 
@@ -300,8 +268,8 @@ struct VioletPalette: PanelPaletteSpec {
         dark ? .white.opacity(0.25) : Color(red: 0.55, green: 0.32, blue: 0.85).opacity(0.15)
     }
     var textPrimary: Color { dark ? .white.opacity(0.95) : Color(red: 0.15, green: 0.12, blue: 0.22) }
-    var textSecondary: Color { dark ? .white.opacity(0.70) : Color(red: 0.35, green: 0.32, blue: 0.42) }
-    var textTertiary: Color { dark ? .white.opacity(0.50) : Color(red: 0.55, green: 0.52, blue: 0.62) }
+    var textSecondary: Color { dark ? .white.opacity(0.85) : Color(red: 0.32, green: 0.29, blue: 0.39) }
+    var textTertiary: Color { dark ? .white.opacity(0.70) : Color(red: 0.42, green: 0.39, blue: 0.50) }
     var progressTrack: Color {
         dark ? .white.opacity(0.15) : Color(red: 0.38, green: 0.22, blue: 0.72).opacity(0.1)
     }
@@ -338,17 +306,6 @@ struct VioletPalette: PanelPaletteSpec {
         dark ? Color(red: 0.48, green: 0.72, blue: 1.00) : Color(red: 0.24, green: 0.50, blue: 0.92)
     }
 
-    var dataPalette: [Color] {
-        [Color(red: 0.98, green: 0.55, blue: 0.45),  // 珊瑚
-         Color(red: 0.30, green: 0.76, blue: 0.71),  // 青绿
-         Color(red: 0.58, green: 0.46, blue: 0.96),  // 紫
-         Color(red: 0.36, green: 0.62, blue: 0.98),  // 蓝
-         Color(red: 0.95, green: 0.68, blue: 0.28),  // 琥珀
-         Color(red: 0.90, green: 0.42, blue: 0.68),  // 粉
-         Color(red: 0.45, green: 0.80, blue: 0.38),  // 绿
-         Color(red: 0.62, green: 0.60, blue: 0.68)]  // 灰
-    }
-
     var devicePalette: [Color] {
         [Color(red: 0.35, green: 0.47, blue: 0.93),  // 靛蓝
          Color(red: 0.16, green: 0.68, blue: 0.60),  // 松绿
@@ -356,14 +313,6 @@ struct VioletPalette: PanelPaletteSpec {
          Color(red: 0.72, green: 0.33, blue: 0.82),  // 紫罗兰
          Color(red: 0.22, green: 0.60, blue: 0.86),  // 天蓝
          Color(red: 0.83, green: 0.35, blue: 0.53)]  // 玫红
-    }
-
-    var categoryPalette: [Color] {
-        [Color(red: 0.36, green: 0.62, blue: 0.98),
-         Color(red: 0.30, green: 0.76, blue: 0.55),
-         Color(red: 0.78, green: 0.38, blue: 0.92),
-         Color(red: 0.95, green: 0.60, blue: 0.25),
-         Color(red: 0.98, green: 0.38, blue: 0.45)]
     }
 }
 
@@ -459,6 +408,8 @@ struct PanelTheme {
     var selectionFill: Color { palette.selectionFill }
     var selectionForeground: Color { palette.selectionForeground }
     var controlHoverFill: Color { palette.controlHoverFill }
+    /// 导航里当前页的底色。用中性灰，把彩色留给分类图标。
+    var navigationFill: Color { textPrimary.opacity(dark ? 0.13 : 0.08) }
     var seriesColor: Color { palette.seriesColor }
 
     func statusColor(usedPercent: Double) -> Color {

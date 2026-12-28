@@ -24,7 +24,7 @@ struct CloudAccountView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 12) {
             account
             if cloud.busy {
                 ProgressView().controlSize(.small)
@@ -37,7 +37,7 @@ struct CloudAccountView: View {
     }
 
     private var account: some View {
-        VStack(alignment: .leading, spacing: 9) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
                 Label(cloud.email ?? "", systemImage: "lock.icloud.fill")
                     .font(.system(size: 13, weight: .medium))

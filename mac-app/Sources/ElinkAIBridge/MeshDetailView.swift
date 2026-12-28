@@ -126,15 +126,15 @@ struct MeshDetailView: View {
 
     var body: some View {
         let rows = self.rows
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             header(rows)
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     settings
                     legend
                     // 时间轴放在列表上方共享：每台用的都是同一个窗口，
                     // 各印一遍刻度只是把同一根轴抄十遍。
-                    axis
+                    axis.padding(.horizontal, layout == .regular ? 16 : 8)
                     if mesh.hosts.isEmpty {
                         Text(tr("等待第一份名册…", "Waiting for the first roster…"))
                             .font(.system(size: 11))
@@ -148,7 +148,7 @@ struct MeshDetailView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(layout == .regular ? 18 : 12)
+        .padding(layout == .regular ? 16 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { updateAutoReload() }
         .onDisappear { model.stopAutoReload() }
@@ -186,15 +186,14 @@ struct MeshDetailView: View {
                 if layout == .compact {
                     PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme,
                                action: onBack)
+                    Text(tr("Nebula 网络", "Nebula Overlay"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                } else if !rows.isEmpty {
+                    headline(rows)
                 }
-                Image(systemName: "network")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary)
-                Text(tr("Nebula 网络", "Nebula Overlay"))
-                    .font(.system(size: 13, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
                 Spacer()
-                if layout == .regular { spanPicker.frame(width: 210) }
+                if layout == .regular { spanPicker.fixedSize() }
                 PillButton(title: model.loading ? tr("加载中…", "Loading…") : tr("刷新", "Refresh"),
                            icon: "arrow.clockwise", theme: theme) {
                     Log.user("refresh nebula overlay history")
@@ -205,19 +204,13 @@ struct MeshDetailView: View {
             }
             if layout == .compact { spanPicker }
             // 这一句要在不滚动、不悬停的情况下把「什么时候有问题」答完
-            if !rows.isEmpty {
-                Text(MeshAnalysis.headline(rows.map(\.report), window: model.window))
-                    .font(.system(size: layout == .regular ? 14 : 10, weight: .semibold))
-                    .foregroundStyle(rows.contains { $0.report.fault >= .recovered }
-                        ? theme.statusWarning : theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            if layout == .compact && !rows.isEmpty { headline(rows) }
             Text(UsagePanelView.meshSubtitle(
                 total: mesh.hosts.count,
                 reachable: mesh.hosts.filter { $0.state == .online }.count,
                 updatedAt: mesh.updatedAt
             ))
-            .font(.system(size: 9, weight: .medium))
+            .font(.system(size: 11, weight: .medium))
             .foregroundStyle(theme.textTertiary)
             if !mesh.icmpAvailable {
                 notice(tr("无法打开 ICMP socket，本机可达性暂时测不了",
@@ -230,6 +223,14 @@ struct MeshDetailView: View {
         }
     }
 
+    private func headline(_ rows: [Row]) -> some View {
+        Text(MeshAnalysis.headline(rows.map(\.report), window: model.window))
+            .font(.system(size: layout == .regular ? 15 : 11, weight: .semibold))
+            .foregroundStyle(rows.contains { $0.report.fault >= .recovered }
+                ? theme.statusWarning : theme.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     var configureLighthouseButton: PillButton {
         PillButton(title: tr("配置 Lighthouse…", "Configure Lighthouse…"), icon: "gearshape.fill", theme: theme) {
             panel.onOpenSettings?(.network)
@@ -237,27 +238,27 @@ struct MeshDetailView: View {
     }
 
     private var settings: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             if let nat = UsagePanelView.clusterNatDetail(panel.natObservation,
                                                          unavailable: panel.natUnavailable) {
                 HStack(alignment: .top, spacing: 8) {
                     Text(tr("出口 NAT", "Egress NAT"))
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.textTertiary)
                         .frame(width: 62, alignment: .leading)
                     Text(nat)
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(theme.textSecondary)
                 }
             }
             HStack(spacing: 8) {
                 Text("Lighthouse")
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
                     .frame(width: 62, alignment: .leading)
                 let address = panel.lighthouseURL.trimmingCharacters(in: .whitespacesAndNewlines)
                 Text(address.isEmpty ? tr("未配置", "Not configured") : address)
-                    .font(.system(size: 10, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -266,17 +267,17 @@ struct MeshDetailView: View {
             }
             Text(tr("设备清单由跑着 elink-tui --headless 的 lighthouse 提供；留空则关闭本视图。",
                     "The roster comes from a lighthouse running elink-tui --headless; empty disables this view."))
-                .font(.system(size: 8, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
         }
-        .padding(layout == .regular ? 14 : 8)
+        .padding(layout == .regular ? 16 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .sectionCard(theme)
     }
 
     /// 图里三种标记各是什么意思。画法与图一致——图例和图不一致比没有图例更糟。
     private var legend: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             legendItem(tr("最快–最慢", "fastest–slowest"),
                        color: theme.seriesColor.opacity(theme.dark ? 0.38 : 0.28), height: 11)
             legendItem(tr("丢包", "some lost"), color: theme.statusWarning, height: 4)
@@ -284,7 +285,7 @@ struct MeshDetailView: View {
             HStack(spacing: 4) {
                 Rectangle().fill(.clear).frame(width: 4, height: 11)
                 Text(tr("空白 = 没有探测", "blank = not probed"))
-                    .font(.system(size: 8, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
             }
             Spacer()
@@ -298,14 +299,14 @@ struct MeshDetailView: View {
                 .frame(width: 4, height: height)
                 .frame(height: 11, alignment: .bottom)
             Text(text)
-                .font(.system(size: 8, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
         }
     }
 
     private func notice(_ text: String) -> some View {
         Text(text)
-            .font(.system(size: 9, weight: .medium))
+            .font(.system(size: 11, weight: .medium))
             .foregroundStyle(theme.statusWarning)
     }
 
@@ -358,7 +359,7 @@ struct MeshDetailView: View {
                               points: lighthouse, missing: missing)
             }
         }
-        .padding(layout == .regular ? 14 : 8)
+        .padding(layout == .regular ? 16 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .sectionCard(theme)
     }
@@ -368,7 +369,7 @@ struct MeshDetailView: View {
         // 440pt 宽放不下「名字 + overlay 地址 + 延迟 + 状态」一行，状态另起一行：
         // 它是四者里最长的，挤在一行会先把 overlay 地址截断
         return VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Circle()
                     .fill(stateColor(host))
                     .frame(width: 6, height: 6)
@@ -376,31 +377,36 @@ struct MeshDetailView: View {
                     .font(.system(size: 12, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
                 Text(host.overlay)
-                    .font(.system(size: 9, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                 Spacer()
+                if layout == .regular {
+                    StateBadge(text: UsagePanelView.meshStateText(host), color: stateColor(host)).lineLimit(1)
+                }
                 Text(host.latestRttUs.map { UsagePanelView.meshLatency(Int($0)) } ?? "—")
                     .font(.system(size: 11, weight: .semibold, design: .monospaced))
                     .foregroundStyle(theme.textPrimary)
                 Image(systemName: "chevron.right")
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textTertiary)
                     .rotationEffect(.degrees(open ? 90 : 0))
             }
-            HStack(spacing: 6) {
-                Text(UsagePanelView.meshStateText(host))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(stateColor(host))
+            HStack(spacing: 8) {
+                if layout == .compact {
+                    Text(UsagePanelView.meshStateText(host))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(stateColor(host))
+                }
                 // 折叠状态下这一句就是答案：不必展开、不必悬停、不必数格子
                 if let when = MeshAnalysis.outageText(row.report.outages,
                                                      window: model.window) {
                     Text(when)
-                        .font(.system(size: 9, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.statusWarning)
                 }
                 Spacer()
             }
-            .padding(.leading, 12)
+            .padding(.leading, 14)
         }
         .contentShape(Rectangle())
     }
@@ -417,11 +423,11 @@ struct MeshDetailView: View {
                                missing: String?) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
             if let missing {
                 Text(missing)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.statusWarning)
             } else {
                 MeshLatencyChart(points: points, window: model.window, theme: theme,
@@ -439,11 +445,11 @@ struct MeshDetailView: View {
                 if open { lighthouseOpen.remove(name) } else { lighthouseOpen.insert(name) }
             }
         } label: {
-            HStack(spacing: 3) {
-                Image(systemName: "chart.xyaxis.line").font(.system(size: 8, weight: .semibold))
+            HStack(spacing: 4) {
+                Image(systemName: "chart.xyaxis.line").font(.system(size: 11, weight: .semibold))
                 Text(open ? tr("收起 lighthouse 侧的延迟", "Hide latency from the lighthouse")
                           : tr("看 lighthouse 侧的延迟", "Show latency from the lighthouse"))
-                    .font(.system(size: 8, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
             }
             .foregroundStyle(theme.textTertiary)
             .contentShape(Rectangle())
@@ -462,14 +468,14 @@ struct MeshDetailView: View {
             // 标题和摘要各占一行：两者并排要 300pt 以上，440pt 的面板里摘要会被吃掉，
             // 而「三分之一探测没回来」正是这一段要说的话
             Text(title)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
             Text(UsagePanelView.meshHistorySummary(points: points, hovered: hovered[key]))
-                .font(.system(size: 9, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textTertiary)
             if let missing {
                 Text(missing)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.statusWarning)
                     .frame(height: 20, alignment: .leading)
             } else {
@@ -504,7 +510,7 @@ struct MeshDetailView: View {
         HStack(spacing: 0) {
             ForEach(Array(Self.axisLabels(window: model.window).enumerated()), id: \.offset) { item in
                 Text(item.element)
-                    .font(.system(size: 8, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                     .frame(maxWidth: .infinity,
                            alignment: item.offset == 0 ? .leading

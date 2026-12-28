@@ -58,7 +58,7 @@ enum AgentSessionsCard {
 
     static func relativeTime(_ date: Date, now: Date = Date()) -> String {
         let seconds = Int(now.timeIntervalSince(date))
-        if seconds < 60 { return "now" }
+        if seconds < 60 { return tr("刚刚", "now") }
         if seconds < 3600 { return "\(seconds / 60)m" }
         if seconds < 86_400 { return "\(seconds / 3600)h" }
         return "\(seconds / 86_400)d"

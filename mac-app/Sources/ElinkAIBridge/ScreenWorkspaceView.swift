@@ -36,7 +36,7 @@ struct ScreenWorkspaceView: View {
                 .frame(width: 300)
             }
         } else {
-            VStack(spacing: 14) {
+            VStack(spacing: 16) {
                 Image(systemName: "display").font(.largeTitle).foregroundStyle(theme.textTertiary)
                 Text(tr("屏幕连接已关闭", "Screen connection is off")).font(.headline)
                 Text(tr("在设置中启用设备连接，即可预览和刷新电子纸屏幕。",

@@ -33,9 +33,9 @@ struct OverviewWorkspaceView: View {
 
     private func dashboard(columns: Int) -> some View {
         ScrollView {
-            VStack(spacing: 14) {
-                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 12, alignment: .top),
-                                         count: columns)) {
+            VStack(spacing: 16) {
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: 16, alignment: .top),
+                                         count: columns), spacing: 16) {
                     ProviderCard(name: "Claude", pet: model.mascots.art(for: MascotProvider.claude), accent: PanelTheme.claudeColor(dark: theme.dark),
                                  status: model.claude, theme: theme, localAccount: model.localAccounts.claude.map {
                                      (tr("本机 Claude Code 配置", "Local Claude Code profile"), $0)
@@ -56,9 +56,9 @@ struct OverviewWorkspaceView: View {
                                      onOpenStats: nil)
                     }
                 }
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: 16) {
                     sessions
-                    VStack(spacing: 12) {
+                    VStack(spacing: 16) {
                         if model.deviceConnectionEnabled {
                             summary(.screen, subtitle: model.deviceSummary)
                         }
@@ -92,9 +92,8 @@ struct OverviewWorkspaceView: View {
             } else {
                 Text(AgentSessionsCard.subtitle(sessions: model.agentSessions)).font(.system(size: 12))
                 ForEach(model.agentSessions.prefix(6)) { session in
-                    PanelDivider(theme: theme)
                     Button { select(.sessions, sessionID: session.id) } label: {
-                        SessionSummaryRow(session: session, theme: theme).rowHighlight(theme)
+                        SessionSummaryRow(session: session, theme: theme).padding(12).listCard(theme)
                     }
                 }
             }
@@ -103,12 +102,12 @@ struct OverviewWorkspaceView: View {
         .foregroundStyle(theme.textSecondary)
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
+        .listSurface(theme)
     }
 
     private func summary(_ section: WorkspaceSection, subtitle: String) -> some View {
         Button { select(section) } label: {
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 heading(section)
                 if section == .screen {
                     ScreenPreview(image: model.previewImage, theme: theme)
@@ -125,8 +124,8 @@ struct OverviewWorkspaceView: View {
 
     private func heading(_ section: WorkspaceSection) -> some View {
         HStack {
-            Label(AppMenu.title(for: section), systemImage: section.symbol)
-                .font(.system(size: 14, weight: .semibold)).foregroundStyle(theme.textPrimary)
+            Label { Text(AppMenu.title(for: section)) } icon: { SectionIcon(section: section, theme: theme) }
+                .font(.system(size: 15, weight: .semibold)).foregroundStyle(theme.textPrimary)
             Spacer()
             Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(theme.textTertiary)
         }

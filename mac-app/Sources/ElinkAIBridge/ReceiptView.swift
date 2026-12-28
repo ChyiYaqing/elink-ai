@@ -391,9 +391,9 @@ struct ReceiptView: View {
     var body: some View {
         Group {
             if layout == .regular {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: 16) {
                     ScrollView {
-                        summary.padding(8)
+                        summary
                     }
                     .frame(width: 240)
                     GeometryReader { geo in stage(size: geo.size) }
@@ -409,7 +409,7 @@ struct ReceiptView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(layout == .regular ? 16 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { load() }
         .onDisappear {
@@ -426,8 +426,7 @@ struct ReceiptView: View {
     }
 
     private var summary: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label(ReceiptPaper.title(range), systemImage: "printer").font(.headline)
+        VStack(alignment: .leading, spacing: 16) {
             Picker(tr("时间范围", "Time range"), selection: $range) {
                 ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
             }
@@ -531,7 +530,7 @@ struct ReceiptView: View {
                 Spacer()
             }
         }
-        .font(.system(size: 9, weight: .medium))
+        .font(.system(size: 11, weight: .medium))
         .frame(height: layout == .compact ? 24 : nil)
     }
 
@@ -547,7 +546,7 @@ struct ReceiptView: View {
                 Text(tr("小票图片保存失败", "Couldn't save the receipt image"))
             }
         }
-        .font(.system(size: 9, weight: .medium))
+        .font(.system(size: 11, weight: .medium))
         .foregroundStyle(theme.textSecondary)
         .transition(.opacity)
     }
@@ -644,7 +643,7 @@ struct ReceiptView: View {
 
     private var shareLabel: some View {
         HStack(spacing: 4) {
-            Image(systemName: "square.and.arrow.up").font(.system(size: 9, weight: .semibold))
+            Image(systemName: "square.and.arrow.up").font(.system(size: 11, weight: .semibold))
             Text(tr("分享…", "Share…")).font(.system(size: 10, weight: .semibold, design: .rounded))
         }
         .foregroundStyle(theme.accentForeground)

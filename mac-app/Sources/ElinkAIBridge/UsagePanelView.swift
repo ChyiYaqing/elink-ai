@@ -370,14 +370,24 @@ struct LiveProviderStatus: View {
 
     var body: some View {
         if status.needsInput || status.state == "working" {
-            HStack(spacing: 4) {
-                Circle().fill(status.needsInput ? theme.statusWarning : theme.statusHealthy)
-                    .frame(width: 5, height: 5)
-                Text(status.needsInput ? tr("等输入", "Needs Input") : tr("运行中", "Working"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
+            let text = status.needsInput ? tr("等输入", "Needs Input") : tr("运行中", "Working")
+            let dot = Circle().fill(status.needsInput ? theme.statusWarning : theme.statusHealthy).frame(width: 5, height: 5)
+            // 窄卡片放不下文字时换成图标，不截成「Wo…」；两种状态形状不同，不只靠颜色区分。
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    dot
+                    Text(text)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                }
+                Image(systemName: status.needsInput ? "exclamationmark.circle.fill" : "play.circle.fill")
+                    .font(.system(size: 11))
+                    .foregroundStyle(status.needsInput ? theme.statusWarning : theme.statusHealthy)
             }
+            .help(text)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text)
         }
     }
 }
@@ -426,17 +436,17 @@ struct ProviderCard: View {
     var body: some View {
         Button { onOpenStats?() } label: {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     PixelPetView(art: pet, color: accent).frame(width: 24, height: 17)
-                    Text(name).font(.system(size: 14, weight: .semibold)).fixedSize()
+                    Text(name).font(.system(size: 15, weight: .semibold)).fixedSize()
                     if status.accounts?.isEmpty != false, let plan = status.quota.plan {
                         planBadge(plan)
                     }
                     Spacer(minLength: 0)
                     LiveProviderStatus(status: status, theme: theme)
-                    Image(systemName: "chevron.right")
-                        .foregroundStyle(theme.textTertiary)
-                        .opacity(hovering && onOpenStats != nil ? 1 : 0)
+                    if onOpenStats != nil {
+                        Image(systemName: "chevron.right").foregroundStyle(theme.textTertiary)
+                    }
                 }
                 if let localAccount, showsLocalAccountHeading {
                     accountHeading(localAccount.email, caption: localAccount.caption)
@@ -445,7 +455,7 @@ struct ProviderCard: View {
                     ForEach(accounts) { account in
                         let owner = UsagePresentation.QuotaOwner(account, among: accounts)
                         if account.id != accounts.first?.id { PanelDivider(theme: theme) }
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             accountHeading(owner.heading, caption: account.unidentified == true && localAccount != nil
                                            ? tr("额度归属未确认", "Quota owner unknown") : owner.identityCaption)
                             if let suffix = owner.headingSuffix {
@@ -480,7 +490,10 @@ struct ProviderCard: View {
                         HStack {
                             Text(usage.model).lineLimit(1).truncationMode(.middle)
                             Spacer()
-                            Text(UsageFormat.tokens(usage.tokens))
+                            // 成本区的 tokens 可能含其他设备，和本机用量不是一个数；只有上面写的就是本机总量时才省略。
+                            if status.modelUsageToday.count > 1 || cost?.isEmpty == false {
+                                Text(UsageFormat.tokens(usage.tokens))
+                            }
                         }
                         .foregroundStyle(theme.textTertiary)
                     }
@@ -489,8 +502,8 @@ struct ProviderCard: View {
             .font(.system(size: 11))
             .monospacedDigit()
             .foregroundStyle(theme.textPrimary)
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(hovering && onOpenStats != nil ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 10))
             .glassCard(theme)
             .contentShape(Rectangle())
@@ -510,9 +523,9 @@ struct ProviderCard: View {
 
     private func planBadge(_ plan: String) -> some View {
         Text(verbatim: plan)
-            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
             .foregroundStyle(accent)
-            .padding(.horizontal, 5)
+            .padding(.horizontal, 4)
             .padding(.vertical, 1.5)
             .background(accent.opacity(theme.dark ? 0.16 : 0.12), in: Capsule())
             .fixedSize()
@@ -525,21 +538,21 @@ struct ProviderCard: View {
         let primaryLabel = isFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary")
         if weeklyOnly, let percent = status.weekly.percent {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text("\(Int(percent))").font(.system(size: 26, weight: .semibold)).contentTransition(.numericText())
-                Text("%").font(.system(size: 14)).foregroundStyle(theme.textSecondary)
+                Text("\(Int(percent))").font(.system(size: 32, weight: .semibold)).contentTransition(.numericText())
+                Text("%").font(.system(size: 15)).foregroundStyle(theme.textSecondary)
                 Spacer(minLength: 3)
                 quotaTitle(tr("7 天", "7d"), owner: owner, primary: true)
             }
             UsageBar(percent: percent, theme: theme)
-            footnote(UsagePresentation.quotaResetText(status.weekly.resetMinutes))
+            primaryFootnote(UsagePresentation.quotaResetText(status.weekly.resetMinutes), status)
         } else if status.primary.percent != nil || (isPrimaryAccount && status.weekly.percent != nil) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(status.primary.percent.map { String(Int($0)) } ?? "—")
-                    .font(.system(size: 26, weight: .semibold))
+                    .font(.system(size: 32, weight: .semibold))
                     .monospacedDigit()
                     .contentTransition(.numericText())
                 if status.primary.percent != nil {
-                    Text("%").font(.system(size: 14)).foregroundStyle(theme.textSecondary)
+                    Text("%").font(.system(size: 15)).foregroundStyle(theme.textSecondary)
                 }
                 Spacer(minLength: 3)
                 quotaTitle(primaryLabel, owner: owner, primary: true)
@@ -547,15 +560,21 @@ struct ProviderCard: View {
             // 保持并排卡片的周额度基线一致。
             UsageBar(percent: status.primary.percent ?? 0, theme: theme)
                 .opacity(status.primary.percent == nil ? 0 : 1)
-            footnote(status.primary.percent == nil
-                     ? UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: isFiveHour)
-                     : UsagePresentation.quotaResetText(status.primary.resetMinutes))
+            primaryFootnote(status.primary.percent == nil
+                            ? UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: isFiveHour)
+                            : UsagePresentation.quotaResetText(status.primary.resetMinutes), status)
         } else if !status.quota.hasWindows || (status.weekly.percent == nil && status.error != nil) {
             let message = UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: isFiveHour)
             Text(message).foregroundStyle(status.error == nil ? theme.textTertiary : theme.statusWarning)
                 .lineLimit(2).help(message)
+            if let freshness = UsagePresentation.freshnessText(status) { footnote(freshness) }
         }
         if !weeklyOnly { secondaryWindow(tr("7 天", "7d"), status.weekly, owner: owner) }
+        // 主指标那一行没有出现时（账号只剩周额度或专属额度），数据年龄单独写一行。
+        if status.primary.percent == nil, status.quota.hasWindows, let freshness = UsagePresentation.freshnessText(status),
+           status.weekly.percent == nil ? status.error == nil : !weeklyOnly && !isPrimaryAccount {
+            footnote(freshness)
+        }
         ForEach(status.scopedLimits, id: \.id) { limit in
             secondaryWindow(limit.title, limit.window, owner: owner)
         }
@@ -566,22 +585,53 @@ struct ProviderCard: View {
             Text(notice.text).foregroundStyle(theme.statusWarning).lineLimit(2)
                 .help(status.error ?? notice.text)
         }
-        if let freshness = UsagePresentation.freshnessText(status) { footnote(freshness) }
+    }
+
+    /// 主指标下面一行：左边是重置时间，右边是数据年龄。放不下时分成两行。
+    private func primaryFootnote(_ text: String, _ status: AgentStatus) -> some View {
+        let freshness = UsagePresentation.freshnessText(status)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                footnote(text)
+                Spacer(minLength: 0)
+                if let freshness { footnote(freshness) }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                footnote(text)
+                if let freshness { footnote(freshness) }
+            }
+        }
     }
 
     @ViewBuilder
     private func secondaryWindow(_ title: String, _ window: UsageWindow, owner: UsagePresentation.QuotaOwner) -> some View {
         if let percent = window.percent {
-            HStack {
-                quotaTitle(title, owner: owner)
-                Spacer(minLength: 3)
-                Text("\(Int(percent))%")
+            VStack(alignment: .leading, spacing: 4) {
+                let reset = footnote(UsagePresentation.quotaResetText(window.resetMinutes))
+                let value = Text("\(Int(percent))%")
                     .font(.system(size: 12, weight: .semibold))
                     .monospacedDigit()
                     .contentTransition(.numericText())
+                    .fixedSize()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        quotaTitle(title, owner: owner)
+                        reset
+                        Spacer(minLength: 0)
+                        value
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            quotaTitle(title, owner: owner)
+                            Spacer(minLength: 4)
+                            value
+                        }
+                        reset
+                    }
+                }
+                UsageBar(percent: percent, theme: theme)
             }
-            UsageBar(percent: percent, theme: theme)
-            footnote(UsagePresentation.quotaResetText(window.resetMinutes))
+            .padding(.top, 4)
         }
     }
 
@@ -645,9 +695,9 @@ struct ProviderCard: View {
     /// 成本。是「同样的量走官方 API 要花多少」的折算，不是账单——订阅额度内
     /// 并不按 token 收费，措辞必须守住这个口径。
     private func costSection(_ cost: CostSummary) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             PanelDivider(theme: theme)
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Text(tr("成本", "Cost"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textPrimary)
@@ -670,7 +720,7 @@ struct ProviderCard: View {
     }
 
     private func costLine(_ label: String, cost: Double, tokens: Int) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 4) {
             Text("\(label):")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
@@ -730,7 +780,9 @@ struct UsageBar: View {
     }
 }
 
+/// 状态色只做底色，文字用正文色：状态色直接写字时，多个主题下都达不到 4.5:1。
 struct StateBadge: View {
+    static let tint = 0.18
     let text: String
     let color: Color
 
@@ -738,10 +790,10 @@ struct StateBadge: View {
         Text(text)
             .font(.system(size: 11, weight: .medium))
             .monospacedDigit()
-            .foregroundStyle(color)
-            .padding(.horizontal, 7)
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
             .padding(.vertical, 2)
-            .background(color.opacity(0.10), in: Capsule())
+            .background(color.opacity(Self.tint), in: Capsule())
     }
 }
 
@@ -757,8 +809,8 @@ struct PillButton: View {
                 Image(systemName: icon)
                 Text(title)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
             .controlSurface(theme)
         }
         .buttonStyle(WorkspaceButtonStyle())
@@ -807,11 +859,12 @@ private struct RowHighlight: ViewModifier {
     let theme: PanelTheme
     let selected: Bool
     let radius: CGFloat
+    let fill: Color
     @State private var hovering = false
 
     func body(content: Content) -> some View {
         content
-            .background(selected ? theme.selectionFill : hovering ? theme.controlHoverFill : .clear,
+            .background(selected ? fill : hovering ? theme.controlHoverFill : .clear,
                         in: RoundedRectangle(cornerRadius: radius))
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
@@ -827,11 +880,25 @@ extension View {
         modifier(BorderedSurface(theme: theme, radius: 8, fill: theme.glassBackground))
     }
 
+    /// 列表的浅灰外层，里面放 `glassCard` 的白色卡片。
+    func listSurface(_ theme: PanelTheme) -> some View {
+        background(theme.textPrimary.opacity(theme.dark ? 0.03 : 0.035), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// `listSurface` 里可点的一张卡片，选中时加强调色描边。
+    func listCard(_ theme: PanelTheme, selected: Bool = false) -> some View {
+        rowHighlight(theme, selected: selected, radius: 10)
+            .glassCard(theme)
+            .overlay(RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(theme.controlAccent.opacity(selected ? 0.6 : 0), lineWidth: 1).allowsHitTesting(false))
+    }
+
     func controlSurface(_ theme: PanelTheme, foreground: Color? = nil) -> some View {
         modifier(ControlSurface(theme: theme, foreground: foreground ?? theme.textPrimary))
     }
 
-    func rowHighlight(_ theme: PanelTheme, selected: Bool = false, radius: CGFloat = 7) -> some View {
-        modifier(RowHighlight(theme: theme, selected: selected, radius: radius))
+    func rowHighlight(_ theme: PanelTheme, selected: Bool = false, radius: CGFloat = 7,
+                      fill: Color? = nil) -> some View {
+        modifier(RowHighlight(theme: theme, selected: selected, radius: radius, fill: fill ?? theme.selectionFill))
     }
 }

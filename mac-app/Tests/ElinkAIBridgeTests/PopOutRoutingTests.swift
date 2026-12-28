@@ -619,7 +619,7 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertEqual(CompactPopoverView.headerSubtitle(totalTokens: -10, updatedText: fallback), fallback)
         let activeSubtitle = CompactPopoverView.headerSubtitle(totalTokens: 1_500_000, updatedText: fallback)
         XCTAssertTrue(activeSubtitle.contains("1.5M"))
-        XCTAssertTrue(activeSubtitle.contains("TOKENS"))
+        XCTAssertTrue(activeSubtitle.contains("tokens"))
     }
 
     func testTotalTokensTodayPreservesUncategorizedAndHigherCloudTotals() {

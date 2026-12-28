@@ -154,8 +154,8 @@ struct CompactPopoverView: View {
 
     static func headerSubtitle(totalTokens: Int, updatedText: String) -> String {
         if totalTokens > 0 {
-            return tr("今日 \(UsageFormat.tokens(totalTokens)) TOKENS",
-                      "\(UsageFormat.tokens(totalTokens)) TOKENS TODAY")
+            return tr("今日 \(UsageFormat.tokens(totalTokens)) tokens",
+                      "\(UsageFormat.tokens(totalTokens)) tokens today")
         }
         return updatedText
     }
@@ -177,14 +177,14 @@ struct CompactPopoverView: View {
 
     private func header(_ theme: PanelTheme) -> some View {
         let subtitle = Self.headerSubtitle(totalTokens: totalTokensToday, updatedText: model.updatedText)
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             if let logo = AppLogo.image {
                 Image(nsImage: logo).resizable().frame(width: 26, height: 26)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text("Elink AI").font(.system(size: 14, weight: .semibold, design: .monospaced))
+                Text("Elink AI").font(.system(size: 15, weight: .semibold))
                 Text(subtitle)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
                     .help(model.updatedText)
@@ -192,7 +192,7 @@ struct CompactPopoverView: View {
             Spacer(minLength: 0)
             headerRefreshButton(theme)
         }
-        .padding(.horizontal, 16).padding(.vertical, 11)
+        .padding(.horizontal, 16).padding(.vertical, 12)
     }
 
     private func headerRefreshButton(_ theme: PanelTheme) -> some View {
@@ -332,8 +332,8 @@ struct CompactPopoverView: View {
             // 用量统计页没有 Grok 的数据，改去总览
             if block.providerKey == "grok" { open(.overview) } else { open(.usage, provider: block.providerKey) }
         } label: {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 7) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
                     PixelPetView(art: block.pet, color: block.accent)
                         .frame(width: 18, height: 13)
                         .fixedSize()
@@ -350,9 +350,9 @@ struct CompactPopoverView: View {
                     }
                     if let plan = block.plan {
                         Text(verbatim: plan)
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(block.accent)
-                            .padding(.horizontal, 5)
+                            .padding(.horizontal, 4)
                             .padding(.vertical, 1.5)
                             .background(block.accent.opacity(theme.dark ? 0.16 : 0.12), in: Capsule())
                             .fixedSize()
@@ -363,19 +363,19 @@ struct CompactPopoverView: View {
                         LiveProviderStatus(status: block.providerStatus, theme: theme).fixedSize()
                     }
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.textTertiary)
                         .fixedSize()
                 }
                 if hasMetrics {
-                    VStack(alignment: .leading, spacing: 7) {
+                    VStack(alignment: .leading, spacing: 8) {
                         quotaMetrics(block.status, block.primaryLabel, theme, providerKey: block.providerKey)
                         if let extra = block.status.extraUsage {
-                            extraUsageMetric(extra, theme)
+                            extraUsageMetric(extra, theme, wide: !block.status.scopedLimits.isEmpty)
                         }
                         if let balance = block.status.creditBalance {
                             Text(tr("积分余额", "Credits") + " · " + UsageFormat.credits(balance))
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(theme.textTertiary)
                                 .lineLimit(1)
                         }
@@ -385,7 +385,7 @@ struct CompactPopoverView: View {
                 providerSummary(block.status, theme)
                 if let note = block.loginNote {
                     Text(verbatim: note)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(1)
                         .help(note)
@@ -400,30 +400,32 @@ struct CompactPopoverView: View {
     @ViewBuilder
     private func quotaMetrics(_ status: AgentStatus, _ primaryLabel: String, _ theme: PanelTheme,
                               providerKey: String) -> some View {
-        metric(primaryLabel, status.primary, theme)
-        metric("7d", status.weekly, theme,
+        // 同一账号里只要有带名字的额度，全部行都用宽标签，进度条才从同一条线开始。
+        let wide = !status.scopedLimits.isEmpty
+        metric(primaryLabel, status.primary, theme, wide: wide)
+        metric("7d", status.weekly, theme, wide: wide,
                paceFraction: Self.weeklyPaceFraction(resetMinutes: status.weekly.resetMinutes))
         ForEach(status.scopedLimits, id: \.id) { limit in
             let pace = Self.isWeeklyScopedLimit(limit, providerKey: providerKey)
                 ? Self.weeklyPaceFraction(resetMinutes: limit.window.resetMinutes)
                 : nil
-            metric(limit.title, limit.window, theme, scoped: true, paceFraction: pace)
+            metric(limit.title, limit.window, theme, wide: true, paceFraction: pace)
         }
     }
 
     @ViewBuilder
     private func metric(_ label: String, _ window: UsageWindow, _ theme: PanelTheme,
-                        scoped: Bool = false, paceFraction: Double? = nil) -> some View {
+                        wide: Bool = false, paceFraction: Double? = nil) -> some View {
         if let percent = window.percent {
-            HStack(spacing: 10) {
+            HStack(spacing: 12) {
                 Text(label)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
-                    .frame(width: scoped ? 124 : 50, alignment: .leading)
+                    .frame(width: wide ? 116 : 52, alignment: .leading)
                     .lineLimit(1)
                 UsageBar(percent: percent, theme: theme, paceFraction: paceFraction, showOriginDot: true)
                 Text(window.resetMinutes.map(MenuBarController.formatMinutes) ?? "—")
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                     .frame(width: 54, alignment: .trailing)
                     .lineLimit(1)
@@ -435,17 +437,17 @@ struct CompactPopoverView: View {
         }
     }
 
-    private func extraUsageMetric(_ extra: ExtraUsage, _ theme: PanelTheme) -> some View {
+    private func extraUsageMetric(_ extra: ExtraUsage, _ theme: PanelTheme, wide: Bool) -> some View {
         let pair = UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit)
-        return HStack(spacing: 10) {
+        return HStack(spacing: 12) {
             Text(tr("额外用量", "Extra"))
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textSecondary)
-                .frame(width: 50, alignment: .leading)
+                .frame(width: wide ? 116 : 52, alignment: .leading)
                 .lineLimit(1)
             UsageBar(percent: extra.percent, theme: theme, showOriginDot: true)
             Text(UsageFormat.amount(extra.used, unit: extra.unit, cents: true))
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textTertiary)
                 .lineLimit(1)
                 .frame(minWidth: 54, alignment: .trailing)
@@ -480,7 +482,7 @@ struct CompactPopoverView: View {
         let summary = Self.summary(status)
         if !summary.text.isEmpty {
             Text(summary.text)
-                .font(.system(size: 10.5))
+                .font(.system(size: 11))
                 .lineLimit(1)
                 .foregroundStyle(summary.warning ? theme.statusWarning : theme.textTertiary)
                 .help(summary.tooltip)
@@ -510,7 +512,7 @@ struct CompactPopoverView: View {
                 Button {
                     open(.sessions, sessionID: session.id, showAllSessions: !session.isLive)
                 } label: {
-                    HStack(spacing: 6) {
+                    HStack(spacing: 8) {
                         Circle().fill(session.needsYou ? theme.statusWarning
                                       : session.isLive ? theme.statusHealthy : theme.textTertiary)
                             .frame(width: 5, height: 5)
@@ -529,7 +531,7 @@ struct CompactPopoverView: View {
                             .foregroundStyle(theme.textTertiary).monospacedDigit().fixedSize()
                     }
                     .lineLimit(1)
-                    .padding(.vertical, 5)
+                    .padding(.vertical, 4)
                     .rowHighlight(theme)
                 }
             }
@@ -537,7 +539,7 @@ struct CompactPopoverView: View {
         .buttonStyle(.plain)
         .font(.system(size: 11, weight: .medium))
         .padding(.horizontal, 16)
-        .padding(.vertical, 10)
+        .padding(.vertical, 12)
     }
 
     static func meshHealth(configured: Bool, icmpAvailable: Bool, lighthouseReachable: Bool,
@@ -607,7 +609,7 @@ struct CompactPopoverView: View {
         let nebula = Self.meshHealth(configured: mesh.configured, icmpAvailable: mesh.icmpAvailable,
                                      lighthouseReachable: mesh.lighthouseReachable, hosts: mesh.hosts,
                                      updatedAt: mesh.updatedAt)
-        return HStack(spacing: 6) {
+        return HStack(spacing: 8) {
             healthItem("Nebula", nebula.value, nebula.healthy, .mesh, theme, tooltip: nebula.tooltip)
             if kiwi.configured {
                 let vps = Self.vpsHealth(configuredVeids: Set(model.vpsServers.map(\.veid)),
@@ -618,7 +620,7 @@ struct CompactPopoverView: View {
                 healthItem(tr("电子纸", "E-Paper"), model.deviceBadge, model.deviceHealthy, .screen, theme)
             }
         }
-        .padding(.horizontal, 16).padding(.vertical, 7)
+        .padding(.horizontal, 16).padding(.vertical, 8)
     }
 
     private func healthItem(_ title: String, _ value: String, _ healthy: Bool,
@@ -630,7 +632,7 @@ struct CompactPopoverView: View {
             }
             .font(.system(size: 11))
             .lineLimit(1)
-            .frame(maxWidth: .infinity, minHeight: 24)
+            .frame(maxWidth: .infinity, minHeight: 24, alignment: .leading)
             .rowHighlight(theme)
         }
         .buttonStyle(.plain)
@@ -645,7 +647,7 @@ struct CompactPopoverView: View {
                 Text(error).font(.system(size: 11)).foregroundStyle(theme.statusWarning).lineLimit(2)
             }
         }
-        .padding(.horizontal, 16).padding(.bottom, 10)
+        .padding(.horizontal, 16).padding(.bottom, 12)
     }
 
     private func deviceControls(_ theme: PanelTheme) -> some View {
@@ -676,12 +678,12 @@ struct CompactPopoverView: View {
 
     private func footer(_ theme: PanelTheme) -> some View {
         let title = tr("打开主窗口", "Open Main Window")
-        return HStack(spacing: 6) {
+        return HStack(spacing: 8) {
             Button { (onPopOut ?? model.onPopOut)?(nil) } label: {
                 Label(title, systemImage: "macwindow")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(.white)
-                    .padding(.horizontal, 16).padding(.vertical, 7)
+                    .padding(.horizontal, 16).padding(.vertical, 8)
                     .background(Self.mainWindowButtonTint(theme), in: RoundedRectangle(cornerRadius: 7))
             }
             .buttonStyle(WorkspaceButtonStyle())
@@ -690,7 +692,7 @@ struct CompactPopoverView: View {
             iconButton("gearshape", tr("设置", "Settings") + "  ⌘,", theme) { model.onOpenSettings?(nil) }
             iconButton("power", tr("退出 Elink AI", "Quit Elink AI"), theme) { model.onQuitApp?() }
         }
-        .padding(.horizontal, 16).padding(.vertical, 10)
+        .padding(.horizontal, 16).padding(.vertical, 12)
     }
 
     private func iconButton(_ icon: String, _ title: String, _ theme: PanelTheme,
