@@ -372,7 +372,8 @@ struct LiveProviderStatus: View {
         if status.needsInput || status.state == "working" {
             let text = status.needsInput ? tr("等输入", "Needs Input") : tr("运行中", "Working")
             let dot = Circle().fill(status.needsInput ? theme.statusWarning : theme.statusHealthy).frame(width: 5, height: 5)
-            // 窄卡片放不下文字时换成图标，不截成「Wo…」；两种状态形状不同，不只靠颜色区分。
+            // 窄卡片放不下文字时换成图标，不截成「Wo…」；两种状态靠形状区分，
+            // 颜色用次要文字色：状态色在浅色紫夜下达不到图标需要的 3:1。
             ViewThatFits(in: .horizontal) {
                 HStack(spacing: 4) {
                     dot
@@ -383,7 +384,7 @@ struct LiveProviderStatus: View {
                 }
                 Image(systemName: status.needsInput ? "exclamationmark.circle.fill" : "play.circle.fill")
                     .font(.system(size: 11))
-                    .foregroundStyle(status.needsInput ? theme.statusWarning : theme.statusHealthy)
+                    .foregroundStyle(theme.textSecondary)
             }
             .help(text)
             .accessibilityElement(children: .ignore)
