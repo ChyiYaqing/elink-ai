@@ -1952,7 +1952,9 @@ final class UsageStore {
 
     private func clearRemoteHistoryLocked(rewind: Bool = true) -> Bool {
         guard let node = clusterNodeID else { return true }
-        guard let db, let changed = try? HistorySync.clearRemote(db, localID: node) else { return false }
+        // 历史表可能因建表失败而缺失，不能因此无法重置用量游标或切换账户。
+        guard let db, (try? HistorySQLite.execute(db, HistoryArchive.schema + HistorySync.schema)) != nil,
+              let changed = try? HistorySync.clearRemote(db, localID: node) else { return false }
         return !rewind || !changed || setMetadataValueLocked("cloud_cursor", value: "0")
     }
 
@@ -1990,8 +1992,8 @@ final class UsageStore {
         DELETE FROM cloud_sessions;
         UPDATE history_uploads SET synced = 0;
         """
-        return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
-            && clearRemoteHistoryLocked(rewind: false)
+        return clearRemoteHistoryLocked(rewind: false)
+            && sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
             && setMetadataValueLocked("cloud_cursor", value: "0")
     }
 

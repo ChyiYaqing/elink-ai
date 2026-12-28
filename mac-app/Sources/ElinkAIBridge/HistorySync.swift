@@ -270,6 +270,7 @@ extension HistorySync {
         let key: HistoryKey
         let chunks: Int
         let revision: Int64
+        let synced: Bool
     }
 
     static func hasClears(_ db: OpaquePointer, owner: String, localID: String, enabled: Bool) throws -> Bool {
@@ -279,10 +280,10 @@ extension HistorySync {
     private static func candidatesToClear(_ db: OpaquePointer, owner: String, localID: String, enabled: Bool,
                                           limit: Int) throws -> [Candidate] {
         try HistorySQLite.query(db, """
-            SELECT u.provider, u.session_id, u.chunks, u.revision FROM history_uploads u
+            SELECT u.provider, u.session_id, u.chunks, u.revision, u.synced FROM history_uploads u
             LEFT JOIN history_sessions s ON s.node_id = ? AND s.provider = u.provider AND s.session_id = u.session_id
             WHERE u.owner = ? AND u.chunks > 0 AND (? = 0 OR s.session_id IS NULL)
-            ORDER BY u.provider, u.session_id LIMIT ?
+            ORDER BY u.synced DESC, u.provider, u.session_id LIMIT ?
             """, [.text(localID), .text(owner), .integer(enabled ? 1 : 0), .integer(Int64(limit))]) {
                 candidate($0, localID: localID)
             }.compactMap { $0 }
@@ -291,7 +292,7 @@ extension HistorySync {
     private static func candidate(_ row: HistorySQLite.Row, localID: String) -> Candidate? {
         guard let provider = row.text(0).flatMap(HistoryProvider.init(rawValue:)), let id = row.text(1) else { return nil }
         return Candidate(key: HistoryKey(nodeID: localID, provider: provider, sessionID: id),
-                         chunks: Int(row.integer(2)), revision: row.integer(3))
+                         chunks: Int(row.integer(2)), revision: row.integer(3), synced: row.integer(4) == 1)
     }
 
     static func prepare(_ db: OpaquePointer, owner: String, localID: String, enabled: Bool,
@@ -301,7 +302,7 @@ extension HistorySync {
         let now = Date().timeIntervalSince1970
         let clears = try candidatesToClear(db, owner: owner, localID: localID, enabled: enabled, limit: Int(limit))
         let uploads = enabled && allowUpload ? try HistorySQLite.query(db, """
-            SELECT s.provider, s.session_id, coalesce(u.chunks, 0), coalesce(u.revision, 0)
+            SELECT s.provider, s.session_id, coalesce(u.chunks, 0), coalesce(u.revision, 0), 0
             FROM history_sessions s
             LEFT JOIN history_uploads u ON u.owner = ? AND u.provider = s.provider AND u.session_id = s.session_id
             WHERE s.node_id = ? AND coalesce(u.synced, 0) = 0 AND s.updated_at < ?
@@ -321,6 +322,11 @@ extension HistorySync {
         }
 
         for candidate in candidates {
+            // 确认存在的副本单独成批，只会腾出空间。未知的块可能是新增，配额满时会让整批被拒绝。
+            if clearing, candidate.synced != candidates[0].synced {
+                result.more = true
+                break
+            }
             let key = candidate.key
             let compressed: Data?
             let revision: Int64

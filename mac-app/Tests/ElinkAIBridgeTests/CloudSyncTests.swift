@@ -1232,6 +1232,38 @@ extension CloudSyncTests {
         try store.writeHistory { try HistorySQLite.execute($0, "DROP TABLE history_uploads") }
         let client = sync(store, supportsHistory: true) { cursor, _ in CloudPage(cursor: cursor, records: [], hasMore: false) }
         _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        try store.resetCloudProgress(ifEpoch: store.clusterDataEpoch())
+        try store.writeHistory { try HistorySQLite.execute($0, "DROP TABLE history_uploads") }
+        let old = ClusterCredentials(nodeID: "a", nodeName: "a")
+        var active = old
+        active.cloud = .active(session)
+        try store.saveCloudCredentials(active, replacing: old)
+    }
+
+    func testConfirmedCopiesAreClearedBeforeUnknownOnesWhenFull() async throws {
+        let store = try historyStore("a")
+        try saveHistory(store, node: "a", id: "z-stored")
+        try store.setCloudHistorySyncEnabled(true)
+        var stored = Set<String>()
+        // 模拟配额已满：带有新增记录的批次整批拒绝
+        let client = sync(store, supportsHistory: true) { cursor, records in
+            let added = records.filter { !stored.contains($0.recordID) }.count
+            if stored.count > 0 && added > 0 { throw Rejection.quota }
+            stored.formUnion(records.map(\.recordID))
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        try saveHistory(store, node: "a", id: "a-lost", text: syntheticBody(100_000))
+        // 发送前已登记块数，请求没有到达服务端
+        try store.writeHistory {
+            try HistorySQLite.run($0, "INSERT INTO history_uploads SELECT owner, provider, 'a-lost', 3, revision, 0 FROM history_uploads", [])
+        }
+        try store.setCloudHistorySyncEnabled(false)
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        let left = try store.writeHistory {
+            try HistorySQLite.query($0, "SELECT session_id FROM history_uploads WHERE chunks > 0") { $0.text(0) ?? "" }
+        }
+        XCTAssertEqual(left, ["a-lost"], "确认存在的副本不能被未知的块挡住")
     }
 
     func testDeletedLocalHistoryIsClearedWhileSyncRemainsEnabled() async throws {
