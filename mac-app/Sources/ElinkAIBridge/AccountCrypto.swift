@@ -89,11 +89,14 @@ enum AccountCrypto {
         case usage(node: String, day: String, provider: String)
         case live(node: String)
         case session(node: String, slot: Int)
+        case history(node: String, provider: String, session: String, chunk: Int)
 
         fileprivate var name: String {
             switch self {
             case let .usage(node, day, provider): return ["usage", node, day, provider].joined(separator: "\0")
             case let .session(node, slot): return ["session", node, String(slot)].joined(separator: "\0")
+            case let .history(node, provider, session, chunk):
+                return ["history", node, provider, session, String(chunk)].joined(separator: "\0")
             case let .live(node): return ["live", node].joined(separator: "\0")
             }
         }

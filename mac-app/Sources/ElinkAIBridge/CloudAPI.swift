@@ -32,6 +32,22 @@ struct CloudRecord: Codable, Equatable {
     }
 }
 
+extension CloudRecord {
+    init(from decoder: Decoder) throws {
+        let values = try decoder.container(keyedBy: CodingKeys.self)
+        stream = try values.decodeIfPresent(String.self, forKey: .stream)
+        if stream == HistorySync.stream {
+            recordID = (try? values.decode(String.self, forKey: .recordID)) ?? ""
+            revision = (try? values.decode(Int64.self, forKey: .revision)) ?? 0
+            sealed = (try? values.decode(String.self, forKey: .sealed)) ?? ""
+        } else {
+            recordID = try values.decode(String.self, forKey: .recordID)
+            revision = try values.decode(Int64.self, forKey: .revision)
+            sealed = try values.decode(String.self, forKey: .sealed)
+        }
+    }
+}
+
 struct CloudPage: Decodable, Equatable {
     let cursor: Int64
     let records: [CloudRecord]

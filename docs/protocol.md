@@ -212,7 +212,9 @@ The optional plaintext record field `stream` names a stream (1–64 ASCII
 letters, digits, underscores or hyphens). A pull always includes untagged
 records and includes tagged records only for names in the optional request
 array `streams`. When that array is present, even if empty, the server
-advertises `supported_streams: ["sessions","history"]` in the response.
+advertises its supported streams in the response, for example
+`supported_streams: ["sessions","history"]`. A server that supports only
+Agent session sync advertises `["sessions"]`.
 Filtering precedes pagination. Unsubscribed records can leave gaps in the
 sequence and do not count toward the page limits or `has_more`.
 
@@ -225,26 +227,39 @@ old server from accepting tagged writes during a version change. On disabling
 sync, stop requesting sessions and clear published slots with encrypted empty
 markers.
 
-Conversation history uses the `history` stream. Clients request it with
-`"streams":["history"]` and use the same tagged-write endpoint after the server
-advertises `history`. As with sessions, pull from zero when first enabling it,
-and keep requesting every enabled stream, such as `["sessions","history"]`.
+Conversation history uses the `history` stream. Clients include `"history"`
+in `streams` and use the same tagged-write endpoint after the server advertises
+`history`. As with sessions, pull from zero when first enabling it, and keep
+requesting every enabled stream, such as `["sessions","history"]`.
 All streams share the account sequence.
 
-For usage, live status and agent session slots, the encrypted plaintext is
-UTF-8 JSON with one of the following outer keys.
+The encrypted plaintext is UTF-8 JSON with one of the following outer keys.
 
 | Plaintext shape | Record key input | Revision |
 | --- | --- | --- |
 | `{"usage":{"snapshot":…}}` | `usage\0<originNodeID>\0<day>\0<provider>` | The snapshot’s positive revision |
 | `{"live":{"status":…}}` | `live\0<nodeID>` | `observedAt` in milliseconds, rounded to the nearest integer |
 | `{"session":{"snapshot":…}}` | `session\0<nodeID>\0<slot>` | Snapshot time in milliseconds, as for live status |
+| `{"history":{"chunk":…}}` | `history\0<nodeID>\0<provider>\0<sessionID>\0<index>` | The greater of the previous upload revision plus one and the current Unix millisecond |
 
 Each `\0` denotes one zero byte. The nested fields match
 `ClusterUsageSnapshot` and `ClusterLiveStatus` from the direct sync protocol.
 A `ClusterSessionSnapshot` carries the device ID, name, slot (0–11),
 observation time and an optional session with recent conversation entries.
 Each sealed slot is at most 32 KiB.
+
+A history chunk carries `nodeID`, `provider`, `sessionID`, zero-based `index`,
+`count`, `revision` and Base64 `data`. Encode the entire conversation as JSON
+with `title`, optional `projectDirectory` and `model`, `startedAt`, `updatedAt`,
+optional `continuedFrom` (`nodeID` and `sessionID`), and `messages` (each with
+`seq`, `role`, optional `sentAt` and `text`). Use IEEE 754 Double Unix seconds
+and preserve message text bytes. Compress the JSON as a zlib stream and split it
+into 45,000-byte chunks, using the same revision and count for all content chunks.
+An empty `data` with `count: 0` clears that index. Clearing index zero deletes the
+conversation. Clearing only surplus indices after a shorter upload preserves it.
+A receiving Mac applies the conversation once every index for one revision is
+present. It skips invalid history records without rejecting other streams.
+
 Dates use Unix seconds with fractional precision. After decryption, recompute
 the record ID and revision from the payload before applying the page.
 

@@ -237,7 +237,7 @@ final class UsageStore {
             Self.createLinkTables(in: db)
             if let db {
                 do {
-                    try HistorySQLite.execute(db, HistoryArchive.schema)
+                    try HistorySQLite.execute(db, HistoryArchive.schema + HistorySync.schema)
                     try HistoryArchive.invalidateOldExtraction(in: db)
                 } catch {
                     Log.error("history tables setup failed", category: "storage")
@@ -252,9 +252,13 @@ final class UsageStore {
     var historyDatabasePath: String { databasePath }
 
     func writeHistory<T>(_ body: (OpaquePointer) throws -> T) throws -> T {
+        try writeHistoryWithNode { db, _ in try body(db) }
+    }
+
+    func writeHistoryWithNode<T>(_ body: (OpaquePointer, String?) throws -> T) throws -> T {
         try queue.sync {
             guard let db else { throw HistorySQLite.Failure(code: SQLITE_CANTOPEN) }
-            return try body(db)
+            return try body(db, clusterNodeID)
         }
     }
 
@@ -1909,8 +1913,9 @@ final class UsageStore {
             let generation = UUID().uuidString
             let saved = (same || migrating || resetRemoteRowsLocked(localNodeID: node))
                 && (!migrating || promoteOriginalsLocked(node))
-                && (same ? clearRemoteSessionsLocked() : clearCloudProgressLocked())
-                && (same || setMetadataValueLocked("cloud_session_sync", value: "0"))
+                && (same ? clearRemoteSessionsLocked() && clearRemoteHistoryLocked() : clearCloudProgressLocked())
+                && (same || (setMetadataValueLocked("cloud_session_sync", value: "0")
+                    && setMetadataValueLocked("cloud_history_sync", value: "0")))
                 && upsertCredentialsLocked(data)
                 && setMetadataValueLocked("cloud_generation", value: generation)
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
@@ -1918,6 +1923,7 @@ final class UsageStore {
             clusterDataEpochValue += 1
         }
         Self.protectDatabaseFiles(at: databasePath)
+        NotificationCenter.default.post(name: HistorySync.didChange, object: self)
     }
 
     // 旧版远端缓存可能和原件同版但缺少小时或分类明细。原件首次入云时必须胜出。
@@ -1940,16 +1946,38 @@ final class UsageStore {
         queue.sync { currentGenerationLocked() && metadataValueLocked("cloud_session_sync").value == "1" }
     }
 
+    var cloudHistorySyncEnabled: Bool {
+        queue.sync { currentGenerationLocked() && metadataValueLocked("cloud_history_sync").value == "1" }
+    }
+
+    private func clearRemoteHistoryLocked(rewind: Bool = true) -> Bool {
+        guard let node = clusterNodeID else { return true }
+        // 历史表可能因建表失败而缺失，不能因此无法重置用量游标或切换账户。
+        guard let db, (try? HistorySQLite.execute(db, HistoryArchive.schema + HistorySync.schema)) != nil,
+              let changed = try? HistorySync.clearRemote(db, localID: node) else { return false }
+        return !rewind || !changed || setMetadataValueLocked("cloud_cursor", value: "0")
+    }
+
     // 扩大订阅范围时从头补拉，保留用量确认。切换后旧请求和其他进程都不能再写回旧订阅的进度。
     func setCloudSessionSyncEnabled(_ enabled: Bool) throws {
+        try setCloudStreamEnabled(enabled, history: false)
+    }
+
+    func setCloudHistorySyncEnabled(_ enabled: Bool) throws {
+        try setCloudStreamEnabled(enabled, history: true)
+        if !enabled { NotificationCenter.default.post(name: HistorySync.didChange, object: self) }
+    }
+
+    private func setCloudStreamEnabled(_ enabled: Bool, history: Bool) throws {
         try queue.sync {
             guard db != nil, sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
                 throw Self.cloudStoreError
             }
             let generation = UUID().uuidString
             let saved = currentGenerationLocked()
-                && setMetadataValueLocked("cloud_session_sync", value: enabled ? "1" : "0")
-                && (enabled ? setMetadataValueLocked("cloud_cursor", value: "0") : clearRemoteSessionsLocked(rewind: false))
+                && setMetadataValueLocked(history ? "cloud_history_sync" : "cloud_session_sync", value: enabled ? "1" : "0")
+                && (enabled ? setMetadataValueLocked("cloud_cursor", value: "0")
+                    : (history ? clearRemoteHistoryLocked(rewind: false) : clearRemoteSessionsLocked(rewind: false)))
                 && setMetadataValueLocked("cloud_generation", value: generation)
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
             cloudGeneration = generation
@@ -1962,8 +1990,10 @@ final class UsageStore {
         DELETE FROM cloud_ack;
         DELETE FROM cloud_live;
         DELETE FROM cloud_sessions;
+        UPDATE history_uploads SET synced = 0;
         """
-        return sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
+        return clearRemoteHistoryLocked(rewind: false)
+            && sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
             && setMetadataValueLocked("cloud_cursor", value: "0")
     }
 
@@ -1976,10 +2006,11 @@ final class UsageStore {
             let saved = currentGenerationLocked() && clearCloudProgressLocked()
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
         }
+        NotificationCenter.default.post(name: HistorySync.didChange, object: self)
     }
 
     func cloudPending(ifEpoch epoch: Int) throws
-        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor], sessionsEnabled: Bool) {
+        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor], sessionsEnabled: Bool, historyEnabled: Bool) {
         try queue.sync {
             guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
             let result = metadataValueLocked("cloud_cursor")
@@ -1988,8 +2019,9 @@ final class UsageStore {
             }
             let descriptors = try manifestLocked(pendingOnly: true)
             let enabled = metadataValueLocked("cloud_session_sync")
-            guard enabled.succeeded, currentGenerationLocked() else { throw Self.cloudStoreError }
-            return (cursor, descriptors, enabled.value == "1")
+            let history = metadataValueLocked("cloud_history_sync")
+            guard enabled.succeeded, history.succeeded, currentGenerationLocked() else { throw Self.cloudStoreError }
+            return (cursor, descriptors, enabled.value == "1", history.value == "1")
         }
     }
 
@@ -2014,13 +2046,48 @@ final class UsageStore {
     func sessionSlots(for owner: CloudIdentity.Owner, ifEpoch epoch: Int) throws -> SessionSlots {
         try queue.sync {
             guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
-            let digest = ClusterCrypto.sha256(try ClusterCrypto.encoder.encode(owner))
-            let key = "cloud_session_slots_" + digest.base64EncodedString()
+            let key = "cloud_session_slots_" + (try Self.cloudOwnerDigest(owner))
             let stored = metadataValueLocked(key)
             guard stored.succeeded, currentGenerationLocked() else { throw Self.cloudStoreError }
             let states = try ClusterCrypto.decoder.decode(
                 [Int: ClusterSessionSnapshot.SlotState].self, from: Data((stored.value ?? "{}").utf8))
             return SessionSlots(metadataKey: key, states: states)
+        }
+    }
+
+    static func cloudOwnerDigest(_ owner: CloudIdentity.Owner) throws -> String {
+        ClusterCrypto.sha256(try ClusterCrypto.encoder.encode(owner)).base64EncodedString()
+    }
+
+    func hasHistoryClears(owner: String, enabled: Bool, ifEpoch epoch: Int) throws -> Bool {
+        try queue.sync {
+            guard let db, epoch == clusterDataEpochValue, currentGenerationLocked() else { throw Self.cloudStoreError }
+            guard let node = clusterNodeID else { return false }
+            return try HistorySync.hasClears(db, owner: owner, localID: node, enabled: enabled)
+        }
+    }
+
+    func prepareHistory(owner: String, enabled: Bool, allowUpload: Bool, continuing: HistorySync.Progress?,
+                        ifEpoch epoch: Int, append: (HistorySync.Chunk) throws -> Bool) throws -> HistorySync.Upload {
+        try queue.sync {
+            guard let db, epoch == clusterDataEpochValue, let node = clusterNodeID else { throw Self.cloudStoreError }
+            var upload = HistorySync.Upload()
+            _ = try HistorySQLite.transaction(db) {
+                guard currentGenerationLocked() else { throw Self.cloudStoreError }
+                upload = try HistorySync.prepare(db, owner: owner, localID: node, enabled: enabled,
+                                                 allowUpload: allowUpload, continuing: continuing, append: append)
+            }
+            return upload
+        }
+    }
+
+    func restoreHistoryUploads(_ previous: [HistorySync.Ack], ifEpoch epoch: Int) throws {
+        try queue.sync {
+            guard let db, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
+            _ = try HistorySQLite.transaction(db) {
+                guard currentGenerationLocked() else { throw Self.cloudStoreError }
+                try HistorySync.restore(previous, in: db)
+            }
         }
     }
 
@@ -2042,9 +2109,10 @@ final class UsageStore {
     func applyCloudPage(cursor: Int64, snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus],
                         sessions: [ClusterSessionSnapshot] = [],
                         sessionAck: SessionSlots? = nil,
+                        history: [HistorySync.Chunk] = [], historyAck: [HistorySync.Ack] = [],
                         acknowledged: [ClusterSnapshotDescriptor], ifEpoch epoch: Int) throws {
-        let changed = try queue.sync { () -> Bool in
-            guard db != nil, epoch == clusterDataEpochValue,
+        let (changed, historyChanged) = try queue.sync { () -> (Bool, Bool) in
+            guard let db, epoch == clusterDataEpochValue,
                   sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
                 throw Self.cloudStoreError
             }
@@ -2062,6 +2130,14 @@ final class UsageStore {
                 }
                 changed = true
             }
+            let historyChanged: Bool
+            do {
+                historyChanged = try clusterNodeID.map { try HistorySync.apply(history, to: db, localID: $0) } ?? false
+                try HistorySync.acknowledge(historyAck, in: db)
+            } catch {
+                _ = finishTransactionLocked(false)
+                throw error
+            }
             let saved = live.allSatisfy { status in
                 saveCloudLiveLocked(status) && upsertNodeLocked(ClusterNodeRecord(
                     nodeID: status.nodeID, name: status.nodeName, endpoint: nil,
@@ -2071,9 +2147,10 @@ final class UsageStore {
                 && acknowledgeLocked(acknowledged + received.map(\.descriptor))
                 && setMetadataValueLocked("cloud_cursor", value: String(cursor))
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
-            return changed
+            return (changed, historyChanged)
         }
         if changed { Self.notifyDataChanged() }
+        if historyChanged { NotificationCenter.default.post(name: HistorySync.didChange, object: self) }
     }
 
     private func saveCloudSessionLocked(_ snapshot: ClusterSessionSnapshot) -> Bool {
