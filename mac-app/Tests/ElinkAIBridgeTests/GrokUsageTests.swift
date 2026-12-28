@@ -3,6 +3,7 @@ import XCTest
 
 final class GrokUsageTests: XCTestCase {
     private var home: URL!
+    private lazy var planResponse = ok(#"{"planInfo":{"planName":"Premium"}}"#)
 
     override func setUpWithError() throws {
         home = FileManager.default.temporaryDirectory.appendingPathComponent("grok-\(UUID().uuidString)")
@@ -66,7 +67,7 @@ final class GrokUsageTests: XCTestCase {
                 guard ["cli-chat-proxy.grok.com", "api2.cursor.sh"].contains(request.url?.host) else { return nil }
                 lock.holding { requests.append(request) }
                 switch request.url?.lastPathComponent {
-                case "GetPlanInfo": return self.ok(#"{"planInfo":{"planName":"Premium"}}"#)
+                case "GetPlanInfo": return self.planResponse
                 case "GetMe": return self.ok(#"{"email":"me@example.com"}"#)
                 default: return response()
                 }
@@ -106,8 +107,8 @@ final class GrokUsageTests: XCTestCase {
                   to: "auth.json")
     }
 
-    private func cursorUsage(_ plan: String, days: Double = 7) -> String {
-        let end = Date().timeIntervalSince1970 + 86_400
+    private func cursorUsage(_ plan: String, days: Double = 7, endsIn: Double = 86_400) -> String {
+        let end = Date().timeIntervalSince1970 + endsIn
         return #"{"billingCycleStart":"\#(Int((end - days * 86_400) * 1000))","billingCycleEnd":"\#(Int(end * 1000))"\#(plan)}"#
     }
 
@@ -143,6 +144,65 @@ final class GrokUsageTests: XCTestCase {
             let usage = try XCTUnwrap(fetch(ok(cursorUsage(bad))).usage)
             XCTAssertNil(usage.weekly.percent, bad)
             XCTAssertNotNil(usage.error, bad)
+        }
+    }
+
+    func testRejectedXAILoginFallsBackToCursorInTheSameRefresh() throws {
+        try write(#"{"a":{"key":"cursor-tok","oidc_issuer":"https://cursor.com","user_id":"c-1","email":""},"b":{"key":"xai-tok","oidc_issuer":"https://auth.x.ai","user_id":"u-1"}}"#,
+                  to: "auth.json")
+        var responses = [UsageFetcher.HTTPOutcome(data: Data(), status: 401, retryAfter: nil),
+                         ok(cursorUsage(#","planUsage":{"totalPercentUsed":5}"#))]
+        let (fetcher, requests) = makeFetcher { responses.removeFirst() }
+        refresh(fetcher)
+        XCTAssertEqual(requests().prefix(2).map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer xai-tok", "Bearer cursor-tok"])
+        XCTAssertEqual(fetcher.grok?.weekly.percent, 5)
+        XCTAssertEqual(fetcher.grok?.accountEmail, "me@example.com", "登录文件里的空邮箱不能挡住查询")
+        XCTAssertNil(fetcher.grok?.error)
+    }
+
+    func testRateLimitOfOneLoginDoesNotHoldBackTheOther() throws {
+        try signIn(expiresIn: 3600)
+        var response = UsageFetcher.HTTPOutcome(data: Data(), status: 429, retryAfter: 1200)
+        var now = Date()
+        let (fetcher, _) = makeFetcher(now: { now }) { response }
+        refresh(fetcher)
+        now += 600
+        try signInWithCursor(expiresIn: 3600)
+        response = ok(cursorUsage(#","planUsage":{"totalPercentUsed":5}"#))
+        refresh(fetcher, force: false)
+        XCTAssertEqual(fetcher.grok?.weekly.percent, 5)
+    }
+
+    func testRateLimitedPlanLookupKeepsQuotaAndStopsCalling() throws {
+        try signInWithCursor(expiresIn: 3600)
+        planResponse = .init(data: Data(), status: 429, retryAfter: 1200)
+        var now = Date()
+        let (fetcher, requests) = makeFetcher(now: { now }) { self.ok(self.cursorUsage(#","planUsage":{"totalPercentUsed":5}"#)) }
+        refresh(fetcher)
+        XCTAssertEqual(requests().count, 2, "被限流后不再查邮箱")
+        XCTAssertEqual(fetcher.grok?.weekly.percent, 5)
+        XCTAssertNil(fetcher.grok?.error)
+        now += 600
+        refresh(fetcher, force: false)
+        XCTAssertEqual(requests().count, 2)
+        XCTAssertEqual(fetcher.grok?.weekly.percent, 5)
+        now += 1200
+        refresh(fetcher, force: false)
+        XCTAssertEqual(requests().count, 4, "等待结束后恢复查询")
+    }
+
+    func testFinishedCursorPeriodKeepsCachedQuota() throws {
+        try signInWithCursor(expiresIn: 3600)
+        var response = ok(cursorUsage(#","planUsage":{"totalPercentUsed":5}"#))
+        let (fetcher, _) = makeFetcher { response }
+        refresh(fetcher)
+        for bad in [cursorUsage(#","planUsage":{}"#, endsIn: -60),
+                    #"{"billingCycleStart":"0","billingCycleEnd":"1e300","planUsage":{}}"#,
+                    #"{"billingCycleStart":"0","billingCycleEnd":"inf","planUsage":{}}"#] {
+            response = ok(bad)
+            refresh(fetcher)
+            XCTAssertEqual(fetcher.grok?.weekly.percent, 5, bad)
+            XCTAssertNotNil(fetcher.grok?.error, bad)
         }
     }
 

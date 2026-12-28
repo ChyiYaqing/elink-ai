@@ -29,9 +29,10 @@ enum GrokUsage {
 
     // MARK: - 额度
 
-    static func login(in home: URL) -> Login? {
+    /// 按使用顺序排列：没过期的 xAI 登录、Cursor 登录、已过期的 xAI 登录。
+    static func logins(in home: URL) -> [Login] {
         guard let data = try? Data(contentsOf: home.appendingPathComponent("auth.json")),
-              let entries = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
+              let entries = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
         // 同一个文件里可能有 xAI、Cursor、企业 SSO 等多份登录，各自的 token 只能发给签发方
         func login(issuer: String, isCursor: Bool) -> Login? {
             let entry = entries.values.compactMap { $0 as? [String: Any] }.first { $0["oidc_issuer"] as? String == issuer }
@@ -40,8 +41,8 @@ enum GrokUsage {
                          userID: entry["user_id"] as? String, email: entry["email"] as? String, isCursor: isCursor)
         }
         let xai = login(issuer: "https://auth.x.ai", isCursor: false)
-        if let xai, xai.isValid { return xai }
-        return login(issuer: "https://cursor.com", isCursor: true) ?? xai
+        let cursor = login(issuer: "https://cursor.com", isCursor: true)
+        return (xai?.isValid == true ? [xai, cursor] : [cursor, xai]).compactMap { $0 }
     }
 
     static func request(token: String) -> URLRequest {
@@ -68,7 +69,9 @@ enum GrokUsage {
     static func cursorQuota(_ json: [String: Any], fetchedAt: Date) -> ProviderUsage? {
         guard let plan = json["planUsage"] as? [String: Any],
               let start = (json["billingCycleStart"] as? String).flatMap(Double.init),
-              let end = (json["billingCycleEnd"] as? String).flatMap(Double.init), end > start else { return nil }
+              let end = (json["billingCycleEnd"] as? String).flatMap(Double.init), end > start,
+              // 已结束或离谱的周期当作解析失败，保留缓存
+              end / 1000 > fetchedAt.timeIntervalSince1970, end / 1000 < fetchedAt.timeIntervalSince1970 + 400 * 86_400 else { return nil }
         return quota(["currentPeriod": ["type": end - start <= 8 * 86_400_000 ? "USAGE_PERIOD_TYPE_WEEKLY" : "USAGE_PERIOD_TYPE_MONTHLY",
                                         "end": ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: end / 1000))],
                       "creditUsagePercent": plan["totalPercentUsed"] ?? 0.0], fetchedAt: fetchedAt)
