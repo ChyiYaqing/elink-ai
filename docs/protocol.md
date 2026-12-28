@@ -227,7 +227,8 @@ markers.
 
 Conversation history uses the `history` stream. Clients request it with
 `"streams":["history"]` and use the same tagged-write endpoint after the server
-advertises `history`. All streams share the account sequence.
+advertises `history`. As with sessions, pull from zero when first enabling it.
+All streams share the account sequence.
 
 For usage, live status and agent session slots, the encrypted plaintext is
 UTF-8 JSON with one of the following outer keys.
@@ -277,6 +278,6 @@ accounts or after a reset that erases data.
 Invalid input, including a cursor outside zero through the current account
 sequence, returns HTTP 400 `invalid_request`. An invalid or revoked token
 returns HTTP 401 `unauthorized`. The two account quotas are independent. A
-batch whose final contents exceed either quota returns HTTP 413
+batch that grows either total beyond its quota returns HTTP 413
 `quota_exceeded`. A rejected batch writes
 no records and consumes no sequence numbers.

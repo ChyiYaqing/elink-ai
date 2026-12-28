@@ -367,6 +367,7 @@ impl Store {
         if !(0..=latest).contains(&cursor) {
             return Ok(SyncResult::InvalidCursor);
         }
+        let before = stored_bytes(&tx, account_id)?;
         let mut seq = latest;
         if !records.is_empty() {
             let mut upsert = tx.prepare_cached(
@@ -390,12 +391,12 @@ impl Store {
             }
         }
         if seq != latest {
-            let (sealed_bytes, history_bytes): (i64, i64) = tx.query_row(
-                "SELECT sealed_bytes, history_bytes FROM accounts WHERE id = ?",
-                [account_id],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )?;
-            if sealed_bytes > MAX_ACCOUNT_BYTES || history_bytes > MAX_HISTORY_BYTES {
+            // An account can already be over a limit after running on an older
+            // server. Only growth is refused, so the other quota keeps working.
+            let after = stored_bytes(&tx, account_id)?;
+            if (after.0 > MAX_ACCOUNT_BYTES && after.0 > before.0)
+                || (after.1 > MAX_HISTORY_BYTES && after.1 > before.1)
+            {
                 return Ok(SyncResult::QuotaExceeded);
             }
         }
@@ -507,6 +508,15 @@ impl Store {
             params![account_id, hash(auth_key)],
         )? > 0)
     }
+}
+
+/// Sealed bytes outside and inside the history stream.
+fn stored_bytes(tx: &Transaction<'_>, account_id: i64) -> Result<(i64, i64)> {
+    Ok(tx.query_row(
+        "SELECT sealed_bytes, history_bytes FROM accounts WHERE id = ?",
+        [account_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
 }
 
 fn sync_page(
@@ -835,6 +845,22 @@ mod tests {
                 store.sync(1, 1923, &[], &["history".to_owned(), "other".to_owned()])?,
                 SyncResult::Page { cursor: 1923, records, has_more: false } if records.is_empty()
             ));
+        }
+
+        // An older server does not enforce the history limit.
+        store.conn.execute(
+            "INSERT INTO records (account_id, record_id, revision, sealed, seq, stream)
+             VALUES (1, 'over', 1, zeroblob(64), 1924, 'history')",
+            [],
+        )?;
+        for (batch, allowed) in [
+            (record("usage", "", 2, 28), true),
+            (record("over", "history", 2, 32), true),
+            (record("over", "history", 3, 33), false),
+            (record("extra", "", 1, 28), false),
+        ] {
+            let result = store.sync(1, 1924, &[batch], &[])?;
+            assert_eq!(matches!(result, SyncResult::Page { .. }), allowed);
         }
         Ok(())
     }

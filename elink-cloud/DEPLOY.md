@@ -185,11 +185,12 @@ FROM rollback_seq
 WHERE records.account_id = rollback_seq.account_id
   AND records.seq = rollback_seq.legacy AND rollback_seq.legacy < rollback_seq.latest;
 DROP TABLE rollback_seq;
-UPDATE accounts SET (sealed_bytes, history_bytes) = (
-  SELECT COALESCE(SUM(length(sealed)) FILTER (WHERE stream != 'history'), 0),
-         COALESCE(SUM(length(sealed)) FILTER (WHERE stream = 'history'), 0)
+UPDATE accounts SET sealed_bytes = (
+  SELECT COALESCE(SUM(length(sealed)), 0)
   FROM records WHERE account_id = accounts.id
 );
+-- Omit this line for a snapshot taken before the history quota existed.
+UPDATE accounts SET history_bytes = 0;
 COMMIT;
 ```
 
