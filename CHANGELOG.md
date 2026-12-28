@@ -6,6 +6,28 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc16
+
+### Added
+
+- The Usage page shows how the last 7 or 30 days compare with the period before.
+  It appears once every device in use has records from that earlier period.
+
+### Changed
+
+- The macOS app has a refreshed layout: consistent spacing, one large number per
+  usage card, simpler charts, and matching cards for sessions, History, servers
+  and Nebula devices.
+- The sidebar groups Receipt under Usage and History under Agent Sessions, with
+  one set of icons and a neutral highlight for the current page.
+- The History filter panel is redesigned. It shows how many conversations each
+  choice has and lets you search projects.
+
+### Fixed
+
+- Small and grey text in the macOS app is larger and easier to read in every
+  theme, in light and dark mode.
+
 ## 0.2.1-rc15
 
 ### Added
