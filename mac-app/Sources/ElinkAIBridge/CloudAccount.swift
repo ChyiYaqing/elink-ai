@@ -32,6 +32,8 @@ final class CloudAccount: ObservableObject {
     @Published private(set) var lastSync: Date?
     @Published private(set) var sessionSyncEnabled = false
     @Published private(set) var sessionSyncWarning: String?
+    @Published private(set) var historySyncEnabled = false
+    @Published private(set) var historySyncWarning: String?
     @Published private(set) var syncErrorMessage: String?
     @Published private(set) var accountErrorMessage: String?
     @Published private(set) var devices: [CloudDevice] = []
@@ -59,6 +61,7 @@ final class CloudAccount: ObservableObject {
     private var periodic: Task<Void, Never>?
     private var pending: Task<Void, Never>?
     private var syncRequested = false
+    private let historyTransfer = HistorySync.Transfer()
     private var accountOperationID = 0
 
     init(store: UsageStore, credentials: ClusterCredentials, api: CloudAPI) {
@@ -66,6 +69,7 @@ final class CloudAccount: ObservableObject {
         self.api = api
         identity = credentials.cloud
         sessionSyncEnabled = credentials.cloud?.session != nil && store.cloudSessionSyncEnabled
+        historySyncEnabled = credentials.cloud?.session != nil && store.cloudHistorySyncEnabled
         deviceID = credentials.nodeID
         deviceName = String(credentials.nodeName.unicodeScalars.prefix(64))
         if sessionSyncEnabled { remoteSessions = store.cloudSessions() }
@@ -106,6 +110,8 @@ final class CloudAccount: ObservableObject {
         remoteSessions = []
         localSessions = nil
         identity = next
+        historySyncEnabled = signedIn && store.cloudHistorySyncEnabled
+        historySyncWarning = nil
         sessionSyncEnabled = signedIn && store.cloudSessionSyncEnabled
         sessionSyncWarning = nil
         devices = []
@@ -257,6 +263,19 @@ final class CloudAccount: ObservableObject {
         }
     }
 
+    @MainActor
+    func setHistorySyncEnabled(_ enabled: Bool) {
+        guard signedIn, enabled != historySyncEnabled, checkIdentity() else { return }
+        do {
+            try store.setCloudHistorySyncEnabled(enabled)
+            historySyncEnabled = enabled
+            historySyncWarning = nil
+            usageChanged()
+        } catch {
+            handle(error)
+        }
+    }
+
     @MainActor @discardableResult
     func syncNow() async -> Bool {
         guard let session = identity?.session, let manager, checkIdentity(sync: true) else { return false }
@@ -275,7 +294,7 @@ final class CloudAccount: ObservableObject {
         }
         do {
             let live = await manager.cloudLiveStatus()
-            let updates = try await CloudSync(store: store, api: api).run(
+            let updates = try await CloudSync(store: store, api: api, historyTransfer: historyTransfer).run(
                 session: session, epoch: epoch, live: live, sessions: localSessions)
             guard identity?.session == session, store.clusterDataEpoch() == epoch,
                   checkIdentity(sync: true) else { return false }
@@ -285,6 +304,15 @@ final class CloudAccount: ObservableObject {
                 ? tr("云空间不足，Agent 会话未同步。用量和在线状态已同步。",
                      "Cloud storage is full. Usage and live status synced, but Agent sessions didn’t.")
                 : nil
+            if updates.historyRequested && !updates.historySupported {
+                historySyncWarning = tr("云服务暂不支持对话历史同步", "The cloud service does not yet support conversation history sync.")
+            } else if historySyncEnabled && updates.historyQuotaExceeded {
+                historySyncWarning = tr("对话历史云空间不足，上传暂停一小时。",
+                                        "Conversation history storage is full. Uploads pause for one hour.")
+            } else {
+                historySyncWarning = nil
+            }
+            if updates.historyMore { usageChanged() }
             lastSync = Date()
             setError(nil, sync: true)
         } catch {

@@ -15,6 +15,7 @@ final class HistoryScanner {
     private let nodeID: String
     private let queue = DispatchQueue(label: "elink.history-scan", qos: .background)
     private var timer: DispatchSourceTimer?
+    private var cloudChanges: AnyCancellable?
     private var codexIndex: CodexIndex?
     private var attemptedContinuations: [HistoryKey: HistoryOrigin] = [:]
     private let fm = FileManager.default
@@ -23,6 +24,8 @@ final class HistoryScanner {
         self.archive = archive
         self.home = home
         self.nodeID = nodeID
+        cloudChanges = NotificationCenter.default.publisher(for: HistorySync.didChange, object: archive.store)
+            .sink { [weak self] _ in self?.announceChatArchive() }
     }
 
     deinit { timer?.cancel() }

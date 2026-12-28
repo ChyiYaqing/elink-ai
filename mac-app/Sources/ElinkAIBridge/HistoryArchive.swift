@@ -9,12 +9,12 @@ struct HistoryKey: Hashable {
     let provider: HistoryProvider
     let sessionID: String
 
-    fileprivate var bindings: [HistorySQLite.Value] {
+    var bindings: [HistorySQLite.Value] {
         [.text(nodeID), .text(provider.rawValue), .text(sessionID)]
     }
 }
 
-struct HistoryOrigin: Equatable {
+struct HistoryOrigin: Codable, Equatable {
     let nodeID: String
     let sessionID: String
 
@@ -24,7 +24,7 @@ struct HistoryOrigin: Equatable {
         return String(decoding: data, as: UTF8.self)
     }
 
-    fileprivate init?(encoded: String?) {
+    init?(encoded: String?) {
         guard let encoded, let parts = try? JSONDecoder().decode([String].self, from: Data(encoded.utf8)),
               parts.count == 2 else { return nil }
         self.init(nodeID: parts[0], sessionID: parts[1])
@@ -47,7 +47,7 @@ struct HistorySession: Equatable {
 }
 
 struct HistoryMessage: Equatable {
-    enum Role: String { case user, assistant }
+    enum Role: String, Codable { case user, assistant }
 
     let seq: Int
     let role: Role
@@ -266,14 +266,18 @@ struct HistoryArchive {
               removedSources: [String] = [], remove key: HistoryKey? = nil,
               replaceMessages: Bool = true) throws -> Int {
         guard conversation != nil || key != nil || !sources.isEmpty || !removedSources.isEmpty else { return 0 }
-        return try store.writeHistory { db in
+        return try store.writeHistoryWithNode { db, localID in
             try HistorySQLite.transaction(db) {
-                if let conversation { try Self.replace(conversation, in: db, replaceMessages: replaceMessages) }
+                if let conversation {
+                    let key = conversation.session.key
+                    try Self.replace(HistorySync.Body(conversation), key: key, in: db, replaceMessages: replaceMessages)
+                    if key.nodeID == localID { try HistorySync.markEdited(db, key: key) }
+                }
                 if let key {
-                    try Self.deleteMessages(db, key: key)
-                    try HistorySQLite.run(db, """
-                        DELETE FROM history_sessions WHERE node_id = ? AND provider = ? AND session_id = ?
-                        """, key.bindings)
+                    try Self.delete(db, key: key)
+                    if key.nodeID == localID, key != conversation?.session.key {
+                        try HistorySync.markEdited(db, key: key)
+                    }
                 }
                 for (path, source) in sources {
                     try HistorySQLite.run(db, """
@@ -290,7 +294,7 @@ struct HistoryArchive {
         }
     }
 
-    private static let sessionColumns = """
+    static let sessionColumns = """
         s.node_id, s.provider, s.session_id, s.title, s.project_dir, s.model, s.started_at, s.updated_at, s.continued_from
         """
 
@@ -336,10 +340,16 @@ struct HistoryArchive {
             """, key.bindings)
     }
 
-    private static func replace(_ conversation: Conversation, in db: OpaquePointer, replaceMessages: Bool) throws {
-        let session = conversation.session
-        let key = session.key
-        let origin = try session.continuedFrom?.encode()
+    static func delete(_ db: OpaquePointer, key: HistoryKey) throws {
+        try deleteMessages(db, key: key)
+        try HistorySQLite.run(db, """
+            DELETE FROM history_sessions WHERE node_id = ? AND provider = ? AND session_id = ?
+            """, key.bindings)
+    }
+
+    static func replace(_ body: HistorySync.Body, key: HistoryKey, in db: OpaquePointer,
+                        replaceMessages: Bool = true) throws {
+        let origin = try body.continuedFrom?.encode()
         try HistorySQLite.run(db, """
             INSERT INTO history_sessions
             (node_id, provider, session_id, title, project_dir, model, started_at, updated_at, continued_from)
@@ -347,17 +357,17 @@ struct HistoryArchive {
             ON CONFLICT(node_id, provider, session_id) DO UPDATE SET title = excluded.title,
                 project_dir = excluded.project_dir, model = excluded.model, started_at = excluded.started_at,
                 updated_at = excluded.updated_at, continued_from = excluded.continued_from
-            """, key.bindings + [.text(session.title), .text(session.projectDirectory), .text(session.model),
-                                 .date(session.startedAt), .date(session.updatedAt), .text(origin)])
+            """, key.bindings + [.text(body.title), .text(body.projectDirectory), .text(body.model),
+                                 .real(body.startedAt), .real(body.updatedAt), .text(origin)])
         guard replaceMessages else { return }
         try deleteMessages(db, key: key)
         try HistorySQLite.statement(db, """
             INSERT INTO history_messages (node_id, provider, session_id, seq, role, sent_at, text)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """) { statement in
-            for message in conversation.messages {
+            for message in body.messages {
                 try HistorySQLite.run(statement, key.bindings + [.integer(Int64(message.seq)),
-                    .text(message.role.rawValue), .date(message.sentAt), .text(message.text)])
+                    .text(message.role.rawValue), message.sentAt.map(HistorySQLite.Value.real) ?? .null, .text(message.text)])
             }
         }
     }

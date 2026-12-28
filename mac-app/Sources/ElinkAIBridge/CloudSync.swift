@@ -3,25 +3,32 @@ import Foundation
 struct CloudSync {
     let store: UsageStore
     let api: CloudAPI
+    var historyTransfer = HistorySync.Transfer()
 
     struct Result {
         var live: [ClusterLiveStatus] = []
         var sessionQuotaExceeded = false
+        var historySupported = false
+        var historyRequested = false
+        var historyQuotaExceeded = false
+        var historyMore = false
     }
 
     func run(session: CloudSession, epoch: Int, live: ClusterLiveStatus?,
              sessions: [AgentSession]? = nil) async throws -> Result {
+        var historySent = false
         do {
-            return try await attempt(session: session, epoch: epoch, live: live, sessions: sessions)
+            return try await attempt(session: session, epoch: epoch, live: live, sessions: sessions, historySent: &historySent)
         } catch CloudAPIError.invalidCursor {
             try Task.checkCancellation()
             try store.resetCloudProgress(ifEpoch: epoch)
-            return try await attempt(session: session, epoch: epoch, live: live, sessions: sessions)
+            historyTransfer.advance(nil, epoch: epoch)
+            return try await attempt(session: session, epoch: epoch, live: live, sessions: sessions, historySent: &historySent)
         }
     }
 
     private func attempt(session: CloudSession, epoch: Int, live: ClusterLiveStatus?,
-                         sessions: [AgentSession]?) async throws -> Result {
+                         sessions: [AgentSession]?, historySent: inout Bool) async throws -> Result {
         let cipher = try AccountCrypto.RecordCipher(session.secret)
         let pending = try store.cloudPending(ifEpoch: epoch)
         var cursor = pending.cursor
@@ -32,7 +39,11 @@ struct CloudSync {
         let indices = 0..<ClusterSessionSnapshot.slotCount
         let clearing = !pending.sessionsEnabled && live != nil
             && indices.contains { previous.states[$0]?.content != .confirmedEmpty }
-        var streams: [String]? = pending.sessionsEnabled ? ["sessions"] : (clearing ? [] : nil)
+        let historyOwner = try UsageStore.cloudOwnerDigest(owner)
+        let clearingHistory = try store.hasHistoryClears(owner: historyOwner, enabled: pending.historyEnabled, ifEpoch: epoch)
+        result.historyRequested = pending.historyEnabled || clearingHistory
+        let requested = (pending.sessionsEnabled ? ["sessions"] : []) + (pending.historyEnabled ? [HistorySync.stream] : [])
+        var streams: [String]? = !requested.isEmpty || clearing || clearingHistory ? requested : nil
         var supportsSessions = false
         var batch = Batch()
         var uploadError: CloudAPIError?
@@ -62,16 +73,29 @@ struct CloudSync {
                 let page: CloudPage
                 do {
                     page = try await api.sync(cursor: cursor, records: batch.records, streams: streams, token: session.token)
-                    supportsSessions = streams != nil && page.supportedStreams?.contains("sessions") == true
-                    if streams != nil && !supportsSessions {
-                        try invalidateSessionSlots()
-                        streams = nil
+                    try Task.checkCancellation()
+                    guard store.clusterDataEpoch() == epoch else { throw CancellationError() }
+                    if streams != nil {
+                        supportsSessions = page.supportedStreams?.contains("sessions") == true
+                        result.historySupported = page.supportedStreams?.contains(HistorySync.stream) == true
+                        if !supportsSessions && (pending.sessionsEnabled || clearing) {
+                            try invalidateSessionSlots()
+                        }
+                        let keepSessions = supportsSessions && (pending.sessionsEnabled || clearing)
+                        let keepHistory = result.historySupported && result.historyRequested
+                        streams = keepSessions || keepHistory
+                            ? requested.filter { page.supportedStreams?.contains($0) == true } : nil
                     }
                 } catch is CloudAPI.MissingStreamRoute {
-                    try invalidateSessionSlots()
+                    if batch.history == nil { try invalidateSessionSlots() }
+                    result.historySupported = false
                     return
                 } catch CloudAPIError.quotaExceeded where !batch.records.isEmpty {
-                    if batch.sessionAck != nil {
+                    try Task.checkCancellation()
+                    guard store.clusterDataEpoch() == epoch else { throw CancellationError() }
+                    if batch.history != nil {
+                        historyTransfer.pauseUploads(owner: historyOwner)
+                    } else if batch.sessionAck != nil {
                         // 服务端 413 回滚整个批次，恢复发送前的状态，包括更早丢失回包的槽位。
                         try store.saveSessionSlots(beforeUpload, ifEpoch: epoch)
                         result.sessionQuotaExceeded = true
@@ -106,7 +130,13 @@ struct CloudSync {
                 try store.applyCloudPage(cursor: page.cursor, snapshots: decoded.snapshots, live: remote,
                                          sessions: pending.sessionsEnabled ? decoded.sessions : [],
                                          sessionAck: sessionAck,
+                                         history: pending.historyEnabled ? decoded.history : [],
+                                         historyAck: result.historySupported ? batch.history?.acknowledged ?? [] : [],
                                          acknowledged: batch.acknowledged, ifEpoch: epoch)
+                if let history = batch.history, result.historySupported {
+                    historyTransfer.advance(history.progress, epoch: epoch)
+                    result.historyMore = history.more
+                }
                 result.live.append(contentsOf: remote)
                 cursor = page.cursor
                 batch = Batch()
@@ -169,6 +199,27 @@ struct CloudSync {
             }
         }
         if let uploadError { throw uploadError }
+        let allowHistory = !historyTransfer.isCoolingDown(owner: historyOwner)
+        if result.historySupported && result.historyRequested {
+            if historySent {
+                result.historyMore = clearingHistory || allowHistory
+            } else {
+                let upload = try store.prepareHistory(owner: historyOwner, enabled: pending.historyEnabled,
+                                                      allowUpload: allowHistory, continuing: historyTransfer.progress(ifEpoch: epoch),
+                                                      ifEpoch: epoch) { chunk in
+                    let record = try Payload.history(chunk: chunk).seal(cipher)
+                    guard batch.fits(record) else { return false }
+                    batch.append(record)
+                    return true
+                }
+                if !batch.records.isEmpty {
+                    historySent = true
+                    batch.history = upload
+                    try await exchange()
+                }
+            }
+        }
+        result.historyQuotaExceeded = historyTransfer.isCoolingDown(owner: historyOwner)
         return result
     }
 
@@ -176,22 +227,28 @@ struct CloudSync {
         var records: [CloudRecord] = []
         var acknowledged: [ClusterSnapshotDescriptor] = []
         var sessionAck: UsageStore.SessionSlots?
+        var history: HistorySync.Upload?
         // CloudAPI 不转义斜杠。预留游标、订阅及外层 JSON 96 字节，每条另含 ID、版本和标点。
         private var bytes = 96
         private let recordOverhead = 128
 
         func fits(_ record: CloudRecord) -> Bool {
-            records.count < 256 && bytes + record.sealed.utf8.count + recordOverhead <= 1_048_576
+            records.count < 256 && bytes + size(record) <= 1_048_576
         }
 
         mutating func append(_ record: CloudRecord) {
-            bytes += record.sealed.utf8.count + recordOverhead
+            bytes += size(record)
             records.append(record)
+        }
+
+        private func size(_ record: CloudRecord) -> Int {
+            record.sealed.utf8.count + recordOverhead + (record.stream == HistorySync.stream ? 24 : 0)
         }
     }
 
     private func decode(_ page: CloudPage, after cursor: Int64, cipher: AccountCrypto.RecordCipher) throws
-        -> (snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus], sessions: [ClusterSessionSnapshot]) {
+        -> (snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus], sessions: [ClusterSessionSnapshot],
+            history: [HistorySync.Chunk]) {
         guard page.records.count <= 256, page.cursor >= cursor,
               page.records.isEmpty ? (page.cursor == cursor && !page.hasMore)
                                    : page.cursor - cursor >= Int64(page.records.count) else {
@@ -200,15 +257,31 @@ struct CloudSync {
         var snapshots: [ClusterUsageSnapshot] = []
         var live: [ClusterLiveStatus] = []
         var sessions: [ClusterSessionSnapshot] = []
+        var history: [HistorySync.Chunk] = []
         var bytes = 0
+        var historyBytes = 0
         for record in page.records {
+            let isHistory = record.stream == HistorySync.stream
             guard record.revision > 0, record.recordID.utf8.count == 64, record.sealed.utf8.count <= 87_384,
                   let data = try? cipher.open(record.sealed, recordID: record.recordID, revision: record.revision),
                   data.count + 28 <= 65_536,
                   let payload = try? ClusterCrypto.decoder.decode(Payload.self, from: data),
                   record.stream == payload.stream,
                   let identity = payload.identity, identity.revision == record.revision,
-                  cipher.recordID(identity.kind) == record.recordID else { throw CloudAPIError.invalidResponse }
+                  cipher.recordID(identity.kind) == record.recordID else {
+                guard isHistory else { throw CloudAPIError.invalidResponse }
+                HistorySync.skipRecord()
+                continue
+            }
+            if isHistory {
+                historyBytes += data.count + 28
+                if case .history(let chunk) = payload, historyBytes <= 768 * 1024 {
+                    history.append(chunk)
+                } else {
+                    HistorySync.skipRecord()
+                }
+                continue
+            }
             bytes += data.count + 28
             guard bytes <= 768 * 1024 else { throw CloudAPIError.invalidResponse }
             switch payload {
@@ -217,25 +290,37 @@ struct CloudSync {
             case .session(let snapshot):
                 guard data.count + 28 <= ClusterSessionSnapshot.sealedLimit else { throw CloudAPIError.invalidResponse }
                 sessions.append(snapshot)
+            case .history: throw CloudAPIError.invalidResponse
             }
         }
-        return (snapshots, live, sessions)
+        return (snapshots, live, sessions, history)
     }
 
     enum Payload: Codable {
         case usage(snapshot: ClusterUsageSnapshot)
         case live(status: ClusterLiveStatus)
         case session(snapshot: ClusterSessionSnapshot)
+        case history(chunk: HistorySync.Chunk)
 
         var stream: String? {
-            if case .session = self { return "sessions" }
-            return nil
+            switch self {
+            case .session: return "sessions"
+            case .history: return HistorySync.stream
+            default: return nil
+            }
         }
 
         func seal(_ cipher: AccountCrypto.RecordCipher) throws -> CloudRecord {
             guard let identity else { throw CloudAPIError.invalidResponse }
             let id = cipher.recordID(identity.kind)
-            let data = try ClusterCrypto.encoder.encode(self)
+            let data: Data
+            if case .history = self {
+                let encoder = JSONEncoder()
+                encoder.outputFormatting = .withoutEscapingSlashes
+                data = try encoder.encode(self)
+            } else {
+                data = try ClusterCrypto.encoder.encode(self)
+            }
             if case .session = self, data.count + 28 > ClusterSessionSnapshot.sealedLimit {
                 throw CloudAPIError.quotaExceeded
             }
@@ -269,6 +354,10 @@ struct CloudSync {
                           session.lastActivity.map(Self.validDate) ?? true else { return nil }
                 }
                 return (.session(node: snapshot.nodeID, slot: snapshot.slot), revision)
+            case .history(let chunk):
+                guard chunk.valid else { return nil }
+                return (.history(node: chunk.nodeID, provider: chunk.provider, session: chunk.sessionID, chunk: chunk.index),
+                        chunk.revision)
             case .live(let status):
                 guard Self.validName(status.nodeID), Self.validName(status.nodeName), Self.validDate(status.observedAt),
                       let revision = Int64(exactly: (status.observedAt.timeIntervalSince1970 * 1000).rounded()),

@@ -19,7 +19,7 @@ final class CloudSyncTests: XCTestCase {
         return store
     }
 
-    private func sync(_ store: UsageStore, supportsSessions: Bool = true,
+    private func sync(_ store: UsageStore, supportsSessions: Bool = true, supportsHistory: Bool = false,
                       inspectStreams: (([String]?) -> Void)? = nil,
                       reply: @escaping (Int64, [CloudRecord]) throws -> CloudPage) -> CloudSync {
         struct Upload: Decodable {
@@ -42,8 +42,9 @@ final class CloudSyncTests: XCTestCase {
             let tagged = upload.records.contains { $0.stream != nil }
             XCTAssertEqual(request.url?.path, tagged ? "/v1/sync/streams" : "/v1/sync")
             if tagged {
-                XCTAssertTrue(supportsSessions)
-                XCTAssertTrue(upload.records.allSatisfy { $0.stream == "sessions" })
+                let stream = upload.records.first?.stream
+                XCTAssertTrue(stream == "sessions" ? supportsSessions : stream == "history" && supportsHistory)
+                XCTAssertTrue(upload.records.allSatisfy { $0.stream == stream })
             }
             let page: CloudPage
             do {
@@ -52,8 +53,9 @@ final class CloudSyncTests: XCTestCase {
                 let body = rejection == .invalidCursor ? #"{"error":"invalid_request","field":"cursor"}"# : ""
                 return (rejection.rawValue, body)
             }
-            let advertised = supportsSessions && upload.streams != nil
-            let response = Response(supported_streams: advertised ? (page.supportedStreams ?? ["sessions"]) : nil,
+            let capabilities = (supportsSessions ? ["sessions"] : []) + (supportsHistory ? ["history"] : [])
+            let advertised = !capabilities.isEmpty && upload.streams != nil
+            let response = Response(supported_streams: advertised ? (page.supportedStreams ?? capabilities) : nil,
                                     cursor: page.cursor, records: page.records, has_more: page.hasMore)
             return (200, String(decoding: try JSONEncoder().encode(response), as: UTF8.self))
         }
@@ -936,5 +938,417 @@ extension CloudSyncTests {
         other.cloud = .active(CloudSession(email: "other@gmail.com", token: "other", secret: .generate(timezone: "UTC")))
         try b.saveCloudCredentials(other, replacing: active)
         XCTAssertFalse(b.cloudSessionSyncEnabled)
+    }
+}
+
+extension CloudSyncTests {
+    private func historyStore(_ nodeID: String, path: String? = nil) throws -> UsageStore {
+        let path = try path ?? historyPath()
+        let store = UsageStore(path: path)
+        store.configureClusterStorage(nodeID: nodeID, nodeName: nodeID, aggregationEnabled: true)
+        return store
+    }
+
+    private func historyPath() throws -> String {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        addTeardownBlock { try? FileManager.default.removeItem(at: directory) }
+        return directory.appendingPathComponent("history.db").path
+    }
+
+    @discardableResult
+    private func saveHistory(_ store: UsageStore, node: String, id: String = "chat", text: String = "合成正文",
+                             updatedAt: Date = Date(timeIntervalSince1970: 1234.56789)) throws -> HistoryKey {
+        let key = HistoryKey(nodeID: node, provider: .codex, sessionID: id)
+        let session = HistorySession(key: key, title: "标题 e\u{301}", projectDirectory: "/synthetic/路径", model: "fixture",
+                                     startedAt: Date(timeIntervalSince1970: 1234), updatedAt: updatedAt,
+                                     continuedFrom: HistoryOrigin(nodeID: "prior", sessionID: "origin/会话"))
+        _ = try HistoryArchive(store: store).save(.init(session: session, messages: [
+            HistoryMessage(seq: 0, role: .user, sentAt: nil, text: "e\u{301} é \u{0} 👩🏾‍💻 \u{2028}\r\n"),
+            HistoryMessage(seq: 2, role: .assistant, sentAt: updatedAt, text: text)
+        ]))
+        return key
+    }
+
+    private func syntheticBody(_ count: Int) -> String {
+        var state: UInt64 = 42
+        let bytes = (0..<count).map { _ -> UInt8 in
+            state = state &* 6364136223846793005 &+ 1
+            return UInt8(truncatingIfNeeded: state >> 33)
+        }
+        return Data(bytes).base64EncodedString()
+    }
+
+    private func historyChunk(_ record: CloudRecord) throws -> HistorySync.Chunk {
+        let cipher = try AccountCrypto.RecordCipher(session.secret)
+        let data = try cipher.open(record.sealed, recordID: record.recordID, revision: record.revision)
+        guard case .history(let chunk) = try ClusterCrypto.decoder.decode(CloudSync.Payload.self, from: data) else {
+            throw CloudAPIError.invalidResponse
+        }
+        return chunk
+    }
+
+    private func historyState(_ store: UsageStore) throws -> [(String, Int, Int64, Bool)] {
+        try store.writeHistory { db in
+            try HistorySQLite.query(db, "SELECT owner, chunks, revision, synced FROM history_uploads ORDER BY owner") {
+                ($0.text(0) ?? "", Int($0.integer(1)), $0.integer(2), $0.integer(3) == 1)
+            }
+        }
+    }
+
+    func testHistoryRoundTripAcrossBatchesPagesAndReceiverRestart() async throws {
+        let sender = try historyStore("a")
+        let receiverPath = try historyPath()
+        let large = syntheticBody(1_100_000)
+        let key = try saveHistory(sender, node: "a", text: large)
+        let exact = 0.12345678901234567
+        try sender.writeHistory { db in
+            try HistorySQLite.run(db, "UPDATE history_sessions SET started_at = ?", [.real(exact)])
+            try HistorySQLite.run(db, "UPDATE history_messages SET sent_at = ? WHERE seq = 2", [.real(exact.nextUp)])
+        }
+        try sender.setCloudHistorySyncEnabled(true)
+        var wire: [CloudRecord] = []
+        var historyRequests = 0
+        let client = sync(sender, supportsHistory: true, inspectStreams: { XCTAssertEqual($0, ["history"]) }) { cursor, records in
+            if !records.isEmpty {
+                historyRequests += 1
+                wire += records
+            }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        let first = try await client.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+        XCTAssertTrue(first.historyMore)
+        XCTAssertEqual(historyRequests, 1)
+        XCTAssertEqual(try historyState(sender).map(\.3), [false])
+        let second = try await client.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+        XCTAssertFalse(second.historyMore)
+        XCTAssertEqual(historyRequests, 2)
+        XCTAssertEqual(try historyState(sender).map(\.3), [true])
+        let chunks = try wire.map(historyChunk)
+        XCTAssertEqual(chunks.map(\.index), Array(chunks.indices))
+        XCTAssertEqual(Set(chunks.map(\.count)), [wire.count])
+        XCTAssertEqual(Set(chunks.map(\.revision)).count, 1)
+        XCTAssertTrue(chunks.dropLast().allSatisfy { $0.data.count == 45_000 })
+
+        let pages = Array(wire.reversed())
+        do {
+            let receiver = try historyStore("b", path: receiverPath)
+            try receiver.setCloudHistorySyncEnabled(true)
+            let partial = sync(receiver, supportsHistory: true) { cursor, _ in
+                if cursor == 0 { return CloudPage(cursor: 1, records: [pages[0]], hasMore: true) }
+                throw URLError(.networkConnectionLost)
+            }
+            do {
+                _ = try await partial.run(session: session, epoch: receiver.clusterDataEpoch(), live: nil)
+                XCTFail("Expected lost page")
+            } catch {
+                XCTAssertEqual(error as? CloudAPIError, .unavailable)
+            }
+            XCTAssertTrue(try HistoryArchive(store: receiver).sessions().isEmpty)
+            XCTAssertEqual(try receiver.cloudPending(ifEpoch: receiver.clusterDataEpoch()).cursor, 1)
+        }
+
+        let receiver = try historyStore("b", path: receiverPath)
+        let scanner = HistoryScanner(archive: HistoryArchive(store: receiver),
+                                     home: URL(fileURLWithPath: receiverPath).deletingLastPathComponent(), nodeID: "b")
+        let refreshed = expectation(description: "history scanner notified after commit")
+        let observer = scanner.scanResults.compactMap { $0 }.sink { _ in refreshed.fulfill() }
+        defer { observer.cancel() }
+        let resumed = sync(receiver, supportsHistory: true) { cursor, _ in
+            XCTAssertGreaterThan(cursor, 0)
+            let next = Int(cursor) + 1
+            return CloudPage(cursor: Int64(next), records: [pages[Int(cursor)]], hasMore: next < wire.count)
+        }
+        _ = try await resumed.run(session: session, epoch: receiver.clusterDataEpoch(), live: nil)
+        await fulfillment(of: [refreshed], timeout: 2)
+        let received = try receiver.writeHistory { try XCTUnwrap(HistorySync.Body.read($0, key: key)) }
+        let original = try sender.writeHistory { try XCTUnwrap(HistorySync.Body.read($0, key: key)) }
+        XCTAssertEqual(received.startedAt.bitPattern, exact.bitPattern)
+        XCTAssertEqual(received.updatedAt.bitPattern, original.updatedAt.bitPattern)
+        XCTAssertEqual(received.messages[1].sentAt?.bitPattern, exact.nextUp.bitPattern)
+        XCTAssertNil(received.messages[0].sentAt)
+        XCTAssertEqual(received.continuedFrom, original.continuedFrom)
+        XCTAssertEqual(received.title, original.title)
+        XCTAssertEqual(received.projectDirectory, original.projectDirectory)
+        XCTAssertEqual(received.model, original.model)
+        XCTAssertEqual(received.messages.map(\.seq), [0, 2])
+        for (actual, expected) in zip(received.messages, original.messages) {
+            XCTAssertTrue(actual.text.utf8.elementsEqual(expected.text.utf8))
+        }
+        XCTAssertEqual(try receiver.writeHistory {
+            try HistorySQLite.query($0, "SELECT count(*) FROM history_chunks") { $0.integer(0) }
+        }, [0])
+    }
+
+    func testHistoryLostReplyShrinkAndEditDuringSend() async throws {
+        let sender = try historyStore("a")
+        try saveHistory(sender, node: "a", text: syntheticBody(110_000))
+        try sender.setCloudHistorySyncEnabled(true)
+        let epoch = sender.clusterDataEpoch()
+        var original: [CloudRecord] = []
+        var resized: [CloudRecord] = []
+        var edited: [CloudRecord] = []
+        let client = sync(sender, supportsHistory: true) { cursor, records in
+            if records.isEmpty { return CloudPage(cursor: cursor, records: [], hasMore: false) }
+            if original.isEmpty {
+                original = records
+                throw URLError(.networkConnectionLost)
+            }
+            if resized.isEmpty {
+                resized = records
+                try self.saveHistory(sender, node: "a", text: "edited in flight")
+            } else {
+                edited = records
+            }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        do {
+            _ = try await client.run(session: session, epoch: epoch, live: nil)
+            XCTFail("Expected lost reply")
+        } catch {
+            XCTAssertEqual(error as? CloudAPIError, .unavailable)
+        }
+        XCTAssertGreaterThan(original.count, 1)
+        XCTAssertEqual(try historyState(sender).map(\.1), [original.count])
+        try saveHistory(sender, node: "a", text: "short")
+        _ = try await client.run(session: session, epoch: epoch, live: nil)
+        XCTAssertEqual(resized.count, original.count)
+        XCTAssertEqual(try resized.map(historyChunk).map(\.count), [1] + Array(repeating: 0, count: original.count - 1))
+        XCTAssertEqual(try historyState(sender).map(\.3), [false])
+        _ = try await client.run(session: session, epoch: epoch, live: nil)
+        XCTAssertEqual(try historyState(sender).map(\.1), [1])
+        XCTAssertEqual(try historyState(sender).map(\.3), [true])
+        XCTAssertGreaterThan(try XCTUnwrap(edited.first?.revision), try XCTUnwrap(resized.first?.revision))
+
+        let receiver = try historyStore("b")
+        try receiver.setCloudHistorySyncEnabled(true)
+        let pulled = sync(receiver, supportsHistory: true) { cursor, _ in
+            switch cursor {
+            case 0: return CloudPage(cursor: Int64(original.count), records: original, hasMore: true)
+            case Int64(original.count): return CloudPage(cursor: Int64(2 * original.count),
+                                                        records: resized.reversed(), hasMore: true)
+            default:
+                let archive = HistoryArchive(store: receiver)
+                let key = try XCTUnwrap(archive.sessions().first?.key)
+                XCTAssertEqual(try archive.messages(for: key).last?.text, "short")
+                return CloudPage(cursor: cursor + Int64(edited.count), records: edited, hasMore: false)
+            }
+        }
+        _ = try await pulled.run(session: session, epoch: receiver.clusterDataEpoch(), live: nil)
+        let archive = HistoryArchive(store: receiver)
+        let key = try XCTUnwrap(archive.sessions().first?.key)
+        XCTAssertEqual(try archive.messages(for: key).last?.text, "edited in flight")
+    }
+
+    func testHistoryQuotaKeepsUsageAndLiveMovingAndClearsDuringCooldown() async throws {
+        let store = try historyStore("a")
+        try saveHistory(store, node: "a", text: syntheticBody(100_000))
+        try saveHistory(store, node: "b", id: "remote")
+        try store.setCloudHistorySyncEnabled(true)
+        let day = "2026-12-14"
+        let live = ClusterLiveStatus(nodeID: "a", nodeName: "Mac", observedAt: Date(),
+                                     claude: AgentStatus(), codex: AgentStatus(), gemini: AgentStatus())
+        var attempts = 0
+        var usageAndLive = 0
+        var cleared: [HistorySync.Chunk] = []
+        let client = sync(store, supportsHistory: true) { cursor, records in
+            if records.first?.stream == "history" {
+                attempts += 1
+                if attempts == 1 { throw Rejection.quota }
+                cleared += try records.map(self.historyChunk)
+            } else {
+                usageAndLive += records.filter { $0.stream == nil }.count
+            }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        for value in [1, 2] {
+            store.record(day: day, provider: "codex", models: ["gpt": value], expectedBucketTimeZone: nil)
+            let result = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: live)
+            XCTAssertTrue(result.historyQuotaExceeded)
+            XCTAssertFalse(result.historyMore)
+            XCTAssertTrue(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).descriptors.isEmpty)
+        }
+        XCTAssertEqual(usageAndLive, 4)
+        XCTAssertEqual(attempts, 1)
+        let expected = try XCTUnwrap(historyState(store).first?.1)
+        let epoch = store.clusterDataEpoch()
+        try store.setCloudHistorySyncEnabled(false)
+        XCTAssertThrowsError(try store.applyCloudPage(cursor: 0, snapshots: [], live: [], acknowledged: [], ifEpoch: epoch))
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: live)
+        XCTAssertEqual(cleared.map(\.index), Array(0..<expected))
+        XCTAssertTrue(cleared.allSatisfy { $0.count == 0 && $0.data.isEmpty })
+        XCTAssertTrue(try historyState(store).isEmpty)
+        XCTAssertEqual(try HistoryArchive(store: store).sessions().map(\.key.nodeID), ["a"])
+
+        let peer = try historyStore("b")
+        try saveHistory(peer, node: "a")
+        try saveHistory(peer, node: "b")
+        try peer.setCloudHistorySyncEnabled(true)
+        let cipher = try AccountCrypto.RecordCipher(session.secret)
+        let markers = try cleared.map { try CloudSync.Payload.history(chunk: $0).seal(cipher) }
+        let receiver = sync(peer, supportsHistory: true) { cursor, _ in
+            CloudPage(cursor: cursor + Int64(markers.count), records: markers.reversed(), hasMore: false)
+        }
+        _ = try await receiver.run(session: session, epoch: peer.clusterDataEpoch(), live: nil)
+        XCTAssertEqual(try HistoryArchive(store: peer).sessions().map(\.key.nodeID), ["b"])
+    }
+
+    func testDeletedLocalHistoryIsClearedWhileSyncRemainsEnabled() async throws {
+        let store = try historyStore("a")
+        let key = try saveHistory(store, node: "a")
+        try store.setCloudHistorySyncEnabled(true)
+        var sent: [HistorySync.Chunk] = []
+        let client = sync(store, supportsHistory: true, inspectStreams: { XCTAssertEqual($0, ["history"]) }) {
+            sent += try $1.map(self.historyChunk)
+            return CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false)
+        }
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        let uploadedRevision = try XCTUnwrap(historyState(store).first?.2)
+        _ = try HistoryArchive(store: store).save(nil, remove: key)
+        XCTAssertEqual(try historyState(store).map(\.2), [uploadedRevision + 1])
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        XCTAssertEqual(sent.map(\.count), [1, 0])
+        XCTAssertEqual(sent.map(\.index), [0, 0])
+        XCTAssertTrue(try historyState(store).isEmpty)
+    }
+
+    func testHistoryStreamCombinationsAndUnsupportedServer() async throws {
+        for (sessions, history, expected) in [(false, false, nil), (true, false, ["sessions"]),
+                                                (false, true, ["history"]), (true, true, ["sessions", "history"])] {
+            let store = self.store("a")
+            if sessions { try store.setCloudSessionSyncEnabled(true) }
+            if history { try store.setCloudHistorySyncEnabled(true) }
+            let client = sync(store, supportsHistory: true, inspectStreams: { XCTAssertEqual($0, expected) }) {
+                CloudPage(cursor: $0, records: $1, hasMore: false)
+            }
+            let result = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+            XCTAssertEqual(result.historySupported, sessions || history)
+        }
+
+        let sender = try historyStore("a")
+        try saveHistory(sender, node: "a")
+        try sender.setCloudHistorySyncEnabled(true)
+        let old = sync(sender, inspectStreams: { XCTAssertEqual($0, ["history"]) }) { cursor, records in
+            XCTAssertTrue(records.isEmpty)
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        let unsupported = try await old.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+        XCTAssertFalse(unsupported.historySupported)
+        XCTAssertTrue(try historyState(sender).isEmpty)
+
+        try saveHistory(sender, node: "a", id: "still-active", updatedAt: Date())
+        let publish = sync(sender, supportsHistory: true) { cursor, records in
+            XCTAssertTrue(try records.map(self.historyChunk).allSatisfy { $0.sessionID == "chat" })
+            return CloudPage(cursor: cursor + Int64(records.count), records: records, hasMore: false)
+        }
+        _ = try await publish.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+        try sender.setCloudHistorySyncEnabled(false)
+        let clear = sync(sender, supportsHistory: true, inspectStreams: { XCTAssertEqual($0, []) }) {
+            CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false)
+        }
+        _ = try await clear.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+        XCTAssertTrue(try historyState(sender).isEmpty)
+
+        try sender.setCloudHistorySyncEnabled(true)
+        XCTAssertEqual(try sender.cloudPending(ifEpoch: sender.clusterDataEpoch()).cursor, 0)
+        let republish = sync(sender, supportsHistory: true) {
+            CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false)
+        }
+        _ = try await republish.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+        try sender.setCloudSessionSyncEnabled(true)
+        try sender.setCloudHistorySyncEnabled(false)
+        let clearWithSessions = sync(sender, supportsHistory: true, inspectStreams: { XCTAssertEqual($0, ["sessions"]) }) {
+            CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false)
+        }
+        _ = try await clearWithSessions.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+        XCTAssertTrue(try historyState(sender).isEmpty)
+    }
+
+    func testBadHistoryRecordsDoNotBlockUsageOrLive() async throws {
+        let store = self.store("b")
+        try store.setCloudHistorySyncEnabled(true)
+        let cipher = try AccountCrypto.RecordCipher(session.secret)
+        let key = ClusterSnapshotKey(originNodeID: "a", day: "2026-12-14", provider: "codex")
+        let usage = try CloudSync.Payload.usage(snapshot: ClusterUsageSnapshot(
+            key: key, revision: 1, observedAt: Date(), models: ["gpt": 7])).seal(cipher)
+        let live = try CloudSync.Payload.live(status: ClusterLiveStatus(
+            nodeID: "a", nodeName: "Mac", observedAt: Date(), claude: AgentStatus(),
+            codex: AgentStatus(), gemini: AgentStatus())).seal(cipher)
+        let records = [
+            CloudRecord(recordID: String(repeating: "1", count: 64), revision: 1, sealed: "invalid", stream: "history"),
+            try CloudSync.Payload.history(chunk: .init(nodeID: "a", provider: "unknown", sessionID: "unknown",
+                                                      index: 0, count: 1, revision: 1, data: Data([1]))).seal(cipher),
+            try CloudSync.Payload.history(chunk: .init(nodeID: "a", provider: "codex", sessionID: "broken",
+                                                      index: 0, count: 1, revision: 1, data: Data([2]))).seal(cipher),
+            usage, live
+        ]
+        let client = sync(store, supportsHistory: true) { _, _ in
+            CloudPage(cursor: Int64(records.count), records: records, hasMore: false)
+        }
+        let result = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        XCTAssertEqual(result.live.map(\.nodeID), ["a"])
+        XCTAssertEqual(store.clusterSnapshots(keys: [key]).first?.models, ["gpt": 7])
+        XCTAssertEqual(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).cursor, Int64(records.count))
+        XCTAssertEqual(try store.writeHistory {
+            try HistorySQLite.query($0, "SELECT count(*) FROM history_sessions") { $0.integer(0) }
+        }, [0])
+    }
+
+    func testHistoryAccountTransitionsAndInvalidCursorRetransmit() async throws {
+        let store = try historyStore("a")
+        let local = try saveHistory(store, node: "a")
+        let owner = CloudIdentity.active(session).owner
+        let old = ClusterCredentials(nodeID: "a", nodeName: "a")
+        var active = old
+        active.cloud = .active(session)
+        try store.saveCloudCredentials(active, replacing: old)
+        try store.setCloudHistorySyncEnabled(true)
+        var records: [CloudRecord] = []
+        var rejected = false
+        let client = sync(store, supportsHistory: true) { cursor, batch in
+            if !batch.isEmpty {
+                records += batch
+                return CloudPage(cursor: cursor + 1, records: batch, hasMore: false)
+            }
+            if cursor == 1 && !rejected {
+                rejected = true
+                throw Rejection.invalidCursor
+            }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        for _ in 0..<2 {
+            _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        }
+        XCTAssertTrue(rejected)
+        XCTAssertEqual(records.count, 2)
+        XCTAssertGreaterThan(records[1].revision, records[0].revision)
+        XCTAssertEqual(try historyState(store).map(\.3), [true])
+
+        let archive = HistoryArchive(store: store)
+        for identity in [CloudIdentity.expired(owner), .signedOut(owner),
+                         .active(CloudSession(email: "other@gmail.com", token: "other", secret: .generate(timezone: "UTC")))] {
+            try saveHistory(store, node: "b", id: "downloaded")
+            let epoch = store.clusterDataEpoch()
+            let part = HistorySync.Chunk(nodeID: "b", provider: "codex", sessionID: "partial", index: 0, count: 2,
+                                         revision: 1, data: Data(repeating: 1, count: HistorySync.chunkSize))
+            try store.applyCloudPage(cursor: 20, snapshots: [], live: [], history: [part], acknowledged: [], ifEpoch: epoch)
+            var next = active
+            next.cloud = identity
+            try store.saveCloudCredentials(next, replacing: active)
+            XCTAssertEqual(try archive.sessions().map(\.key), [local])
+            XCTAssertEqual(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).cursor, 0)
+            XCTAssertEqual(try store.writeHistory {
+                try HistorySQLite.query($0, "SELECT count(*) FROM history_chunks") { $0.integer(0) }
+            }, [0])
+            XCTAssertEqual(store.cloudHistorySyncEnabled, identity.owner == owner)
+            active = next
+        }
+        try store.setCloudHistorySyncEnabled(true)
+        let other = try XCTUnwrap(active.cloud?.session)
+        let otherClient = sync(store, supportsHistory: true) { CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false) }
+        _ = try await otherClient.run(session: other, epoch: store.clusterDataEpoch(), live: nil)
+        XCTAssertEqual(Set(try historyState(store).map(\.0)), [
+            try UsageStore.cloudOwnerDigest(owner), try UsageStore.cloudOwnerDigest(CloudIdentity.active(other).owner)
+        ])
     }
 }

@@ -57,18 +57,23 @@ history_messages(node_id, provider, session_id, seq, role, sent_at, text,
 history_continuations(provider, session_id, from_node_id, from_session_id,
                  PRIMARY KEY(provider, session_id))               elink 里新开的会话
 history_sources(path PRIMARY KEY, file_id, size, modified_at)     本机扫描进度
-history_uploads(provider, session_id, chunk, revision, hash)      本机上传进度
+history_uploads(owner, provider, session_id, chunks, revision, synced,
+                PRIMARY KEY(owner, provider, session_id))        按账户隔离的本机上传进度
+history_chunks(node_id, provider, session_id, chunk, count, revision, data,
+               PRIMARY KEY(node_id, provider, session_id, chunk))  远端压缩块暂存
 ```
 
-正文在本地存明文，否则无法搜索；压缩只用于上传。界面查询走单独的只读连接，不占用写队列。
+正文在本地存明文，否则无法搜索；压缩只用于传输和下载暂存。界面查询走单独的只读连接，不占用写队列。
 
 ## 同步
 
-- 复用端到端加密的 `/v1/sync`，新增 `history` 流。旧客户端没有订阅，不会收到。
-- 内容先 zlib 压缩，再切成密文不超过 60 KB 的块。`record_id = HMAC(idKey, "history\0机器\0服务商\0会话\0块号")`。
-- 会话停止更新 5 分钟后才上传，只传哈希有变化的块。块全部到齐才写入对话表。
-- 新开关“同步对话历史”，默认关闭。打开时把游标归零，补拉旧记录；关闭后用空内容覆盖本机上传过的块。
-- 服务端为 `history` 流单设 100 MB 配额，不占现有的 20 MB。需要部署到 VPS，磁盘现有 11 GB 可用。每日备份保留 14 天，单账户用满时最多再占约 1.4 GB。
+- 用量、在线状态、Agent 会话和对话历史共用云游标。先同步用量和在线状态，再传 Agent 会话，最后传一批历史。启用的流放进 `streams`，只需清空时用空数组探测能力。只有本轮响应声明支持 `history`，客户端才会向 `/v1/sync/streams` 发送历史块。
+- 每个会话把标题、项目目录、模型、起止时间、`continuedFrom` 和全部消息编码为 JSON。时间用 Unix Double 秒，消息原字节保留。整体用 zlib 压缩，再按 45,000 字节分块并分别加密。`record_id = HMAC(idKey, "history\0机器\0服务商\0会话\0块号")`。同一次上传的块共用 `revision = max(上次 + 1, 当前毫秒)`，正文块也共用 `count`。
+- 上传本机已超过 5 分钟未更新且尚未确认同步的会话，按更新时间从新到旧。上传状态的 `owner` 与 Agent 会话槽位使用相同的账户摘要。归档变动在同一事务内增加已有行的版本并标为待传。发送前在读取事务内记下版本和可能存在的最大块数。成功回包只有在版本仍匹配时才确认。游标失效时清掉远端缓存并把所有上传行标为待传，再从头拉取。
+- 每轮最多发一个符合 1 MiB 请求限制的历史批次。有剩余时安排下一轮，继续优先更新在线状态。超出一批的会话在后续轮次优先续传，进程重启后可用新版本从首块重传。收到历史配额错误后暂停正文上传一小时，期间仍可同步用量和发送整会话清空标记。
+- 下载时忽略本机记录。在推进游标的同一事务里暂存远端块，同一版本的 `0..<count` 到齐后才解压、替换本地会话和消息并释放暂存块。坏记录和未知服务商会被跳过，历史页在远端内容提交后刷新。
+- “同步对话历史”默认关闭。打开后游标归零补拉，关闭时清除从其他机器下载的会话和暂存块，并以空块覆盖本机在当前账户上传过的块。会话删除也清空全部旧块。空块的 `count` 为 0，其中只有第 0 块表示删除整段会话，缩短会话时只需清空尾部多余的块。退出、登录失效和换号会清理远端缓存，换号同时关闭开关。本机归档始终保留。
+- 服务端为 `history` 单设 100 MB 配额，与现有用量和 Agent 会话配额独立。
 
 ## 继续对话
 

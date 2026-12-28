@@ -7,10 +7,9 @@ enum HistorySQLite {
     }
 
     enum Value {
-        case text(String), integer(Int64), real(Double), null
+        case text(String), integer(Int64), real(Double), blob(Data), null
 
         static func text(_ value: String?) -> Self { value.map(Self.text) ?? .null }
-        static func date(_ value: Date?) -> Self { value.map { .real($0.timeIntervalSince1970) } ?? .null }
     }
 
     struct Row {
@@ -21,6 +20,11 @@ enum HistorySQLite {
             return String(decoding: UnsafeBufferPointer(
                 start: bytes, count: Int(sqlite3_column_bytes(statement, index))
             ), as: UTF8.self)
+        }
+
+        func blob(_ index: Int32) -> Data {
+            guard let bytes = sqlite3_column_blob(statement, index) else { return Data() }
+            return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, index)))
         }
 
         func integer(_ index: Int32) -> Int64 { sqlite3_column_int64(statement, index) }
@@ -90,6 +94,10 @@ enum HistorySQLite {
                 )) }
             case let .integer(number): try check(sqlite3_bind_int64(statement, index, number))
             case let .real(number): try check(sqlite3_bind_double(statement, index, number))
+            case let .blob(data):
+                try data.withUnsafeBytes {
+                    try check(sqlite3_bind_blob64(statement, index, $0.baseAddress, UInt64($0.count), transient))
+                }
             case .null: try check(sqlite3_bind_null(statement, index))
             }
         }
