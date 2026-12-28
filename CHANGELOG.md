@@ -6,6 +6,26 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc13
+
+### Added
+
+- **History** (`历史`) in the macOS app keeps your past conversations with
+  Claude, Codex, Gemini and Grok. Browse them, filter by tool or project, and
+  search the full text. Only your messages and the replies are saved, on this
+  Mac, and they stay after the original log is deleted. Automated runs and
+  subagents are left out.
+- Continue a past conversation from the app and choose the model. Replies come
+  from the matching command-line tool in read-only mode, so they cannot change
+  your files. If the original session is open in a terminal or no longer exists,
+  the app starts a new one with the earlier messages. Old Gemini CLI
+  conversations continue in Antigravity.
+
+### Fixed
+
+- Grok usage now includes sessions from Grok 2, which stores them in a new
+  place. Grok 2 does not record cost, so its tokens are shown as unpriced.
+
 ## 0.2.1-rc12
 
 ### Changed
