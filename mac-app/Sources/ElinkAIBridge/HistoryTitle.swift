@@ -4,8 +4,8 @@ import Foundation
 enum HistoryTitle {
     /// 技能名须含冒号或连字符，避免误删 `/tmp` 这类路径。
     private static let skill = #"^[$/][a-z][a-z0-9_]*[:-][a-z0-9:_-]*(?=\s|$)"#
-    /// `用户 in 目录 at 主机` 或 `目录 on <分支图标> 分支`。
-    private static let prompt = #"^[\x21-\x7e]+ (in \S+ at \S|on \p{Co})"#
+    /// `用户 in 目录 at 主机` 或 `目录 on <分支图标> 分支`。含汉字时，提问可能写在同一行，整行保留。
+    private static let prompt = #"^[\x21-\x7e]+ (in \S+ at \S|on \p{Co})\P{Han}*$"#
     private static let arrow = #"^[➜❯](\s+|$)"#
 
     static func display(_ title: String, opening: String?) -> String {

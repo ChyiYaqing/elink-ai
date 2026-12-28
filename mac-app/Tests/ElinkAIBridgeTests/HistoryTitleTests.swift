@@ -18,6 +18,7 @@ final class HistoryTitleTests: XCTestCase {
 
     func testKeepsQuestionsAndOnlyDropsUnshowableIcons() {
         XCTAssertEqual(title("启动后提示build/bin on \u{E0A0} develop [!]\n➜ ./start.sh"), "启动后提示build/bin on develop [!] ➜ ./start.sh")
+        XCTAssertEqual(title("build/bin on \u{E0A0} develop 为什么启动失败？\n➜ ./start.sh"), "build/bin on develop 为什么启动失败？ ➜ ./start.sh")
         XCTAssertEqual(title("/kit:some-mode"), "/kit:some-mode")
         XCTAssertEqual(title("/tmp 满了怎么办"), "/tmp 满了怎么办")
         XCTAssertEqual(title("/Users/me/a.png 看下这张图"), "/Users/me/a.png 看下这张图")
