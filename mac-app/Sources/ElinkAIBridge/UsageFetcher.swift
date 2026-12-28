@@ -1055,8 +1055,9 @@ final class UsageFetcher {
     }
 
     private func fetchGrok(_ login: GrokUsage.Login, fallback: GrokUsage.Login?, home: URL, force: Bool) -> ProviderUsage {
-        let owner = QuotaIdentity.account("grok", parts: [login.userID])
-        let logged = GrokUsage.lastLogged(in: home, userID: login.userID)
+        // 两家的用户 ID 各自编号，不能混为同一个账号；日志里只有 xAI 的额度
+        let owner = QuotaIdentity.account(login.isCursor ? "grok-cursor" : "grok", parts: [login.userID])
+        let logged = login.isCursor ? nil : GrokUsage.lastLogged(in: home, userID: login.userID)
         let old = grok.flatMap { owner != nil && $0.quotaOwnerID == owner ? $0 : nil }
         let signedIn = login.isValid
         var live: ProviderUsage?
@@ -1068,9 +1069,11 @@ final class UsageFetcher {
             let outcome = requestHandler(login.isCursor
                 ? GrokUsage.cursorRequest("GetCurrentPeriodUsage", token: login.token)
                 : GrokUsage.request(token: login.token))
-            // 本地看着没过期、但已被服务端拒绝时，换另一份登录
+            // 本地看着没过期、但已被服务端拒绝时，换另一份登录；那边也没有额度就留着这边的缓存
             if outcome?.status == 401, let fallback, fallback.isValid {
-                return fetchGrok(fallback, fallback: nil, home: home, force: force)
+                let other = fetchGrok(fallback, fallback: nil, home: home, force: force)
+                if other.hasWindows { return other }
+                error = other.error ?? error
             }
             if let outcome, (200...299).contains(outcome.status) {
                 nextGrokAllowed[login.isCursor] = nil

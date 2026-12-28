@@ -69,7 +69,7 @@ enum GrokUsage {
     static func cursorQuota(_ json: [String: Any], fetchedAt: Date) -> ProviderUsage? {
         guard let plan = json["planUsage"] as? [String: Any],
               let start = (json["billingCycleStart"] as? String).flatMap(Double.init),
-              let end = (json["billingCycleEnd"] as? String).flatMap(Double.init), end > start,
+              let end = (json["billingCycleEnd"] as? String).flatMap(Double.init), end > start, end - start < 400 * 86_400_000,
               // 已结束或离谱的周期当作解析失败，保留缓存
               end / 1000 > fetchedAt.timeIntervalSince1970, end / 1000 < fetchedAt.timeIntervalSince1970 + 400 * 86_400 else { return nil }
         return quota(["currentPeriod": ["type": end - start <= 8 * 86_400_000 ? "USAGE_PERIOD_TYPE_WEEKLY" : "USAGE_PERIOD_TYPE_MONTHLY",

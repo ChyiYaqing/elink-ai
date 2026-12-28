@@ -160,6 +160,26 @@ final class GrokUsageTests: XCTestCase {
         XCTAssertNil(fetcher.grok?.error)
     }
 
+    func testFailedFallbackKeepsQuotaOfTheRejectedLogin() throws {
+        // 用户 ID 相同也不能当成同一个账号
+        try write(#"{"a":{"key":"cursor-tok","oidc_issuer":"https://cursor.com","user_id":"u-1"},"b":{"key":"xai-tok","oidc_issuer":"https://auth.x.ai","user_id":"u-1","email":"xai@example.com"}}"#,
+                  to: "auth.json")
+        try write(log(4, age: 600), to: "logs/unified.jsonl")
+        var responses = [UsageFetcher.HTTPOutcome(data: Data(), status: 401, retryAfter: nil),
+                         .init(data: Data(), status: 500, retryAfter: nil),
+                         .init(data: Data(), status: 401, retryAfter: nil),
+                         ok(cursorUsage(#","planUsage":{"totalPercentUsed":5}"#))]
+        let (fetcher, _) = makeFetcher { responses.removeFirst() }
+        refresh(fetcher)
+        XCTAssertEqual(fetcher.grok?.weekly.percent, 4)
+        XCTAssertEqual(fetcher.grok?.accountEmail, "xai@example.com")
+        XCTAssertTrue(try XCTUnwrap(fetcher.grok?.error).contains("500"))
+        refresh(fetcher)
+        XCTAssertEqual(fetcher.grok?.weekly.percent, 5)
+        XCTAssertEqual(fetcher.grok?.plan, "Premium")
+        XCTAssertEqual(fetcher.grok?.accountEmail, "me@example.com")
+    }
+
     func testRateLimitOfOneLoginDoesNotHoldBackTheOther() throws {
         try signIn(expiresIn: 3600)
         var response = UsageFetcher.HTTPOutcome(data: Data(), status: 429, retryAfter: 1200)
@@ -197,6 +217,7 @@ final class GrokUsageTests: XCTestCase {
         let (fetcher, _) = makeFetcher { response }
         refresh(fetcher)
         for bad in [cursorUsage(#","planUsage":{}"#, endsIn: -60),
+                    cursorUsage(#","planUsage":{}"#, days: 20_000),
                     #"{"billingCycleStart":"0","billingCycleEnd":"1e300","planUsage":{}}"#,
                     #"{"billingCycleStart":"0","billingCycleEnd":"inf","planUsage":{}}"#] {
             response = ok(bad)
