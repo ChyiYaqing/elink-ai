@@ -252,8 +252,12 @@ struct SessionSummaryRow: View {
     }
 
     private var state: (text: String, color: Color) {
-        if session.needsYou { return (tr("等你", "Needs you"), theme.statusWarning) }
-        if session.isBusy { return (tr("运行中", "Working"), theme.statusInfo) }
-        return session.isLive ? (tr("空闲", "Idle"), theme.statusHealthy) : (tr("已结束", "Done"), theme.textSecondary)
+        // 与列表分组同一个口径：子代理在等你时，父卡片也要显示等你。
+        switch session.group {
+        case .needsYou: return (tr("等你", "Needs you"), theme.statusWarning)
+        case .working: return (tr("运行中", "Working"), theme.statusInfo)
+        case .open: return (tr("空闲", "Idle"), theme.statusHealthy)
+        case .recent: return (tr("已结束", "Done"), theme.textSecondary)
+        }
     }
 }

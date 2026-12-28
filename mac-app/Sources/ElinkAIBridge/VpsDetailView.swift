@@ -168,6 +168,7 @@ struct VpsDetailView: View {
             }
 
             let metadata = VStack(alignment: .leading, spacing: 4) {
+                field(tr("物理位置", "Location"), server.location)
                 field(tr("Node ID", "Node ID"), [server.nodeAlias, server.nodeIP]
                     .filter { !$0.isEmpty }.joined(separator: " · "))
                 field(tr("VM ID", "VM ID"), server.veid)
@@ -189,12 +190,18 @@ struct VpsDetailView: View {
             }
 
             PanelDivider(theme: theme)
-            HStack(spacing: 8) {
-                Text(server.location).lineLimit(1)
-                Spacer(minLength: 0)
-                if let reset = server.bandwidthResetAt {
-                    Text(tr("流量 \(Self.resetText(reset))", "Data \(Self.resetText(reset))")).lineLimit(1).layoutPriority(1)
+            let reset = server.bandwidthResetAt.map { Text(tr("流量 \(Self.resetText($0))", "Data \(Self.resetText($0))")) }
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 8) {
+                    Text(server.location)
+                    Spacer(minLength: 0)
+                    reset
                 }
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(server.location)
+                    reset
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
             .font(.system(size: 11))
             .foregroundStyle(theme.textTertiary)

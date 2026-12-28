@@ -370,14 +370,22 @@ struct LiveProviderStatus: View {
 
     var body: some View {
         if status.needsInput || status.state == "working" {
-            HStack(spacing: 4) {
-                Circle().fill(status.needsInput ? theme.statusWarning : theme.statusHealthy)
-                    .frame(width: 5, height: 5)
-                Text(status.needsInput ? tr("等输入", "Needs Input") : tr("运行中", "Working"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
-                    .lineLimit(1)
+            let text = status.needsInput ? tr("等输入", "Needs Input") : tr("运行中", "Working")
+            let dot = Circle().fill(status.needsInput ? theme.statusWarning : theme.statusHealthy).frame(width: 5, height: 5)
+            // 窄卡片放不下文字时只留状态点，不截成「Wo…」。
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 4) {
+                    dot
+                    Text(text)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .lineLimit(1)
+                }
+                dot
             }
+            .help(text)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(text)
         }
     }
 }
@@ -480,8 +488,10 @@ struct ProviderCard: View {
                         HStack {
                             Text(usage.model).lineLimit(1).truncationMode(.middle)
                             Spacer()
-                            // 只有一个模型时，它的数字就是上面的今日总量，不再重复。
-                            if status.modelUsageToday.count > 1 { Text(UsageFormat.tokens(usage.tokens)) }
+                            // 成本区的 tokens 可能含其他设备，和本机用量不是一个数；只有上面写的就是本机总量时才省略。
+                            if status.modelUsageToday.count > 1 || cost?.isEmpty == false {
+                                Text(UsageFormat.tokens(usage.tokens))
+                            }
                         }
                         .foregroundStyle(theme.textTertiary)
                     }
@@ -558,6 +568,11 @@ struct ProviderCard: View {
             if let freshness = UsagePresentation.freshnessText(status) { footnote(freshness) }
         }
         if !weeklyOnly { secondaryWindow(tr("7 天", "7d"), status.weekly, owner: owner) }
+        // 主指标那一行没有出现时（账号只剩周额度或专属额度），数据年龄单独写一行。
+        if status.primary.percent == nil, status.quota.hasWindows, let freshness = UsagePresentation.freshnessText(status),
+           status.weekly.percent == nil ? status.error == nil : !weeklyOnly && !isPrimaryAccount {
+            footnote(freshness)
+        }
         ForEach(status.scopedLimits, id: \.id) { limit in
             secondaryWindow(limit.title, limit.window, owner: owner)
         }
@@ -590,15 +605,27 @@ struct ProviderCard: View {
     private func secondaryWindow(_ title: String, _ window: UsageWindow, owner: UsagePresentation.QuotaOwner) -> some View {
         if let percent = window.percent {
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    quotaTitle(title, owner: owner).layoutPriority(1)
-                    footnote(UsagePresentation.quotaResetText(window.resetMinutes)).lineLimit(1)
-                    Spacer(minLength: 0)
-                    Text("\(Int(percent))%")
-                        .font(.system(size: 12, weight: .semibold))
-                        .monospacedDigit()
-                        .contentTransition(.numericText())
-                        .fixedSize()
+                let reset = footnote(UsagePresentation.quotaResetText(window.resetMinutes))
+                let value = Text("\(Int(percent))%")
+                    .font(.system(size: 12, weight: .semibold))
+                    .monospacedDigit()
+                    .contentTransition(.numericText())
+                    .fixedSize()
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 8) {
+                        quotaTitle(title, owner: owner)
+                        reset
+                        Spacer(minLength: 0)
+                        value
+                    }
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack {
+                            quotaTitle(title, owner: owner)
+                            Spacer(minLength: 4)
+                            value
+                        }
+                        reset
+                    }
                 }
                 UsageBar(percent: percent, theme: theme)
             }

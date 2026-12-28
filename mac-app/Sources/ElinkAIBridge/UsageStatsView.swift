@@ -363,7 +363,7 @@ enum UsageStats {
     /// 本期用量比上一个等长周期多或少的比例。
     ///
     /// 只有「周」「月」能算：「日」没有读取昨天的小时数据，「年」没有再往前一年的数据。
-    /// 记录没有覆盖完整的上一周期时返回 nil，否则新装的机器会显示成大涨。
+    /// 每台有用量的设备都要有覆盖完整上一周期的记录，否则返回 nil：新装或新加入的机器会显示成大涨。
     static func trend(rows: [DailyModelUsage], range: StatsRange, now: Date = Date()) -> Double? {
         guard range == .week || range == .month else { return nil }
         let current = buckets(rows: rows, range: range, now: now)
@@ -371,7 +371,9 @@ enum UsageStats {
         else { return nil }
         let previous = buckets(rows: rows, range: range, now: shifted)
         let before = previous.reduce(0) { $0 + $1.total }
-        guard before > 0, let start = previous.first?.id, rows.contains(where: { $0.day <= start }) else { return nil }
+        guard before > 0, let start = previous.first?.id else { return nil }
+        let covered = Set(rows.filter { $0.day <= start }.map(\.nodeID))
+        guard rows.allSatisfy({ covered.contains($0.nodeID) }) else { return nil }
         return Double(current.reduce(0) { $0 + $1.total } - before) / Double(before)
     }
 
@@ -576,7 +578,7 @@ struct UsageStatsView: View {
                 providerPicker
                 Spacer(minLength: 0)
                 rangePicker.fixedSize()
-                if clusterNodes.count > 1 { nodePicker.frame(width: 112) }
+                if clusterNodes.count > 1 { nodePicker.frame(minWidth: 80, idealWidth: 96, maxWidth: 112) }
             }
             .controlSize(.small)
         } else {
@@ -681,12 +683,13 @@ struct UsageStatsView: View {
                 Spacer()
                 VStack(alignment: .trailing, spacing: 4) {
                     if let trend {
-                        StateBadge(text: UsageStats.trendText(trend), color: theme.textSecondary)
-                            .help(range == .week
-                                  ? tr("与之前 7 天相比；今天还没有结束", "Compared with the previous 7 days; today is still in progress")
-                                  : tr("与之前 30 天相比；今天还没有结束", "Compared with the previous 30 days; today is still in progress"))
-                            .accessibilityLabel(tr("与上一周期相比 \(UsageStats.trendText(trend))",
-                                                   "\(UsageStats.trendText(trend)) versus the previous period"))
+                        let days = range == .week ? 7 : 30
+                        let text = tr("较前 \(days) 天 \(UsageStats.trendText(trend))",
+                                      "\(UsageStats.trendText(trend)) vs prior \(days) days")
+                        let note = tr("今天还没有结束", "today is still in progress")
+                        StateBadge(text: text, color: theme.textSecondary)
+                            .help(note)
+                            .accessibilityLabel("\(text), \(note)")
                     }
                     if maxTotal > 0 {
                         Text(tr("峰值 \(UsageFormat.tokens(maxTotal))", "Peak \(UsageFormat.tokens(maxTotal))"))
@@ -756,6 +759,17 @@ struct UsageStatsView: View {
             }
         }
         .animation(.easeOut(duration: 0.12), value: hoveredBucket)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(Self.barSummary(bucket, order: order))
+    }
+
+    /// 柱子的朗读文字：日期、总量、各模型占比。画面上这些在悬停明细里。
+    static func barSummary(_ bucket: StatsBucket, order: [String]) -> String {
+        ([bucket.label, "\(UsageFormat.tokens(bucket.total)) tokens"]
+            + order.compactMap { model in
+                guard let tokens = bucket.models[model], tokens > 0 else { return nil }
+                return "\(model) \(percentText(tokens, of: bucket.total))"
+            }).joined(separator: ", ")
     }
 
     private func detail(buckets: [StatsBucket], order: [String],

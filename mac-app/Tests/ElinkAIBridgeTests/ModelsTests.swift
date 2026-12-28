@@ -1021,8 +1021,21 @@ final class ModelsTests: XCTestCase {
                        0.5, accuracy: 0.0001)
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(7, 40), row(12, 60)], range: .week, now: now), "上期不完整")
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(20, 60)], range: .week, now: now), "上期没有用量")
+        // 月：第 30–59 天是上期
+        XCTAssertEqual(UsageStats.trend(rows: [row(29, 30), row(30, 60), row(59, 60)], range: .month, now: now)!,
+                       -0.75, accuracy: 0.0001)
+        XCTAssertNil(UsageStats.trend(rows: [row(29, 30), row(58, 60)], range: .month, now: now), "上期不完整")
+        var newcomer = row(0, 100)
+        newcomer.nodeID = "new"
+        XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(13, 60), newcomer], range: .week, now: now),
+                     "刚加入的设备没有上期记录")
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(400, 60)], range: .year, now: now))
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(1, 60)], range: .day, now: now))
+    }
+
+    func testUsageBarSummaryNamesEveryModelShare() {
+        let bucket = StatsBucket(id: "d", label: "7/20", models: ["a": 75, "b": 25])
+        XCTAssertEqual(UsageStatsView.barSummary(bucket, order: ["a", "b", "c"]), "7/20, 100 tokens, a 75%, b 25%")
     }
 
     func testUsageTrendText() {

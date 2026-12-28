@@ -193,10 +193,11 @@ struct SessionDetailView: View {
                            detail: tr("最近响应均值", "Recent average"), valueColor: theme.textPrimary,
                            shortTitle: tr("速率", "Speed"), shortDetail: "tok/s", unit: " tok/s")
                 metricTile(title: tr("当前上下文", "Context"), value: ctxText,
-                           detail: Self.contextSubtext(activeMetrics),
+                           detail: activeMetrics.contextWindow == nil
+                               ? Self.contextSubtext(activeMetrics) : tr("占窗口上限", "Of window limit"),
                            valueColor: Self.contextColor(activeMetrics, theme: theme),
                            shortTitle: tr("上下文", "Context"),
-                           shortDetail: activeMetrics.contextTokens.map(UsageFormat.tokens) ?? "—")
+                           shortDetail: activeMetrics.contextWindow == nil ? "—" : tr("已占用", "Used"))
             }
             HStack(spacing: 8) {
                 metricTile(title: tr("缓存命中率", "Cache Hit"), value: cacheText,
@@ -242,7 +243,7 @@ struct SessionDetailView: View {
     private var contextBar: some View {
         let ratio = activeMetrics.contextRatio
         let barColor = Self.contextColor(activeMetrics, theme: theme)
-        // 数值已经在上面的「当前上下文」里，这里只画占用比例。
+        let caption = Self.contextSubtext(activeMetrics)
         return HStack(spacing: 12) {
             Text(tr("上下文窗口占用", "Context Window"))
                 .font(.system(size: 11, weight: .medium))
@@ -259,7 +260,11 @@ struct SessionDetailView: View {
                 }
                 .frame(height: 5)
             }
+            Text(caption).font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary).fixedSize()
         }
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tr("上下文窗口占用", "Context Window"))
+        .accessibilityValue("\(Self.contextValueText(activeMetrics)), \(caption)")
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
         .sectionCard(theme)

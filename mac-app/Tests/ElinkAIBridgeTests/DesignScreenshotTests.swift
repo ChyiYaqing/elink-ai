@@ -70,6 +70,7 @@ final class DesignScreenshotTests: XCTestCase {
             try shoot(workspace(.init(section: .overview)), MainWindowController.minimumSize, "overview-min")
             try shoot(workspace(.init(section: .usage, provider: "claude")), MainWindowController.minimumSize, "usage-min")
             try shoot(workspace(.init(section: .sessions)), MainWindowController.minimumSize, "sessions-min")
+            try shoot(workspace(.init(section: .overview)), NSSize(width: 1280, height: 900), "overview-wide")
             let popover = CompactPopoverView(model: runtime.model, operations: runtime.operations, cluster: runtime.cluster,
                                              mesh: mesh, kiwi: kiwi)
             try shoot(popover, NSHostingView(rootView: popover).fittingSize, "popover")

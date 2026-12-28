@@ -130,8 +130,8 @@ struct GraphitePalette: PanelPaletteSpec {
     var glassBorder: Color { rgb(dark ? 0x2A2F3A : 0xE1E4EA) }
     var sidebarBackground: Color { rgb(dark ? 0x17191F : 0xF7F8FA) }
     var textPrimary: Color { rgb(dark ? 0xF2F4F8 : 0x111318) }
-    var textSecondary: Color { rgb(dark ? 0xA6AFC0 : 0x49505E) }
-    var textTertiary: Color { rgb(dark ? 0x8E97AA : 0x5F6778) }
+    var textSecondary: Color { rgb(dark ? 0xB4BCCB : 0x49505E) }
+    var textTertiary: Color { rgb(dark ? 0x9CA5B7 : 0x5C6474) }
     var progressTrack: Color { rgb(dark ? 0x282D37 : 0xE6E9EF) }
 
     var statusHealthy: Color { rgb(dark ? 0x65C69A : 0x176744) }
@@ -158,12 +158,11 @@ struct GraphitePalette: PanelPaletteSpec {
 
 /// 「和纸墨」的基础色板：暖白的纸与黑灰的墨，中间只有暖灰过渡，没有第三个色相。
 ///
-/// 六个值取自参考稿的 COLOR PALETTE。底色偏暖、文字中性是这套配色的关键：
+/// 五个值取自参考稿的 COLOR PALETTE。底色偏暖、文字中性是这套配色的关键：
 /// 纸带黄调、墨不带任何色偏，两者叠在一起才是纸墨而不是「灰蓝界面」。
 private enum Washi {
     static let ink = Color(red: 0.067, green: 0.067, blue: 0.067)    // #111111 墨
     static let sumi = Color(red: 0.200, green: 0.200, blue: 0.200)   // #333333 淡墨
-    static let stone = Color(red: 0.467, green: 0.467, blue: 0.467)  // #777777 石
     static let clay = Color(red: 0.745, green: 0.722, blue: 0.678)   // #BEB8AD 砂灰
     static let sand = Color(red: 0.902, green: 0.882, blue: 0.843)   // #E6E1D7 砂
     static let paper = Color(red: 0.965, green: 0.957, blue: 0.933)  // #F6F4EE 纸
@@ -193,8 +192,8 @@ struct WashiPalette: PanelPaletteSpec {
     var glassBackground: Color { dark ? Washi.sand.opacity(0.08) : .white.opacity(0.60) }
     var glassBorder: Color { dark ? Washi.clay.opacity(0.20) : Washi.clay.opacity(0.55) }
     var textPrimary: Color { dark ? Washi.paper.opacity(0.95) : Washi.ink }
-    var textSecondary: Color { dark ? Washi.sand.opacity(0.86) : Washi.sumi }
-    var textTertiary: Color { dark ? Washi.clay.opacity(0.86) : Color(red: 0.36, green: 0.36, blue: 0.36) }
+    var textSecondary: Color { dark ? Washi.sand.opacity(0.92) : Washi.sumi }
+    var textTertiary: Color { dark ? Washi.sand.opacity(0.82) : Color(red: 0.36, green: 0.36, blue: 0.36) }
     var progressTrack: Color { dark ? Washi.clay.opacity(0.16) : Washi.clay.opacity(0.45) }
 
     /// 状态色是这套配色里仅有的三个色相，因此压到最低饱和：苔绿、山吹、弁柄。
@@ -269,8 +268,8 @@ struct VioletPalette: PanelPaletteSpec {
         dark ? .white.opacity(0.25) : Color(red: 0.55, green: 0.32, blue: 0.85).opacity(0.15)
     }
     var textPrimary: Color { dark ? .white.opacity(0.95) : Color(red: 0.15, green: 0.12, blue: 0.22) }
-    var textSecondary: Color { dark ? .white.opacity(0.78) : Color(red: 0.32, green: 0.29, blue: 0.39) }
-    var textTertiary: Color { dark ? .white.opacity(0.62) : Color(red: 0.42, green: 0.39, blue: 0.50) }
+    var textSecondary: Color { dark ? .white.opacity(0.85) : Color(red: 0.32, green: 0.29, blue: 0.39) }
+    var textTertiary: Color { dark ? .white.opacity(0.70) : Color(red: 0.42, green: 0.39, blue: 0.50) }
     var progressTrack: Color {
         dark ? .white.opacity(0.15) : Color(red: 0.38, green: 0.22, blue: 0.72).opacity(0.1)
     }

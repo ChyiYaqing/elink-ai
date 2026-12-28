@@ -121,8 +121,14 @@ final class ThemeTests: XCTestCase {
                 let palette = theme.palette(dark: dark)
                 for base in palette.backgroundStops {
                     let list = flatten(palette.textPrimary.opacity(dark ? 0.03 : 0.035), over: base)
-                    let surfaces = [base, list, palette.sidebarBackground]
-                        + (palette.cardStops + [palette.glassBackground]).map { flatten($0, over: base) }
+                    // 列表卡片叠在外层上，悬停和选中的底色再叠在卡片上。
+                    let cards = [base, list].flatMap { under in
+                        (palette.cardStops + [palette.glassBackground]).map { flatten($0, over: under) }
+                    }
+                    let surfaces = [base, list, palette.sidebarBackground] + cards
+                        + cards.flatMap { card in
+                            [palette.selectionFill, palette.controlHoverFill].map { flatten($0, over: card) }
+                        }
                     for surface in surfaces {
                         for (name, text) in [("次要", palette.textSecondary), ("说明", palette.textTertiary)] {
                             let ratio = Self.contrast(flatten(text, over: surface), surface)
