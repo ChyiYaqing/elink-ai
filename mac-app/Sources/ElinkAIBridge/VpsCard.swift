@@ -14,7 +14,7 @@ struct VpsCard: View {
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onOpen) {
                 // 紧凑头部：与 Nebula、电子纸两张卡保持同一套样式，折叠时三张同高。
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     Image(systemName: "server.rack")
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.textSecondary)
@@ -37,7 +37,7 @@ struct VpsCard: View {
             .accessibilityLabel(tr("服务器", "Servers"))
             .accessibilityHint(tr("展开完整的 VPS 视图", "Opens the full VPS view"))
 
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(Self.subtitle(total: monitor.servers.count, running: runningCount,
                                    updatedAt: monitor.updatedAt))
                     .font(.system(size: 12, weight: .medium))
@@ -49,9 +49,9 @@ struct VpsCard: View {
                 }
             }
             .padding(.horizontal, 12)
-            .padding(.top, 5)
+            .padding(.top, 4)
 
-            VStack(alignment: .leading, spacing: 10) {
+            VStack(alignment: .leading, spacing: 12) {
                 ForEach(monitor.servers, id: \.veid) { server in
                     serverBlock(server)
                 }
@@ -75,7 +75,7 @@ struct VpsCard: View {
 
     private func serverBlock(_ server: VpsSnapshot) -> some View {
         VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text(server.label)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
@@ -109,8 +109,8 @@ struct VpsCard: View {
 
     @ViewBuilder
     private func gauge(_ label: String, _ pair: VpsUsagePair?) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
                 Text(label)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)

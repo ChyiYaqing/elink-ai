@@ -469,7 +469,7 @@ struct UsageStatsView: View {
         }()
         let yearHeatmapWeeks = range == .year ? UsageStats.heatmapWeeks(rows: chartRows) : []
         let hasHeatmapData = yearHeatmapWeeks.contains { $0.contains { $0.tokens > 0 } }
-        return VStack(spacing: 10) {
+        return VStack(spacing: 12) {
             header
             if layout == .compact && clusterNodes.count > 1 { nodeFilter }
             if order.isEmpty && !hasHeatmapData {
@@ -479,15 +479,15 @@ struct UsageStatsView: View {
                     chart(buckets: buckets, order: order, colors: colors)
                 }
                 ScrollView(.vertical, showsIndicators: false) {
-                    VStack(spacing: 10) {
+                    VStack(spacing: 12) {
                         if layout == .regular && hasHeatmapData {
                             heatmapSection(weeks: yearHeatmapWeeks)
                         }
                         let columns = layout == .regular
                             ? AnyLayout(HStackLayout(alignment: .top, spacing: 20))
-                            : AnyLayout(VStackLayout(spacing: 10))
+                            : AnyLayout(VStackLayout(spacing: 12))
                         columns {
-                            VStack(spacing: 10) {
+                            VStack(spacing: 12) {
                                 if !order.isEmpty {
                                     detail(buckets: buckets, order: order, colors: colors)
                                 }
@@ -500,7 +500,7 @@ struct UsageStatsView: View {
                                 }
                             }
                             .frame(maxWidth: .infinity)
-                            VStack(spacing: 10) {
+                            VStack(spacing: 12) {
                                 costSection(
                                     UsageStats.costTotal(rows: activeModelCategories, range: range),
                                     cacheEfficiency: UsageStats.cacheEfficiency(rows: activeModelCategories, range: range),
@@ -522,7 +522,7 @@ struct UsageStatsView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(12)
+        .padding(layout == .regular ? 16 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { load() }
         // backfill、5 分钟采集或集群同步落库后自动刷新，不必关闭重开统计页
@@ -557,7 +557,8 @@ struct UsageStatsView: View {
                     .frame(width: 24, height: 17)
                     .fixedSize()
                 providerPicker
-                rangePicker
+                Spacer(minLength: 0)
+                rangePicker.frame(width: 176)
                 if clusterNodes.count > 1 { nodePicker.frame(width: 112) }
             }
             .controlSize(.small)
@@ -574,7 +575,7 @@ struct UsageStatsView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(minWidth: 180)
+        .frame(width: 192)
     }
 
     private var rangePicker: some View {
@@ -613,7 +614,7 @@ struct UsageStatsView: View {
     }
 
     private var nodeFilter: some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Image(systemName: "laptopcomputer.and.arrow.down")
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(theme.textTertiary)
@@ -626,7 +627,7 @@ struct UsageStatsView: View {
     }
 
     private var emptyState: some View {
-        VStack(spacing: 6) {
+        VStack(spacing: 8) {
             Image(systemName: "chart.bar")
                 .font(.system(size: 22))
                 .foregroundStyle(theme.textTertiary)
@@ -745,7 +746,7 @@ struct UsageStatsView: View {
         let heading = selected.map { "\($0.label) · \(UsageFormat.tokens($0.total)) tokens" }
             ?? tr("\(range.summaryTitle)模型占比 · 悬停柱状图看明细",
                   "\(range.summaryTitle) model share · hover bars for details")
-        return VStack(alignment: .leading, spacing: 5) {
+        return VStack(alignment: .leading, spacing: 4) {
             Text(heading)
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
@@ -756,7 +757,7 @@ struct UsageStatsView: View {
             }
             ForEach(order.filter { (models[$0] ?? 0) > 0 }, id: \.self) { model in
                 let tokens = models[model] ?? 0
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Circle().fill(colors[model] ?? .gray).frame(width: 6, height: 6)
                     Text(model)
                         .font(.system(size: 9, weight: .medium))
@@ -785,7 +786,7 @@ struct UsageStatsView: View {
                     ? "\(day.label) · \(UsageFormat.tokens(day.tokens)) tokens"
                     : tr("\(day.label) · 无用量", "\(day.label) · No usage")
             } ?? tr("近一年每日活跃热力图 · 悬停查看单日", "365-day activity heatmap · hover a day")
-            VStack(alignment: .leading, spacing: 5) {
+            VStack(alignment: .leading, spacing: 4) {
                 Text(heading)
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
@@ -843,7 +844,7 @@ struct UsageStatsView: View {
         if result.cost > 0 || !result.unpriced.isEmpty || cacheEfficiency != nil {
             VStack(alignment: .leading, spacing: 4) {
                 if result.cost > 0 || !result.unpriced.isEmpty {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Text(tr("\(range.summaryTitle) API 等价成本",
                                 "\(range.summaryTitle) API-equivalent cost"))
                             .font(.system(size: 9, weight: .semibold))
@@ -855,7 +856,7 @@ struct UsageStatsView: View {
                     }
                 }
                 if let eff = cacheEfficiency {
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Text(tr("缓存命中率", "Cache hit rate"))
                             .font(.system(size: 9, weight: .medium))
                             .foregroundStyle(theme.textSecondary)
@@ -903,7 +904,7 @@ struct UsageStatsView: View {
         }
         let total = entries.reduce(0) { $0 + $1.tokens }
         if total > 0 {
-            VStack(alignment: .leading, spacing: 6) {
+            VStack(alignment: .leading, spacing: 8) {
                 Text(tr("\(range.summaryTitle) Token 分类", "\(range.summaryTitle) token categories"))
                     .font(.system(size: 9, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
@@ -920,7 +921,7 @@ struct UsageStatsView: View {
                 .frame(height: 5)
                 ForEach(entries.indices, id: \.self) { index in
                     let entry = entries[index]
-                    HStack(spacing: 5) {
+                    HStack(spacing: 4) {
                         Circle().fill(entry.color).frame(width: 6, height: 6)
                         Text(entry.label)
                             .font(.system(size: 9, weight: .medium))
@@ -958,7 +959,7 @@ struct UsageStatsView: View {
                                colors: [String: Color], heading: String) -> some View {
         let total = devices.reduce(0) { $0 + $1.total }
         let identities = UsageStats.deviceColors(for: clusterNodes.map(\.nodeID))
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 8) {
             Text(heading)
                 .font(.system(size: 9, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
@@ -981,8 +982,8 @@ struct UsageStatsView: View {
     private func deviceCard(_ device: DeviceUsage, order: [String],
                             colors: [String: Color], clusterTotal: Int,
                             identity: Color) -> some View {
-        VStack(alignment: .leading, spacing: 5) {
-            HStack(spacing: 6) {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
                 Image(systemName: "laptopcomputer")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(identity)
@@ -998,7 +999,7 @@ struct UsageStatsView: View {
                 Text(Self.percentText(device.total, of: clusterTotal))
                     .font(.system(size: 9, weight: .bold, design: .monospaced))
                     .foregroundStyle(identity)
-                    .padding(.horizontal, 5)
+                    .padding(.horizontal, 4)
                     .padding(.vertical, 1)
                     .background(Capsule().fill(identity.opacity(theme.dark ? 0.22 : 0.12)))
             }
@@ -1016,7 +1017,7 @@ struct UsageStatsView: View {
             .frame(height: 4)
             ForEach(order.filter { (device.models[$0] ?? 0) > 0 }, id: \.self) { model in
                 let tokens = device.models[model] ?? 0
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     Circle().fill(colors[model] ?? .gray)
                         .frame(width: 5, height: 5)
                     Text(model)

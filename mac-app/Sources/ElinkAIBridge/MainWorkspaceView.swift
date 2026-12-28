@@ -44,12 +44,12 @@ struct MainWorkspaceView: View {
                     }
                     Text("Elink AI").font(.system(size: 13, weight: .semibold))
                 }
-                .padding(.horizontal, 10)
+                .padding(.horizontal, 12)
                 group(tr("工作区", "Workspace"), [.overview, .usage, .sessions, .history, .receipt], theme)
                 group(tr("设备与网络", "Devices & Network"), [.screen, .mesh, .vps], theme)
                 group(tr("系统", "System"), [.settings], theme)
                 Spacer(minLength: 0)
-                VStack(alignment: .leading, spacing: 6) {
+                VStack(alignment: .leading, spacing: 8) {
                     PanelDivider(theme: theme)
                     if !cloud.signedIn || cloud.needsLogin || cloud.errorMessage != nil {
                         Button { model.onOpenSettings?(.accounts) } label: {
@@ -62,7 +62,7 @@ struct MainWorkspaceView: View {
                     }
                 }
             }
-            .padding(.horizontal, 10).padding(.vertical, 14)
+            .padding(.horizontal, 12).padding(.vertical, 16)
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(theme.sidebarBackground)
             .navigationSplitViewColumnWidth(min: 192, ideal: 208, max: 240)
@@ -109,7 +109,7 @@ struct MainWorkspaceView: View {
     private func group(_ title: String, _ sections: [WorkspaceSection], _ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.textTertiary)
-                .padding(.horizontal, 10).padding(.bottom, 4)
+                .padding(.horizontal, 12).padding(.bottom, 4)
             ForEach(sections) { section in navigationRow(section, theme) }
         }
     }
@@ -123,14 +123,14 @@ struct MainWorkspaceView: View {
                 windowModel.selectSection(section)
             }
         } label: {
-            HStack(spacing: 9) {
+            HStack(spacing: 8) {
                 Image(systemName: section.symbol).frame(width: 16)
                 Text(AppMenu.title(for: section))
             }
             .font(.system(size: 13, weight: selected ? .semibold : .medium))
             .foregroundStyle(selected ? theme.selectionForeground : theme.textPrimary)
             .lineLimit(1)
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 12)
             .frame(maxWidth: .infinity, alignment: .leading)
             .frame(height: 32)
             .rowHighlight(theme, selected: selected)
@@ -140,7 +140,7 @@ struct MainWorkspaceView: View {
     }
 
     private func statusLine(_ text: String, _ color: Color, _ theme: PanelTheme) -> some View {
-        HStack(spacing: 6) {
+        HStack(spacing: 8) {
             Circle().fill(color).frame(width: 6, height: 6)
             Text(text).font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary)
         }
@@ -151,11 +151,11 @@ struct MainWorkspaceView: View {
         let color = cloud.needsLogin || cloud.errorMessage != nil
             ? theme.statusWarning : cloud.signedIn ? theme.statusHealthy : theme.textTertiary
         return statusLine(cloudStatus, color, theme)
-            .padding(.horizontal, 10).padding(.vertical, 6)
+            .padding(.horizontal, 12).padding(.vertical, 8)
     }
 
     private func bar(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             Text(AppMenu.title(for: windowModel.destination.section))
                 .font(.system(size: 17, weight: .semibold))
             Spacer(minLength: 0)

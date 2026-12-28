@@ -78,7 +78,7 @@ struct SessionsWorkspaceView: View {
                     Text(liveOnly ? tr("暂无在线会话", "No live sessions") : tr("暂无会话", "No sessions yet"))
                 } else {
                     ScrollView {
-                        LazyVStack(alignment: .leading, spacing: 6) {
+                        LazyVStack(alignment: .leading, spacing: 8) {
                             ForEach(sections, id: \.group) { section in
                                 Text(verbatim: "\(section.group.title) \(section.members.count)")
                                     .font(.system(size: 11, weight: .semibold))
@@ -209,7 +209,7 @@ struct SessionSummaryRow: View {
             Circle().fill(session.needsYou ? theme.statusWarning : session.isBusy ? theme.statusInfo : session.isLive ? theme.statusHealthy : theme.textTertiary)
                 .frame(width: 7, height: 7)
             VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     PixelPetView(art: pet, color: session.kind.accentColor(dark: theme.dark))
                         .frame(width: 14, height: 10)
                         .fixedSize()

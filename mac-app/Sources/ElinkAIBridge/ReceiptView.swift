@@ -391,9 +391,9 @@ struct ReceiptView: View {
     var body: some View {
         Group {
             if layout == .regular {
-                HStack(alignment: .top, spacing: 12) {
+                HStack(alignment: .top, spacing: 16) {
                     ScrollView {
-                        summary.padding(8)
+                        summary
                     }
                     .frame(width: 240)
                     GeometryReader { geo in stage(size: geo.size) }
@@ -409,7 +409,7 @@ struct ReceiptView: View {
                 }
             }
         }
-        .padding(12)
+        .padding(layout == .regular ? 16 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { load() }
         .onDisappear {
@@ -426,8 +426,7 @@ struct ReceiptView: View {
     }
 
     private var summary: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            Label(ReceiptPaper.title(range), systemImage: "printer").font(.headline)
+        VStack(alignment: .leading, spacing: 16) {
             Picker(tr("时间范围", "Time range"), selection: $range) {
                 ForEach(StatsRange.allCases, id: \.self) { Text($0.title).tag($0) }
             }

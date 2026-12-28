@@ -70,7 +70,7 @@ struct SessionDetailView: View {
     }
 
     var body: some View {
-        VStack(spacing: 10) {
+        VStack(spacing: 12) {
             header
             metricGrid
             if activeMetrics.contextTokens != nil {
@@ -90,7 +90,7 @@ struct SessionDetailView: View {
             case .steps: stepList
             }
         }
-        .padding(12)
+        .padding(layout == .regular ? 16 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { refresh(isVisible: isVisible) }
         .onChange(of: isVisible) { visible in refresh(isVisible: visible) }
@@ -125,7 +125,7 @@ struct SessionDetailView: View {
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
-                HStack(spacing: 5) {
+                HStack(spacing: 4) {
                     if session.needsYou {
                         Circle().fill(theme.statusWarning).frame(width: 6, height: 6)
                         Text(tr("等你", "Needs you"))
@@ -153,7 +153,7 @@ struct SessionDetailView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(theme.statusWarning)
             }
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text(session.agentName)
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(accent)
@@ -219,8 +219,8 @@ struct SessionDetailView: View {
             metricLabels(shortTitle, value, shortDetail, valueColor)
         }
         .frame(minWidth: 0, idealWidth: 54, maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 6)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
         .sectionCard(theme)
         .help("\(title) · \(detail)")
     }
@@ -243,7 +243,7 @@ struct SessionDetailView: View {
         let ratio = activeMetrics.contextRatio
         let barColor = Self.contextColor(activeMetrics, theme: theme)
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text(tr("上下文窗口占用", "Context Window"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
@@ -264,8 +264,8 @@ struct SessionDetailView: View {
                 .frame(height: 5)
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 7)
+        .padding(.horizontal, 8)
+        .padding(.vertical, 8)
         .sectionCard(theme)
     }
 
@@ -278,7 +278,7 @@ struct SessionDetailView: View {
     }
 
     private func tabControls(compact: Bool) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 4) {
             ForEach(DetailTab.allCases) { item in
                 let transcript = item == .transcript
                 let title = transcript
@@ -346,7 +346,7 @@ struct SessionDetailView: View {
             ScrollViewReader { proxy in
                 GeometryReader { viewport in
                     ScrollView(.vertical) {
-                        VStack(alignment: .leading, spacing: 6) {
+                        VStack(alignment: .leading, spacing: 8) {
                             transcriptRows
                             Color.clear.frame(height: 1).id(Self.transcriptBottomAnchor)
                         }
@@ -415,7 +415,7 @@ struct SessionDetailView: View {
 
     private func toolRow(_ entry: TranscriptEntry) -> some View {
         let expanded = expandedTools.contains(entry.id)
-        return VStack(alignment: .leading, spacing: 6) {
+        return VStack(alignment: .leading, spacing: 8) {
             if let detail = entry.detail {
                 Button {
                     expandedTools.formSymmetricDifference([entry.id])
@@ -437,13 +437,13 @@ struct SessionDetailView: View {
         }
         .font(.system(size: 11, design: .monospaced))
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 10)
-        .padding(.vertical, 5)
+        .padding(.horizontal, 12)
+        .padding(.vertical, 4)
         .background(theme.glassBackground, in: RoundedRectangle(cornerRadius: 6))
     }
 
     private func toolSummary(_ entry: TranscriptEntry, marker: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 6) {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
             Text(marker + entry.title)
                 .fontWeight(.semibold)
                 .foregroundStyle(theme.textSecondary)
@@ -462,7 +462,7 @@ struct SessionDetailView: View {
     private var stepList: some View {
         let visibleSteps = Self.visibleSteps(inspection?.steps ?? [], onlyAnomalies: onlyAnomalies)
         if inspection == nil {
-            VStack(spacing: 6) {
+            VStack(spacing: 8) {
                 ProgressView().scaleEffect(0.7)
                 Text(tr("正在解析模型请求…", "Loading model requests…"))
                     .font(.system(size: 11))
@@ -478,7 +478,7 @@ struct SessionDetailView: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             ScrollView(.vertical, showsIndicators: false) {
-                LazyVStack(spacing: 5) {
+                LazyVStack(spacing: 4) {
                     ForEach(visibleSteps) { step in
                         stepRow(step)
                     }
@@ -495,8 +495,8 @@ struct SessionDetailView: View {
         let timing = Text(Self.stepTimingAndCost(step))
             .font(.system(size: 11, weight: .semibold, design: .monospaced))
             .foregroundStyle(theme.textPrimary)
-        return VStack(alignment: .leading, spacing: 3) {
-            HStack(spacing: 5) {
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
                 Text("#\(step.index)")
                     .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
@@ -523,7 +523,7 @@ struct SessionDetailView: View {
                 }
             }
             ViewThatFits(in: .horizontal) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     summary
                     Spacer()
                     timing
@@ -536,7 +536,7 @@ struct SessionDetailView: View {
             }
         }
         .padding(.horizontal, 8)
-        .padding(.vertical, 6)
+        .padding(.vertical, 8)
         .sectionCard(theme)
     }
 
@@ -662,7 +662,7 @@ struct ConversationMessageRow: View {
 
     var body: some View {
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text(label)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(color)
@@ -680,7 +680,7 @@ struct ConversationMessageRow: View {
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
         }
-        .padding(.horizontal, 10)
+        .padding(.horizontal, 12)
         .padding(.vertical, isUser ? 10 : 8)
         .background(isUser ? theme.selectionFill.opacity(0.6) : .clear, in: RoundedRectangle(cornerRadius: 8))
         .padding(.leading, isUser ? 60 : 0)

@@ -126,10 +126,10 @@ struct MeshDetailView: View {
 
     var body: some View {
         let rows = self.rows
-        return VStack(alignment: .leading, spacing: 10) {
+        return VStack(alignment: .leading, spacing: 12) {
             header(rows)
             ScrollView(.vertical, showsIndicators: false) {
-                VStack(alignment: .leading, spacing: 10) {
+                VStack(alignment: .leading, spacing: 12) {
                     settings
                     legend
                     // 时间轴放在列表上方共享：每台用的都是同一个窗口，
@@ -148,7 +148,7 @@ struct MeshDetailView: View {
             }
             Spacer(minLength: 0)
         }
-        .padding(layout == .regular ? 18 : 12)
+        .padding(layout == .regular ? 16 : 12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { updateAutoReload() }
         .onDisappear { model.stopAutoReload() }
@@ -186,13 +186,12 @@ struct MeshDetailView: View {
                 if layout == .compact {
                     PillButton(title: tr("返回", "Back"), icon: "chevron.left", theme: theme,
                                action: onBack)
+                    Text(tr("Nebula 网络", "Nebula Overlay"))
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(theme.textPrimary)
+                } else if !rows.isEmpty {
+                    headline(rows)
                 }
-                Image(systemName: "network")
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary)
-                Text(tr("Nebula 网络", "Nebula Overlay"))
-                    .font(.system(size: 13, weight: .bold, design: .rounded))
-                    .foregroundStyle(theme.textPrimary)
                 Spacer()
                 if layout == .regular { spanPicker.frame(width: 210) }
                 PillButton(title: model.loading ? tr("加载中…", "Loading…") : tr("刷新", "Refresh"),
@@ -205,13 +204,7 @@ struct MeshDetailView: View {
             }
             if layout == .compact { spanPicker }
             // 这一句要在不滚动、不悬停的情况下把「什么时候有问题」答完
-            if !rows.isEmpty {
-                Text(MeshAnalysis.headline(rows.map(\.report), window: model.window))
-                    .font(.system(size: layout == .regular ? 14 : 10, weight: .semibold))
-                    .foregroundStyle(rows.contains { $0.report.fault >= .recovered }
-                        ? theme.statusWarning : theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
+            if layout == .compact && !rows.isEmpty { headline(rows) }
             Text(UsagePanelView.meshSubtitle(
                 total: mesh.hosts.count,
                 reachable: mesh.hosts.filter { $0.state == .online }.count,
@@ -230,6 +223,14 @@ struct MeshDetailView: View {
         }
     }
 
+    private func headline(_ rows: [Row]) -> some View {
+        Text(MeshAnalysis.headline(rows.map(\.report), window: model.window))
+            .font(.system(size: layout == .regular ? 15 : 11, weight: .semibold))
+            .foregroundStyle(rows.contains { $0.report.fault >= .recovered }
+                ? theme.statusWarning : theme.textPrimary)
+            .fixedSize(horizontal: false, vertical: true)
+    }
+
     var configureLighthouseButton: PillButton {
         PillButton(title: tr("配置 Lighthouse…", "Configure Lighthouse…"), icon: "gearshape.fill", theme: theme) {
             panel.onOpenSettings?(.network)
@@ -237,7 +238,7 @@ struct MeshDetailView: View {
     }
 
     private var settings: some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 8) {
             if let nat = UsagePanelView.clusterNatDetail(panel.natObservation,
                                                          unavailable: panel.natUnavailable) {
                 HStack(alignment: .top, spacing: 8) {
@@ -269,14 +270,14 @@ struct MeshDetailView: View {
                 .font(.system(size: 8, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
         }
-        .padding(layout == .regular ? 14 : 8)
+        .padding(layout == .regular ? 16 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .sectionCard(theme)
     }
 
     /// 图里三种标记各是什么意思。画法与图一致——图例和图不一致比没有图例更糟。
     private var legend: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 12) {
             legendItem(tr("最快–最慢", "fastest–slowest"),
                        color: theme.seriesColor.opacity(theme.dark ? 0.38 : 0.28), height: 11)
             legendItem(tr("丢包", "some lost"), color: theme.statusWarning, height: 4)
@@ -358,7 +359,7 @@ struct MeshDetailView: View {
                               points: lighthouse, missing: missing)
             }
         }
-        .padding(layout == .regular ? 14 : 8)
+        .padding(layout == .regular ? 16 : 8)
         .frame(maxWidth: .infinity, alignment: .leading)
         .sectionCard(theme)
     }
@@ -368,7 +369,7 @@ struct MeshDetailView: View {
         // 440pt 宽放不下「名字 + overlay 地址 + 延迟 + 状态」一行，状态另起一行：
         // 它是四者里最长的，挤在一行会先把 overlay 地址截断
         return VStack(alignment: .leading, spacing: 2) {
-            HStack(alignment: .firstTextBaseline, spacing: 6) {
+            HStack(alignment: .firstTextBaseline, spacing: 8) {
                 Circle()
                     .fill(stateColor(host))
                     .frame(width: 6, height: 6)
@@ -387,7 +388,7 @@ struct MeshDetailView: View {
                     .foregroundStyle(theme.textTertiary)
                     .rotationEffect(.degrees(open ? 90 : 0))
             }
-            HStack(spacing: 6) {
+            HStack(spacing: 8) {
                 Text(UsagePanelView.meshStateText(host))
                     .font(.system(size: 9, weight: .medium))
                     .foregroundStyle(stateColor(host))
@@ -439,7 +440,7 @@ struct MeshDetailView: View {
                 if open { lighthouseOpen.remove(name) } else { lighthouseOpen.insert(name) }
             }
         } label: {
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Image(systemName: "chart.xyaxis.line").font(.system(size: 8, weight: .semibold))
                 Text(open ? tr("收起 lighthouse 侧的延迟", "Hide latency from the lighthouse")
                           : tr("看 lighthouse 侧的延迟", "Show latency from the lighthouse"))

@@ -426,7 +426,7 @@ struct ProviderCard: View {
     var body: some View {
         Button { onOpenStats?() } label: {
             VStack(alignment: .leading, spacing: 8) {
-                HStack(spacing: 6) {
+                HStack(spacing: 8) {
                     PixelPetView(art: pet, color: accent).frame(width: 24, height: 17)
                     Text(name).font(.system(size: 14, weight: .semibold)).fixedSize()
                     if status.accounts?.isEmpty != false, let plan = status.quota.plan {
@@ -434,9 +434,9 @@ struct ProviderCard: View {
                     }
                     Spacer(minLength: 0)
                     LiveProviderStatus(status: status, theme: theme)
-                    Image(systemName: "chevron.right")
-                        .foregroundStyle(theme.textTertiary)
-                        .opacity(hovering && onOpenStats != nil ? 1 : 0)
+                    if onOpenStats != nil {
+                        Image(systemName: "chevron.right").foregroundStyle(theme.textTertiary)
+                    }
                 }
                 if let localAccount, showsLocalAccountHeading {
                     accountHeading(localAccount.email, caption: localAccount.caption)
@@ -445,7 +445,7 @@ struct ProviderCard: View {
                     ForEach(accounts) { account in
                         let owner = UsagePresentation.QuotaOwner(account, among: accounts)
                         if account.id != accounts.first?.id { PanelDivider(theme: theme) }
-                        HStack(spacing: 5) {
+                        HStack(spacing: 4) {
                             accountHeading(owner.heading, caption: account.unidentified == true && localAccount != nil
                                            ? tr("额度归属未确认", "Quota owner unknown") : owner.identityCaption)
                             if let suffix = owner.headingSuffix {
@@ -489,8 +489,8 @@ struct ProviderCard: View {
             .font(.system(size: 11))
             .monospacedDigit()
             .foregroundStyle(theme.textPrimary)
-            .padding(14)
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .padding(16)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             .background(hovering && onOpenStats != nil ? theme.controlHoverFill : .clear, in: RoundedRectangle(cornerRadius: 10))
             .glassCard(theme)
             .contentShape(Rectangle())
@@ -512,7 +512,7 @@ struct ProviderCard: View {
         Text(verbatim: plan)
             .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
             .foregroundStyle(accent)
-            .padding(.horizontal, 5)
+            .padding(.horizontal, 4)
             .padding(.vertical, 1.5)
             .background(accent.opacity(theme.dark ? 0.16 : 0.12), in: Capsule())
             .fixedSize()
@@ -645,9 +645,9 @@ struct ProviderCard: View {
     /// 成本。是「同样的量走官方 API 要花多少」的折算，不是账单——订阅额度内
     /// 并不按 token 收费，措辞必须守住这个口径。
     private func costSection(_ cost: CostSummary) -> some View {
-        VStack(alignment: .leading, spacing: 3) {
+        VStack(alignment: .leading, spacing: 4) {
             PanelDivider(theme: theme)
-            HStack(spacing: 3) {
+            HStack(spacing: 4) {
                 Text(tr("成本", "Cost"))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textPrimary)
@@ -670,7 +670,7 @@ struct ProviderCard: View {
     }
 
     private func costLine(_ label: String, cost: Double, tokens: Int) -> some View {
-        HStack(spacing: 3) {
+        HStack(spacing: 4) {
             Text("\(label):")
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textTertiary)
@@ -739,7 +739,7 @@ struct StateBadge: View {
             .font(.system(size: 11, weight: .medium))
             .monospacedDigit()
             .foregroundStyle(color)
-            .padding(.horizontal, 7)
+            .padding(.horizontal, 8)
             .padding(.vertical, 2)
             .background(color.opacity(0.10), in: Capsule())
     }
@@ -757,8 +757,8 @@ struct PillButton: View {
                 Image(systemName: icon)
                 Text(title)
             }
-            .padding(.horizontal, 10)
-            .padding(.vertical, 5)
+            .padding(.horizontal, 12)
+            .padding(.vertical, 4)
             .controlSurface(theme)
         }
         .buttonStyle(WorkspaceButtonStyle())
