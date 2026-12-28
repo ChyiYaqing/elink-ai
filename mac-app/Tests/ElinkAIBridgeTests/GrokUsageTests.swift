@@ -63,9 +63,13 @@ final class GrokUsageTests: XCTestCase {
             grokHome: home,
             pollTime: now,
             requestHandler: { request in
-                guard request.url?.host == "cli-chat-proxy.grok.com" else { return nil }
+                guard ["cli-chat-proxy.grok.com", "api2.cursor.sh"].contains(request.url?.host) else { return nil }
                 lock.holding { requests.append(request) }
-                return response()
+                switch request.url?.lastPathComponent {
+                case "GetPlanInfo": return self.ok(#"{"planInfo":{"planName":"Premium"}}"#)
+                case "GetMe": return self.ok(#"{"email":"me@example.com"}"#)
+                default: return response()
+                }
             }
         )
         return (fetcher, { lock.holding { requests } })
@@ -95,6 +99,58 @@ final class GrokUsageTests: XCTestCase {
                   to: "auth.json")
         let result = fetch(ok(#"{"config":\#(config(""))}"#))
         XCTAssertEqual(result.requests.map { $0.value(forHTTPHeaderField: "Authorization") }, ["Bearer xai-tok"])
+    }
+
+    private func signInWithCursor(expiresIn: TimeInterval) throws {
+        try write(#"{"cursor::session":{"key":"cursor-tok","oidc_issuer":"https://cursor.com","user_id":"google-oauth2|user_1","expires_at":"\#(iso(expiresIn))"},"https://auth.x.ai::id":{"key":"xai-tok","oidc_issuer":"https://auth.x.ai","user_id":"u-1","expires_at":"\#(iso(-60))"}}"#,
+                  to: "auth.json")
+    }
+
+    private func cursorUsage(_ plan: String, days: Double = 7) -> String {
+        let end = Date().timeIntervalSince1970 + 86_400
+        return #"{"billingCycleStart":"\#(Int((end - days * 86_400) * 1000))","billingCycleEnd":"\#(Int(end * 1000))"\#(plan)}"#
+    }
+
+    func testCursorLoginSuppliesQuotaOnceXAILoginExpires() throws {
+        try signInWithCursor(expiresIn: 3600)
+        var response = ok(cursorUsage(#","planUsage":{"totalPercentUsed":14.5}"#)) as UsageFetcher.HTTPOutcome?
+        let (fetcher, requests) = makeFetcher { response }
+        refresh(fetcher)
+        XCTAssertEqual(Set(requests().map { $0.url?.host }), ["api2.cursor.sh"])
+        XCTAssertEqual(Set(requests().map { $0.value(forHTTPHeaderField: "Authorization") }), ["Bearer cursor-tok"])
+        XCTAssertEqual(fetcher.grok?.weekly.percent, 14.5)
+        XCTAssertEqual(fetcher.grok?.plan, "Premium")
+        XCTAssertEqual(fetcher.grok?.accountEmail, "me@example.com")
+        XCTAssertNil(fetcher.grok?.error)
+
+        response = nil
+        refresh(fetcher)
+        XCTAssertEqual(fetcher.grok?.weekly.percent, 14.5)
+        XCTAssertEqual(fetcher.grok?.plan, "Premium")
+        XCTAssertEqual(fetcher.grok?.accountEmail, "me@example.com")
+        XCTAssertEqual(fetcher.grok?.isCached, true)
+        XCTAssertNotNil(fetcher.grok?.error)
+        XCTAssertEqual(requests().filter { $0.url?.lastPathComponent == "GetMe" }.count, 1, "邮箱查到后不再重复请求")
+    }
+
+    func testCursorQuotaShapes() throws {
+        try signInWithCursor(expiresIn: 3600)
+        XCTAssertEqual(fetch(ok(cursorUsage(#","planUsage":{}"#))).usage?.weekly.percent, 0, "没用过时接口省略百分比")
+        let monthly = try XCTUnwrap(fetch(ok(cursorUsage(#","planUsage":{"totalPercentUsed":3}"#, days: 30))).usage)
+        XCTAssertNil(monthly.weekly.percent)
+        XCTAssertEqual(monthly.scopedLimits.first?.window.percent, 3)
+        for bad in ["", #","planUsage":{"totalPercentUsed":1e30}"#, #","planUsage":{"totalPercentUsed":"7"}"#] {
+            let usage = try XCTUnwrap(fetch(ok(cursorUsage(bad))).usage)
+            XCTAssertNil(usage.weekly.percent, bad)
+            XCTAssertNotNil(usage.error, bad)
+        }
+    }
+
+    func testExpiredCursorLoginSendsNothing() throws {
+        try signInWithCursor(expiresIn: -60)
+        let result = fetch(ok("{}"))
+        XCTAssertTrue(result.requests.isEmpty)
+        XCTAssertTrue(try XCTUnwrap(result.usage?.error).contains("grok login"))
     }
 
     func testAbsurdPercentIsRejected() throws {
