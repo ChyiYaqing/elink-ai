@@ -466,7 +466,7 @@ final class StatusService {
         return status
     }
 
-    /// 费用直接用 xAI 记在日志里的数，不经过定价表，也不进用量库。
+    /// 费用直接用 xAI 记在日志里的数，不经过定价表，也不进用量库。Grok 2 不记费用，按未定价显示。
     private func readGrok() -> (status: AgentStatus, days: GrokUsage.Days) {
         guard let home = usage.grokHome else { return (AgentStatus(), [:]) }
         let now = Date()
@@ -478,8 +478,8 @@ final class StatusService {
             let size = (try? file.resourceValues(forKeys: [.fileSizeKey]))?.fileSize ?? -1
             if let hit = grokFiles[file.path], hit.size == size, hit.mtime == mtime {
                 recent[file.path] = hit
-            } else if let data = try? Data(contentsOf: file) {
-                recent[file.path] = (size, mtime, GrokUsage.turns(data))
+            } else if let turns = GrokUsage.turns(in: file) {
+                recent[file.path] = (size, mtime, turns)
             }
         }
         grokFiles = recent
