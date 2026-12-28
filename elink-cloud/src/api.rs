@@ -514,7 +514,7 @@ struct SyncRequest {
 #[derive(Serialize)]
 struct SyncPage {
     #[serde(skip_serializing_if = "Option::is_none")]
-    supported_streams: Option<[&'static str; 1]>,
+    supported_streams: Option<[&'static str; 2]>,
     cursor: i64,
     records: Vec<RecordBody>,
     has_more: bool,
@@ -550,7 +550,7 @@ async fn sync(
             records,
             has_more,
         } => Ok(axum::Json(SyncPage {
-            supported_streams: request.streams.map(|_| ["sessions"]),
+            supported_streams: request.streams.map(|_| ["sessions", "history"]),
             cursor,
             records: records
                 .into_iter()

@@ -490,7 +490,11 @@ async fn sync_filters_tagged_records_before_paging_for_legacy_clients() {
         .call("POST /v1/sync/streams", Some(&token), upload)
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(page["records"], json!([legacy]));
+    assert_eq!(
+        page,
+        json!({"cursor":2,"records":[legacy],"has_more":false,
+               "supported_streams":["sessions","history"]})
+    );
     let page = server.sync(&token, 0, &[]).await;
     assert_eq!(
         page,
@@ -506,11 +510,53 @@ async fn sync_filters_tagged_records_before_paging_for_legacy_clients() {
     assert_eq!(
         page,
         json!({"cursor":3,"records":records,"has_more":false,
-                            "supported_streams":["sessions"]})
+                            "supported_streams":["sessions","history"]})
     );
     let request = json!({"cursor":0,"records":[],"streams":["other"]});
     let (_, page) = server.call("POST /v1/sync", Some(&token), request).await;
     assert_eq!(page["records"], json!([legacy]));
+}
+
+#[tokio::test]
+async fn sync_ignores_unsubscribed_history_before_paging() {
+    let server = Server::new("open");
+    let token = server.register(EMAIL, 1, "a").await;
+    let history: Vec<_> = (0..257)
+        .map(|id| {
+            let mut item = record(id, 1, 28);
+            item["stream"] = json!("history");
+            item
+        })
+        .collect();
+    let mut session = record(257, 1, 28);
+    session["stream"] = json!("sessions");
+    let usage = record(258, 1, 28);
+    server.sync(&token, 0, &history[..256]).await;
+    server
+        .sync(
+            &token,
+            0,
+            &[session.clone(), usage.clone(), history[256].clone()],
+        )
+        .await;
+    assert_eq!(
+        server.sync(&token, 0, &[]).await,
+        json!({"cursor":258,"records":[usage],"has_more":false})
+    );
+    for (cursor, records) in [(0, json!([session, usage])), (258, json!([]))] {
+        let request = json!({"cursor":cursor,"records":[],"streams":["sessions"]});
+        let (status, page) = server.call("POST /v1/sync", Some(&token), request).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(page["cursor"], 258);
+        assert_eq!(page["records"], records);
+        assert_eq!(page["has_more"], false);
+    }
+    let request = json!({"cursor":258,"records":[],"streams":["history"]});
+    let (status, page) = server.call("POST /v1/sync", Some(&token), request).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(page["cursor"], 259);
+    assert_eq!(page["records"], json!([history[256]]));
+    assert_eq!(page["has_more"], false);
 }
 
 #[tokio::test]

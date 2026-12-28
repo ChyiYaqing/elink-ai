@@ -47,13 +47,13 @@ HKDF 使用 SHA-256，盐为 `elink-ai-account-v1`，输出 32 字节。新机�
 ### 服务器的表
 
 ```text
-accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at, sealed_bytes)
+accounts(id, email UNIQUE, auth_hash, kdf_version, wrapped, created_at, sealed_bytes, history_bytes)
 email_codes(email, purpose, code_hash, expires_at, attempts, PRIMARY KEY(email, purpose))
 devices(account_id, id, name, token_hash, created_at, last_seen_at, PRIMARY KEY(account_id, id))
-records(account_id, record_id, revision, sealed, seq, PRIMARY KEY(account_id, record_id))
+records(account_id, record_id, revision, sealed, seq, stream, PRIMARY KEY(account_id, record_id))
 ```
 
-- `sealed_bytes` 统计账户内当前密文解码后的总字节数。升级时按账户回填一次，后续随记录变更在同一事务内增减，批末超限则整批回滚。
+- `history_bytes` 统计 `history` 流的当前密文字节数，独享 100 MiB。未标记记录、`sessions` 和其他流共用 `sealed_bytes` 的 20 MiB，均按解码后的大小计算。升级时按实际记录回填，之后由触发器在同一事务内维护。批末任一配额超限，整批回滚并返回 `quota_exceeded`。
 - 账户内不单独删除记录，因此最新的 `seq` 始终保留在表中。写事务从该账户的最大 `seq` 开始分配序号。
 - `record_id = HMAC-SHA256(idKey, "usage\0机器\0日期\0服务商")`。服务器不知道某条记录属于哪天或哪家服务商。
 - 实时状态也是一条记录：`record_id = HMAC-SHA256(idKey, "live\0机器")`，`revision` 是毫秒时间戳。不另设接口。
@@ -74,7 +74,7 @@ records(account_id, record_id, revision, sealed, seq, PRIMARY KEY(account_id, re
 
 没有“未验证账户”这种状态：验证码和密码在同一次请求里提交。否则别人可以先用你的邮箱提交他的密码，等你输入验证码后激活的就是他的密码。
 
-`/v1/sync` 是唯一的同步接口。`revision` 更大时才写入，并分配账户内递增的 `seq`。客户端只保存一个 `cursor`，中断后重试不会产生重复。
+`/v1/sync` 为所有流共用账户内递增的 `seq`，同一记录的 `revision` 更大时才更新。客户端只保存一个 `cursor`，中断后重试不会产生重复。拉取始终包含未标记记录，标记记录先按 `streams` 订阅过滤，再分页。请求带 `streams` 时，响应包含 `supported_streams: ["sessions","history"]`。`/v1/sync/streams` 是同一处理器的别名，用于上传带流标记的记录。
 
 客户端每 30 秒同步一次，本地数据变化后 2 秒内补一次。在线判定仍为 90 秒。
 
@@ -92,7 +92,7 @@ records(account_id, record_id, revision, sealed, seq, PRIMARY KEY(account_id, re
 - 被移除的机器立刻失去访问权，但它已下载的数据和密钥收不回。需要彻底隔离时，走“没有机器登录”的重置流程。
 - 服务器可以扣住数据不发。客户端显示每台机器的最后同步时间，用户能发现。
 - 登录、注册、验证码接口按 IP 和邮箱限流。注册和找回的响应不透露邮箱是否已注册。
-- 每账户上限：50 台机器、20 MB、单条记录 64 KB。
+- 每账户最多 50 台机器，单条密文记录最多 64 KiB。每账户的密文配额按流分别计算，见上文。
 
 ## 从旧集群迁移
 
