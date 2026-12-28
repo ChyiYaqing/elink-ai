@@ -254,16 +254,19 @@ struct HistoryWorkspaceView: View {
                     Text(listDate(row.session.updatedAt)).monospacedDigit().fixedSize()
                 }
                 HStack(spacing: 6) {
-                    Text(([providerName(row.id.provider), projectName(row.session.projectDirectory)]
-                        + (multipleDevices ? [deviceName(row.id.nodeID)] : [])).joined(separator: " · "))
+                    Text([providerName(row.id.provider), projectName(row.session.projectDirectory)].joined(separator: " · "))
                         .lineLimit(1)
-                    if let count = row.hits {
-                        Spacer(minLength: 0)
-                        Text(tr("\(count) 匹配", "\(count) matches")).foregroundStyle(theme.statusInfo).fixedSize()
-                    }
+                    Spacer(minLength: 0)
+                    if multipleDevices { deviceTag(row.id.nodeID).frame(maxWidth: 120, alignment: .trailing).layoutPriority(1) }
                 }
                 if let snippet = row.snippet {
-                    highlighted(snippet, keyword: model.keyword).lineLimit(2)
+                    HStack(alignment: .firstTextBaseline, spacing: 6) {
+                        highlighted(snippet, keyword: model.keyword).lineLimit(2)
+                        if let count = row.hits {
+                            Spacer(minLength: 0)
+                            Text(tr("\(count) 匹配", "\(count) matches")).foregroundStyle(theme.statusInfo).fixedSize()
+                        }
+                    }
                 }
             }
             .font(.system(size: 11))
@@ -294,11 +297,14 @@ struct HistoryWorkspaceView: View {
                 Text(model.title(for: session)).font(.system(size: 17, weight: .semibold)).lineLimit(2)
                     .foregroundStyle(theme.textPrimary)
                     .accessibilityAddTraits(.isHeader)
-                Text([providerName(session.key.provider), session.model, session.projectDirectory,
-                      deviceName(session.key.nodeID)].compactMap { $0 }.joined(separator: " · "))
+                Text([providerName(session.key.provider), session.model, session.projectDirectory]
+                    .compactMap { $0 }.joined(separator: " · "))
                     .lineLimit(2)
                     .help(session.projectDirectory ?? "")
-                Text(session.updatedAt, format: .dateTime.year().month().day().hour().minute())
+                HStack(spacing: 8) {
+                    deviceTag(session.key.nodeID)
+                    Text(session.updatedAt, format: .dateTime.year().month().day().hour().minute())
+                }
                 if let origin = session.continuedFrom {
                     let name = model.allSessions.first {
                         $0.key.nodeID == origin.nodeID && $0.key.sessionID == origin.sessionID
@@ -523,6 +529,20 @@ struct HistoryWorkspaceView: View {
     private func deviceName(_ id: String) -> String {
         if id == localID { return localName.isEmpty ? tr("本机", "This Mac") : localName }
         return nodes.first { $0.nodeID == id }?.name ?? id
+    }
+
+    private func deviceTag(_ id: String) -> some View {
+        let name = deviceName(id)
+        return HStack(spacing: 3) {
+            Image(systemName: id == localID ? "laptopcomputer" : "desktopcomputer").font(.system(size: 9))
+            Text(name).font(.system(size: 10, weight: .medium)).lineLimit(1)
+        }
+        .foregroundStyle(id == localID ? theme.textSecondary : theme.statusInfo)
+        .padding(.horizontal, 6).padding(.vertical, 2)
+        .background((id == localID ? theme.textSecondary : theme.statusInfo).opacity(theme.dark ? 0.18 : 0.10), in: Capsule())
+        .help(name)
+        .accessibilityElement(children: .ignore)
+        .accessibilityLabel(tr("设备：\(name)", "Device: \(name)"))
     }
 
     private func projectName(_ project: String?) -> String {
