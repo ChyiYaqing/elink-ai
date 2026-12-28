@@ -88,9 +88,26 @@ enum GrokUsage {
         func children(_ url: URL) -> [URL] {
             (try? fm.contentsOfDirectory(at: url, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
         }
-        return children(home.appendingPathComponent("sessions")).flatMap(children)
+        // Grok 2 换了存储位置。它接手旧会话时不会把旧用量抄过来，两边都要读
+        return (children(home.appendingPathComponent("sessions")).flatMap(children)
             .map { $0.appendingPathComponent("updates.jsonl") }
+            + children(home.appendingPathComponent("agent-host/sessions")).map { $0.appendingPathComponent("usage.json") })
             .filter { fm.fileExists(atPath: $0.path) }
+    }
+
+    static func turns(in file: URL) -> [Turn]? {
+        guard let data = try? Data(contentsOf: file) else { return nil }
+        return file.lastPathComponent == "usage.json" ? hostTurns(data) : turns(data)
+    }
+
+    /// Grok 2 每个会话一个 `usage.json`，逐轮列出各模型的 token，不记费用。
+    static func hostTurns(_ data: Data) -> [Turn] {
+        guard let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let turns = object["turns"] as? [[String: Any]] else { return [] }
+        return turns.flatMap { turn -> [Turn] in
+            guard let ended = turn["endedAt"] as? String, let date = UsageFetcher.isoDate(ended) else { return [] }
+            return modelTurns(turn, id: turn["turnId"] as? String ?? ended, date: date)
+        }
     }
 
     /// 每轮对话结束时写一条 `turn_completed`，带这一轮各模型的 token 和费用。
@@ -102,17 +119,21 @@ enum GrokUsage {
                   let seconds = (object["timestamp"] as? NSNumber)?.doubleValue,
                   let update = (object["params"] as? [String: Any])?["update"] as? [String: Any],
                   update["sessionUpdate"] as? String == "turn_completed",
-                  let models = (update["usage"] as? [String: Any])?["modelUsage"] as? [String: Any] else { return [] }
-            let turn = update["prompt_id"] as? String ?? "\(seconds)"
-            return models.compactMap { model, value in
-                // 异常值会让整条在线状态通不过同步校验，连带其他服务的额度也发不出去
-                guard !model.isEmpty, !model.utf8.contains(0), let usage = value as? [String: Any],
-                      let tokens = (usage["totalTokens"] as? NSNumber)?.intValue,
-                      (1...1_000_000_000).contains(tokens) else { return nil }
-                let cost = (usage["costUsdTicks"] as? NSNumber).map { $0.doubleValue / 1e10 }
-                return Turn(id: "\(turn)|\(model)", date: Date(timeIntervalSince1970: seconds), model: model,
-                            tokens: tokens, cost: cost.flatMap { (0...100_000).contains($0) ? $0 : nil })
-            }
+                  let usage = update["usage"] as? [String: Any] else { return [] }
+            return modelTurns(usage, id: update["prompt_id"] as? String ?? "\(seconds)",
+                              date: Date(timeIntervalSince1970: seconds))
+        }
+    }
+
+    private static func modelTurns(_ usage: [String: Any], id: String, date: Date) -> [Turn] {
+        (usage["modelUsage"] as? [String: Any] ?? [:]).compactMap { model, value in
+            // 异常值会让整条在线状态通不过同步校验，连带其他服务的额度也发不出去
+            guard !model.isEmpty, !model.utf8.contains(0), let usage = value as? [String: Any],
+                  let tokens = (usage["totalTokens"] as? NSNumber)?.intValue,
+                  (1...1_000_000_000).contains(tokens) else { return nil }
+            let cost = (usage["costUsdTicks"] as? NSNumber).map { $0.doubleValue / 1e10 }
+            return Turn(id: "\(id)|\(model)", date: date, model: model,
+                        tokens: tokens, cost: cost.flatMap { (0...100_000).contains($0) ? $0 : nil })
         }
     }
 

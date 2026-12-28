@@ -233,6 +233,31 @@ final class GrokUsageTests: XCTestCase {
         XCTAssertFalse(cost.hasUnpriced, "窗口外的旧记录不影响提示")
     }
 
+    func testGrok2UsageAddsToOldLogsWithoutCost() throws {
+        let now = Date(), today = StatusService.aggregationCalendar.startOfDay(for: now)
+        let ended = ISO8601DateFormatter().string(from: today.addingTimeInterval(1))
+            .replacingOccurrences(of: "Z", with: ".903699+00:00")
+        func hostTurn(_ id: String, tokens: Int) -> String {
+            #"{"endedAt":"\#(ended)","turnId":"\#(id)","totalTokens":\#(tokens),"modelUsage":{"grok-4.7":{"totalTokens":\#(tokens)}}}"#
+        }
+        func session(_ turns: String...) -> String {
+            "{\n  \"session\": {\"totalTokens\": 9},\n  \"turns\": [\n\(turns.joined(separator: ",\n"))\n]}"
+        }
+        try write(turn("a", at: today.addingTimeInterval(1), tokens: 100, ticks: 10_000_000_000),
+                  to: "sessions/p/one/updates.jsonl")
+        try write(session(hostTurn("b", tokens: 50)), to: "agent-host/sessions/one/usage.json")
+        // 分叉的会话带着原来的轮次
+        try write(session(hostTurn("b", tokens: 50), hostTurn("c", tokens: 7)), to: "agent-host/sessions/two/usage.json")
+        try write("{}", to: "agent-host/sessions/unused/meta.json")
+        try write(#"{"turns":["#, to: "agent-host/sessions/half/usage.json")
+
+        let turns = GrokUsage.unique(GrokUsage.sessionFiles(in: home).flatMap { GrokUsage.turns(in: $0) ?? [] })
+        let cost = GrokUsage.costSummary(GrokUsage.days(turns, since: GrokUsage.monthStart(now)), now: now)
+        XCTAssertEqual(cost.todayTokens, 157)
+        XCTAssertEqual(cost.todayCost, 1, accuracy: 1e-9)
+        XCTAssertEqual(cost.unpricedModels, ["grok-4.7"], "Grok 2 不记费用")
+    }
+
     func testOtherMacsUnderTheAccountSeeQuotaAndUsage() throws {
         let now = Date(), day = StatusService.dayKey(now)
         let calendar = StatusService.aggregationCalendar
