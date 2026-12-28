@@ -165,8 +165,12 @@ struct HistoryWorkspaceView: View {
                     .accessibilityValue(tr("已启用 \(model.filter.count) 项", "\(model.filter.count) active filters"))
                     .accessibilityAddTraits(filtersOpen ? .isSelected : [])
                     .popover(isPresented: $filtersOpen, arrowEdge: .bottom) {
-                        HistoryFilterPanel(filter: $model.filter, providers: providers,
-                                           devices: devices.map { .init(id: $0, title: deviceName($0)) },
+                        HistoryFilterPanel(filter: $model.filter, sessions: model.allSessions, providers: providers,
+                                           devices: devices.map {
+                                               .init(id: $0, title: deviceName($0),
+                                                     suffix: $0 == localID && !localName.isEmpty ? tr("本机", "This Mac") : nil,
+                                                     symbol: deviceSymbol($0))
+                                           },
                                            projects: HistoryFilterOption.projects(projects),
                                            theme: theme, providerName: providerName, close: { filtersOpen = false })
                     }
@@ -533,10 +537,12 @@ struct HistoryWorkspaceView: View {
         return nodes.first { $0.nodeID == id }?.name ?? id
     }
 
+    private func deviceSymbol(_ id: String) -> String { id == localID ? "laptopcomputer" : "desktopcomputer" }
+
     private func deviceTag(_ id: String) -> some View {
         let name = deviceName(id)
         return HStack(spacing: 3) {
-            Image(systemName: id == localID ? "laptopcomputer" : "desktopcomputer").font(.system(size: 11))
+            Image(systemName: deviceSymbol(id)).font(.system(size: 11))
             Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1)
         }
         .foregroundStyle(id == localID ? theme.textSecondary : theme.statusInfo)
