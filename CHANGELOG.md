@@ -6,6 +6,17 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc17
+
+### Fixed
+
+- Grok quota shows again after signing in to Grok 2, which uses a Cursor
+  account. Elink no longer reports an expired sign-in while Grok itself works.
+- The 7 and 30 day comparison on the Usage page no longer disappears when
+  another device's clock runs ahead.
+- Status icons on narrow Overview cards are easier to see in the light Violet
+  theme.
+
 ## 0.2.1-rc16
 
 ### Added
