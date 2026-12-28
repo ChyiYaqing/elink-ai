@@ -122,8 +122,23 @@ final class HistoryScanner {
             }
         }
 
+        let transcripts = grokTranscripts()
+        for file in transcripts {
+            let id = file.deletingPathExtension().lastPathComponent
+            let session = grokHostSession(id)
+            let names = ["meta.json", "grok-session-model"].map(session.appendingPathComponent)
+            round.read(file, provider: .grok, id: id, dependencies: names) { [key = round.key(.grok, id), round] origin in
+                // 脚本用 -p 新建的会话不是真人对话，在 elink 里继续过的除外。
+                if HistorySource.read(session.appendingPathComponent("grok-headless")) != nil, origin(id) == nil,
+                   try HistoryArchive.existingSession(round.db, for: key) == nil { return nil }
+                return try HistoryExtractors.grokHost(file, session: session, origin: origin)
+            }
+        }
+        // 用新版续聊过的旧会话已迁走，旧文件不再更新。新日志归档过就不能退回旧文件。
+        let archived = round.sources.keys.filter { $0.contains("/agent-transcripts/") }.map { URL(fileURLWithPath: $0) }
+        let moved = Set((transcripts + archived).map { $0.deletingPathExtension().lastPathComponent })
         for project in children(home.appendingPathComponent(".grok/sessions")) {
-            for session in children(project) {
+            for session in children(project) where !moved.contains(session.lastPathComponent) {
                 let file = session.appendingPathComponent("chat_history.jsonl")
                 let summary = session.appendingPathComponent("summary.json")
                 round.read(file, provider: .grok, id: session.lastPathComponent, dependencies: [summary, session.appendingPathComponent("updates.jsonl")]) { origin in
@@ -240,6 +255,19 @@ final class HistoryScanner {
     private func children(_ directory: URL) -> [URL] {
         ((try? fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil,
                                      options: [.skipsHiddenFiles])) ?? []).sorted { $0.path < $1.path }
+    }
+
+    private func grokTranscripts() -> [URL] {
+        children(home.appendingPathComponent(".grok/agent-host/projects")).flatMap { project in
+            // 子代理的日志在各会话的 subagents 目录里，不会被列出。
+            children(project.appendingPathComponent("agent-transcripts")).map {
+                $0.appendingPathComponent($0.lastPathComponent + ".jsonl")
+            }
+        }.filter { HistorySource.read($0) != nil }
+    }
+
+    private func grokHostSession(_ id: String) -> URL {
+        home.appendingPathComponent(".grok/agent-host/sessions/\(id)")
     }
 
     private func sqliteFiles(_ file: URL) -> [URL] {
@@ -376,6 +404,9 @@ extension HistoryScanner {
                     case .claude: draft = try HistoryExtractors.claude(source.file, origin: origin)
                     case .antigravity:
                         draft = try HistoryExtractors.antigravity(source.file, id: key.sessionID, origin: origin)
+                    case .grok where source.file.lastPathComponent != "chat_history.jsonl":
+                        draft = try HistoryExtractors.grokHost(source.file, session: grokHostSession(key.sessionID),
+                                                               origin: origin)
                     case .grok:
                         let summary = source.file.deletingLastPathComponent().appendingPathComponent("summary.json")
                         draft = try HistoryExtractors.grok(source.file, summary: summary, origin: origin)
@@ -395,8 +426,9 @@ extension HistoryScanner {
                     }
                     if let draft, draft.id == key.sessionID, HistorySource.read(source.file) == version {
                         // Codex 的 SQLite 进度仍由全量扫描提交，否则会跳过其他线程的更新。
+                        let partial = key.provider == .codex || source.file.lastPathComponent == "chat_history.jsonl"
                         try round.save(draft, provider: key.provider, modified: version.date,
-                                       changed: key.provider == .codex || key.provider == .grok ? [:] : [source.file.path: version],
+                                       changed: partial ? [:] : [source.file.path: version],
                                        mayLag: key.provider == .codex)
                     }
                 }
@@ -427,6 +459,11 @@ extension HistoryScanner {
                 $0.appendingPathComponent(id + ".jsonl")
             })
         case .grok:
+            let name = id + ".jsonl"
+            if let file = grokTranscripts().first(where: { $0.lastPathComponent == name }) { return ChatSource(file: file) }
+            // 与定时扫描一致：新日志归档过，就不能再用迁移前的旧文件。
+            let suffix = "/agent-transcripts/\(id)/\(name)"
+            if try archive.read({ try HistoryArchive.sources($0) }).keys.contains(where: { $0.hasSuffix(suffix) }) { return nil }
             file = existing(children(home.appendingPathComponent(".grok/sessions")).map {
                 $0.appendingPathComponent("\(id)/chat_history.jsonl")
             })
