@@ -260,6 +260,8 @@ extension HistorySync {
 
     struct Upload {
         var acknowledged: [Ack] = []
+        /// 本批各会话的版本，以及发送前云端可能已有的块数。整批被拒绝时用来恢复。
+        var previous: [Ack] = []
         var progress: Progress?
         var more = false
     }
@@ -279,7 +281,7 @@ extension HistorySync {
         try HistorySQLite.query(db, """
             SELECT u.provider, u.session_id, u.chunks, u.revision FROM history_uploads u
             LEFT JOIN history_sessions s ON s.node_id = ? AND s.provider = u.provider AND s.session_id = u.session_id
-            WHERE u.owner = ? AND (? = 0 OR s.session_id IS NULL)
+            WHERE u.owner = ? AND u.chunks > 0 AND (? = 0 OR s.session_id IS NULL)
             ORDER BY u.provider, u.session_id LIMIT ?
             """, [.text(localID), .text(owner), .integer(enabled ? 1 : 0), .integer(Int64(limit))]) {
                 candidate($0, localID: localID)
@@ -362,7 +364,8 @@ extension HistorySync {
                     VALUES (?, ?, ?, ?, ?, 0)
                     ON CONFLICT(owner, provider, session_id) DO UPDATE SET
                         chunks = excluded.chunks, revision = excluded.revision, synced = 0
-                    """, uploadKey(ack) + [.integer(Int64(end)), .integer(revision)])
+                    """, uploadKey(ack) + [.integer(Int64(max(candidate.chunks, next))), .integer(revision)])
+                result.previous.append(Ack(owner: owner, key: key, revision: revision, chunks: candidate.chunks))
             }
             if next == end {
                 result.acknowledged.append(ack)
@@ -376,16 +379,19 @@ extension HistorySync {
     }
 
     static func acknowledge(_ acks: [Ack], in db: OpaquePointer) throws {
-        let condition = "owner = ? AND provider = ? AND session_id = ? AND revision = ?"
-        for ack in acks {
-            let values = uploadKey(ack) + [.integer(ack.revision)]
-            if ack.chunks == 0 {
-                try HistorySQLite.run(db, "DELETE FROM history_uploads WHERE \(condition)", values)
-            } else {
-                try HistorySQLite.run(db, "UPDATE history_uploads SET synced = 1, chunks = ? WHERE \(condition)",
-                                      [.integer(Int64(ack.chunks))] + values)
-            }
-        }
+        // 清空后仍保留版本。服务端留有同版本的空标记，时钟回拨时新正文也必须更高。
+        for ack in acks { try setChunks(ack, synced: ack.chunks > 0, in: db) }
+    }
+
+    static func restore(_ previous: [Ack], in db: OpaquePointer) throws {
+        for state in previous { try setChunks(state, synced: false, in: db) }
+    }
+
+    private static func setChunks(_ ack: Ack, synced: Bool, in db: OpaquePointer) throws {
+        try HistorySQLite.run(db, """
+            UPDATE history_uploads SET synced = ?, chunks = ?
+            WHERE owner = ? AND provider = ? AND session_id = ? AND revision = ?
+            """, [.integer(synced ? 1 : 0), .integer(Int64(ack.chunks))] + uploadKey(ack) + [.integer(ack.revision)])
     }
 
     private static func uploadKey(_ ack: Ack) -> [HistorySQLite.Value] {

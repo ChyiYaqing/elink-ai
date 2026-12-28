@@ -1154,13 +1154,16 @@ extension CloudSyncTests {
         let client = sync(store, supportsHistory: true) { cursor, records in
             if records.first?.stream == "history" {
                 attempts += 1
-                if attempts == 1 { throw Rejection.quota }
-                cleared += try records.map(self.historyChunk)
+                if attempts == 2 { throw Rejection.quota }
+                if attempts > 2 { cleared += try records.map(self.historyChunk) }
             } else {
                 usageAndLive += records.filter { $0.stream == nil }.count
             }
             return CloudPage(cursor: cursor, records: [], hasMore: false)
         }
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        let expected = try XCTUnwrap(historyState(store).first?.1)
+        try saveHistory(store, node: "a", id: "rejected")
         for value in [1, 2] {
             store.record(day: day, provider: "codex", models: ["gpt": value], expectedBucketTimeZone: nil)
             let result = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: live)
@@ -1169,16 +1172,15 @@ extension CloudSyncTests {
             XCTAssertTrue(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).descriptors.isEmpty)
         }
         XCTAssertEqual(usageAndLive, 4)
-        XCTAssertEqual(attempts, 1)
-        let expected = try XCTUnwrap(historyState(store).first?.1)
+        XCTAssertEqual(attempts, 2)
         let epoch = store.clusterDataEpoch()
         try store.setCloudHistorySyncEnabled(false)
         XCTAssertThrowsError(try store.applyCloudPage(cursor: 0, snapshots: [], live: [], acknowledged: [], ifEpoch: epoch))
         _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: live)
         XCTAssertEqual(cleared.map(\.index), Array(0..<expected))
         XCTAssertTrue(cleared.allSatisfy { $0.count == 0 && $0.data.isEmpty })
-        XCTAssertTrue(try historyState(store).isEmpty)
-        XCTAssertEqual(try HistoryArchive(store: store).sessions().map(\.key.nodeID), ["a"])
+        XCTAssertEqual(try historyState(store).map(\.1), [0, 0])
+        XCTAssertEqual(try HistoryArchive(store: store).sessions().map(\.key.nodeID), ["a", "a"])
 
         let peer = try historyStore("b")
         try saveHistory(peer, node: "a")
@@ -1191,6 +1193,45 @@ extension CloudSyncTests {
         }
         _ = try await receiver.run(session: session, epoch: peer.clusterDataEpoch(), live: nil)
         XCTAssertEqual(try HistoryArchive(store: peer).sessions().map(\.key.nodeID), ["b"])
+    }
+
+    func testRejectedChunksAreNotClearedAndClearedRevisionIsKept() async throws {
+        let store = try historyStore("a")
+        try saveHistory(store, node: "a", text: syntheticBody(1_100_000))
+        try store.setCloudHistorySyncEnabled(true)
+        var batches: [[CloudRecord]] = []
+        let client = sync(store, supportsHistory: true) { cursor, records in
+            if !records.isEmpty { batches.append(records) }
+            if batches.count == 2 && !records.isEmpty { throw Rejection.quota }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        for _ in 0..<2 { _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil) }
+        XCTAssertEqual(try historyState(store).map(\.1), [batches[0].count], "被拒绝的块没有写入云端")
+
+        // 时钟回拨后，新版本仍要高于云端的空标记，否则服务端会静默忽略正文
+        let future = Int64(Date().timeIntervalSince1970 * 1000) + 86_400_000
+        try store.writeHistory { try HistorySQLite.run($0, "UPDATE history_uploads SET revision = ?", [.integer(future)]) }
+        try store.setCloudHistorySyncEnabled(false)
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        XCTAssertEqual(batches[2].count, batches[0].count)
+        XCTAssertEqual(batches[2].first?.revision, future + 1)
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        XCTAssertEqual(batches.count, 3)
+
+        try store.setCloudHistorySyncEnabled(true)
+        let fresh = sync(store, supportsHistory: true) { cursor, records in
+            if !records.isEmpty { batches.append(records) }
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        _ = try await fresh.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        XCTAssertEqual(batches[3].first?.revision, future + 2)
+    }
+
+    func testMissingHistoryTableDoesNotStopUsageWhenOff() async throws {
+        let store = try historyStore("a")
+        try store.writeHistory { try HistorySQLite.execute($0, "DROP TABLE history_uploads") }
+        let client = sync(store, supportsHistory: true) { cursor, _ in CloudPage(cursor: cursor, records: [], hasMore: false) }
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
     }
 
     func testDeletedLocalHistoryIsClearedWhileSyncRemainsEnabled() async throws {
@@ -1209,7 +1250,7 @@ extension CloudSyncTests {
         _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
         XCTAssertEqual(sent.map(\.count), [1, 0])
         XCTAssertEqual(sent.map(\.index), [0, 0])
-        XCTAssertTrue(try historyState(store).isEmpty)
+        XCTAssertEqual(try historyState(store).map(\.1), [0])
     }
 
     func testHistoryStreamCombinationsAndUnsupportedServer() async throws {
@@ -1247,7 +1288,7 @@ extension CloudSyncTests {
             CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false)
         }
         _ = try await clear.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
-        XCTAssertTrue(try historyState(sender).isEmpty)
+        XCTAssertEqual(try historyState(sender).map(\.1), [0])
 
         try sender.setCloudHistorySyncEnabled(true)
         XCTAssertEqual(try sender.cloudPending(ifEpoch: sender.clusterDataEpoch()).cursor, 0)
@@ -1261,7 +1302,7 @@ extension CloudSyncTests {
             CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false)
         }
         _ = try await clearWithSessions.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
-        XCTAssertTrue(try historyState(sender).isEmpty)
+        XCTAssertEqual(try historyState(sender).map(\.1), [0])
     }
 
     func testBadHistoryRecordsDoNotBlockUsageOrLive() async throws {

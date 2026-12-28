@@ -40,7 +40,9 @@ struct CloudSync {
         let clearing = !pending.sessionsEnabled && live != nil
             && indices.contains { previous.states[$0]?.content != .confirmedEmpty }
         let historyOwner = try UsageStore.cloudOwnerDigest(owner)
-        let clearingHistory = try store.hasHistoryClears(owner: historyOwner, enabled: pending.historyEnabled, ifEpoch: epoch)
+        // 历史表不可用时，没有开启历史同步的机器仍要能同步用量。
+        let clearingHistory = (try? store.hasHistoryClears(owner: historyOwner, enabled: pending.historyEnabled,
+                                                          ifEpoch: epoch)) ?? false
         result.historyRequested = pending.historyEnabled || clearingHistory
         let requested = (pending.sessionsEnabled ? ["sessions"] : []) + (pending.historyEnabled ? [HistorySync.stream] : [])
         var streams: [String]? = !requested.isEmpty || clearing || clearingHistory ? requested : nil
@@ -93,7 +95,8 @@ struct CloudSync {
                 } catch CloudAPIError.quotaExceeded where !batch.records.isEmpty {
                     try Task.checkCancellation()
                     guard store.clusterDataEpoch() == epoch else { throw CancellationError() }
-                    if batch.history != nil {
+                    if let history = batch.history {
+                        try store.restoreHistoryUploads(history.previous, ifEpoch: epoch)
                         historyTransfer.pauseUploads(owner: historyOwner)
                     } else if batch.sessionAck != nil {
                         // 服务端 413 回滚整个批次，恢复发送前的状态，包括更早丢失回包的槽位。

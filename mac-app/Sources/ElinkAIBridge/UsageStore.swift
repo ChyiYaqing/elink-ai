@@ -2079,6 +2079,16 @@ final class UsageStore {
         }
     }
 
+    func restoreHistoryUploads(_ previous: [HistorySync.Ack], ifEpoch epoch: Int) throws {
+        try queue.sync {
+            guard let db, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
+            _ = try HistorySQLite.transaction(db) {
+                guard currentGenerationLocked() else { throw Self.cloudStoreError }
+                try HistorySync.restore(previous, in: db)
+            }
+        }
+    }
+
     private func saveSessionSlotsLocked(_ slots: SessionSlots) -> Bool {
         guard let data = try? ClusterCrypto.encoder.encode(slots.states) else { return false }
         return setMetadataValueLocked(slots.metadataKey, value: String(decoding: data, as: UTF8.self))
