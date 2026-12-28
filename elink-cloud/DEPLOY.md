@@ -85,6 +85,11 @@ The SQLite backup API includes committed WAL transactions. A successful run
 checks the snapshot, replaces the current day's backup atomically, then
 expires snapshots older than the last 14 calendar days. Monitor cron failures.
 The local backups share the host's disk and contain private account data.
+Each account can store 100 MiB of history ciphertext in addition to 20 MiB
+for other streams. With 14 daily snapshots, a full history quota adds up to
+1,400 MiB of ciphertext per account across the backups, plus 100 MiB in the
+live database. Allow extra disk space for SQLite overhead, WAL and the
+temporary snapshot.
 
 ### Restore a snapshot
 
@@ -145,13 +150,21 @@ sudo unlink /etc/nginx/elink-cloud.maintenance
 curl -fsS https://cloud.example.com/v1/health
 ```
 
+### Roll back to a server with stream support but without a history quota
+
+The previous stream-aware server can use the upgraded database directly
+because it only checks `sealed_bytes`, and the upgraded triggers keep history
+bytes in `history_bytes`, preserving the 20 MiB quota for usage and other streams.
+That server does not enforce the 100 MiB history limit.
+
 ### Roll back to a server without stream support
 
 An older server reads every record as legacy data. A single session record
 can block clients from syncing usage and live status. Before starting **any**
 old instance, enable maintenance as above, stop all cloud instances and take
 a private SQLite backup. This rollback permanently removes all non-legacy
-records, including Agent sessions, from every account in the active database.
+records, including Agent sessions and conversation history, from every account
+in the active database.
 
 Run the following transaction with `sqlite3 -bail data/usage.db` so the CLI
 stops on the first error. The byte counters have insert and update triggers
@@ -177,6 +190,8 @@ UPDATE accounts SET sealed_bytes = (
   SELECT COALESCE(SUM(length(sealed)), 0)
   FROM records WHERE account_id = accounts.id
 );
+-- Omit this line for a snapshot taken before the history quota existed.
+UPDATE accounts SET history_bytes = 0;
 COMMIT;
 ```
 

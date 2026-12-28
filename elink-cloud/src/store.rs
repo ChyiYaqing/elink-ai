@@ -11,6 +11,7 @@ const MAX_DEVICES: i64 = 50;
 pub(crate) const MAX_SYNC_RECORDS: usize = 256;
 const MAX_PAGE_BYTES: usize = 768 * 1024;
 const MAX_ACCOUNT_BYTES: i64 = 20 * 1024 * 1024;
+const MAX_HISTORY_BYTES: i64 = 100 * 1024 * 1024;
 /// Writing `last_seen_at` on every request would turn each read into a write.
 const LAST_SEEN_STEP_SECONDS: i64 = 60;
 
@@ -157,18 +158,37 @@ impl Store {
         }
         if !tx.column_exists(None, "accounts", "sealed_bytes")? {
             tx.execute_batch(
-                "ALTER TABLE accounts ADD COLUMN sealed_bytes INTEGER NOT NULL DEFAULT 0;
-                 UPDATE accounts SET sealed_bytes = (
-                   SELECT COALESCE(SUM(length(sealed)), 0)
+                "ALTER TABLE accounts ADD COLUMN sealed_bytes INTEGER NOT NULL DEFAULT 0;",
+            )?;
+        }
+        if !tx.column_exists(None, "accounts", "history_bytes")? {
+            tx.execute_batch(
+                "ALTER TABLE accounts ADD COLUMN history_bytes INTEGER NOT NULL DEFAULT 0;
+                 DROP TRIGGER IF EXISTS records_insert_bytes;
+                 DROP TRIGGER IF EXISTS records_update_bytes;
+                 UPDATE accounts SET (sealed_bytes, history_bytes) = (
+                   SELECT COALESCE(SUM(length(sealed)) FILTER (WHERE stream != 'history'), 0),
+                          COALESCE(SUM(length(sealed)) FILTER (WHERE stream = 'history'), 0)
                    FROM records WHERE account_id = accounts.id
                  );
                  CREATE TRIGGER records_insert_bytes AFTER INSERT ON records BEGIN
-                   UPDATE accounts SET sealed_bytes = sealed_bytes + length(NEW.sealed)
+                   UPDATE accounts SET
+                     sealed_bytes = sealed_bytes
+                       + CASE WHEN NEW.stream != 'history' THEN length(NEW.sealed) ELSE 0 END,
+                     history_bytes = history_bytes
+                       + CASE WHEN NEW.stream = 'history' THEN length(NEW.sealed) ELSE 0 END
                    WHERE id = NEW.account_id;
                  END;
-                 CREATE TRIGGER records_update_bytes AFTER UPDATE OF sealed ON records
-                 WHEN length(NEW.sealed) != length(OLD.sealed) BEGIN
-                   UPDATE accounts SET sealed_bytes = sealed_bytes + length(NEW.sealed) - length(OLD.sealed)
+                 CREATE TRIGGER records_update_bytes AFTER UPDATE OF sealed, stream ON records
+                 WHEN (NEW.stream = 'history') != (OLD.stream = 'history')
+                   OR length(NEW.sealed) != length(OLD.sealed) BEGIN
+                   UPDATE accounts SET
+                     sealed_bytes = sealed_bytes
+                       + CASE WHEN NEW.stream != 'history' THEN length(NEW.sealed) ELSE 0 END
+                       - CASE WHEN OLD.stream != 'history' THEN length(OLD.sealed) ELSE 0 END,
+                     history_bytes = history_bytes
+                       + CASE WHEN NEW.stream = 'history' THEN length(NEW.sealed) ELSE 0 END
+                       - CASE WHEN OLD.stream = 'history' THEN length(OLD.sealed) ELSE 0 END
                    WHERE id = NEW.account_id;
                  END;",
             )?;
@@ -347,6 +367,7 @@ impl Store {
         if !(0..=latest).contains(&cursor) {
             return Ok(SyncResult::InvalidCursor);
         }
+        let before = stored_bytes(&tx, account_id)?;
         let mut seq = latest;
         if !records.is_empty() {
             let mut upsert = tx.prepare_cached(
@@ -370,12 +391,12 @@ impl Store {
             }
         }
         if seq != latest {
-            let bytes: i64 = tx.query_row(
-                "SELECT sealed_bytes FROM accounts WHERE id = ?",
-                [account_id],
-                |row| row.get(0),
-            )?;
-            if bytes > MAX_ACCOUNT_BYTES {
+            // An account can already be over a limit after running on an older
+            // server. Only growth is refused, so the other quota keeps working.
+            let after = stored_bytes(&tx, account_id)?;
+            if (after.0 > MAX_ACCOUNT_BYTES && after.0 > before.0)
+                || (after.1 > MAX_HISTORY_BYTES && after.1 > before.1)
+            {
                 return Ok(SyncResult::QuotaExceeded);
             }
         }
@@ -487,6 +508,15 @@ impl Store {
             params![account_id, hash(auth_key)],
         )? > 0)
     }
+}
+
+/// Sealed bytes outside and inside the history stream.
+fn stored_bytes(tx: &Transaction<'_>, account_id: i64) -> Result<(i64, i64)> {
+    Ok(tx.query_row(
+        "SELECT sealed_bytes, history_bytes FROM accounts WHERE id = ?",
+        [account_id],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
 }
 
 fn sync_page(
@@ -637,8 +667,7 @@ mod tests {
         assert!(store.authenticate("again", 0).unwrap().is_some());
     }
 
-    #[test]
-    fn opening_a_legacy_database_counts_existing_records_per_account() -> Result<()> {
+    fn legacy_database() -> Result<Connection> {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(
             "CREATE TABLE accounts (
@@ -650,8 +679,24 @@ mod tests {
                account_id INTEGER NOT NULL REFERENCES accounts(id) ON DELETE CASCADE,
                record_id TEXT NOT NULL, revision INTEGER NOT NULL, sealed BLOB NOT NULL,
                seq INTEGER NOT NULL, PRIMARY KEY (account_id, record_id), UNIQUE (account_id, seq)
-             ) STRICT;
-             INSERT INTO accounts VALUES (1, 'a@example.test', x'01', 1, 'a', 0),
+             ) STRICT;",
+        )?;
+        Ok(conn)
+    }
+
+    fn account_bytes(store: &Store, account: i64) -> Result<(i64, i64)> {
+        Ok(store.conn.query_row(
+            "SELECT sealed_bytes, history_bytes FROM accounts WHERE id = ?",
+            [account],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    #[test]
+    fn opening_a_legacy_database_counts_existing_records_per_account() -> Result<()> {
+        let conn = legacy_database()?;
+        conn.execute_batch(
+            "INSERT INTO accounts VALUES (1, 'a@example.test', x'01', 1, 'a', 0),
                                          (2, 'b@example.test', x'02', 1, 'b', 0);
              WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 320)
              INSERT INTO records SELECT 1, printf('%064x', i), 1, zeroblob(65536), i FROM ids;",
@@ -683,12 +728,140 @@ mod tests {
             store.sync(2, 0, &upload, &["sessions".to_owned()])?,
             SyncResult::Page { cursor: 1, .. }
         ));
-        let bytes: i64 = store.conn.query_row(
-            "SELECT sealed_bytes FROM accounts WHERE id = 1",
-            [],
-            |row| row.get(0),
+        assert_eq!(account_bytes(&store, 1)?, (MAX_ACCOUNT_BYTES, 0));
+        assert_eq!(account_bytes(&store, 2)?, (28, 0));
+        Ok(())
+    }
+
+    #[test]
+    fn opening_a_stream_database_recounts_and_replaces_old_triggers() -> Result<()> {
+        let conn = legacy_database()?;
+        conn.execute_batch(
+            "ALTER TABLE records ADD COLUMN stream TEXT NOT NULL DEFAULT '';
+             ALTER TABLE accounts ADD COLUMN sealed_bytes INTEGER NOT NULL DEFAULT 0;
+             CREATE TRIGGER records_insert_bytes AFTER INSERT ON records BEGIN
+               UPDATE accounts SET sealed_bytes = sealed_bytes + length(NEW.sealed)
+               WHERE id = NEW.account_id;
+             END;
+             CREATE TRIGGER records_update_bytes AFTER UPDATE OF sealed ON records
+             WHEN length(NEW.sealed) != length(OLD.sealed) BEGIN
+               UPDATE accounts SET sealed_bytes = sealed_bytes + length(NEW.sealed) - length(OLD.sealed)
+               WHERE id = NEW.account_id;
+             END;
+             INSERT INTO accounts VALUES (1, 'a@example.test', x'01', 1, 'a', 0, 0);
+             INSERT INTO records VALUES (1, 'usage', 1, zeroblob(28), 1, ''),
+                                        (1, 'chat', 1, zeroblob(32), 2, 'history'),
+                                        (1, 'session', 1, zeroblob(40), 3, 'sessions');
+             UPDATE accounts SET sealed_bytes = 999;",
         )?;
-        assert_eq!(bytes, MAX_ACCOUNT_BYTES);
+        let store = Store::prepare(conn)?;
+        let store = Store::prepare(store.conn)?;
+        assert_eq!(account_bytes(&store, 1)?, (68, 32));
+
+        for (sql, expected) in [
+            (
+                "UPDATE records SET sealed = zeroblob(48) WHERE record_id = 'chat'",
+                (68, 48),
+            ),
+            (
+                "UPDATE records SET sealed = zeroblob(30) WHERE record_id = 'chat'",
+                (68, 30),
+            ),
+            (
+                "UPDATE records SET stream = 'history' WHERE record_id = 'session'",
+                (28, 70),
+            ),
+            (
+                "UPDATE records SET stream = 'other', sealed = zeroblob(50) WHERE record_id = 'session'",
+                (78, 30),
+            ),
+            (
+                "INSERT INTO records VALUES (1, 'another', 1, zeroblob(34), 4, 'history')",
+                (78, 64),
+            ),
+        ] {
+            store.conn.execute(sql, [])?;
+            assert_eq!(account_bytes(&store, 1)?, expected);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn sync_checks_each_quota_and_rolls_back_mixed_batches() -> Result<()> {
+        let mut store = Store::in_memory()?;
+        store.register(EMAIL, &secret(b"key"), &device("d", "t"), 0)?;
+        store.conn.execute_batch(
+            "WITH RECURSIVE ids(i) AS (VALUES(1) UNION ALL SELECT i + 1 FROM ids WHERE i < 1920)
+             INSERT INTO records (account_id, record_id, revision, sealed, seq, stream)
+             SELECT 1, CAST(i AS TEXT), 1, zeroblob(CASE WHEN i = 1920 THEN 65508 ELSE 65536 END),
+                    i, CASE WHEN i <= 106 THEN '' WHEN i <= 213 THEN 'sessions'
+                            WHEN i <= 320 THEN 'other' ELSE 'history' END
+             FROM ids;",
+        )?;
+        assert_eq!(
+            account_bytes(&store, 1)?,
+            (MAX_ACCOUNT_BYTES, MAX_HISTORY_BYTES - 28)
+        );
+        let record = |id: &str, stream: &str, revision, size| Record {
+            stream: stream.to_owned(),
+            record_id: id.to_owned(),
+            revision,
+            sealed: vec![1; size],
+        };
+        let batch = [record("new-chat", "history", 1, 28)];
+        assert!(matches!(
+            store.sync(1, 1920, &batch, &[])?,
+            SyncResult::Page { .. }
+        ));
+        let batch = [record("1", "", 2, 65508), record("usage", "", 1, 28)];
+        assert!(matches!(
+            store.sync(1, 1921, &batch, &[])?,
+            SyncResult::Page { cursor: 1923, .. }
+        ));
+        assert_eq!(
+            account_bytes(&store, 1)?,
+            (MAX_ACCOUNT_BYTES, MAX_HISTORY_BYTES)
+        );
+
+        for batch in [
+            [
+                record("usage", "", 2, 28),
+                record("extra", "history", 1, 28),
+            ],
+            [
+                record("new-chat", "history", 2, 28),
+                record("extra", "other", 1, 28),
+            ],
+        ] {
+            assert!(matches!(
+                store.sync(1, 1923, &batch, &[])?,
+                SyncResult::QuotaExceeded
+            ));
+            assert_eq!(
+                account_bytes(&store, 1)?,
+                (MAX_ACCOUNT_BYTES, MAX_HISTORY_BYTES)
+            );
+            assert!(matches!(
+                store.sync(1, 1923, &[], &["history".to_owned(), "other".to_owned()])?,
+                SyncResult::Page { cursor: 1923, records, has_more: false } if records.is_empty()
+            ));
+        }
+
+        // An older server does not enforce the history limit.
+        store.conn.execute(
+            "INSERT INTO records (account_id, record_id, revision, sealed, seq, stream)
+             VALUES (1, 'over', 1, zeroblob(64), 1924, 'history')",
+            [],
+        )?;
+        for (batch, allowed) in [
+            (record("usage", "", 2, 28), true),
+            (record("over", "history", 2, 32), true),
+            (record("over", "history", 3, 33), false),
+            (record("extra", "", 1, 28), false),
+        ] {
+            let result = store.sync(1, 1924, &[batch], &[])?;
+            assert_eq!(matches!(result, SyncResult::Page { .. }), allowed);
+        }
         Ok(())
     }
 
@@ -699,15 +872,21 @@ mod tests {
         let account = store.login(EMAIL, b"key")?.unwrap().account_id;
         store.register("b@example.test", &secret(b"key"), &device("b", "u"), 0)?;
         let other = store.login("b@example.test", b"key")?.unwrap().account_id;
-        let records =
-            [("usage", ""), ("slot", "sessions"), ("live", "")].map(|(id, stream)| Record {
-                stream: stream.to_owned(),
-                record_id: id.to_owned(),
-                revision: 1,
-                sealed: vec![1; 28],
-            });
-        store.sync(account, 0, &records[..2], &[])?;
+        let records = [
+            ("usage", ""),
+            ("slot", "sessions"),
+            ("chat", "history"),
+            ("live", ""),
+        ]
+        .map(|(id, stream)| Record {
+            stream: stream.to_owned(),
+            record_id: id.to_owned(),
+            revision: 1,
+            sealed: vec![1; 28],
+        });
+        store.sync(account, 0, &records[..3], &[])?;
         store.sync(other, 0, &records, &[])?;
+        assert_eq!(account_bytes(&store, account)?, (56, 28));
 
         let (_, section) = include_str!("../DEPLOY.md")
             .split_once("### Roll back to a server without stream support")
@@ -720,8 +899,8 @@ mod tests {
              WHERE account_id = ? AND seq > ? ORDER BY seq LIMIT ?",
         )?;
         for (id, old_cursor, expected) in [
-            (account, 2, &["usage"][..]),
-            (other, 3, &["usage", "live"][..]),
+            (account, 3, &["usage"][..]),
+            (other, 4, &["usage", "live"][..]),
         ] {
             let ids = legacy
                 .query_map([id, 0, MAX_SYNC_RECORDS as i64], |row| {
@@ -729,12 +908,7 @@ mod tests {
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             assert_eq!(ids, expected);
-            let bytes: i64 = store.conn.query_row(
-                "SELECT sealed_bytes FROM accounts WHERE id = ?",
-                [id],
-                |row| row.get(0),
-            )?;
-            assert_eq!(bytes, 28 * expected.len() as i64);
+            assert_eq!(account_bytes(&store, id)?, (28 * expected.len() as i64, 0));
 
             // Another device writes through the old server before the offline client reconnects.
             let latest: i64 = store.conn.query_row(

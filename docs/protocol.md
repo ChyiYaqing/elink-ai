@@ -212,8 +212,9 @@ The optional plaintext record field `stream` names a stream (1–64 ASCII
 letters, digits, underscores or hyphens). A pull always includes untagged
 records and includes tagged records only for names in the optional request
 array `streams`. When that array is present, even if empty, the server
-advertises `supported_streams: ["sessions"]` in the response. Filtering
-precedes pagination. Hidden records can leave gaps in the sequence.
+advertises `supported_streams: ["sessions","history"]` in the response.
+Filtering precedes pagination. Unsubscribed records can leave gaps in the
+sequence and do not count toward the page limits or `has_more`.
 
 Agent session sync is opt-in per device and account. On enabling it, pull
 from zero with `"streams":["sessions"]` to recover previously skipped slots.
@@ -222,9 +223,16 @@ slots with `"stream":"sessions"` in a separate batch to `POST /v1/sync/streams`.
 This alias uses the same handler and limits as `/v1/sync` and prevents an
 old server from accepting tagged writes during a version change. On disabling
 sync, stop requesting sessions and clear published slots with encrypted empty
-markers. All streams share the account quota and sequence.
+markers.
 
-The encrypted plaintext is UTF-8 JSON with one of the following outer keys.
+Conversation history uses the `history` stream. Clients request it with
+`"streams":["history"]` and use the same tagged-write endpoint after the server
+advertises `history`. As with sessions, pull from zero when first enabling it,
+and keep requesting every enabled stream, such as `["sessions","history"]`.
+All streams share the account sequence.
+
+For usage, live status and agent session slots, the encrypted plaintext is
+UTF-8 JSON with one of the following outer keys.
 
 | Plaintext shape | Record key input | Revision |
 | --- | --- | --- |
@@ -265,10 +273,12 @@ accounts or after a reset that erases data.
 | Request | 1 MiB of JSON and at most 256 records |
 | Response page | At most 256 records and 768 KiB of decoded sealed data |
 | One decoded sealed record | 28 bytes to 64 KiB inclusive |
-| Account | 20 MiB of decoded sealed data across current records |
+| Account, `history` | 100 MiB of decoded sealed data across current `history` records |
+| Account, all other streams | 20 MiB of decoded sealed data shared by untagged, `sessions` and all other records |
 
 Invalid input, including a cursor outside zero through the current account
 sequence, returns HTTP 400 `invalid_request`. An invalid or revoked token
-returns HTTP 401 `unauthorized`. A batch whose final contents exceed the
-account limit returns HTTP 413 `quota_exceeded`. A rejected batch writes
+returns HTTP 401 `unauthorized`. The two account quotas are independent. A
+batch that grows either total beyond its quota returns HTTP 413
+`quota_exceeded`. A rejected batch writes
 no records and consumes no sequence numbers.
