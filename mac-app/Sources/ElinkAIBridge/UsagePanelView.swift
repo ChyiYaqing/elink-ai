@@ -807,11 +807,12 @@ private struct RowHighlight: ViewModifier {
     let theme: PanelTheme
     let selected: Bool
     let radius: CGFloat
+    let fill: Color
     @State private var hovering = false
 
     func body(content: Content) -> some View {
         content
-            .background(selected ? theme.selectionFill : hovering ? theme.controlHoverFill : .clear,
+            .background(selected ? fill : hovering ? theme.controlHoverFill : .clear,
                         in: RoundedRectangle(cornerRadius: radius))
             .contentShape(Rectangle())
             .onHover { hovering = $0 }
@@ -831,7 +832,8 @@ extension View {
         modifier(ControlSurface(theme: theme, foreground: foreground ?? theme.textPrimary))
     }
 
-    func rowHighlight(_ theme: PanelTheme, selected: Bool = false, radius: CGFloat = 7) -> some View {
-        modifier(RowHighlight(theme: theme, selected: selected, radius: radius))
+    func rowHighlight(_ theme: PanelTheme, selected: Bool = false, radius: CGFloat = 7,
+                      fill: Color? = nil) -> some View {
+        modifier(RowHighlight(theme: theme, selected: selected, radius: radius, fill: fill ?? theme.selectionFill))
     }
 }

@@ -125,7 +125,7 @@ struct OverviewWorkspaceView: View {
 
     private func heading(_ section: WorkspaceSection) -> some View {
         HStack {
-            Label(AppMenu.title(for: section), systemImage: section.symbol)
+            Label { Text(AppMenu.title(for: section)) } icon: { SectionIcon(section: section, theme: theme) }
                 .font(.system(size: 14, weight: .semibold)).foregroundStyle(theme.textPrimary)
             Spacer()
             Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(theme.textTertiary)

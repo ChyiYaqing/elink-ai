@@ -126,12 +126,12 @@ struct SettingsView: View {
                         Image(systemName: section.icon).frame(width: 16)
                         Text(section.title).lineLimit(1)
                     }
-                    .font(.system(size: 12.5, weight: selected ? .semibold : .medium))
-                    .foregroundStyle(selected ? theme.selectionForeground : theme.textSecondary)
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected ? theme.textPrimary : theme.textSecondary)
                     .padding(.horizontal, 8)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .frame(height: 32)
-                    .rowHighlight(theme, selected: selected, radius: 7)
+                    .rowHighlight(theme, selected: selected, fill: theme.navigationFill)
                 }
                 .buttonStyle(WorkspaceButtonStyle())
                 .accessibilityAddTraits(selected ? .isSelected : [])

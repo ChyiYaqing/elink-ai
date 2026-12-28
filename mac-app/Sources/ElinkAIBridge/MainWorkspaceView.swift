@@ -44,8 +44,8 @@ struct MainWorkspaceView: View {
                     }
                     Text("Elink AI").font(.system(size: 13, weight: .semibold))
                 }
-                .padding(.horizontal, 12)
-                group(tr("工作区", "Workspace"), [.overview, .usage, .sessions, .history, .receipt], theme)
+                .padding(.horizontal, 8)
+                group(tr("工作区", "Workspace"), [.overview, .usage, .receipt, .sessions, .history], theme)
                 group(tr("设备与网络", "Devices & Network"), [.screen, .mesh, .vps], theme)
                 group(tr("系统", "System"), [.settings], theme)
                 Spacer(minLength: 0)
@@ -108,8 +108,8 @@ struct MainWorkspaceView: View {
 
     private func group(_ title: String, _ sections: [WorkspaceSection], _ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 2) {
-            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.textTertiary)
-                .padding(.horizontal, 12).padding(.bottom, 4)
+            Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.textSecondary)
+                .padding(.horizontal, 8).padding(.bottom, 4)
             ForEach(sections) { section in navigationRow(section, theme) }
         }
     }
@@ -124,19 +124,33 @@ struct MainWorkspaceView: View {
             }
         } label: {
             HStack(spacing: 8) {
-                Image(systemName: section.symbol).frame(width: 16)
+                if section.parent == nil {
+                    SectionIcon(section: section, theme: theme)
+                } else {
+                    Image(systemName: section.symbol).symbolRenderingMode(.monochrome)
+                        .font(.system(size: 12, weight: .medium)).frame(width: 16)
+                        .foregroundStyle(selected ? theme.textPrimary : theme.textSecondary)
+                        .accessibilityHidden(true)
+                }
                 Text(AppMenu.title(for: section))
+                    .font(.system(size: 13, weight: selected ? .semibold : .medium))
+                    .foregroundStyle(selected || section.parent == nil ? theme.textPrimary : theme.textSecondary)
             }
-            .font(.system(size: 13, weight: selected ? .semibold : .medium))
-            .foregroundStyle(selected ? theme.selectionForeground : theme.textPrimary)
             .lineLimit(1)
-            .padding(.horizontal, 12)
+            .padding(.horizontal, 8)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .frame(height: 32)
-            .rowHighlight(theme, selected: selected)
+            .frame(height: section.parent == nil ? 32 : 28)
+            .rowHighlight(theme, selected: selected, fill: theme.navigationFill)
         }
         .buttonStyle(WorkspaceButtonStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])
+        // 子页面缩进到上级图标的中线右侧，细线说明它属于上面那一项。
+        .padding(.leading, section.parent == nil ? 0 : 24)
+        .overlay(alignment: .leading) {
+            if section.parent != nil {
+                Rectangle().fill(theme.textTertiary.opacity(0.35)).frame(width: 1).padding(.leading, 18)
+            }
+        }
     }
 
     private func statusLine(_ text: String, _ color: Color, _ theme: PanelTheme) -> some View {
@@ -151,13 +165,24 @@ struct MainWorkspaceView: View {
         let color = cloud.needsLogin || cloud.errorMessage != nil
             ? theme.statusWarning : cloud.signedIn ? theme.statusHealthy : theme.textTertiary
         return statusLine(cloudStatus, color, theme)
-            .padding(.horizontal, 12).padding(.vertical, 8)
+            .padding(.horizontal, 8).padding(.vertical, 8)
     }
 
     private func bar(_ theme: PanelTheme) -> some View {
         HStack(spacing: 12) {
-            Text(AppMenu.title(for: windowModel.destination.section))
-                .font(.system(size: 17, weight: .semibold))
+            HStack(spacing: 8) {
+                if let parent = windowModel.destination.section.parent {
+                    Button { windowModel.selectSection(parent) } label: {
+                        Text(AppMenu.title(for: parent)).foregroundStyle(theme.textSecondary)
+                    }
+                    .buttonStyle(WorkspaceButtonStyle())
+                    Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold))
+                        .foregroundStyle(theme.textTertiary).accessibilityHidden(true)
+                }
+                Text(AppMenu.title(for: windowModel.destination.section)).fontWeight(.semibold)
+                    .accessibilityAddTraits(.isHeader)
+            }
+            .font(.system(size: 17))
             Spacer(minLength: 0)
             if cloud.needsLogin {
                 PillButton(title: tr("重新登录", "Sign in again"), icon: "person", theme: theme) {
@@ -232,15 +257,50 @@ extension WorkspaceSection {
     var symbol: String {
         switch self {
         case .overview: return "square.grid.2x2"
-        case .usage: return "chart.bar.xaxis"
+        case .usage: return "chart.bar"
         case .sessions: return "terminal"
-        case .history: return "clock.arrow.circlepath"
-        case .receipt: return "printer"
+        case .history: return "clock"
+        case .receipt: return "doc.text"
         case .mesh: return "network"
         case .vps: return "server.rack"
         case .screen: return "display"
         case .settings: return "gearshape"
         }
+    }
+
+    /// 侧边栏里归在哪一项下面：对账单由用量算出，历史是结束后的会话。
+    var parent: WorkspaceSection? {
+        switch self {
+        case .receipt: return .usage
+        case .history: return .sessions
+        default: return nil
+        }
+    }
+
+    fileprivate func tint(_ theme: PanelTheme) -> Color {
+        switch self {
+        case .overview, .mesh: return PanelTheme.geminiColor(dark: theme.dark)
+        case .usage, .receipt: return theme.seriesColor
+        case .sessions, .history, .vps: return PanelTheme.codexColor(dark: theme.dark)
+        case .screen: return PanelTheme.claudeColor(dark: theme.dark)
+        case .settings: return theme.textSecondary
+        }
+    }
+}
+
+/// 一级分类的图标：浅色圆角方块配同色线条。
+struct SectionIcon: View {
+    let section: WorkspaceSection
+    let theme: PanelTheme
+
+    var body: some View {
+        let tint = section.tint(theme)
+        Image(systemName: section.symbol).symbolRenderingMode(.monochrome)
+            .font(.system(size: 11, weight: .semibold))
+            .foregroundStyle(tint)
+            .frame(width: 20, height: 20)
+            .background(tint.opacity(theme.dark ? 0.22 : 0.14), in: RoundedRectangle(cornerRadius: 5))
+            .accessibilityHidden(true)
     }
 }
 

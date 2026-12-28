@@ -459,6 +459,8 @@ struct PanelTheme {
     var selectionFill: Color { palette.selectionFill }
     var selectionForeground: Color { palette.selectionForeground }
     var controlHoverFill: Color { palette.controlHoverFill }
+    /// 导航里当前页的底色。用中性灰，把彩色留给分类图标。
+    var navigationFill: Color { textPrimary.opacity(dark ? 0.13 : 0.08) }
     var seriesColor: Color { palette.seriesColor }
 
     func statusColor(usedPercent: Double) -> Color {
