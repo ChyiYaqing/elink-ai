@@ -189,7 +189,7 @@ struct HistoryWorkspaceView: View {
                 }
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 2) {
+                    LazyVStack(alignment: .leading, spacing: 8) {
                         let multipleDevices = devices.count > 1
                         ForEach(model.rows) { row in sessionRow(row, multipleDevices: multipleDevices) }
                     }
@@ -200,7 +200,7 @@ struct HistoryWorkspaceView: View {
                 PanelDivider(theme: theme)
                 Text(tr("\(model.unimported) 个 Codex 会话仅有 .zst，尚未导入",
                         "\(model.unimported) Codex conversations have only .zst logs and were not imported"))
-                    .font(.system(size: 10))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.textSecondary)
                     .padding(.horizontal, 12).padding(.vertical, 8)
             }
@@ -233,7 +233,7 @@ struct HistoryWorkspaceView: View {
         Button(action: remove) {
             HStack(spacing: 3) {
                 Text(title).lineLimit(1)
-                Image(systemName: "xmark").font(.system(size: 8, weight: .semibold)).frame(minWidth: 12)
+                Image(systemName: "xmark").font(.system(size: 11, weight: .semibold)).frame(minWidth: 12)
             }
             .font(.system(size: 11, weight: .medium)).padding(.horizontal, 7)
             .frame(maxWidth: width).frame(height: 22)
@@ -246,19 +246,14 @@ struct HistoryWorkspaceView: View {
     private func sessionRow(_ row: HistoryWorkspaceModel.Row, multipleDevices: Bool) -> some View {
         let selected = row.id == model.selected
         return Button { model.select(row.id) } label: {
-            VStack(alignment: .leading, spacing: 3) {
-                HStack(spacing: 6) {
-                    Text(model.title(for: row.session)).font(.system(size: 13, weight: .semibold)).lineLimit(1)
-                        .foregroundStyle(selected && !theme.dark ? theme.statusInfo : theme.textPrimary)
-                    Spacer(minLength: 0)
-                    Text(listDate(row.session.updatedAt)).monospacedDigit().fixedSize()
-                }
-                HStack(spacing: 6) {
-                    Text([providerName(row.id.provider), projectName(row.session.projectDirectory)].joined(separator: " · "))
-                        .lineLimit(1)
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Text(providerName(row.id.provider)).lineLimit(1)
                     Spacer(minLength: 0)
                     if multipleDevices { deviceTag(row.id.nodeID).frame(maxWidth: 120, alignment: .trailing).layoutPriority(1) }
                 }
+                Text(model.title(for: row.session)).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    .foregroundStyle(selected && !theme.dark ? theme.statusInfo : theme.textPrimary)
                 if let snippet = row.snippet {
                     HStack(alignment: .firstTextBaseline, spacing: 6) {
                         highlighted(snippet, keyword: model.keyword).lineLimit(2)
@@ -268,12 +263,19 @@ struct HistoryWorkspaceView: View {
                         }
                     }
                 }
+                PanelDivider(theme: theme)
+                HStack(spacing: 8) {
+                    Text(projectName(row.session.projectDirectory)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text(listDate(row.session.updatedAt)).monospacedDigit().fixedSize()
+                }
+                .foregroundStyle(theme.textTertiary)
             }
             .font(.system(size: 11))
             .foregroundStyle(theme.textSecondary)
-            .padding(.horizontal, 10).padding(.vertical, 8)
+            .padding(12)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .rowHighlight(theme, selected: selected)
+            .listCard(theme, selected: selected)
         }
         .buttonStyle(WorkspaceButtonStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -534,8 +536,8 @@ struct HistoryWorkspaceView: View {
     private func deviceTag(_ id: String) -> some View {
         let name = deviceName(id)
         return HStack(spacing: 3) {
-            Image(systemName: id == localID ? "laptopcomputer" : "desktopcomputer").font(.system(size: 9))
-            Text(name).font(.system(size: 10, weight: .medium)).lineLimit(1)
+            Image(systemName: id == localID ? "laptopcomputer" : "desktopcomputer").font(.system(size: 11))
+            Text(name).font(.system(size: 11, weight: .medium)).lineLimit(1)
         }
         .foregroundStyle(id == localID ? theme.textSecondary : theme.statusInfo)
         .padding(.horizontal, 6).padding(.vertical, 2)

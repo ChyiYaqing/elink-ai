@@ -92,9 +92,8 @@ struct OverviewWorkspaceView: View {
             } else {
                 Text(AgentSessionsCard.subtitle(sessions: model.agentSessions)).font(.system(size: 12))
                 ForEach(model.agentSessions.prefix(6)) { session in
-                    PanelDivider(theme: theme)
                     Button { select(.sessions, sessionID: session.id) } label: {
-                        SessionSummaryRow(session: session, theme: theme).rowHighlight(theme)
+                        SessionSummaryRow(session: session, theme: theme).padding(12).listCard(theme)
                     }
                 }
             }
@@ -103,7 +102,7 @@ struct OverviewWorkspaceView: View {
         .foregroundStyle(theme.textSecondary)
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .glassCard(theme)
+        .listSurface(theme)
     }
 
     private func summary(_ section: WorkspaceSection, subtitle: String) -> some View {
@@ -126,7 +125,7 @@ struct OverviewWorkspaceView: View {
     private func heading(_ section: WorkspaceSection) -> some View {
         HStack {
             Label { Text(AppMenu.title(for: section)) } icon: { SectionIcon(section: section, theme: theme) }
-                .font(.system(size: 14, weight: .semibold)).foregroundStyle(theme.textPrimary)
+                .font(.system(size: 15, weight: .semibold)).foregroundStyle(theme.textPrimary)
             Spacer()
             Image(systemName: "chevron.right").font(.system(size: 12)).foregroundStyle(theme.textTertiary)
         }

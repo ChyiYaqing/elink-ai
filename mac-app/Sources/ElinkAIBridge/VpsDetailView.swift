@@ -51,7 +51,7 @@ struct VpsDetailView: View {
                             if !monitor.configured {
                                 Text(tr("在设置中添加 KiwiVM 的 VM ID 和 API key，即可查看服务器状态。",
                                         "Add your KiwiVM VM ID and API key in Settings to see server status."))
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 11))
                                     .foregroundStyle(theme.textTertiary)
                                     .fixedSize(horizontal: false, vertical: true)
                                 if let onOpenSettings {
@@ -60,7 +60,7 @@ struct VpsDetailView: View {
                                 }
                             } else if let initialFailureNotice {
                                 Text(initialFailureNotice)
-                                    .font(.system(size: 10))
+                                    .font(.system(size: 11))
                                     .foregroundStyle(theme.statusWarning)
                                     .fixedSize(horizontal: false, vertical: true)
                                 if let onOpenSettings {
@@ -79,6 +79,8 @@ struct VpsDetailView: View {
                                   spacing: 16) {
                             servers
                         }
+                        .padding(visibleServers.isEmpty ? 0 : 16)
+                        .listSurface(theme)
                     } else {
                         servers
                     }
@@ -103,7 +105,7 @@ struct VpsDetailView: View {
             }
             if let headerSubtitle {
                 Text(headerSubtitle)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
             }
         }
@@ -115,7 +117,7 @@ struct VpsDetailView: View {
                 if renamingVeid == server.veid {
                     TextField(tr("名称", "Name"), text: $labelDraft)
                         .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11, weight: .semibold, design: .rounded))
+                        .font(.system(size: 11, weight: .semibold))
                         .frame(maxWidth: 160)
                         .focused($labelFocused)
                         .onSubmit { commitRename(server.veid) }
@@ -126,7 +128,7 @@ struct VpsDetailView: View {
                         }
                 } else {
                     Text(server.label)
-                        .font(.system(size: 12, weight: .bold, design: .rounded))
+                        .font(.system(size: 12, weight: .bold))
                         .foregroundStyle(theme.textPrimary)
                     Button {
                         labelDraft = server.label
@@ -134,7 +136,7 @@ struct VpsDetailView: View {
                         labelFocused = true
                     } label: {
                         Image(systemName: "pencil")
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.textTertiary)
                             .frame(width: 16, height: 16)
                             .contentShape(Rectangle())
@@ -143,7 +145,7 @@ struct VpsDetailView: View {
                     .accessibilityLabel(tr("重命名 \(server.label)", "Rename \(server.label)"))
                 }
                 Text(server.plan)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
                 Spacer(minLength: 0)
                 StateBadge(text: VpsCard.stateText(server.state),
@@ -152,7 +154,7 @@ struct VpsDetailView: View {
 
             if let notice = VpsCard.notice(for: server, failure: monitor.failures[server.veid]) {
                 Text(notice)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.statusWarning)
                     .fixedSize(horizontal: false, vertical: true)
             }
@@ -166,7 +168,6 @@ struct VpsDetailView: View {
             }
 
             let metadata = VStack(alignment: .leading, spacing: 4) {
-                field(tr("物理位置", "Location"), server.location)
                 field(tr("Node ID", "Node ID"), [server.nodeAlias, server.nodeIP]
                     .filter { !$0.isEmpty }.joined(separator: " · "))
                 field(tr("VM ID", "VM ID"), server.veid)
@@ -186,6 +187,17 @@ struct VpsDetailView: View {
             } else {
                 metadata
             }
+
+            PanelDivider(theme: theme)
+            HStack(spacing: 8) {
+                Text(server.location).lineLimit(1)
+                Spacer(minLength: 0)
+                if let reset = server.bandwidthResetAt {
+                    Text(tr("流量 \(Self.resetText(reset))", "Data \(Self.resetText(reset))")).lineLimit(1).layoutPriority(1)
+                }
+            }
+            .font(.system(size: 11))
+            .foregroundStyle(theme.textTertiary)
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -207,18 +219,18 @@ struct VpsDetailView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Text(label)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
                     .frame(width: 44, alignment: .leading)
                 UsageBar(percent: pair?.usedPercent ?? 0, theme: theme)
                 Text(pair.map { VpsFormat.pair($0) } ?? tr("无读数", "no reading"))
-                    .font(.system(size: 9, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                     .frame(width: 96, alignment: .trailing)
             }
             if let footnote {
                 Text(footnote)
-                    .font(.system(size: 8, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
                     .padding(.leading, 52)
             }
@@ -227,9 +239,6 @@ struct VpsDetailView: View {
 
     private func bandwidthFootnote(_ server: VpsSnapshot) -> String? {
         var parts: [String] = []
-        if let reset = server.bandwidthResetAt {
-            parts.append(Self.resetText(reset))
-        }
         // 倍率不等于 1 时必须说出来，否则用户会拿这个配额去除自己实际传输的字节。
         if server.bandwidthMultiplier != 1 {
             let rate = server.bandwidthMultiplier == server.bandwidthMultiplier.rounded()
@@ -245,11 +254,11 @@ struct VpsDetailView: View {
         if !value.isEmpty {
             HStack(alignment: .top, spacing: 8) {
                 Text(label)
-                    .font(.system(size: 9, weight: .medium))
+                    .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textTertiary)
                     .frame(width: 72, alignment: .leading)
                 Text(value)
-                    .font(.system(size: 9, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)

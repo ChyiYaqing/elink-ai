@@ -172,16 +172,13 @@ enum UsageStats {
             .map(\.key)
     }
 
-    /// Token 分类的展示顺序、中文名与配色。色相沿用 Input 蓝 / Output 绿 /
-    /// Cache Read 紫 / Cache Write 橙 / Reasoning 红的通用惯例，具体取值由主题给出。
-    static var categoryOrder: [(key: String, label: String, color: Color)] {
-        let colors = AppTheme.current.palette(dark: false).categoryPalette
-        return zip([("input", tr("输入", "Input")),
-                    ("output", tr("输出", "Output")),
-                    ("cache_read", tr("缓存读取", "Cache Read")),
-                    ("cache_write", tr("缓存写入", "Cache Write")),
-                    ("reasoning", tr("推理", "Reasoning"))], colors)
-            .map { (key: $0.0.0, label: $0.0.1, color: $0.1) }
+    /// Token 分类的展示顺序与名称。
+    static var categoryOrder: [(key: String, label: String)] {
+        [("input", tr("输入", "Input")),
+         ("output", tr("输出", "Output")),
+         ("cache_read", tr("缓存读取", "Cache Read")),
+         ("cache_write", tr("缓存写入", "Cache Write")),
+         ("reasoning", tr("推理", "Reasoning"))]
     }
 
     /// 某个 day 键是否落在当前范围窗口内。
@@ -356,14 +353,31 @@ enum UsageStats {
         UsageFormat.money(cost)
     }
 
-    /// 堆叠条按模型着色的色位。数据序列色在明暗模式下取同一个值——同一个模型
-    /// 在浅色和深色面板里必须是同一个颜色，否则跨屏对照就断了。
-    static var palette: [Color] { AppTheme.current.palette(dark: false).dataPalette }
+    /// 统计页的图表用色：占比最大的一项用强调色，其余按名次取由深到浅的中性灰。
+    static func highlightColor(rank: Int, accent: Color, theme: PanelTheme) -> Color {
+        guard rank > 0 else { return accent }
+        let steps = [0.62, 0.42, 0.28, 0.18]
+        return theme.textSecondary.opacity(steps[min(rank, steps.count) - 1])
+    }
 
-    static func colors(for order: [String]) -> [String: Color] {
-        Dictionary(uniqueKeysWithValues: order.enumerated().map {
-            ($0.element, palette[$0.offset % palette.count])
-        })
+    /// 本期用量比上一个等长周期多或少的比例。
+    ///
+    /// 只有「周」「月」能算：「日」没有读取昨天的小时数据，「年」没有再往前一年的数据。
+    /// 记录没有覆盖完整的上一周期时返回 nil，否则新装的机器会显示成大涨。
+    static func trend(rows: [DailyModelUsage], range: StatsRange, now: Date = Date()) -> Double? {
+        guard range == .week || range == .month else { return nil }
+        let current = buckets(rows: rows, range: range, now: now)
+        guard let shifted = StatusService.aggregationCalendar.date(byAdding: .day, value: -current.count, to: now)
+        else { return nil }
+        let previous = buckets(rows: rows, range: range, now: shifted)
+        let before = previous.reduce(0) { $0 + $1.total }
+        guard before > 0, let start = previous.first?.id, rows.contains(where: { $0.day <= start }) else { return nil }
+        return Double(current.reduce(0) { $0 + $1.total } - before) / Double(before)
+    }
+
+    static func trendText(_ trend: Double) -> String {
+        let percent = Int((trend * 100).rounded())
+        return percent > 0 ? "↑ \(percent)%" : percent < 0 ? "↓ \(-percent)%" : tr("持平", "Flat")
     }
 
     /// 设备身份色。与模型配色分开：条形和图例点按模型着色，这一套只用在设备的图标
@@ -450,7 +464,9 @@ struct UsageStatsView: View {
             ? UsageStats.hourlyBuckets(rows: chartHourly)
             : UsageStats.buckets(rows: chartRows, range: range)
         let order = UsageStats.modelOrder(buckets)
-        let colors = UsageStats.colors(for: order)
+        let colors = Dictionary(uniqueKeysWithValues: order.enumerated().map {
+            ($0.element, UsageStats.highlightColor(rank: $0.offset, accent: accent, theme: theme))
+        })
         // 全范围的设备列表决定区块是否展示；悬停某个桶时明细跟随该桶，与 detail 口径一致
         let rangeDevices = range == .day
             ? UsageStats.deviceTotals(hourly: hourlyRows)
@@ -476,7 +492,8 @@ struct UsageStatsView: View {
                 emptyState
             } else {
                 if !order.isEmpty {
-                    chart(buckets: buckets, order: order, colors: colors)
+                    chart(buckets: buckets, order: order, colors: colors,
+                          trend: UsageStats.trend(rows: chartRows, range: range))
                 }
                 ScrollView(.vertical, showsIndicators: false) {
                     VStack(spacing: 12) {
@@ -558,7 +575,7 @@ struct UsageStatsView: View {
                     .fixedSize()
                 providerPicker
                 Spacer(minLength: 0)
-                rangePicker.frame(width: 176)
+                rangePicker.fixedSize()
                 if clusterNodes.count > 1 { nodePicker.frame(width: 112) }
             }
             .controlSize(.small)
@@ -575,7 +592,7 @@ struct UsageStatsView: View {
         }
         .pickerStyle(.segmented)
         .labelsHidden()
-        .frame(width: 192)
+        .fixedSize()
     }
 
     private var rangePicker: some View {
@@ -595,7 +612,7 @@ struct UsageStatsView: View {
                 PixelPetView(art: pet, color: accent)
                     .frame(width: 24, height: 17)
                 Text(tr("\(title) 用量统计", "\(title) Usage"))
-                    .font(.system(size: 13, weight: .bold, design: .rounded))
+                    .font(.system(size: 13, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
                 Spacer()
             }
@@ -616,10 +633,10 @@ struct UsageStatsView: View {
     private var nodeFilter: some View {
         HStack(spacing: 8) {
             Image(systemName: "laptopcomputer.and.arrow.down")
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.textTertiary)
             Text(tr("数据来源", "Data Source"))
-                .font(.system(size: 9, weight: .medium))
+                .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(theme.textSecondary)
             Spacer()
             nodePicker.frame(width: 150)
@@ -637,29 +654,48 @@ struct UsageStatsView: View {
                 .foregroundStyle(theme.textSecondary)
             Text(tr("每日各模型的 token 用量会自动写入本地数据库",
                     "Daily per-model token usage is saved to a local database automatically"))
-                .font(.system(size: 9))
+                .font(.system(size: 11))
                 .foregroundStyle(theme.textTertiary)
         }
         .frame(maxWidth: .infinity, minHeight: 220)
     }
 
     private func chart(buckets: [StatsBucket], order: [String],
-                       colors: [String: Color]) -> some View {
+                       colors: [String: Color], trend: Double?) -> some View {
         let maxTotal = buckets.map(\.total).max() ?? 0
         let spacing: CGFloat = (range == .month || range == .day) ? 2 : 4
         return VStack(spacing: 4) {
-            HStack {
-                Text(tr("\(range.summaryTitle) · 共 \(UsageFormat.tokens(buckets.reduce(0) { $0 + $1.total })) tokens",
-                        "\(range.summaryTitle) · \(UsageFormat.tokens(buckets.reduce(0) { $0 + $1.total })) tokens total"))
-                    .font(.system(size: 9, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
+            HStack(alignment: .top, spacing: 8) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(tr("\(range.summaryTitle)用量", "Usage · \(range.summaryTitle)"))
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                    HStack(alignment: .firstTextBaseline, spacing: 4) {
+                        Text(UsageFormat.tokens(buckets.reduce(0) { $0 + $1.total }))
+                            .font(.system(size: layout == .regular ? 32 : 24, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(theme.textPrimary)
+                        Text("tokens").font(.system(size: 12)).foregroundStyle(theme.textSecondary)
+                    }
+                }
                 Spacer()
-                if maxTotal > 0 {
-                    Text(tr("峰值 \(UsageFormat.tokens(maxTotal))", "Peak \(UsageFormat.tokens(maxTotal))"))
-                        .font(.system(size: 9, weight: .medium))
-                        .foregroundStyle(theme.textTertiary)
+                VStack(alignment: .trailing, spacing: 4) {
+                    if let trend {
+                        StateBadge(text: UsageStats.trendText(trend), color: theme.textSecondary)
+                            .help(range == .week
+                                  ? tr("与之前 7 天相比；今天还没有结束", "Compared with the previous 7 days; today is still in progress")
+                                  : tr("与之前 30 天相比；今天还没有结束", "Compared with the previous 30 days; today is still in progress"))
+                            .accessibilityLabel(tr("与上一周期相比 \(UsageStats.trendText(trend))",
+                                                   "\(UsageStats.trendText(trend)) versus the previous period"))
+                    }
+                    if maxTotal > 0 {
+                        Text(tr("峰值 \(UsageFormat.tokens(maxTotal))", "Peak \(UsageFormat.tokens(maxTotal))"))
+                            .font(.system(size: 11))
+                            .foregroundStyle(theme.textTertiary)
+                    }
                 }
             }
+            .padding(.bottom, 8)
             HStack(alignment: .bottom, spacing: spacing) {
                 ForEach(buckets) { bucket in
                     bar(bucket, maxTotal: maxTotal, order: order, colors: colors)
@@ -669,7 +705,7 @@ struct UsageStatsView: View {
             HStack(spacing: spacing) {
                 ForEach(Array(buckets.enumerated()), id: \.element.id) { index, bucket in
                     Text(showsLabel(index: index, count: buckets.count) ? bucket.label : "")
-                        .font(.system(size: 7, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(1)
                         .fixedSize()
@@ -698,16 +734,7 @@ struct UsageStatsView: View {
                             id: \.self) { model in
                         let tokens = bucket.models[model] ?? 0
                         let segmentHeight = max(1, height * CGFloat(tokens) / CGFloat(total))
-                        ZStack {
-                            Rectangle().fill(colors[model] ?? .gray)
-                            if range != .month, range != .day, segmentHeight >= 12 {
-                                Text(Self.percentText(tokens, of: total))
-                                    .font(.system(size: 7, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.white.opacity(0.95))
-                                    .fixedSize()
-                            }
-                        }
-                        .frame(height: segmentHeight)
+                        Rectangle().fill(colors[model] ?? .gray).frame(height: segmentHeight)
                     }
                 }
                 .frame(height: max(2, height))
@@ -748,11 +775,11 @@ struct UsageStatsView: View {
                   "\(range.summaryTitle) model share · hover bars for details")
         return VStack(alignment: .leading, spacing: 4) {
             Text(heading)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
             if total == 0 {
                 Text(tr("该时段无用量", "No usage in this period"))
-                    .font(.system(size: 9))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.textTertiary)
             }
             ForEach(order.filter { (models[$0] ?? 0) > 0 }, id: \.self) { model in
@@ -760,18 +787,18 @@ struct UsageStatsView: View {
                 HStack(spacing: 4) {
                     Circle().fill(colors[model] ?? .gray).frame(width: 6, height: 6)
                     Text(model)
-                        .font(.system(size: 9, weight: .medium))
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(theme.textPrimary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
                     Text(UsageFormat.tokens(tokens))
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(theme.textTertiary)
                     Text(Self.percentText(tokens, of: total))
-                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                        .font(.system(size: 11, weight: .bold, design: .monospaced))
                         .foregroundStyle(theme.textSecondary)
-                        .frame(width: 34, alignment: .trailing)
+                        .frame(width: 40, alignment: .trailing)
                 }
             }
         }
@@ -788,7 +815,7 @@ struct UsageStatsView: View {
             } ?? tr("近一年每日活跃热力图 · 悬停查看单日", "365-day activity heatmap · hover a day")
             VStack(alignment: .leading, spacing: 4) {
                 Text(heading)
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
                 let cells = HStack(spacing: 2) {
                     ForEach(weeks.indices, id: \.self) { col in
@@ -847,31 +874,31 @@ struct UsageStatsView: View {
                     HStack(spacing: 4) {
                         Text(tr("\(range.summaryTitle) API 等价成本",
                                 "\(range.summaryTitle) API-equivalent cost"))
-                            .font(.system(size: 9, weight: .semibold))
+                            .font(.system(size: 11, weight: .semibold))
                             .foregroundStyle(theme.textSecondary)
                         Spacer()
                         Text(UsageStats.costText(result.cost))
-                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .font(.system(size: 15, weight: .semibold)).monospacedDigit()
                             .foregroundStyle(theme.textPrimary)
                     }
                 }
                 if let eff = cacheEfficiency {
                     HStack(spacing: 4) {
                         Text(tr("缓存命中率", "Cache hit rate"))
-                            .font(.system(size: 9, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(theme.textSecondary)
                         Spacer()
                         Text(eff.savedCost > 0
                              ? tr(String(format: "%.1f%% · 节省 %@", eff.hitRate * 100, UsageStats.costText(eff.savedCost)),
                                   String(format: "%.1f%% · saved %@", eff.hitRate * 100, UsageStats.costText(eff.savedCost)))
                              : String(format: "%.1f%%", eff.hitRate * 100))
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                            .foregroundStyle(theme.statusHealthy)
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
+                            .foregroundStyle(theme.textSecondary)
                     }
                 }
                 Text(tr("按官方 API 价折算，非订阅实际扣费",
                         "Converted at list API prices — not what your subscription charged"))
-                    .font(.system(size: 8))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.textTertiary)
                 if coverage < 0.995 {
                     Text(tr(
@@ -880,14 +907,14 @@ struct UsageStatsView: View {
                         "Covers only \(Int((coverage * 100).rounded()))% of this range's tokens — "
                             + "devices not yet upgraded send no breakdown, so the real figure is higher"
                     ))
-                    .font(.system(size: 8))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.textTertiary)
                 }
                 if !result.unpriced.isEmpty {
                     Text(tr("未计入无公开定价的模型：\(result.unpriced.sorted().joined(separator: "、"))",
                             "Excludes models with no published price: "
                                 + result.unpriced.sorted().joined(separator: ", ")))
-                        .font(.system(size: 8))
+                        .font(.system(size: 11))
                         .foregroundStyle(theme.textTertiary)
                 }
             }
@@ -897,16 +924,17 @@ struct UsageStatsView: View {
     /// 从启用后随 5 分钟采集按天累积，历史日期不回填
     @ViewBuilder
     private func categorySection(_ totals: [String: Int]) -> some View {
-        let entries = UsageStats.categoryOrder.compactMap {
-            item -> (label: String, color: Color, tokens: Int)? in
-            guard let tokens = totals[item.key], tokens > 0 else { return nil }
-            return (item.label, item.color, tokens)
+        let order = UsageStats.categoryOrder.filter { (totals[$0.key] ?? 0) > 0 }
+        let ranked = order.map(\.key).sorted { (totals[$0] ?? 0) > (totals[$1] ?? 0) }
+        let entries = order.map { item -> (label: String, color: Color, tokens: Int) in
+            (item.label, UsageStats.highlightColor(rank: ranked.firstIndex(of: item.key) ?? 0, accent: accent, theme: theme),
+             totals[item.key] ?? 0)
         }
         let total = entries.reduce(0) { $0 + $1.tokens }
         if total > 0 {
             VStack(alignment: .leading, spacing: 8) {
                 Text(tr("\(range.summaryTitle) Token 分类", "\(range.summaryTitle) token categories"))
-                    .font(.system(size: 9, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(theme.textSecondary)
                 GeometryReader { geo in
                     HStack(spacing: 1) {
@@ -924,14 +952,14 @@ struct UsageStatsView: View {
                     HStack(spacing: 4) {
                         Circle().fill(entry.color).frame(width: 6, height: 6)
                         Text(entry.label)
-                            .font(.system(size: 9, weight: .medium))
+                            .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(theme.textPrimary)
                         Spacer()
                         Text(UsageFormat.tokens(entry.tokens))
-                            .font(.system(size: 9, weight: .medium, design: .monospaced))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(theme.textTertiary)
                         Text(Self.categoryPercentText(entry.tokens, of: total))
-                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                            .font(.system(size: 11, weight: .bold, design: .monospaced))
                             .foregroundStyle(theme.textSecondary)
                             .frame(width: 40, alignment: .trailing)
                     }
@@ -961,11 +989,11 @@ struct UsageStatsView: View {
         let identities = UsageStats.deviceColors(for: clusterNodes.map(\.nodeID))
         return VStack(alignment: .leading, spacing: 8) {
             Text(heading)
-                .font(.system(size: 9, weight: .semibold))
+                .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
             if devices.isEmpty {
                 Text(tr("该时段无用量", "No usage in this period"))
-                    .font(.system(size: 9))
+                    .font(.system(size: 11))
                     .foregroundStyle(theme.textTertiary)
             }
             ForEach(devices) { device in
@@ -985,19 +1013,19 @@ struct UsageStatsView: View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 8) {
                 Image(systemName: "laptopcomputer")
-                    .font(.system(size: 10, weight: .semibold))
+                    .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(identity)
                 Text(deviceName(device.nodeID))
-                    .font(.system(size: 10, weight: .bold, design: .rounded))
+                    .font(.system(size: 11, weight: .bold))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
                 Spacer()
                 Text(UsageFormat.tokens(device.total))
-                    .font(.system(size: 9, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
                 Text(Self.percentText(device.total, of: clusterTotal))
-                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .font(.system(size: 11, weight: .bold, design: .monospaced))
                     .foregroundStyle(identity)
                     .padding(.horizontal, 4)
                     .padding(.vertical, 1)
@@ -1021,19 +1049,19 @@ struct UsageStatsView: View {
                     Circle().fill(colors[model] ?? .gray)
                         .frame(width: 5, height: 5)
                     Text(model)
-                        .font(.system(size: 9))
+                        .font(.system(size: 11))
                         .foregroundStyle(theme.textSecondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
                     Text(UsageFormat.tokens(tokens))
-                        .font(.system(size: 9, design: .monospaced))
+                        .font(.system(size: 11, design: .monospaced))
                         .foregroundStyle(theme.textTertiary)
                     // 该设备内的模型占比，而非全集群占比
                     Text(Self.percentText(tokens, of: device.total))
-                        .font(.system(size: 9, weight: .medium, design: .monospaced))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
                         .foregroundStyle(theme.textTertiary)
-                        .frame(width: 34, alignment: .trailing)
+                        .frame(width: 40, alignment: .trailing)
                 }
             }
         }

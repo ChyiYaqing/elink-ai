@@ -240,7 +240,7 @@ struct MainWorkspaceView: View {
         case .mesh:
             MeshDetailView(mesh: mesh, panel: model, theme: theme, layout: .regular,
                            autoReload: windowModel.isVisible, onBack: {})
-                .glassCard(theme)
+                .listSurface(theme)
         case .vps:
             VpsDetailView(monitor: kiwi, theme: theme, onRename: { model.onRenameVPS?($0, $1) },
                           onOpenSettings: { model.onOpenSettings?(.network) }, layout: .regular, onBack: {})

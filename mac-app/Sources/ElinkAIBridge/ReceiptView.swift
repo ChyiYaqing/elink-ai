@@ -530,7 +530,7 @@ struct ReceiptView: View {
                 Spacer()
             }
         }
-        .font(.system(size: 9, weight: .medium))
+        .font(.system(size: 11, weight: .medium))
         .frame(height: layout == .compact ? 24 : nil)
     }
 
@@ -546,7 +546,7 @@ struct ReceiptView: View {
                 Text(tr("小票图片保存失败", "Couldn't save the receipt image"))
             }
         }
-        .font(.system(size: 9, weight: .medium))
+        .font(.system(size: 11, weight: .medium))
         .foregroundStyle(theme.textSecondary)
         .transition(.opacity)
     }
@@ -643,7 +643,7 @@ struct ReceiptView: View {
 
     private var shareLabel: some View {
         HStack(spacing: 4) {
-            Image(systemName: "square.and.arrow.up").font(.system(size: 9, weight: .semibold))
+            Image(systemName: "square.and.arrow.up").font(.system(size: 11, weight: .semibold))
             Text(tr("分享…", "Share…")).font(.system(size: 10, weight: .semibold, design: .rounded))
         }
         .foregroundStyle(theme.accentForeground)

@@ -73,7 +73,7 @@ struct SessionDetailView: View {
         VStack(spacing: 12) {
             header
             metricGrid
-            if activeMetrics.contextTokens != nil {
+            if activeMetrics.contextRatio != nil {
                 contextBar
             }
             if session.isRemote {
@@ -90,7 +90,7 @@ struct SessionDetailView: View {
             case .steps: stepList
             }
         }
-        .padding(layout == .regular ? 16 : 12)
+        .padding(12)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear { refresh(isVisible: isVisible) }
         .onChange(of: isVisible) { visible in refresh(isVisible: visible) }
@@ -120,7 +120,7 @@ struct SessionDetailView: View {
                 PixelPetView(art: pet, color: accent)
                     .frame(width: 22, height: 15)
                 Text(CompactPopoverView.sessionTitle(session))
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(.system(size: 15, weight: .semibold))
                     .foregroundStyle(theme.textPrimary)
                     .lineLimit(1)
                     .truncationMode(.middle)
@@ -190,7 +190,7 @@ struct SessionDetailView: View {
         return rows {
             HStack(spacing: 8) {
                 metricTile(title: tr("输出速率", "Output Speed"), value: rateText,
-                           detail: tr("最近响应均值", "Recent average"), valueColor: theme.statusInfo,
+                           detail: tr("最近响应均值", "Recent average"), valueColor: theme.textPrimary,
                            shortTitle: tr("速率", "Speed"), shortDetail: "tok/s", unit: " tok/s")
                 metricTile(title: tr("当前上下文", "Context"), value: ctxText,
                            detail: Self.contextSubtext(activeMetrics),
@@ -202,7 +202,7 @@ struct SessionDetailView: View {
                 metricTile(title: tr("缓存命中率", "Cache Hit"), value: cacheText,
                            detail: activeMetrics.totalTokens > 0
                                ? tr("共 \(total) tok", "\(total) tok total") : tr("暂无用量", "No usage"),
-                           valueColor: theme.statusHealthy, shortTitle: tr("命中率", "Cache Hit"),
+                           valueColor: theme.textPrimary, shortTitle: tr("命中率", "Cache Hit"),
                            shortDetail: activeMetrics.totalTokens > 0 ? total : "—")
                 metricTile(title: tr("API 等价成本", "API Equivalent"), value: costText,
                            detail: unpriced ? tr("含未定价模型", "Some unpriced") : tr("按官方 API 价折算", "List API estimate"),
@@ -218,7 +218,7 @@ struct SessionDetailView: View {
             metricLabels(title, value == "—" ? value : value + unit, detail, valueColor)
             metricLabels(shortTitle, value, shortDetail, valueColor)
         }
-        .frame(minWidth: 0, idealWidth: 54, maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, idealWidth: 50, maxWidth: .infinity, alignment: .leading)
         .padding(.horizontal, 8)
         .padding(.vertical, 8)
         .sectionCard(theme)
@@ -229,7 +229,7 @@ struct SessionDetailView: View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).fontWeight(.medium)
             Text(value)
-                .font(.system(size: 14, weight: .semibold))
+                .font(.system(size: 15, weight: .semibold))
                 .foregroundStyle(color)
             Text(detail)
         }
@@ -242,16 +242,12 @@ struct SessionDetailView: View {
     private var contextBar: some View {
         let ratio = activeMetrics.contextRatio
         let barColor = Self.contextColor(activeMetrics, theme: theme)
-        return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(tr("上下文窗口占用", "Context Window"))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.textSecondary)
-                Spacer()
-                Text(Self.contextBarCaption(activeMetrics))
-                    .font(.system(size: 11)).monospacedDigit()
-                    .foregroundStyle(theme.textSecondary)
-            }
+        // 数值已经在上面的「当前上下文」里，这里只画占用比例。
+        return HStack(spacing: 12) {
+            Text(tr("上下文窗口占用", "Context Window"))
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(theme.textSecondary)
+                .fixedSize()
             if let ratio {
                 GeometryReader { geo in
                     ZStack(alignment: .leading) {
@@ -585,14 +581,6 @@ struct SessionDetailView: View {
         return tr("未知模型窗口上限", "Unknown window limit")
     }
 
-    static func contextBarCaption(_ metrics: SessionMetrics) -> String {
-        guard let ctx = metrics.contextTokens else { return "—" }
-        if let limit = metrics.contextWindow, let ratio = metrics.contextRatio {
-            return "\(UsageFormat.tokens(ctx)) / \(UsageFormat.tokens(limit)) (\(Int((ratio * 100).rounded()))%)"
-        }
-        return "\(UsageFormat.tokens(ctx)) tokens"
-    }
-
     static func contextColor(_ metrics: SessionMetrics, theme: PanelTheme) -> Color {
         guard let ratio = metrics.contextRatio else { return theme.textPrimary }
         if ratio >= 0.85 { return theme.statusCritical }
@@ -668,7 +656,7 @@ struct ConversationMessageRow: View {
                     .foregroundStyle(color)
                 if let sentAt {
                     Text(HistoryMessageTime.label(sentAt))
-                        .font(.system(size: 10))
+                        .font(.system(size: 11))
                         .foregroundStyle(theme.textTertiary)
                         .help(HistoryMessageTime.full(sentAt))
                         .accessibilityLabel(HistoryMessageTime.full(sentAt))

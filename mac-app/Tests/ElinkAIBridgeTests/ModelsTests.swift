@@ -1009,6 +1009,28 @@ final class ModelsTests: XCTestCase {
         XCTAssertEqual(store.cachedUsage(provider: "claude", now: now)?.weekly.percent, 80)
     }
 
+    func testUsageTrendNeedsACompletePreviousPeriod() {
+        let calendar = StatusService.aggregationCalendar
+        let now = calendar.date(from: DateComponents(year: 2026, month: 7, day: 20, hour: 12))!
+        func row(_ daysAgo: Int, _ tokens: Int) -> DailyModelUsage {
+            DailyModelUsage(day: StatusService.dayKey(calendar.date(byAdding: .day, value: -daysAgo, to: now)!),
+                            provider: "claude", model: "m", tokens: tokens)
+        }
+        // 第 0–6 天是本期，第 7–13 天是上期
+        XCTAssertEqual(UsageStats.trend(rows: [row(0, 100), row(6, 50), row(7, 40), row(13, 60)], range: .week, now: now)!,
+                       0.5, accuracy: 0.0001)
+        XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(7, 40), row(12, 60)], range: .week, now: now), "上期不完整")
+        XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(20, 60)], range: .week, now: now), "上期没有用量")
+        XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(400, 60)], range: .year, now: now))
+        XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(1, 60)], range: .day, now: now))
+    }
+
+    func testUsageTrendText() {
+        XCTAssertEqual(UsageStats.trendText(0.123), "↑ 12%")
+        XCTAssertEqual(UsageStats.trendText(-0.5), "↓ 50%")
+        XCTAssertEqual(UsageStats.trendText(0.001), tr("持平", "Flat"))
+    }
+
     func testStatsBucketsCoverRangeAndAggregateYearByMonth() {
         let now = Date()
         let calendar = Calendar.current

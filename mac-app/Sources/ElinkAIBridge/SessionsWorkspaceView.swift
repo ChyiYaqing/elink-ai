@@ -68,6 +68,8 @@ struct SessionsWorkspaceView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
+                .fixedSize()
+                .frame(maxWidth: .infinity, alignment: .leading)
                 .disabled(!model.agentSessionsEnabled)
                 if !model.agentSessionsEnabled {
                     Text(tr("会话监控已关闭", "Session monitoring is off"))
@@ -83,7 +85,7 @@ struct SessionsWorkspaceView: View {
                                 Text(verbatim: "\(section.group.title) \(section.members.count)")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(section.group == .needsYou ? theme.statusWarning : theme.textSecondary)
-                                    .padding(.horizontal, 8)
+                                    .padding(.horizontal, 4)
                                     .padding(.top, 4)
                                     .accessibilityAddTraits(.isHeader)
                                 ForEach(section.members) { root in
@@ -97,7 +99,7 @@ struct SessionsWorkspaceView: View {
             .padding(12)
             .frame(width: 260)
             .frame(maxHeight: .infinity, alignment: .top)
-            .glassCard(theme)
+            .listSurface(theme)
             if let selected {
                 SessionDetailView(session: selected, theme: theme, loadInspection: { target, completion in
                     model.onInspectSession?(target, windowModel.id, completion)
@@ -155,8 +157,8 @@ struct SessionsWorkspaceView: View {
         let selected = selectedID == session.id
         return Button { select(session) } label: {
             SessionSummaryRow(session: session, theme: theme)
-                .padding(8)
-                .rowHighlight(theme, selected: selected)
+                .padding(12)
+                .listCard(theme, selected: selected)
         }
         .buttonStyle(WorkspaceButtonStyle())
         .accessibilityAddTraits(selected ? .isSelected : [])
@@ -205,59 +207,53 @@ struct SessionSummaryRow: View {
 
     var body: some View {
         let preview = Self.previewText(for: session)
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Circle().fill(session.needsYou ? theme.statusWarning : session.isBusy ? theme.statusInfo : session.isLive ? theme.statusHealthy : theme.textTertiary)
-                .frame(width: 7, height: 7)
-            VStack(alignment: .leading, spacing: 4) {
-                HStack(spacing: 8) {
-                    PixelPetView(art: pet, color: session.kind.accentColor(dark: theme.dark))
-                        .frame(width: 14, height: 10)
-                        .fixedSize()
-                    Text(CompactPopoverView.sessionTitle(session))
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                    Spacer(minLength: 0)
-                    if session.needsYou {
-                        Text(tr("等你", "Needs you"))
-                            .font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(theme.statusWarning)
-                            .fixedSize()
-                    }
-                    Text(AgentSessionsCard.relativeTime(session.effectiveActivity))
-                        .font(.system(size: 11)).monospacedDigit()
-                        .foregroundStyle(theme.textSecondary)
-                        .fixedSize()
-                }
-                HStack(spacing: 4) {
-                    Text(verbatim: session.deviceLabel)
-                        .layoutPriority(1)
-                        .help(Text(verbatim: session.deviceLabel))
-                    if let path = session.projectDirectory {
-                        let display = session.isRemote ? path : (path as NSString).abbreviatingWithTildeInPath
-                        Text(verbatim: "· " + display).help(Text(verbatim: path))
-                    }
-                }
-                .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
-                HStack(spacing: 4) {
-                    Text(session.agentName).layoutPriority(1)
-                    if !session.model.isEmpty {
-                        Text("· " + modelLabel).help(session.model)
-                    }
-                    if let rate = session.tokensPerSecond {
-                        Text(String(format: "· %.0f tok/s", rate)).fixedSize()
-                    }
-                }
-                .font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary)
-                if !preview.isEmpty {
-                    Text(preview)
-                        .font(.system(size: 11))
-                        .foregroundStyle(theme.textTertiary)
-                        .truncationMode(.tail)
+        VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 4) {
+                PixelPetView(art: pet, color: session.kind.accentColor(dark: theme.dark))
+                    .frame(width: 14, height: 10)
+                    .fixedSize()
+                Text([session.agentName, modelLabel].filter { !$0.isEmpty }.joined(separator: " · "))
+                    .help(session.model)
+                Spacer(minLength: 0)
+                StateBadge(text: state.text, color: state.color).fixedSize()
+            }
+            .foregroundStyle(theme.textSecondary)
+            HStack(spacing: 8) {
+                Text(CompactPopoverView.sessionTitle(session))
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(theme.textPrimary)
+                Spacer(minLength: 0)
+                if let rate = session.tokensPerSecond {
+                    Text(String(format: "%.0f tok/s", rate)).foregroundStyle(theme.textSecondary).fixedSize()
                 }
             }
-            .lineLimit(1)
-            .truncationMode(.middle)
+            if !preview.isEmpty {
+                Text(preview).foregroundStyle(theme.textSecondary).truncationMode(.tail)
+            }
+            PanelDivider(theme: theme)
+            HStack(spacing: 4) {
+                Text(verbatim: session.deviceLabel)
+                    .layoutPriority(1)
+                    .help(Text(verbatim: session.deviceLabel))
+                if let path = session.projectDirectory {
+                    let display = session.isRemote ? path : (path as NSString).abbreviatingWithTildeInPath
+                    Text(verbatim: "· " + display).help(Text(verbatim: path))
+                }
+                Spacer(minLength: 4)
+                Text(AgentSessionsCard.relativeTime(session.effectiveActivity)).fixedSize()
+            }
+            .foregroundStyle(theme.textTertiary)
         }
+        .font(.system(size: 11))
+        .monospacedDigit()
+        .lineLimit(1)
+        .truncationMode(.middle)
         .contentShape(Rectangle())
+    }
+
+    private var state: (text: String, color: Color) {
+        if session.needsYou { return (tr("等你", "Needs you"), theme.statusWarning) }
+        if session.isBusy { return (tr("运行中", "Working"), theme.statusInfo) }
+        return session.isLive ? (tr("空闲", "Idle"), theme.statusHealthy) : (tr("已结束", "Done"), theme.textSecondary)
     }
 }

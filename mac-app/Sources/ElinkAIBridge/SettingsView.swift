@@ -86,7 +86,7 @@ struct SettingsView: View {
                     VStack(alignment: .leading, spacing: 16) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text(windowModel.section.title)
-                                .font(.system(size: 16, weight: .semibold))
+                                .font(.system(size: 17, weight: .semibold))
                                 .foregroundStyle(theme.textPrimary)
                             Text(windowModel.section.subtitle)
                                 .font(.system(size: 12))
@@ -907,7 +907,7 @@ struct SettingsView: View {
                     .foregroundStyle(theme.textSecondary)
                     .textSelection(.enabled)
             }
-            HStack(spacing: 8) {
+            HStack(spacing: 4) {
                 TextField(tr("Lighthouse，如 192.168.100.200:8767",
                              "Lighthouse: 192.168.100.200:8767"), text: $lighthouseDraft)
                     .textFieldStyle(.roundedBorder)

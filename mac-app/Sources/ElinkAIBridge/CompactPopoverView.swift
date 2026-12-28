@@ -154,8 +154,8 @@ struct CompactPopoverView: View {
 
     static func headerSubtitle(totalTokens: Int, updatedText: String) -> String {
         if totalTokens > 0 {
-            return tr("今日 \(UsageFormat.tokens(totalTokens)) TOKENS",
-                      "\(UsageFormat.tokens(totalTokens)) TOKENS TODAY")
+            return tr("今日 \(UsageFormat.tokens(totalTokens)) tokens",
+                      "\(UsageFormat.tokens(totalTokens)) tokens today")
         }
         return updatedText
     }
@@ -182,9 +182,9 @@ struct CompactPopoverView: View {
                 Image(nsImage: logo).resizable().frame(width: 26, height: 26)
             }
             VStack(alignment: .leading, spacing: 2) {
-                Text("Elink AI").font(.system(size: 14, weight: .semibold, design: .monospaced))
+                Text("Elink AI").font(.system(size: 15, weight: .semibold))
                 Text(subtitle)
-                    .font(.system(size: 10, weight: .medium, design: .monospaced))
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                     .lineLimit(1)
                     .help(model.updatedText)
@@ -350,7 +350,7 @@ struct CompactPopoverView: View {
                     }
                     if let plan = block.plan {
                         Text(verbatim: plan)
-                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
                             .foregroundStyle(block.accent)
                             .padding(.horizontal, 4)
                             .padding(.vertical, 1.5)
@@ -363,7 +363,7 @@ struct CompactPopoverView: View {
                         LiveProviderStatus(status: block.providerStatus, theme: theme).fixedSize()
                     }
                     Image(systemName: "chevron.right")
-                        .font(.system(size: 10, weight: .semibold))
+                        .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.textTertiary)
                         .fixedSize()
                 }
@@ -375,7 +375,7 @@ struct CompactPopoverView: View {
                         }
                         if let balance = block.status.creditBalance {
                             Text(tr("积分余额", "Credits") + " · " + UsageFormat.credits(balance))
-                                .font(.system(size: 11.5, design: .monospaced))
+                                .font(.system(size: 11, design: .monospaced))
                                 .foregroundStyle(theme.textTertiary)
                                 .lineLimit(1)
                         }
@@ -385,7 +385,7 @@ struct CompactPopoverView: View {
                 providerSummary(block.status, theme)
                 if let note = block.loginNote {
                     Text(verbatim: note)
-                        .font(.system(size: 10.5))
+                        .font(.system(size: 11))
                         .foregroundStyle(theme.textTertiary)
                         .lineLimit(1)
                         .help(note)
@@ -419,13 +419,13 @@ struct CompactPopoverView: View {
         if let percent = window.percent {
             HStack(spacing: 12) {
                 Text(label)
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textSecondary)
                     .frame(width: wide ? 116 : 52, alignment: .leading)
                     .lineLimit(1)
                 UsageBar(percent: percent, theme: theme, paceFraction: paceFraction, showOriginDot: true)
                 Text(window.resetMinutes.map(MenuBarController.formatMinutes) ?? "—")
-                    .font(.system(size: 11.5, design: .monospaced))
+                    .font(.system(size: 11, design: .monospaced))
                     .foregroundStyle(theme.textTertiary)
                     .frame(width: 54, alignment: .trailing)
                     .lineLimit(1)
@@ -441,13 +441,13 @@ struct CompactPopoverView: View {
         let pair = UsageFormat.amountPair(extra.used, extra.limit, unit: extra.unit)
         return HStack(spacing: 12) {
             Text(tr("额外用量", "Extra"))
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textSecondary)
                 .frame(width: wide ? 116 : 52, alignment: .leading)
                 .lineLimit(1)
             UsageBar(percent: extra.percent, theme: theme, showOriginDot: true)
             Text(UsageFormat.amount(extra.used, unit: extra.unit, cents: true))
-                .font(.system(size: 11.5, design: .monospaced))
+                .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textTertiary)
                 .lineLimit(1)
                 .frame(minWidth: 54, alignment: .trailing)
@@ -482,7 +482,7 @@ struct CompactPopoverView: View {
         let summary = Self.summary(status)
         if !summary.text.isEmpty {
             Text(summary.text)
-                .font(.system(size: 10.5))
+                .font(.system(size: 11))
                 .lineLimit(1)
                 .foregroundStyle(summary.warning ? theme.statusWarning : theme.textTertiary)
                 .help(summary.tooltip)

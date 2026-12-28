@@ -19,7 +19,7 @@ struct VpsCard: View {
                         .font(.system(size: 11, weight: .semibold))
                         .foregroundStyle(theme.textSecondary)
                     Text(tr("服务器", "Servers"))
-                        .font(.system(size: 14, weight: .semibold))
+                        .font(.system(size: 15, weight: .semibold))
                         .foregroundStyle(theme.textPrimary)
                     Spacer()
                     StateBadge(text: "\(runningCount)/\(monitor.servers.count)",

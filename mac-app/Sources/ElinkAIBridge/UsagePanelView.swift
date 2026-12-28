@@ -428,7 +428,7 @@ struct ProviderCard: View {
             VStack(alignment: .leading, spacing: 8) {
                 HStack(spacing: 8) {
                     PixelPetView(art: pet, color: accent).frame(width: 24, height: 17)
-                    Text(name).font(.system(size: 14, weight: .semibold)).fixedSize()
+                    Text(name).font(.system(size: 15, weight: .semibold)).fixedSize()
                     if status.accounts?.isEmpty != false, let plan = status.quota.plan {
                         planBadge(plan)
                     }
@@ -480,7 +480,8 @@ struct ProviderCard: View {
                         HStack {
                             Text(usage.model).lineLimit(1).truncationMode(.middle)
                             Spacer()
-                            Text(UsageFormat.tokens(usage.tokens))
+                            // 只有一个模型时，它的数字就是上面的今日总量，不再重复。
+                            if status.modelUsageToday.count > 1 { Text(UsageFormat.tokens(usage.tokens)) }
                         }
                         .foregroundStyle(theme.textTertiary)
                     }
@@ -510,7 +511,7 @@ struct ProviderCard: View {
 
     private func planBadge(_ plan: String) -> some View {
         Text(verbatim: plan)
-            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+            .font(.system(size: 11, weight: .semibold, design: .monospaced))
             .foregroundStyle(accent)
             .padding(.horizontal, 4)
             .padding(.vertical, 1.5)
@@ -525,21 +526,21 @@ struct ProviderCard: View {
         let primaryLabel = isFiveHour ? tr("5 小时", "5h") : tr("主额度", "Primary")
         if weeklyOnly, let percent = status.weekly.percent {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
-                Text("\(Int(percent))").font(.system(size: 26, weight: .semibold)).contentTransition(.numericText())
-                Text("%").font(.system(size: 14)).foregroundStyle(theme.textSecondary)
+                Text("\(Int(percent))").font(.system(size: 32, weight: .semibold)).contentTransition(.numericText())
+                Text("%").font(.system(size: 15)).foregroundStyle(theme.textSecondary)
                 Spacer(minLength: 3)
                 quotaTitle(tr("7 天", "7d"), owner: owner, primary: true)
             }
             UsageBar(percent: percent, theme: theme)
-            footnote(UsagePresentation.quotaResetText(status.weekly.resetMinutes))
+            primaryFootnote(UsagePresentation.quotaResetText(status.weekly.resetMinutes), status)
         } else if status.primary.percent != nil || (isPrimaryAccount && status.weekly.percent != nil) {
             HStack(alignment: .firstTextBaseline, spacing: 2) {
                 Text(status.primary.percent.map { String(Int($0)) } ?? "—")
-                    .font(.system(size: 26, weight: .semibold))
+                    .font(.system(size: 32, weight: .semibold))
                     .monospacedDigit()
                     .contentTransition(.numericText())
                 if status.primary.percent != nil {
-                    Text("%").font(.system(size: 14)).foregroundStyle(theme.textSecondary)
+                    Text("%").font(.system(size: 15)).foregroundStyle(theme.textSecondary)
                 }
                 Spacer(minLength: 3)
                 quotaTitle(primaryLabel, owner: owner, primary: true)
@@ -547,13 +548,14 @@ struct ProviderCard: View {
             // 保持并排卡片的周额度基线一致。
             UsageBar(percent: status.primary.percent ?? 0, theme: theme)
                 .opacity(status.primary.percent == nil ? 0 : 1)
-            footnote(status.primary.percent == nil
-                     ? UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: isFiveHour)
-                     : UsagePresentation.quotaResetText(status.primary.resetMinutes))
+            primaryFootnote(status.primary.percent == nil
+                            ? UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: isFiveHour)
+                            : UsagePresentation.quotaResetText(status.primary.resetMinutes), status)
         } else if !status.quota.hasWindows || (status.weekly.percent == nil && status.error != nil) {
             let message = UsagePresentation.missingPrimaryText(status, primaryIsFiveHour: isFiveHour)
             Text(message).foregroundStyle(status.error == nil ? theme.textTertiary : theme.statusWarning)
                 .lineLimit(2).help(message)
+            if let freshness = UsagePresentation.freshnessText(status) { footnote(freshness) }
         }
         if !weeklyOnly { secondaryWindow(tr("7 天", "7d"), status.weekly, owner: owner) }
         ForEach(status.scopedLimits, id: \.id) { limit in
@@ -566,22 +568,41 @@ struct ProviderCard: View {
             Text(notice.text).foregroundStyle(theme.statusWarning).lineLimit(2)
                 .help(status.error ?? notice.text)
         }
-        if let freshness = UsagePresentation.freshnessText(status) { footnote(freshness) }
+    }
+
+    /// 主指标下面一行：左边是重置时间，右边是数据年龄。放不下时分成两行。
+    private func primaryFootnote(_ text: String, _ status: AgentStatus) -> some View {
+        let freshness = UsagePresentation.freshnessText(status)
+        return ViewThatFits(in: .horizontal) {
+            HStack(spacing: 8) {
+                footnote(text)
+                Spacer(minLength: 0)
+                if let freshness { footnote(freshness) }
+            }
+            VStack(alignment: .leading, spacing: 4) {
+                footnote(text)
+                if let freshness { footnote(freshness) }
+            }
+        }
     }
 
     @ViewBuilder
     private func secondaryWindow(_ title: String, _ window: UsageWindow, owner: UsagePresentation.QuotaOwner) -> some View {
         if let percent = window.percent {
-            HStack {
-                quotaTitle(title, owner: owner)
-                Spacer(minLength: 3)
-                Text("\(Int(percent))%")
-                    .font(.system(size: 12, weight: .semibold))
-                    .monospacedDigit()
-                    .contentTransition(.numericText())
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    quotaTitle(title, owner: owner).layoutPriority(1)
+                    footnote(UsagePresentation.quotaResetText(window.resetMinutes)).lineLimit(1)
+                    Spacer(minLength: 0)
+                    Text("\(Int(percent))%")
+                        .font(.system(size: 12, weight: .semibold))
+                        .monospacedDigit()
+                        .contentTransition(.numericText())
+                        .fixedSize()
+                }
+                UsageBar(percent: percent, theme: theme)
             }
-            UsageBar(percent: percent, theme: theme)
-            footnote(UsagePresentation.quotaResetText(window.resetMinutes))
+            .padding(.top, 4)
         }
     }
 
@@ -826,6 +847,19 @@ extension View {
 
     func sectionCard(_ theme: PanelTheme) -> some View {
         modifier(BorderedSurface(theme: theme, radius: 8, fill: theme.glassBackground))
+    }
+
+    /// 列表的浅灰外层，里面放 `glassCard` 的白色卡片。
+    func listSurface(_ theme: PanelTheme) -> some View {
+        background(theme.textPrimary.opacity(theme.dark ? 0.03 : 0.035), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    /// `listSurface` 里可点的一张卡片，选中时加强调色描边。
+    func listCard(_ theme: PanelTheme, selected: Bool = false) -> some View {
+        rowHighlight(theme, selected: selected, radius: 10)
+            .glassCard(theme)
+            .overlay(RoundedRectangle(cornerRadius: 10)
+                .strokeBorder(theme.controlAccent.opacity(selected ? 0.6 : 0), lineWidth: 1).allowsHitTesting(false))
     }
 
     func controlSurface(_ theme: PanelTheme, foreground: Color? = nil) -> some View {

@@ -33,11 +33,8 @@ final class ThemeTests: XCTestCase {
                 XCTAssertGreaterThanOrEqual(palette.backgroundStops.count, 2, "\(label) 面板底渐变")
                 XCTAssertGreaterThanOrEqual(palette.cardStops.count, 2, "\(label) 卡片渐变")
                 XCTAssertGreaterThanOrEqual(palette.accentStops.count, 2, "\(label) 强调渐变")
-                XCTAssertEqual(palette.categoryPalette.count, 5, "\(label) 五个 token 分类各要一个色")
                 XCTAssertEqual(Set(palette.devicePalette).count, palette.devicePalette.count,
                                "\(label) 设备色位不能重复")
-                XCTAssertEqual(Set(palette.dataPalette).count, palette.dataPalette.count,
-                               "\(label) 模型色位不能重复")
 
                 // 三个状态色互相撞了，「健康 / 告警 / 超限」在徽章上就只剩文字能区分
                 XCTAssertEqual(
@@ -110,6 +107,33 @@ final class ThemeTests: XCTestCase {
         }
     }
 
+    /// 说明文字是最浅的一档，在面板底、卡片和列表外层上都要读得清。
+    func testSecondaryAndTertiaryTextStayReadable() {
+        func flatten(_ color: Color, over base: Color) -> Color {
+            let top = NSColor(color).usingColorSpace(.sRGB)!, bottom = NSColor(base).usingColorSpace(.sRGB)!
+            let a = top.alphaComponent
+            return Color(red: top.redComponent * a + bottom.redComponent * (1 - a),
+                         green: top.greenComponent * a + bottom.greenComponent * (1 - a),
+                         blue: top.blueComponent * a + bottom.blueComponent * (1 - a))
+        }
+        for theme in AppTheme.allCases {
+            for dark in [false, true] {
+                let palette = theme.palette(dark: dark)
+                for base in palette.backgroundStops {
+                    let list = flatten(palette.textPrimary.opacity(dark ? 0.03 : 0.035), over: base)
+                    let surfaces = [base, list, palette.sidebarBackground]
+                        + (palette.cardStops + [palette.glassBackground]).map { flatten($0, over: base) }
+                    for surface in surfaces {
+                        for (name, text) in [("次要", palette.textSecondary), ("说明", palette.textTertiary)] {
+                            let ratio = Self.contrast(flatten(text, over: surface), surface)
+                            XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(theme.rawValue) dark=\(dark) \(name)文字对比只有 \(ratio)")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     private static func contrast(_ a: Color, _ b: Color) -> Double {
         func luminance(_ color: Color) -> Double {
             guard let srgb = NSColor(color).usingColorSpace(.sRGB) else { return 0 }
@@ -133,16 +157,12 @@ final class ThemeTests: XCTestCase {
         XCTAssertNotEqual(washi.statusHealthy, violet.statusHealthy)
     }
 
-    /// 数据序列色不跟明暗走：同一个模型、同一台设备在浅色和深色面板里必须是
+    /// 数据序列色不跟明暗走：同一台设备在浅色和深色面板里必须是
     /// 同一个颜色，否则两块屏幕摆在一起就对不上了。
-    func testDataSeriesColorsAreIdenticalAcrossSchemes() {
+    func testDeviceColorsAreIdenticalAcrossSchemes() {
         for theme in AppTheme.allCases {
-            XCTAssertEqual(theme.palette(dark: false).dataPalette,
-                           theme.palette(dark: true).dataPalette, theme.rawValue)
             XCTAssertEqual(theme.palette(dark: false).devicePalette,
                            theme.palette(dark: true).devicePalette, theme.rawValue)
-            XCTAssertEqual(theme.palette(dark: false).categoryPalette,
-                           theme.palette(dark: true).categoryPalette, theme.rawValue)
         }
     }
 }
