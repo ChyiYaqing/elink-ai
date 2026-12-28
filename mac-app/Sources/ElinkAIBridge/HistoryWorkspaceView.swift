@@ -248,7 +248,7 @@ struct HistoryWorkspaceView: View {
         return Button { model.select(row.id) } label: {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 6) {
-                    Text(row.session.title).font(.system(size: 13, weight: .semibold)).lineLimit(1)
+                    Text(model.title(for: row.session)).font(.system(size: 13, weight: .semibold)).lineLimit(1)
                         .foregroundStyle(selected && !theme.dark ? theme.statusInfo : theme.textPrimary)
                     Spacer(minLength: 0)
                     Text(listDate(row.session.updatedAt)).monospacedDigit().fixedSize()
@@ -291,7 +291,7 @@ struct HistoryWorkspaceView: View {
     private func conversation(_ session: HistorySession) -> some View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 6) {
-                Text(session.title).font(.system(size: 17, weight: .semibold)).lineLimit(2)
+                Text(model.title(for: session)).font(.system(size: 17, weight: .semibold)).lineLimit(2)
                     .foregroundStyle(theme.textPrimary)
                     .accessibilityAddTraits(.isHeader)
                 Text([providerName(session.key.provider), session.model, session.projectDirectory,
@@ -302,7 +302,7 @@ struct HistoryWorkspaceView: View {
                 if let origin = session.continuedFrom {
                     let name = model.allSessions.first {
                         $0.key.nodeID == origin.nodeID && $0.key.sessionID == origin.sessionID
-                    }?.title ?? origin.sessionID
+                    }.map(model.title) ?? origin.sessionID
                     Text(tr("接续自 \(name)", "Continued from \(name)")).lineLimit(1).help(name)
                 }
                 if let index = model.hitIndex, let count = model.detail?.hitSequences.count {

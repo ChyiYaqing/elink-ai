@@ -155,6 +155,24 @@ struct HistoryArchive {
         }
     }
 
+    /// 各会话首条提问的开头，用来整理显示标题。
+    func openings() throws -> [HistoryKey: String] {
+        try read { db in
+            let entries = try HistorySQLite.query(db, """
+                SELECT s.node_id, s.provider, s.session_id,
+                       (SELECT substr(m.text, 1, 2000) FROM history_messages m
+                        WHERE m.node_id = s.node_id AND m.provider = s.provider AND m.session_id = s.session_id
+                            AND m.role = 'user' ORDER BY m.seq LIMIT 1)
+                FROM history_sessions s
+                """) { row -> (HistoryKey, String)? in
+                guard let node = row.text(0), let provider = row.text(1).flatMap(HistoryProvider.init(rawValue:)),
+                      let id = row.text(2), let text = row.text(3) else { return nil }
+                return (HistoryKey(nodeID: node, provider: provider, sessionID: id), text)
+            }.compactMap { $0 }
+            return Dictionary(uniqueKeysWithValues: entries)
+        }
+    }
+
     func messages(for key: HistoryKey) throws -> [HistoryMessage] {
         try read { try Self.messages($0, for: key) }
     }

@@ -27,6 +27,7 @@ final class HistoryWorkspaceModel: ObservableObject {
     struct Listing {
         let allSessions: [HistorySession]
         let rows: [Row]
+        var titles: [HistoryKey: String] = [:]
     }
 
     struct Message: Identifiable {
@@ -78,7 +79,9 @@ final class HistoryWorkspaceModel: ObservableObject {
                                 return Row(session: hit.session, hits: hit.count, snippet: snippet)
                             }
                     }
-                    return Listing(allSessions: sessions, rows: rows)
+                    let openings = try archive.openings()
+                    let titles = sessions.map { ($0.key, HistoryTitle.display($0.title, opening: openings[$0.key])) }
+                    return Listing(allSessions: sessions, rows: rows, titles: Dictionary(uniqueKeysWithValues: titles))
                 }.value
             }, detail: { key, keyword in
                 try await Task.detached(priority: .utility) {
@@ -105,6 +108,7 @@ final class HistoryWorkspaceModel: ObservableObject {
     }
     @Published private(set) var rows: [Row] = []
     @Published private(set) var allSessions: [HistorySession] = []
+    private var titles: [HistoryKey: String] = [:]
     @Published private(set) var selected: HistoryKey?
     @Published private(set) var detail: Detail?
     @Published private(set) var detailFailed = false
@@ -153,6 +157,7 @@ final class HistoryWorkspaceModel: ObservableObject {
     }
 
     var selectedSession: HistorySession? { rows.first { $0.id == selected }?.session }
+    func title(for session: HistorySession) -> String { titles[session.key] ?? session.title }
     var hitIndex: Int? {
         guard let currentHit else { return nil }
         return detail?.hitSequences.firstIndex(of: currentHit)
@@ -221,6 +226,7 @@ final class HistoryWorkspaceModel: ObservableObject {
                 guard let self, !Task.isCancelled else { return }
                 let changedQuery = self.keyword != query
                 self.keyword = query
+                self.titles = listing.titles
                 self.allSessions = listing.allSessions
                 self.rows = listing.rows
                 self.loaded = true

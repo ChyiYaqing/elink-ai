@@ -26,6 +26,19 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testListShowsCleanTitleAndKeepsStoredOne() async throws {
+        let archive = try archive()
+        let stored = "me in ~ at Host on \u{E0A0} main"
+        let saved = session("prompt", title: stored)
+        _ = try archive.save(.init(session: saved, messages: messages([stored + "\n➜ ping host", "回答"])))
+        let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
+        model.refresh()
+        await model.listTask?.value
+        XCTAssertEqual(model.rows.map { model.title(for: $0.session) }, ["ping host"])
+        XCTAssertEqual(try archive.sessions().map(\.title), [stored])
+    }
+
+    @MainActor
     func testFiltersGroupedCountsAndNavigationPastSearchLimit() async throws {
         let archive = try archive()
         let local = session("local")
