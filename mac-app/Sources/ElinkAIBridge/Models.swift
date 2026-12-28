@@ -114,6 +114,10 @@ enum UsagePlan {
             return "Standard"
         case "free":
             return "Free"
+        case "premium":
+            return "Premium"
+        case "super":
+            return "Super"
         case "supergrok":
             return "SuperGrok"
         case "supergrok heavy", "supergrok_heavy", "supergrokheavy":

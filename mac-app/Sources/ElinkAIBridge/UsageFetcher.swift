@@ -18,7 +18,8 @@ final class UsageFetcher {
     private var storedCodex = ProviderUsage()
     private var storedGrok: ProviderUsage?
     /// 只在串行的刷新任务里读写。
-    private var nextGrokAllowed = Date.distantPast
+    /// 按签发方分开记，一份登录被限流不影响另一份。
+    private var nextGrokAllowed: [Bool: Date] = [:]
     /// nil 表示不读 Grok。只有 App 本身传真实目录，测试不会碰到本机登录信息。
     let grokHome: URL?
     private var storedAntigravity: ProviderUsage?
@@ -1048,25 +1049,48 @@ final class UsageFetcher {
     }
 
     private func fetchGrok(force: Bool) -> ProviderUsage? {
-        guard let grokHome, let login = GrokUsage.login(in: grokHome) else { return nil }
-        let owner = QuotaIdentity.account("grok", parts: [login.userID])
-        let logged = GrokUsage.lastLogged(in: grokHome, userID: login.userID)
+        guard let grokHome else { return nil }
+        let logins = GrokUsage.logins(in: grokHome)
+        return logins.first.map { fetchGrok($0, fallback: logins.dropFirst().first, home: grokHome, force: force) }
+    }
+
+    private func fetchGrok(_ login: GrokUsage.Login, fallback: GrokUsage.Login?, home: URL, force: Bool) -> ProviderUsage {
+        // 两家的用户 ID 各自编号，不能混为同一个账号；日志里只有 xAI 的额度
+        let owner = QuotaIdentity.account(login.isCursor ? "grok-cursor" : "grok", parts: [login.userID])
+        let logged = login.isCursor ? nil : GrokUsage.lastLogged(in: home, userID: login.userID)
         let old = grok.flatMap { owner != nil && $0.quotaOwnerID == owner ? $0 : nil }
-        let signedIn = login.expiresAt.map { $0 > Date() } ?? true
+        let signedIn = login.isValid
         var live: ProviderUsage?
-        var error = tr("Grok 登录已过期，打开 grok 后自动恢复", "Grok sign-in expired. Open grok to renew it")
-        if signedIn, !force, pollTime() < nextGrokAllowed {
+        var email = login.email.flatMap(AccountCrypto.normalizedEmail) ?? old?.accountEmail
+        var error = tr("Grok 登录已过期，请在终端运行 grok login", "Grok sign-in expired. Run grok login in Terminal")
+        if signedIn, !force, pollTime() < nextGrokAllowed[login.isCursor] ?? .distantPast {
             error = tr("Grok 用量 HTTP 429，稍后自动重试", "Grok usage HTTP 429 — will retry automatically")
         } else if signedIn {
-            let outcome = requestHandler(GrokUsage.request(token: login.token))
+            let outcome = requestHandler(login.isCursor
+                ? GrokUsage.cursorRequest("GetCurrentPeriodUsage", token: login.token)
+                : GrokUsage.request(token: login.token))
+            // 本地看着没过期、但已被服务端拒绝时，换另一份登录；那边也没有额度就留着这边的缓存
+            if outcome?.status == 401, let fallback, fallback.isValid {
+                let other = fetchGrok(fallback, fallback: nil, home: home, force: force)
+                if other.hasWindows { return other }
+                error = other.error ?? error
+            }
             if let outcome, (200...299).contains(outcome.status) {
+                nextGrokAllowed[login.isCursor] = nil
                 let json = try? JSONSerialization.jsonObject(with: outcome.data) as? [String: Any]
-                live = (json?["config"] as? [String: Any]).flatMap { GrokUsage.quota($0, fetchedAt: Date()) }
-                nextGrokAllowed = .distantPast
+                if login.isCursor {
+                    live = json.flatMap { GrokUsage.cursorQuota($0, fetchedAt: Date()) }
+                    let info = cursorObject("GetPlanInfo", token: login.token)?["planInfo"] as? [String: Any]
+                    live?.plan = UsagePlan.normalize(info?["planName"] as? String)
+                    if email == nil, nextGrokAllowed[true] == nil {
+                        email = (cursorObject("GetMe", token: login.token)?["email"] as? String).flatMap(AccountCrypto.normalizedEmail)
+                    }
+                } else {
+                    live = (json?["config"] as? [String: Any]).flatMap { GrokUsage.quota($0, fetchedAt: Date()) }
+                }
                 error = tr("Grok 用量响应解析失败", "Failed to parse Grok usage response")
             } else if let outcome, outcome.status == 429 {
-                nextGrokAllowed = pollTime().addingTimeInterval(
-                    Self.backoffInterval(retryAfter: outcome.retryAfter, rateLimited: true))
+                holdGrok(isCursor: login.isCursor, outcome)
                 error = tr("Grok 用量 HTTP 429，稍后自动重试", "Grok usage HTTP 429 — will retry automatically")
             } else if let outcome, outcome.status != 401 {
                 error = tr("Grok 用量 HTTP \(outcome.status)", "Grok usage HTTP \(outcome.status)")
@@ -1085,10 +1109,22 @@ final class UsageFetcher {
             // 令牌几小时就过期，只要还有这一周期的缓存就不当成错误
             result.error = signedIn || !result.hasWindows ? error : nil
         }
-        result.plan = logged?.plan ?? old?.plan
+        result.plan = live?.plan ?? logged?.plan ?? old?.plan
         result = QuotaIdentity.bound(result, source: "grok", ownerID: owner)
-        result.accountEmail = login.email.flatMap(AccountCrypto.normalizedEmail)
+        result.accountEmail = email
         return result
+    }
+
+    private func holdGrok(isCursor: Bool, _ outcome: HTTPOutcome) {
+        nextGrokAllowed[isCursor] = pollTime().addingTimeInterval(
+            Self.backoffInterval(retryAfter: outcome.retryAfter, rateLimited: true))
+    }
+
+    private func cursorObject(_ method: String, token: String) -> [String: Any]? {
+        guard let outcome = requestHandler(GrokUsage.cursorRequest(method, token: token)) else { return nil }
+        if outcome.status == 429 { holdGrok(isCursor: true, outcome) }
+        guard (200...299).contains(outcome.status) else { return nil }
+        return (try? JSONSerialization.jsonObject(with: outcome.data)) as? [String: Any]
     }
 
     private func fetchCodex() -> ProviderUsage {

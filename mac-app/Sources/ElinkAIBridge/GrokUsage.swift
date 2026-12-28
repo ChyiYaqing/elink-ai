@@ -12,6 +12,10 @@ enum GrokUsage {
         let expiresAt: Date?
         let userID: String?
         let email: String?
+        /// Grok 2 改用 Cursor 账号登录，额度也要向 Cursor 查。
+        var isCursor = false
+
+        var isValid: Bool { expiresAt.map { $0 > Date() } ?? true }
     }
 
     struct Turn: Equatable {
@@ -25,15 +29,20 @@ enum GrokUsage {
 
     // MARK: - 额度
 
-    static func login(in home: URL) -> Login? {
+    /// 按使用顺序排列：没过期的 xAI 登录、Cursor 登录、已过期的 xAI 登录。
+    static func logins(in home: URL) -> [Login] {
         guard let data = try? Data(contentsOf: home.appendingPathComponent("auth.json")),
-              let entries = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return nil }
-        // 同一个文件里还会有 Cursor、企业 SSO 等登录，它们的 token 不能发给 xAI
-        let entry = entries.values.compactMap { $0 as? [String: Any] }
-            .first { $0["oidc_issuer"] as? String == "https://auth.x.ai" }
-        guard let entry, let token = entry["key"] as? String, !token.isEmpty else { return nil }
-        return Login(token: token, expiresAt: (entry["expires_at"] as? String).flatMap(UsageFetcher.isoDate),
-                     userID: entry["user_id"] as? String, email: entry["email"] as? String)
+              let entries = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+        // 同一个文件里可能有 xAI、Cursor、企业 SSO 等多份登录，各自的 token 只能发给签发方
+        func login(issuer: String, isCursor: Bool) -> Login? {
+            let entry = entries.values.compactMap { $0 as? [String: Any] }.first { $0["oidc_issuer"] as? String == issuer }
+            guard let entry, let token = entry["key"] as? String, !token.isEmpty else { return nil }
+            return Login(token: token, expiresAt: (entry["expires_at"] as? String).flatMap(UsageFetcher.isoDate),
+                         userID: entry["user_id"] as? String, email: entry["email"] as? String, isCursor: isCursor)
+        }
+        let xai = login(issuer: "https://auth.x.ai", isCursor: false)
+        let cursor = login(issuer: "https://cursor.com", isCursor: true)
+        return (xai?.isValid == true ? [xai, cursor] : [cursor, xai]).compactMap { $0 }
     }
 
     static func request(token: String) -> URLRequest {
@@ -42,6 +51,30 @@ enum GrokUsage {
         request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         return request
+    }
+
+    /// Cursor 面板的只读查询，新版 grok 也用同一个服务。
+    static func cursorRequest(_ method: String, token: String) -> URLRequest {
+        var request = URLRequest(url: URL(string: "https://api2.cursor.sh/aiserver.v1.DashboardService/\(method)")!)
+        request.httpMethod = "POST"
+        request.httpBody = Data("{}".utf8)
+        request.timeoutInterval = 10
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue("1", forHTTPHeaderField: "Connect-Protocol-Version")
+        return request
+    }
+
+    /// 接口只给周期的起止毫秒数，按长度区分周额度和月额度。
+    static func cursorQuota(_ json: [String: Any], fetchedAt: Date) -> ProviderUsage? {
+        guard let plan = json["planUsage"] as? [String: Any],
+              let start = (json["billingCycleStart"] as? String).flatMap(Double.init),
+              let end = (json["billingCycleEnd"] as? String).flatMap(Double.init), end > start, end - start < 400 * 86_400_000,
+              // 已结束或离谱的周期当作解析失败，保留缓存
+              end / 1000 > fetchedAt.timeIntervalSince1970, end / 1000 < fetchedAt.timeIntervalSince1970 + 400 * 86_400 else { return nil }
+        return quota(["currentPeriod": ["type": end - start <= 8 * 86_400_000 ? "USAGE_PERIOD_TYPE_WEEKLY" : "USAGE_PERIOD_TYPE_MONTHLY",
+                                        "end": ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: end / 1000))],
+                      "creditUsagePercent": plan["totalPercentUsed"] ?? 0.0], fetchedAt: fetchedAt)
     }
 
     static func quota(_ config: [String: Any], fetchedAt: Date) -> ProviderUsage? {
