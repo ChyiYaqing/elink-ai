@@ -1033,6 +1033,9 @@ final class ModelsTests: XCTestCase {
         dormant.nodeID = "dormant"
         XCTAssertEqual(UsageStats.trend(rows: [row(0, 100), row(13, 50), dormant], range: .week, now: now)!,
                        1, accuracy: 0.0001, "很久没用的设备不影响比较")
+        var ahead = row(-1, 60)
+        ahead.nodeID = "ahead"
+        XCTAssertEqual(UsageStats.trend(rows: [row(0, 100), row(13, 50), ahead], range: .week, now: now), 1, "时钟偏快的设备只有明天的记录，不影响比较")
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(400, 60)], range: .year, now: now))
         XCTAssertNil(UsageStats.trend(rows: [row(0, 100), row(1, 60)], range: .day, now: now))
     }
