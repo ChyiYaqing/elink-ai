@@ -5,12 +5,18 @@ struct HistoryScanResult {
     fileprivate(set) var writes = 0
     fileprivate(set) var skippedCompressedCodex = 0
     fileprivate(set) var failedSources = 0
+    /// 归档因云同步而变化，本机没有要上传的新内容
+    fileprivate(set) var fromCloud = false
 }
 
 final class HistoryScanner {
     let archive: HistoryArchive
     private let scans = CurrentValueSubject<HistoryScanResult?, Never>(nil)
     var scanResults: AnyPublisher<HistoryScanResult?, Never> { scans.eraseToAnyPublisher() }
+    /// 本机归档有了新内容
+    var localChanges: AnyPublisher<Void, Never> {
+        scans.compactMap { $0 }.filter { $0.writes > 0 && !$0.fromCloud }.map { _ in }.eraseToAnyPublisher()
+    }
     private let home: URL
     private let nodeID: String
     private let queue = DispatchQueue(label: "elink.history-scan", qos: .background)
@@ -25,18 +31,20 @@ final class HistoryScanner {
         self.home = home
         self.nodeID = nodeID
         cloudChanges = NotificationCenter.default.publisher(for: HistorySync.didChange, object: archive.store)
-            .sink { [weak self] _ in self?.announceChatArchive() }
+            .sink { [weak self] _ in self?.announceChatArchive(fromCloud: true) }
     }
 
     deinit { timer?.cancel() }
 
-    func start(interval: TimeInterval = 300) {
+    /// 没有变化时只比对文件的大小和时间，所以可以频繁扫描，聊天内容也能很快进入历史。
+    func start(interval: TimeInterval = 10) {
         queue.async { [weak self] in
             guard let self, self.timer == nil else { return }
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
-            timer.schedule(deadline: .now(), repeating: interval, leeway: .seconds(15))
+            timer.schedule(deadline: .now())
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
+                let start = SuspendingClock.now
                 do {
                     let result = try self.scanOnQueue()
                     self.scans.send(result)
@@ -47,6 +55,9 @@ final class HistoryScanner {
                     self.scans.send(HistoryScanResult(failedSources: 1))
                     Log.warning("history scan failed", category: "storage")
                 }
+                // 正在聊的日志很大时解析会变慢。按耗时拉长间隔，最多占用一个核心的 5%。
+                let wait = max(interval, 20 * (start.duration(to: .now) / .seconds(1)))
+                self.timer?.schedule(deadline: .now() + wait, leeway: .seconds(1))
             }
             self.timer = timer
             timer.resume()
@@ -442,11 +453,12 @@ extension HistoryScanner {
         }
     }
 
-    func announceChatArchive() {
+    func announceChatArchive(fromCloud: Bool = false) {
         queue.async { [weak self] in
             guard let self else { return }
             var notification = self.scans.value ?? HistoryScanResult()
             notification.writes = 1
+            notification.fromCloud = fromCloud
             self.scans.send(notification)
         }
     }

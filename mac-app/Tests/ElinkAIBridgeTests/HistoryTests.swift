@@ -769,6 +769,30 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(residue, Array(repeating: 0, count: prefixes.count))
     }
 
+    func testRepeatedScansArchiveNewMessagesSoon() throws {
+        let file = try jsonl(".claude/projects/project/live.jsonl", [
+            claude("live", "1", "user", "cli", "第一问"), claude("live", "2", "assistant", "cli", "第一答")])
+        let first = expectation(description: "first scan")
+        first.assertForOverFulfill = false
+        let started = scanner.scanResults.compactMap { $0 }.sink { _ in first.fulfill() }
+        let changed = expectation(description: "首轮扫描和新消息都算本机新内容")
+        changed.expectedFulfillmentCount = 2
+        changed.assertForOverFulfill = false
+        let changes = scanner.localChanges.sink { changed.fulfill() }
+        defer { changes.cancel() }
+        scanner.start(interval: 0.2)
+        wait(for: [first], timeout: 10)
+        started.cancel()
+
+        let updated = expectation(description: "new message archived")
+        updated.assertForOverFulfill = false
+        let observer = scanner.scanResults.dropFirst().compactMap { $0 }.filter { $0.writes > 0 }.sink { _ in updated.fulfill() }
+        defer { observer.cancel() }
+        try append(JSONSerialization.data(withJSONObject: claude("live", "3", "user", "cli", "第二问")) + Data([10]), to: file)
+        wait(for: [updated, changed], timeout: 10)
+        XCTAssertEqual(try texts(.claude, "live"), ["第一问", "第一答", "第二问"])
+    }
+
     private func key(_ provider: HistoryProvider, _ id: String) -> HistoryKey {
         HistoryKey(nodeID: "test-node", provider: provider, sessionID: id)
     }

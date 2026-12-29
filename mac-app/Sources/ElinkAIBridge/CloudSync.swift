@@ -22,7 +22,6 @@ struct CloudSync {
         } catch CloudAPIError.invalidCursor {
             try Task.checkCancellation()
             try store.resetCloudProgress(ifEpoch: epoch)
-            historyTransfer.advance(nil, epoch: epoch)
             return try await attempt(session: session, epoch: epoch, live: live, sessions: sessions, historySent: &historySent)
         }
     }
@@ -137,7 +136,6 @@ struct CloudSync {
                                          historyAck: result.historySupported ? batch.history?.acknowledged ?? [] : [],
                                          acknowledged: batch.acknowledged, ifEpoch: epoch)
                 if let history = batch.history, result.historySupported {
-                    historyTransfer.advance(history.progress, epoch: epoch)
                     result.historyMore = history.more
                 }
                 result.live.append(contentsOf: remote)
@@ -208,8 +206,7 @@ struct CloudSync {
                 result.historyMore = clearingHistory || allowHistory
             } else {
                 let upload = try store.prepareHistory(owner: historyOwner, enabled: pending.historyEnabled,
-                                                      allowUpload: allowHistory, continuing: historyTransfer.progress(ifEpoch: epoch),
-                                                      ifEpoch: epoch) { chunk in
+                                                      allowUpload: allowHistory, ifEpoch: epoch) { chunk in
                     let record = try Payload.history(chunk: chunk).seal(cipher)
                     guard batch.fits(record) else { return false }
                     batch.append(record)
