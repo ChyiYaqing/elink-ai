@@ -156,9 +156,19 @@ struct SSHServerCard: View {
                 }
             }
         } rows: {
-            ForEach(0..<3, id: \.self) { index in
-                row(labels[index], SSHFormat.load(values[index]))
+            // 数字紧跟名称，不撑满整列，否则两边看着不是一组
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 2) {
+                ForEach(0..<3, id: \.self) { index in
+                    GridRow {
+                        Text(labels[index]).foregroundStyle(theme.textTertiary)
+                        Text(SSHFormat.load(values[index])).monospacedDigit().foregroundStyle(theme.textSecondary)
+                            .gridColumnAlignment(.trailing)
+                    }
+                }
             }
+            .font(.system(size: 11))
+            .lineLimit(1)
+            .fixedSize()
         }
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(tr("平均负载，\(reading.cores) 核", "Load average, \(reading.cores) cores"))
@@ -204,22 +214,10 @@ struct SSHServerCard: View {
                 .lineLimit(1)
             HStack(spacing: 8) {
                 ring().frame(width: 48, height: 48)
-                VStack(spacing: 2) { rows() }
-                    // 宽卡片里也让名称和数字靠在一起
-                    .frame(maxWidth: 88)
+                rows()
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func row(_ label: String, _ value: String) -> some View {
-        HStack(spacing: 4) {
-            Text(label).foregroundStyle(theme.textTertiary)
-            Spacer(minLength: 0)
-            Text(value).monospacedDigit().foregroundStyle(theme.textSecondary)
-        }
-        .font(.system(size: 11))
-        .lineLimit(1)
     }
 
     private func ring(_ fraction: Double?, width: CGFloat) -> some View {
