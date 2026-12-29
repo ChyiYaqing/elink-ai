@@ -179,7 +179,26 @@ final class MainWorkspaceTests: XCTestCase {
     }
 
     @MainActor
-    private func checkTranscriptScroll(appendWhileBusy: Bool = false, scrollUpBeforeInspection: Bool = false) throws {
+    func testTranscriptStopsFollowingWhileReadingEarlierMessages() throws {
+        try checkTranscriptScroll(appendWhileReading: true)
+    }
+
+    func testTranscriptFollowOnlyStopsWhenScrollingUp() {
+        let follow = TranscriptFollow()
+        follow.update(.init(top: 100, atBottom: true))
+        follow.update(.init(top: 100, atBottom: false))
+        XCTAssertTrue(follow.active, "内容变长不算翻走")
+        follow.update(.init(top: 60, atBottom: false))
+        XCTAssertFalse(follow.active)
+        follow.update(.init(top: 80, atBottom: false))
+        XCTAssertFalse(follow.active)
+        follow.update(.init(top: 140, atBottom: true))
+        XCTAssertTrue(follow.active, "滚回底部后恢复")
+    }
+
+    @MainActor
+    private func checkTranscriptScroll(appendWhileBusy: Bool = false, scrollUpBeforeInspection: Bool = false,
+                                       appendWhileReading: Bool = false) throws {
         var live = session("follow")
         live.transcript = [
             TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "Output\n", count: 80))
@@ -211,6 +230,18 @@ final class MainWorkspaceTests: XCTestCase {
         let height = document.bounds.height
         XCTAssertGreaterThan(height, scroll.contentSize.height)
         XCTAssertEqual(scroll.documentVisibleRect.maxY, height, accuracy: 1)
+        if appendWhileReading {
+            document.scroll(NSPoint(x: 0, y: 100))
+            settleLayout()
+            live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "",
+                                                   text: String(repeating: "More output\n", count: 40)))
+            host.rootView = detail()
+            settleLayout { document.bounds.height > height }
+            for _ in 0..<10 { settleLayout() }
+            XCTAssertGreaterThan(document.bounds.height, height)
+            XCTAssertEqual(scroll.documentVisibleRect.minY, 100, accuracy: 1)
+            return
+        }
         if appendWhileBusy {
             live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "",
                                                    text: String(repeating: "More output\n", count: 40)))

@@ -343,7 +343,8 @@ struct HistoryWorkspaceView: View {
                                 HistoryMessageRow(row: row, excerpt: model.detail?.excerpts[row.id],
                                                   keyword: model.keyword, active: model.currentHit == row.id,
                                                   provider: session.key.provider,
-                                                  providerLabel: providerName(session.key.provider), theme: theme)
+                                                  providerLabel: providerName(session.key.provider), theme: theme,
+                                                  expandedHit: { revealHit() })
                                     .id(row.id)
                             }
                             if let turn { pendingRows(turn, session: session).id(Self.pendingAnchor) }
@@ -478,7 +479,20 @@ struct HistoryWorkspaceView: View {
         DispatchQueue.main.async {
             guard model.jump == jump else { return }
             if jump.toEnd { proxy.scrollTo(Self.endAnchor, anchor: .bottom) }
-            else { proxy.scrollTo(jump.sequence, anchor: .top) }
+            else {
+                proxy.scrollTo(jump.sequence, anchor: .top)
+                revealHit()
+            }
+        }
+    }
+
+    /// 消息滚进屏幕、完成布局后才有锚点。只命中链接网址时没有锚点，停在消息开头。
+    private func revealHit(attempts: Int = 5) {
+        guard attempts > 0 else { return }
+        let jump = model.jump
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.03) {
+            guard model.jump == jump else { return }
+            if let probe = scrollPosition.hitProbe { probe.reveal() } else { revealHit(attempts: attempts - 1) }
         }
     }
 
@@ -582,6 +596,7 @@ private struct HistoryMessageRow: View {
     let provider: HistoryProvider
     let providerLabel: String
     let theme: PanelTheme
+    let expandedHit: () -> Void
     @State private var expanded = false
 
     var body: some View {
@@ -592,14 +607,18 @@ private struct HistoryMessageRow: View {
             if isUser {
                 ConversationMessageRow(label: tr("你", "You"), color: theme.textPrimary,
                                        isUser: true, theme: theme, content: historyHighlighted(text, keyword: keyword, theme: theme),
-                                       sentAt: row.message.sentAt)
+                                       sentAt: row.message.sentAt,
+                                       hit: active && !keyword.isEmpty ? HistoryHitMarker(text: text, keyword: keyword) : nil)
             } else {
                 HistoryMarkdownMessage(provider: provider, label: providerLabel, sentAt: row.message.sentAt,
-                                       bodyText: row.message.text, keyword: keyword, theme: theme, collapsed: shortened)
+                                       bodyText: row.message.text, keyword: keyword, theme: theme, collapsed: shortened, active: active)
             }
             if row.shortened != nil {
                 let label = expanded ? tr("折叠正文", "Collapse message") : tr("展开全文", "Expand full message")
-                Button(label) { expanded.toggle() }
+                Button(label) {
+                    expanded.toggle()
+                    if expanded, active { expandedHit() }
+                }
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.statusInfo)
                     .buttonStyle(WorkspaceButtonStyle())
@@ -636,6 +655,16 @@ private func historyHighlighted(_ text: String, keyword: String, theme: PanelThe
 
 final class HistoryChatScrollPosition {
     weak var probe: NSView?
+
+    /// 同一时刻只有当前命中的消息带锚点。
+    var hitProbe: HistoryHitProbeView? {
+        func find(_ view: NSView) -> HistoryHitProbeView? {
+            if let hit = view as? HistoryHitProbeView { return hit }
+            for child in view.subviews { if let hit = find(child) { return hit } }
+            return nil
+        }
+        return (probe?.enclosingScrollView?.documentView).flatMap(find)
+    }
 
     private var metrics: (top: CGFloat, bottom: CGFloat)? {
         guard let scroll = probe?.enclosingScrollView, let document = scroll.documentView else { return nil }

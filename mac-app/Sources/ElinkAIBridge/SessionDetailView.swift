@@ -34,6 +34,7 @@ struct SessionDetailView: View {
     @State private var tab: DetailTab
     @State private var userSelectedTab = false
     @State private var initialContextScrollPending = true
+    @State private var transcriptFollow = TranscriptFollow()
     @State private var terminalNotFound = false
     @State private var expandedTools: Set<String> = []
 
@@ -351,9 +352,12 @@ struct SessionDetailView: View {
                             transcriptRows
                             Color.clear.frame(height: 1).id(Self.transcriptBottomAnchor)
                         }
-                        .onGeometryChange(for: Bool.self) { content in
-                            content.frame(in: .named("transcript")).maxY <= viewport.size.height + 1
-                        } action: { atBottom in
+                        .onGeometryChange(for: TranscriptFollow.Position.self) { content in
+                            let frame = content.frame(in: .named("transcript"))
+                            return .init(top: -frame.minY, atBottom: frame.maxY <= viewport.size.height + 1)
+                        } action: { position in
+                            transcriptFollow.update(position)
+                            let atBottom = position.atBottom
                             if activeMetrics.contextTokens == nil {
                                 initialContextScrollPending = inspection == nil && atBottom
                             }
@@ -363,14 +367,15 @@ struct SessionDetailView: View {
                 }
                 .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .onAppear {
+                    transcriptFollow = TranscriptFollow()
                     initialContextScrollPending = inspection == nil && activeMetrics.contextTokens == nil
                     scrollToBottom(proxy, animated: false)
                 }
                 .onChange(of: AgentSessionsCard.scrollFollowKey(session.transcript)) { _ in
-                    if session.isLive { scrollToBottom(proxy, animated: true) }
+                    if session.isLive, transcriptFollow.active { scrollToBottom(proxy, animated: true) }
                 }
                 .onChange(of: activeMetrics.contextTokens != nil) { visible in
-                    guard visible, session.isBusy || initialContextScrollPending else { return }
+                    guard visible, (session.isBusy && transcriptFollow.active) || initialContextScrollPending else { return }
                     initialContextScrollPending = false
                     scrollToBottom(proxy, animated: false)
                 }
@@ -645,6 +650,23 @@ enum HistoryMessageTime {
     }
 }
 
+/// 实时对话是否跟随最新内容。只有往上翻才停下，滚回底部后恢复；
+/// 内容变长时位置没有上移，所以不会误判成用户翻走了。
+final class TranscriptFollow {
+    struct Position: Equatable {
+        let top: CGFloat
+        let atBottom: Bool
+    }
+
+    private(set) var active = true
+    private var top: CGFloat = 0
+
+    func update(_ position: Position) {
+        if position.atBottom { active = true } else if position.top < top - 1 { active = false }
+        top = position.top
+    }
+}
+
 struct ConversationMessageRow: View {
     let label: String
     let color: Color
@@ -652,6 +674,7 @@ struct ConversationMessageRow: View {
     let theme: PanelTheme
     let content: Text
     var sentAt: Date?
+    var hit: HistoryHitMarker?
 
     var body: some View {
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
@@ -675,6 +698,7 @@ struct ConversationMessageRow: View {
                 .foregroundStyle(theme.textPrimary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+                .overlay { hit }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, isUser ? 10 : 8)

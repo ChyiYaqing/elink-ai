@@ -351,6 +351,58 @@ final class HistoryWorkspaceTests: XCTestCase {
         XCTAssertEqual(model.jump?.sequence, 1)
     }
 
+    @MainActor
+    func testJumpShowsTheMatchedLineInsideLongMessages() async throws {
+        let lines = (0..<300).map { $0 == 225 ? "独特词" : "行\($0)" }
+        let wrapped = String(repeating: "会自动换行的 mixed text 说明。", count: 90)
+        let cells = (0..<24).map { $0 == 20 ? "独特词" : "很长的单元格内容 \($0)" }.joined(separator: " | ")
+        let paragraph = String(wrapped.prefix(1_100)) + "独特词" + String(wrapped.prefix(300))
+        let filler = String(repeating: "其他内容\n", count: 60)
+        let code = "```\n" + lines.joined(separator: "\n") + "\n```"
+        let list = lines.map { "- " + $0 }.joined(separator: "\n")
+        let wideCode = "```\n" + String(repeating: "x", count: 900) + "独特词" + String(repeating: "x", count: 300) + "\n```"
+        let wideTable = "| \(cells) |\n|" + String(repeating: "---|", count: 24)
+        let cases: [(String, [String])] = [
+            ("代码", [filler, code, filler]), ("列表", [filler, list, filler]), ("长段落", [filler, paragraph, filler]),
+            ("提问", [filler, filler, paragraph, filler]), ("宽代码", [filler, wideCode, filler]),
+            ("宽表格", [filler, wideTable, filler]), ("折叠的长回答", [filler, wrapped + wrapped + "独特词", filler])
+        ]
+        for (name, texts) in cases {
+            let archive = try archive()
+            let item = session("long-hit")
+            _ = try archive.save(.init(session: item, messages: messages(texts)))
+            let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
+            model.searchText = "独特词"
+            await model.listTask?.value
+            model.select(item.key)
+            await model.detailTask?.value
+            let view = host(model, size: NSSize(width: 900, height: 360), scheme: .light)
+            let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.contentView = view
+            defer { window.contentView = nil }
+            // 锚点那一小块画面里要真的有搜索高亮的颜色
+            func highlightIsVisible() throws -> Bool {
+                guard let probe = view.descendants.first(where: { $0 is HistoryHitProbeView }) else { return false }
+                let shown = probe.visibleRect.intersection(probe.bounds)
+                guard shown.height > 4, shown.width > 4 else { return false }
+                let area = probe.convert(shown, to: view)
+                let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: image)
+                let scale = CGFloat(image.pixelsWide) / view.bounds.width
+                let top = view.isFlipped ? area.minY : view.bounds.height - area.maxY
+                return stride(from: area.minX, to: area.maxX, by: 1).contains { x in
+                    stride(from: top, to: top + area.height, by: 1).contains { y in
+                        guard let color = image.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB) else { return false }
+                        return color.redComponent - color.greenComponent > 0.03
+                    }
+                }
+            }
+            let deadline = Date().addingTimeInterval(3)
+            repeat { try await Task.sleep(nanoseconds: 100_000_000) } while try !highlightIsVisible() && Date() < deadline
+            XCTAssertTrue(try highlightIsVisible(), name)
+        }
+    }
+
     func testFilterCountsFollowOtherFiltersButIgnoreTheirOwn() {
         let sessions = [session("a", project: "/demo/x"), session("b", project: "/demo/y"),
                         session("c", provider: .codex, project: "/demo/x"),
