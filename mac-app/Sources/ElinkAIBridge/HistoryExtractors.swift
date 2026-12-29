@@ -340,7 +340,7 @@ enum HistoryExtractors {
         return dates
     }
 
-    /// 真人提问的正文；不是提问时返回 nil。
+    /// 真人提问的正文；不是提问时返回 nil，没写完整的提问返回空字符串。
     static func grokQuery(_ content: String) -> String? {
         let query = (leadingBlock(content, tag: "timestamp").map { String($0.remainder) } ?? content)
             .drop(while: \.isWhitespace)
@@ -349,7 +349,7 @@ enum HistoryExtractors {
         guard query.hasPrefix(opening) else { return nil }
         let body = query.dropFirst(opening.count)
         // 提问里可以有同名标签，因此取最后一个结束标记。后面附有技能正文等内容时，取紧跟着附件的那个。
-        guard let last = body.range(of: closing, options: .backwards) else { return nil }
+        guard let last = body.range(of: closing, options: .backwards) else { return "" }
         let end = body[last.upperBound...].allSatisfy(\.isWhitespace) ? last
             : body.range(of: closing + "\n<manually_attached_skills>") ?? body.range(of: closing + "\n<") ?? last
         return String(body[..<end.lowerBound])

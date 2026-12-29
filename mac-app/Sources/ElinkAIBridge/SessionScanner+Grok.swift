@@ -29,6 +29,8 @@ extension SessionScanner {
         var turnEnded: Date?
         /// 子代理的日志以 `turn_ended` 收尾，主会话没有这一行
         var finished = false
+        /// 最后一行是不带工具调用的回答；一轮总是这样收尾
+        var replied = false
     }
 
     /// 会话正文在 `projects/<项目>/agent-transcripts/<ID>/<ID>.jsonl`，模型、目录和用量在 `sessions/<ID>`。
@@ -59,9 +61,9 @@ extension SessionScanner {
             session.transcript = info.transcript
             session.metrics = info.metrics
             session.isLive = isLive
-            // 每轮先记结束时间，约半秒后写完正文。正文明显更新，就是下一轮已经开始。
+            // 每轮先记结束时间，约半秒后写完最后的回答。比这更新，就是下一轮已经开始。
             // 中途被杀的一轮没有结束时间，静默太久就不再当作运行中。
-            let running = info.turnEnded.map { modified.timeIntervalSince($0) > 3 } ?? true
+            let running = info.turnEnded.map { modified.timeIntervalSince($0) > (info.replied ? 3 : 0) } ?? true
             session.turn = running && Date().timeIntervalSince(modified) < Self.maxTurnSilence ? .working : .idle
             session.children = grokSubagents(of: file, parent: session)
             return session
@@ -120,25 +122,34 @@ extension SessionScanner {
         try? handle.seek(toOffset: size - min(size, 131_072))
         let lines = ((try? handle.readToEnd()) ?? Data()).split(separator: 0x0A)
         var outputs: [String: String] = [:]
-        var last = true
-        for line in lines.reversed() where info.transcript.count < Self.maxTranscriptEntries || info.prompt.isEmpty {
+        var lastQuery: String?
+        var afterContext = false
+        for line in lines {
             guard var record = try? JSONSerialization.jsonObject(with: line) as? [String: Any] else { continue }
-            if last { info.finished = record["type"] as? String == "turn_ended" }
-            last = false
-            guard let role = record["role"] as? String else { continue }
+            info.finished = record["type"] as? String == "turn_ended"
+            guard let role = record["role"] as? String, let message = record["message"] as? [String: Any] else { continue }
             // 换成 Claude 的行格式，沿用同一套展示规则
             record["type"] = role
             if role == "user" {
                 // 环境说明等由 CLI 插入的内容没有提问标签；子代理接到的任务是纯文本
-                guard let message = record["message"] as? [String: Any],
-                      let text = HistoryExtractors.text(message["content"]),
-                      let query = HistoryExtractors.grokQuery(text) ?? (session == nil ? text : nil) else { continue }
+                guard let text = HistoryExtractors.text(message["content"]) else { continue }
+                guard let query = HistoryExtractors.grokQuery(text) ?? (session == nil ? text : nil) else {
+                    afterContext = true
+                    continue
+                }
+                // 压缩上下文后，CLI 在环境说明后面重写一遍当前提问
+                let repeated = afterContext && text == lastQuery
+                (lastQuery, afterContext) = (text, false)
+                if repeated { continue }
                 record["message"] = ["content": query]
             }
-            let rows = transcriptRows(record, outputs: &outputs)
-            if info.prompt.isEmpty, let row = rows.last(where: { $0.role == .user }) { info.prompt = oneLine(row.text) }
-            if info.snippet.isEmpty, let row = rows.last(where: { $0.role == .assistant }) { info.snippet = oneLine(row.text) }
-            if info.transcript.count < Self.maxTranscriptEntries { info.transcript.insert(contentsOf: rows, at: 0) }
+            let parts = message["content"] as? [[String: Any]] ?? []
+            info.replied = role == "assistant" && !parts.contains { $0["type"] as? String == "tool_use" }
+            // 已经标明是谁说的话，正文可以就是 JSON 或 XML
+            let rows = transcriptRows(record, outputs: &outputs, skipMarkup: false)
+            if let row = rows.last(where: { $0.role == .user }) { info.prompt = oneLine(row.text) }
+            if let row = rows.last(where: { $0.role == .assistant }) { info.snippet = oneLine(row.text) }
+            info.transcript += rows
         }
         info.transcript = Self.identified(Array(info.transcript.suffix(Self.maxTranscriptEntries)))
         return info

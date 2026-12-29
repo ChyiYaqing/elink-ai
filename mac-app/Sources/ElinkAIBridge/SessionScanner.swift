@@ -508,7 +508,8 @@ final class SessionScanner {
     /// 把一行 transcript 展开成滚动区里的若干行。一条 Claude assistant 条目
     /// 可以同时含文本块和工具块，因此返回数组而不是单条。
     /// 工具行的 id 用调用 id，其余留空，由 `tailInfo` 定位完最终顺序后统一编号。
-    func transcriptRows(_ obj: [String: Any], outputs: inout [String: String]) -> [TranscriptEntry] {
+    func transcriptRows(_ obj: [String: Any], outputs: inout [String: String],
+                        skipMarkup: Bool = true) -> [TranscriptEntry] {
         func row(_ role: TranscriptEntry.Role, _ title: String, _ text: String) -> TranscriptEntry {
             TranscriptEntry(id: "", role: role, title: title, text: text)
         }
@@ -539,7 +540,7 @@ final class SessionScanner {
             return []
         }
         if ty == "user" {
-            if let c = msg["content"] as? String, let t = cleanLong(c) { return [row(.user, "", t)] }
+            if let c = msg["content"] as? String, let t = cleanLong(c, skipMarkup: skipMarkup) { return [row(.user, "", t)] }
             // tool_result 是工具回填给模型的，不是用户说的话
             if let arr = msg["content"] as? [[String: Any]] {
                 for part in arr where part["type"] as? String == "tool_result" {
@@ -554,13 +555,13 @@ final class SessionScanner {
             return []
         }
         guard ty == "assistant" else { return [] }
-        if let c = msg["content"] as? String, let t = cleanLong(c) { return [row(.assistant, "", t)] }
+        if let c = msg["content"] as? String, let t = cleanLong(c, skipMarkup: skipMarkup) { return [row(.assistant, "", t)] }
         guard let arr = msg["content"] as? [[String: Any]] else { return [] }
         // thinking 块不进滚动区：它是内部推理，且长到会淹没真正的输出
         return arr.compactMap { part in
             switch part["type"] as? String {
             case "text":
-                guard let s = part["text"] as? String, let t = cleanLong(s) else { return nil }
+                guard let s = part["text"] as? String, let t = cleanLong(s, skipMarkup: skipMarkup) else { return nil }
                 return row(.assistant, "", t)
             case "tool_use":
                 let name = (part["name"] as? String) ?? "tool"

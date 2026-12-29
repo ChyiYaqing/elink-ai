@@ -24,6 +24,8 @@ extension SessionScanner {
     func inspect(session: AgentSession,
                  pricing: [String: ModelPricing] = Pricing.table()) -> SessionInspection {
         let file = URL(fileURLWithPath: session.id)
+        // Grok 没有单次请求的明细。用量不在正文文件里，不能按正文缓存
+        if session.kind == .grok { return Self.inspectGrok(file, model: session.model) }
         let values = try? file.resourceValues(forKeys: [.fileSizeKey, .contentModificationDateKey])
         let size = values?.fileSize ?? -1
         let mtime = values?.contentModificationDate ?? session.lastModified
@@ -53,6 +55,15 @@ extension SessionScanner {
         inspectionCache = (session.id, size, mtime, pricing, result)
         stateLock.unlock()
         return result
+    }
+
+    private static func inspectGrok(_ file: URL, model: String) -> SessionInspection {
+        // projects/<项目>/agent-transcripts/<ID>/<ID>.jsonl → sessions/<ID>
+        let host = (0..<5).reduce(file) { url, _ in url.deletingLastPathComponent() }
+        let id = file.deletingPathExtension().lastPathComponent
+        let metrics = grokUsage(host.appendingPathComponent("sessions/\(id)")).metrics
+        return SessionInspection(metrics: metrics, steps: [],
+                                 unpricedModels: metrics.hasUnpricedModels && !model.isEmpty ? [model] : [])
     }
 
     func clearInspectionCache() {
@@ -139,15 +150,8 @@ extension SessionScanner {
         var currentModelOverride: String?
         var hasCurrentContextOverride = false
         switch kind {
-        case .claude:
+        case .claude, .grok:
             break
-        case .grok:
-            let id = file.deletingPathExtension().lastPathComponent
-            // projects/<项目>/agent-transcripts/<ID>/<ID>.jsonl → sessions/<ID>
-            let host = (0..<5).reduce(file) { url, _ in url.deletingLastPathComponent() }
-            let metrics = SessionScanner.grokUsage(host.appendingPathComponent("sessions/\(id)")).metrics
-            return SessionInspection(metrics: metrics, steps: [],
-                                     unpricedModels: metrics.hasUnpricedModels && !fallbackModel.isEmpty ? [fallbackModel] : [])
         case .codex:
             if let text = String(data: data, encoding: .utf8) {
                 let parsed = parseCodexSteps(text.split(separator: "\n"), pricing: pricing,

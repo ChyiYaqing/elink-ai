@@ -80,6 +80,13 @@ final class GrokSessionTests: XCTestCase {
         try endTurn(secondsAgo: 0.5)
         XCTAssertEqual(scan().first?.group, .open, "刚结束就是空闲，不等 30 秒")
 
+        // 上一轮刚结束就接着问，之后长时间没有新内容
+        let original = try String(contentsOf: transcript, encoding: .utf8)
+        try write([original, line("user", "<user_query>\n再跑一遍\n</user_query>")], to: transcript, age: 300)
+        try endTurn(secondsAgo: 301)
+        XCTAssertEqual(scan().first?.group, .working)
+        try write([original], to: transcript)
+
         // 长命令执行期间不写正文
         try endTurn(secondsAgo: 900)
         try setAge(600, of: transcript)
@@ -88,6 +95,22 @@ final class GrokSessionTests: XCTestCase {
         try endTurn(secondsAgo: 9000)
         try setAge(3600, of: transcript)
         XCTAssertEqual(scan().first?.group, .open)
+    }
+
+    func testKeepsMarkupMessagesAndDropsTheRepeatAfterCompaction() throws {
+        let query = "<user_query>\n{\"debug\":true}\n</user_query>"
+        try write([line("user", query), line("user", query), line("assistant", "<result>ok</result>"),
+                   line("user", "<user_info>\nmacOS\n</user_info>"), line("user", query)], to: transcript)
+        XCTAssertEqual(scan().first?.transcript.map(\.text),
+                       ["{\"debug\":true}", "{\"debug\":true}", "<result>ok</result>"], "真的连问两次要保留")
+    }
+
+    func testDetailsFollowUsageWrittenBeforeTheTranscript() throws {
+        let session = try XCTUnwrap(scan().first)
+        let scanner = SessionScanner()
+        XCTAssertEqual(scanner.inspect(session: session).metrics.totalTokens, 0)
+        try endTurn(secondsAgo: 0)
+        XCTAssertEqual(scanner.inspect(session: session).metrics.totalTokens, 1000)
     }
 
     func testClosedSessionIsRecentAndOldOnesAreHidden() throws {
