@@ -7,50 +7,58 @@ struct SSHServerStore {
     let store: UsageStore
 
     /// 读不出来时返回空列表；`save` 和 `remove` 会另外报错，不会拿空列表盖掉原来的内容。
-    func load() -> [SSHServer] { (try? rows()) ?? [] }
+    func load() -> [SSHServer] {
+        store.sshServersData().flatMap { try? JSONDecoder().decode([SSHServer].self, from: $0) } ?? []
+    }
 
     /// 新增或按 id 覆盖。返回规整后的内容。
     @discardableResult
     func save(_ server: SSHServer) throws -> SSHServer {
         let server = try Self.validated(server)
-        var rows = try rows()
-        if let index = rows.firstIndex(where: { $0.id == server.id }) {
-            rows[index] = server
-        } else {
-            guard rows.count < Self.maxServers else {
-                throw SSHFailure.invalid(tr("最多只能添加 \(Self.maxServers) 台服务器",
-                                            "At most \(Self.maxServers) servers can be added"))
-            }
-            rows.append(server)
+        // 每条同步记录有大小上限。只在保存时查，以前存下的长名称照样能连
+        guard server.name.utf8.count <= 1024, server.user.utf8.count <= 256 else {
+            throw SSHFailure.invalid(tr("名称或用户名过长", "The name or user name is too long"))
         }
-        try write(rows)
+        try store.updateSSHServers { rows, sync in
+            if let index = rows.firstIndex(where: { $0.id == server.id }) {
+                rows[index] = server
+            } else {
+                guard rows.count < Self.maxServers else {
+                    throw SSHFailure.invalid(tr("最多只能添加 \(Self.maxServers) 台服务器",
+                                                "At most \(Self.maxServers) servers can be added"))
+                }
+                rows.append(server)
+            }
+            sync.saved(server.id)
+        }
         return server
     }
 
-    func remove(id: String) throws {
-        try write(rows().filter { $0.id != id })
-    }
-
-    private func rows() throws -> [SSHServer] {
-        guard let data = store.sshServersData(),
-              let rows = data.isEmpty ? [] : try? JSONDecoder().decode([SSHServer].self, from: data) else {
-            throw SSHFailure.invalid(tr("已保存的服务器列表读取失败，未做任何改动",
-                                        "The saved server list could not be read; nothing was changed"))
+    /// 第一次连上以后记下主机公钥。期间被修改或删除过的不动，返回 false。
+    func record(hostKeys: String, for server: SSHServer) throws -> Bool {
+        var recorded = false
+        try store.updateSSHServers { rows, sync in
+            guard let index = rows.firstIndex(of: server) else { return }
+            rows[index].hostKeys = hostKeys
+            sync.saved(server.id)
+            recorded = true
         }
-        return rows
+        return recorded
     }
 
-    private func write(_ rows: [SSHServer]) throws {
-        guard store.saveSSHServersData(rows.isEmpty ? Data() : try JSONEncoder().encode(rows)) else {
-            throw SSHFailure.invalid(tr("无法写入本机数据库，改动未保存",
-                                        "Could not write to the local database; the change was not saved"))
+    func remove(id: String) throws {
+        let syncing = store.cloudServerSyncEnabled
+        try store.updateSSHServers { rows, sync in
+            rows.removeAll { $0.id == id }
+            sync.removed(id, everywhere: syncing)
         }
     }
 
     // MARK: - 校验
 
     /// 去空白、补默认名称并检查各字段；不合法时抛 `SSHFailure.invalid`。
-    static func validated(_ server: SSHServer) throws -> SSHServer {
+    /// 从其他设备同步来的，私钥文件不一定在这台 Mac 上，用 `requiringKeyFile: false`。
+    static func validated(_ server: SSHServer, requiringKeyFile: Bool = true) throws -> SSHServer {
         func check(_ valid: Bool, _ zh: String, _ en: String) throws {
             if !valid { throw SSHFailure.invalid(tr(zh, en)) }
         }
@@ -74,6 +82,9 @@ struct SSHServerStore {
         // ssh 会改写主机名再拿去提示密码，askpass 要对得上。自动模式不动：配置里的别名区分大小写。
         if server.auth != .automatic { server.host = canonical(server.host) }
 
+        try check(server.hostKeys?.split(separator: "\n").allSatisfy { isHostKey(String($0)) } ?? true,
+                  "主机公钥无效", "Invalid host key")
+
         if server.auth != .password { server.password = "" }
         if server.auth != .key {
             server.keyPath = ""
@@ -87,7 +98,7 @@ struct SSHServerStore {
             try check(isSecret(server.password), "密码过长或含有换行", "The password is too long or contains a line break")
         case .key:
             server.keyPath = (trimmed(server.keyPath) as NSString).expandingTildeInPath
-            try check(server.keyPath.hasPrefix("/") && isReadableFile(server.keyPath),
+            try check(server.keyPath.hasPrefix("/") && (!requiringKeyFile || isReadableFile(server.keyPath)),
                       "私钥文件不存在或无法读取", "The private key file does not exist or cannot be read")
             // ssh 会展开路径里的 ${变量}，而且没有办法转义。
             try check(!server.keyPath.contains("${") && !hasControlCharacter(server.keyPath),
@@ -96,6 +107,11 @@ struct SSHServerStore {
                       "The passphrase is too long or contains a line break")
         }
         return server
+    }
+
+    static func isHostKey(_ line: String) -> Bool {
+        line.utf8.count < 8192
+            && line.range(of: "^[a-z0-9@.-]+ [A-Za-z0-9+/]+=*$", options: .regularExpression) != nil
     }
 
     static func isReadableFile(_ path: String) -> Bool {

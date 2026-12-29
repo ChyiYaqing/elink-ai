@@ -241,6 +241,10 @@ final class AppRuntime {
                 guard let cloud = self?.cluster.cloud, cloud.historySyncEnabled else { return }
                 Task { @MainActor in cloud.sessionsChanged() }
             }.store(in: &feedbackChanges)
+        sshServers.onEdit = { [weak self] in
+            guard let cloud = self?.cluster.cloud else { return }
+            Task { @MainActor in cloud.serversChanged() }
+        }
         cluster.cloud.$sessionSyncEnabled.dropFirst().sink { [weak self] enabled in
             if !enabled { self?.model.agentSessions.removeAll { $0.isRemote } }
         }.store(in: &feedbackChanges)

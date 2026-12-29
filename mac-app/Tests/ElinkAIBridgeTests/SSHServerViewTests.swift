@@ -30,7 +30,8 @@ final class SSHServerViewTests: XCTestCase {
     }
 
     private let allFailures: [SSHFailure] = [.invalid("端口不对"), .authentication, .keyUnreadable, .passphrase,
-                                             .hostKeyChanged, .unreachable, .timedOut, .unsupportedSystem, .malformed]
+                                             .hostKeyChanged, .hostKeyUnverified, .unreachable, .timedOut,
+                                             .unsupportedSystem, .malformed]
 
     // MARK: - 数字
 

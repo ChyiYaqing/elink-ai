@@ -194,8 +194,8 @@ struct SSHServerEditor: View {
         case .password:
             field(tr("密码", "Password")) {
                 SSHSecretField(title: tr("密码", "Password"), prompt: "", text: $model.draft.password, theme: theme)
-                hint(tr("密码保存在这台 Mac 的本地数据库文件里，只有你的用户账号能读取。没有加密，也不会同步到其他设备。",
-                        "The password is kept in a local database file on this Mac that only your user account can read. It is not encrypted and not synced."))
+                hint(tr("密码保存在这台 Mac 的本地数据库文件里，没有加密，只有你的用户账号能读取。登录 Elink 账户后会加密同步到你的其他设备，可在设置中关闭。",
+                        "The password is kept unencrypted in a local database file that only your user account can read. When you are signed in to Elink, it syncs encrypted to your other devices. You can turn this off in Settings."))
             }
         case .key:
             field(tr("私钥文件", "Key file")) {
@@ -209,8 +209,8 @@ struct SSHServerEditor: View {
             field(tr("私钥口令", "Passphrase")) {
                 SSHSecretField(title: tr("私钥口令", "Passphrase"), prompt: tr("没有就留空", "Leave empty if none"),
                                text: $model.draft.passphrase, theme: theme)
-                hint(tr("口令保存在这台 Mac 的本地数据库文件里，只有你的用户账号能读取。没有加密，也不会同步到其他设备。",
-                        "The passphrase is kept in a local database file on this Mac that only your user account can read. It is not encrypted and not synced."))
+                hint(tr("口令保存在这台 Mac 的本地数据库文件里，没有加密，只有你的用户账号能读取。登录 Elink 账户后会加密同步到你的其他设备，可在设置中关闭。私钥文件不会同步。",
+                        "The passphrase is kept unencrypted in a local database file that only your user account can read. When you are signed in to Elink, it syncs encrypted to your other devices. You can turn this off in Settings. The key file never syncs."))
             }
         }
     }

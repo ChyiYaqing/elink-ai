@@ -44,10 +44,15 @@ struct CloudSync {
                                                           ifEpoch: epoch)) ?? false
         result.historyRequested = pending.historyEnabled || clearingHistory
         let requested = (pending.sessionsEnabled ? ["sessions"] : []) + (pending.historyEnabled ? [HistorySync.stream] : [])
+            + (pending.serversEnabled ? [SSHServerSync.stream] : [])
+        let serverOwner = SSHServerSync.owner(of: session)
+        var supportsServers = false
         var streams: [String]? = !requested.isEmpty || clearing || clearingHistory ? requested : nil
         var supportsSessions = false
         var batch = Batch()
         var uploadError: CloudAPIError?
+        // 历史另有配额，服务器传不上去时照样同步历史，最后再报
+        var serverError: CloudAPIError?
         var finishedPull = false
 
         func prepare(_ payload: Payload) -> CloudRecord? {
@@ -82,10 +87,14 @@ struct CloudSync {
                         if !supportsSessions && (pending.sessionsEnabled || clearing) {
                             try invalidateSessionSlots()
                         }
+                        // 能力列表只列单独计配额的流，其他流名在支持分流的服务端上都能用
+                        supportsServers = pending.serversEnabled && page.supportedStreams != nil
                         let keepSessions = supportsSessions && (pending.sessionsEnabled || clearing)
                         let keepHistory = result.historySupported && result.historyRequested
-                        streams = keepSessions || keepHistory
-                            ? requested.filter { page.supportedStreams?.contains($0) == true } : nil
+                        streams = keepSessions || keepHistory || supportsServers
+                            ? requested.filter {
+                                $0 == SSHServerSync.stream || page.supportedStreams?.contains($0) == true
+                            } : nil
                     }
                 } catch is CloudAPI.MissingStreamRoute {
                     if batch.history == nil { try invalidateSessionSlots() }
@@ -101,6 +110,8 @@ struct CloudSync {
                         // 服务端 413 回滚整个批次，恢复发送前的状态，包括更早丢失回包的槽位。
                         try store.saveSessionSlots(beforeUpload, ifEpoch: epoch)
                         result.sessionQuotaExceeded = true
+                    } else if batch.records.contains(where: { $0.stream == SSHServerSync.stream }) {
+                        serverError = .quotaExceeded
                     } else {
                         uploadError = .quotaExceeded
                     }
@@ -134,6 +145,8 @@ struct CloudSync {
                                          sessionAck: sessionAck,
                                          history: pending.historyEnabled ? decoded.history : [],
                                          historyAck: result.historySupported ? batch.history?.acknowledged ?? [] : [],
+                                         servers: pending.serversEnabled ? decoded.servers : [],
+                                         serverOwner: serverOwner,
                                          acknowledged: batch.acknowledged, ifEpoch: epoch)
                 if let history = batch.history, result.historySupported {
                     result.historyMore = history.more
@@ -199,6 +212,18 @@ struct CloudSync {
                 try await exchange()
             }
         }
+        // 到这里已经收完其他设备的，同一台服务器先合并再上传。云端把上传的内容传回来才算成功。
+        if supportsServers {
+            for server in try store.prepareSSHServers(owner: serverOwner, ifEpoch: epoch) {
+                guard let record = try? Payload.server(record: server).seal(cipher) else {
+                    serverError = .quotaExceeded
+                    continue
+                }
+                if !batch.fits(record) { try await exchange() }
+                batch.append(record)
+            }
+            if !batch.records.isEmpty { try await exchange() }
+        }
         if let uploadError { throw uploadError }
         let allowHistory = !historyTransfer.isCoolingDown(owner: historyOwner)
         if result.historySupported && result.historyRequested {
@@ -219,6 +244,7 @@ struct CloudSync {
                 }
             }
         }
+        if let serverError { throw serverError }
         result.historyQuotaExceeded = historyTransfer.isCoolingDown(owner: historyOwner)
         return result
     }
@@ -248,7 +274,7 @@ struct CloudSync {
 
     private func decode(_ page: CloudPage, after cursor: Int64, cipher: AccountCrypto.RecordCipher) throws
         -> (snapshots: [ClusterUsageSnapshot], live: [ClusterLiveStatus], sessions: [ClusterSessionSnapshot],
-            history: [HistorySync.Chunk]) {
+            history: [HistorySync.Chunk], servers: [SSHServerSync.Record]) {
         guard page.records.count <= 256, page.cursor >= cursor,
               page.records.isEmpty ? (page.cursor == cursor && !page.hasMore)
                                    : page.cursor - cursor >= Int64(page.records.count) else {
@@ -258,6 +284,7 @@ struct CloudSync {
         var live: [ClusterLiveStatus] = []
         var sessions: [ClusterSessionSnapshot] = []
         var history: [HistorySync.Chunk] = []
+        var servers: [SSHServerSync.Record] = []
         var bytes = 0
         var historyBytes = 0
         for record in page.records {
@@ -269,6 +296,8 @@ struct CloudSync {
                   record.stream == payload.stream,
                   let identity = payload.identity, identity.revision == record.revision,
                   cipher.recordID(identity.kind) == record.recordID else {
+                // 可能来自更新的版本，跳过看不懂的服务器，不能连累用量
+                if record.stream == SSHServerSync.stream { continue }
                 guard isHistory else { throw CloudAPIError.invalidResponse }
                 HistorySync.skipRecord()
                 continue
@@ -290,10 +319,11 @@ struct CloudSync {
             case .session(let snapshot):
                 guard data.count + 28 <= ClusterSessionSnapshot.sealedLimit else { throw CloudAPIError.invalidResponse }
                 sessions.append(snapshot)
+            case .server(let server): servers.append(server)
             case .history: throw CloudAPIError.invalidResponse
             }
         }
-        return (snapshots, live, sessions, history)
+        return (snapshots, live, sessions, history, servers)
     }
 
     enum Payload: Codable {
@@ -301,11 +331,13 @@ struct CloudSync {
         case live(status: ClusterLiveStatus)
         case session(snapshot: ClusterSessionSnapshot)
         case history(chunk: HistorySync.Chunk)
+        case server(record: SSHServerSync.Record)
 
         var stream: String? {
             switch self {
             case .session: return "sessions"
             case .history: return HistorySync.stream
+            case .server: return SSHServerSync.stream
             default: return nil
             }
         }
@@ -354,6 +386,10 @@ struct CloudSync {
                           session.lastActivity.map(Self.validDate) ?? true else { return nil }
                 }
                 return (.session(node: snapshot.nodeID, slot: snapshot.slot), revision)
+            case .server(let record):
+                guard Self.validName(record.id), record.revision > 0,
+                      record.server.map({ $0.id == record.id }) ?? true else { return nil }
+                return (.server(id: record.id), record.revision)
             case .history(let chunk):
                 guard chunk.valid else { return nil }
                 return (.history(node: chunk.nodeID, provider: chunk.provider, session: chunk.sessionID, chunk: chunk.index),

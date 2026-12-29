@@ -160,6 +160,35 @@ final class SSHConnectionTests: XCTestCase {
         XCTAssertEqual(try run(check, on: server), .success(Data("StrictHostKeyChecking=accept-new\n".utf8)))
     }
 
+    /// 同步来的密码只发给公钥对得上的那台，哪怕本机认识同一地址上的另一台。
+    func testSyncedPasswordNeedsAVerifiedHostKey() throws {
+        let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
+        var server = passwordServer()
+        server.port = 2222
+        server.hostKeys = ""
+        XCTAssertEqual(try run("touch \"$T/started\"", on: server), .failure(.hostKeyUnverified))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("started")))
+
+        server.hostKeys = key
+        let show = """
+        for o; do case "$o" in StrictHostKeyChecking=*) echo "$o";; UserKnownHostsFile=*) eval "cat ${o#*=}";; esac; done
+        """
+        XCTAssertEqual(try run(show, on: server),
+                       .success(Data("StrictHostKeyChecking=yes\n[example.test]:2222 \(key)\n".utf8)))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("known_hosts")), "不改用户的文件")
+
+        let local = "# note\n[example.test]:2222 \(key) comment\n@cert-authority [example.test]:2222 \(key)\n"
+        try local.write(toFile: file("known_hosts"), atomically: true, encoding: .utf8)
+        server.hostKeys = ""
+        XCTAssertEqual(try run("true", on: server), .failure(.hostKeyUnverified))
+        server.hostKeys = "ssh-rsa BBBB"
+        XCTAssertEqual(try run(show, on: server),
+                       .success(Data("StrictHostKeyChecking=yes\n[example.test]:2222 ssh-rsa BBBB\n".utf8)))
+        XCTAssertEqual(try run("printf '%s\n' \"$@\" | grep GlobalKnown", on: server),
+                       .success(Data("GlobalKnownHostsFile=/dev/null\n".utf8)))
+        XCTAssertEqual(SSHConnection(knownHosts: file("known_hosts")).hostKeys(of: server), key)
+    }
+
     func testRefusesWhenTheHostKeyCannotBeRecorded() throws {
         try "".write(toFile: file("known_hosts"), atomically: true, encoding: .utf8)
         for mode in [0o400, 0o200] {
