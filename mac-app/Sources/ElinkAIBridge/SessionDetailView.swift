@@ -354,7 +354,7 @@ struct SessionDetailView: View {
                         }
                         .onGeometryChange(for: TranscriptFollow.Position.self) { content in
                             let frame = content.frame(in: .named("transcript"))
-                            return .init(top: -frame.minY, atBottom: frame.maxY <= viewport.size.height + 1)
+                            return .init(top: -frame.minY, below: frame.maxY - viewport.size.height)
                         } action: { position in
                             transcriptFollow.update(position)
                             let atBottom = position.atBottom
@@ -385,8 +385,9 @@ struct SessionDetailView: View {
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        // 等新增消息和上下文栏完成布局，再按新的可见高度滚动。
+        // 等新增消息和上下文栏完成布局，再按新的可见高度滚动。这期间用户可能已经往上翻。
         DispatchQueue.main.async {
+            guard transcriptFollow.active else { return }
             withAnimation(animated ? .easeOut(duration: 0.2) : nil) {
                 proxy.scrollTo(Self.transcriptBottomAnchor, anchor: .bottom)
             }
@@ -655,15 +656,23 @@ enum HistoryMessageTime {
 final class TranscriptFollow {
     struct Position: Equatable {
         let top: CGFloat
-        let atBottom: Bool
+        /// 可见区域下方还有多少内容，底部回弹时是负数。
+        let below: CGFloat
+
+        var atBottom: Bool { below <= 1 }
     }
 
     private(set) var active = true
-    private var top: CGFloat = 0
+    /// 上次在底部时的位置。慢慢往上翻时每次只挪一点，要和它比，不能和上一次比。
+    private var lowest: CGFloat = 0
 
     func update(_ position: Position) {
-        if position.atBottom { active = true } else if position.top < top - 1 { active = false }
-        top = position.top
+        if position.atBottom {
+            active = true
+            lowest = position.top + min(0, position.below)
+        } else if position.top < lowest - 1 {
+            active = false
+        }
     }
 }
 

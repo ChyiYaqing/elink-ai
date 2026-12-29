@@ -185,15 +185,21 @@ final class MainWorkspaceTests: XCTestCase {
 
     func testTranscriptFollowOnlyStopsWhenScrollingUp() {
         let follow = TranscriptFollow()
-        follow.update(.init(top: 100, atBottom: true))
-        follow.update(.init(top: 100, atBottom: false))
+        follow.update(.init(top: 100, below: 0))
+        follow.update(.init(top: 100, below: 60))
         XCTAssertTrue(follow.active, "内容变长不算翻走")
-        follow.update(.init(top: 60, atBottom: false))
+        follow.update(.init(top: 60, below: 100))
         XCTAssertFalse(follow.active)
-        follow.update(.init(top: 80, atBottom: false))
+        follow.update(.init(top: 80, below: 80))
         XCTAssertFalse(follow.active)
-        follow.update(.init(top: 140, atBottom: true))
+        follow.update(.init(top: 160, below: 0))
         XCTAssertTrue(follow.active, "滚回底部后恢复")
+        follow.update(.init(top: 180, below: -20))
+        follow.update(.init(top: 170, below: 50))
+        follow.update(.init(top: 160, below: 60))
+        XCTAssertTrue(follow.active, "底部回弹时来了新内容不算翻走")
+        for step in 1...4 { follow.update(.init(top: 160 - CGFloat(step) * 0.6, below: 60 + CGFloat(step) * 0.6)) }
+        XCTAssertFalse(follow.active, "很慢地往上翻也要停")
     }
 
     @MainActor
