@@ -207,6 +207,83 @@ final class MainWorkspaceTests: XCTestCase {
         follow.userStartedScrolling()
         follow.update(.init(top: 220, below: 50))
         XCTAssertFalse(follow.active, "自动滚动途中往回翻也要停")
+        follow.update(.init(top: 300, below: 0))
+        follow.update(.init(top: 310, below: 90))
+        follow.userStartedScrolling()
+        follow.update(.init(top: 350, below: 50))
+        XCTAssertTrue(follow.active, "自动滚动途中往下滚不算翻走")
+        follow.update(.init(top: 340, below: 60))
+        XCTAssertFalse(follow.active)
+    }
+
+    /// 停在底部时，可见区域变矮或用户往下滚，都要继续停在最新内容。
+    @MainActor
+    func testTranscriptStaysAtBottomWhenSpaceShrinksOrUserScrollsDown() async throws {
+        for name in ["窗口变矮", "补全上下文上限", "等待输入时出现上下文栏", "自动滚动途中往下滚", "翻看时窗口变矮"] {
+            var live = session("stay-\(name)")
+            live.isLive = true
+            if name == "补全上下文上限" { live.metrics = SessionMetrics(contextTokens: 42_000, contextWindow: nil) }
+            if name == "等待输入时出现上下文栏" { live.turn = .needsYou }
+            live.transcript = [TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "Output\n", count: 80))]
+            var completions: [(SessionInspection) -> Void] = []
+            func detail() -> SessionDetailView {
+                SessionDetailView(session: live, theme: theme, loadInspection: { _, done in completions.append(done) },
+                                  layout: .regular, onBack: {})
+            }
+            let host = NSHostingView(rootView: detail())
+            host.frame = NSRect(x: 0, y: 0, width: 800, height: 620)
+            let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.contentView = host
+            window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+            window.orderBack(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+            func settle(_ seconds: Double) async throws {
+                for _ in 0..<Int(seconds / 0.02) {
+                    host.layoutSubtreeIfNeeded()
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                }
+            }
+            try await settle(0.4)
+            let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
+            let document = try XCTUnwrap(scroll.documentView)
+            func below() -> CGFloat { document.bounds.maxY - scroll.documentVisibleRect.maxY }
+            XCTAssertEqual(below(), 0, accuracy: 1, name)
+            let height = scroll.contentSize.height
+            let context = SessionInspection(metrics: SessionMetrics(contextTokens: 42_000, contextWindow: 200_000), steps: [])
+            switch name {
+            case "窗口变矮":
+                window.setContentSize(NSSize(width: 800, height: 420))
+            case "补全上下文上限":
+                try XCTUnwrap(completions.popLast())(context)
+            case "等待输入时出现上下文栏":
+                try XCTUnwrap(completions.popLast())(SessionInspection(metrics: SessionMetrics(), steps: []))
+                try await settle(0.2)
+                live.metrics.totalTokens = 100
+                host.rootView = detail()
+                try await settle(0.4)
+                try XCTUnwrap(completions.popLast())(context)
+            case "自动滚动途中往下滚":
+                live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "", text: String(repeating: "Burst\n", count: 200)))
+                host.rootView = detail()
+                host.layoutSubtreeIfNeeded()
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+                document.scroll(NSPoint(x: 0, y: scroll.documentVisibleRect.minY + 40))
+                try await settle(0.3)
+                live.transcript.append(TranscriptEntry(id: "3", role: .assistant, title: "", text: String(repeating: "Final\n", count: 60)))
+                host.rootView = detail()
+            default:
+                document.scroll(NSPoint(x: 0, y: 100))
+                try await settle(0.2)
+                window.setContentSize(NSSize(width: 800, height: 420))
+            }
+            try await settle(0.7)
+            if name != "自动滚动途中往下滚" { XCTAssertLessThan(scroll.contentSize.height, height - 10, name) }
+            if name == "翻看时窗口变矮" {
+                XCTAssertEqual(scroll.documentVisibleRect.minY, 100, accuracy: 1, name)
+            } else {
+                XCTAssertEqual(below(), 0, accuracy: 1, name)
+            }
+        }
     }
 
     @MainActor

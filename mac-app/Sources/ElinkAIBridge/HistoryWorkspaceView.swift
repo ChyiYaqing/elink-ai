@@ -366,6 +366,10 @@ struct HistoryWorkspaceView: View {
                         if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
                     }
                     .onDisappear { scrollPosition.cancelReveal() }
+                    // 清空搜索后没有命中了，还在找命中行的跳转也要停
+                    .onChange(of: model.currentHit) {
+                        if $0 == nil, model.jump?.toEnd != true { scrollPosition.cancelReveal() }
+                    }
                     .onChange(of: model.jump) { scroll(to: $0, with: proxy) }
                     .onAppear { scroll(to: model.jump, with: proxy) }
                     .onChange(of: turn?.revision) { _ in scrollToPending(with: proxy) }

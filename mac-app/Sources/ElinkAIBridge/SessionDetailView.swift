@@ -369,6 +369,10 @@ struct SessionDetailView: View {
                     .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) {
                         if transcriptScroll.owns($0) { transcriptFollow.userStartedScrolling() }
                     }
+                    // 窗口变矮、上下文栏出现都会挤掉最后几行，原来在底部就留在底部
+                    .onChange(of: viewport.size.height) { _ in
+                        if session.isLive, transcriptFollow.active { scrollToBottom(proxy, animated: false) }
+                    }
                 }
                 .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .onAppear {
@@ -670,20 +674,26 @@ final class TranscriptFollow {
     private(set) var active = true
     /// 上次在底部时的位置。慢慢往上翻时每次只挪一点，要和它比，不能和上一次比。
     private var lowest: CGFloat = 0
-    private var atBottom = true
+    private var last = Position(top: 0, below: 0)
+    /// 自动滚动还没到底时用户就动手了。这时要和动手后到过的最低处比，往回翻才停，继续往下不停。
+    private var tracksUser = false
 
-    /// 自动滚动还没到底时用户就动手了，先停下，等用户滚回底部。
     func userStartedScrolling() {
-        if !atBottom { active = false }
+        guard !last.atBottom else { return }
+        tracksUser = true
+        lowest = max(lowest, last.top)
     }
 
     func update(_ position: Position) {
-        atBottom = position.atBottom
+        last = position
         if position.atBottom {
             active = true
+            tracksUser = false
             lowest = position.top + min(0, position.below)
         } else if position.top < lowest - 1 {
             active = false
+        } else if tracksUser {
+            lowest = max(lowest, position.top)
         }
     }
 }
