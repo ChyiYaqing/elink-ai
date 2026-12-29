@@ -69,7 +69,7 @@ struct SSHConnection: SSHTransport {
 
     // MARK: - 命令行
 
-    /// 等同于不写 `-F`，只多一条 BatchMode：命令行上的选项传不到 ProxyJump 的子进程，
+    /// 等同于不写 `-F`，只多两条。最后的 accept-new 只在用户没设过时生效。BatchMode：命令行上的选项传不到 ProxyJump 的子进程，
     /// 而跳板机问密码时，没有终端的子进程会交一个空密码上去。
     static let automaticConfig = """
     Host *
@@ -77,13 +77,16 @@ struct SSHConnection: SSHTransport {
     Include ~/.ssh/config
     Host *
     Include /etc/ssh/ssh_config
+    Host *
+    StrictHostKeyChecking accept-new
 
     """
 
     static func arguments(for server: SSHServer, known: Bool, knownHosts: String?,
                           config: String = "/dev/null") -> [String] {
         // VERBOSE 会打印 “Authenticated to”，用来区分登录前后的失败。
-        var options = ["LogLevel=VERBOSE", "StrictHostKeyChecking=\(known ? "yes" : "accept-new")"]
+        var options = ["LogLevel=VERBOSE"]
+        if server.auth != .automatic { options.append("StrictHostKeyChecking=\(known ? "yes" : "accept-new")") }
         if let knownHosts { options.append("UserKnownHostsFile=\(quoted(knownHosts))") }
         var arguments = ["-T", "-a", "-x", "-F", config]
         switch server.auth {
@@ -163,8 +166,10 @@ struct SSHConnection: SSHTransport {
         // 登录以后 stderr 里混着远端脚本的输出，不能再按登录失败去认。
         if let login = stderr.range(of: "Authenticated to ", options: .backwards) {
             // 登录的可能只是跳板机，后面目标又拒绝了；当成别的失败会一直重试下去。
-            if stderr[login.upperBound...].range(of: #"\S+@\S+: Permission denied \("#,
-                                                 options: .regularExpression) != nil { return .authentication }
+            let rest = stderr[login.upperBound...]
+            if rest.contains("Host key verification failed") { return .hostKeyChanged }
+            if rest.range(of: #"\S+@\S+: Permission denied \(|: Too many authentication failures"#,
+                          options: .regularExpression) != nil { return .authentication }
             return has("closed by remote host", "Broken pipe", "Connection reset", "not responding")
                 ? .unreachable : .malformed
         }
@@ -199,7 +204,8 @@ struct SSHConnection: SSHTransport {
     private static func canRecord(in file: String) -> Bool {
         let directory = (file as NSString).deletingLastPathComponent
         for path in [file, directory] where FileManager.default.fileExists(atPath: path) {
-            return FileManager.default.isWritableFile(atPath: path)
+            // ssh 以读写方式打开，只能写不能读也不行
+            return FileManager.default.isWritableFile(atPath: path) && FileManager.default.isReadableFile(atPath: path)
         }
         return true
     }

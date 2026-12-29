@@ -370,8 +370,8 @@ final class SSHProbeTests: XCTestCase {
     Filesystem   1024-blocks      Used Available Capacity  Mounted on
     /dev/disk3s5   239362496 182240004  30314888    86%    /System/Volumes/Data
     @cpu
-    CPU usage: 6.94% user, 18.51% sys, 74.53% idle 
-    CPU usage: 5.64% user, 5.20% sys, 89.15% idle 
+    CPU usage: 6.94% user, 18.51% sys, 74.53% idle
+    CPU usage: 5.64% user, 5.20% sys, 89.15% idle
     @net
     lo0        16384 <Link#1>                      45107971     0 25804953780 45107971     0 25804953780     0
     gif0*      1280  <Link#2>                             0     0          0        0     0          0     0

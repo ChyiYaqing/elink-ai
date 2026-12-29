@@ -162,13 +162,15 @@ final class SSHConnectionTests: XCTestCase {
 
     func testRefusesWhenTheHostKeyCannotBeRecorded() throws {
         try "".write(toFile: file("known_hosts"), atomically: true, encoding: .utf8)
-        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file("known_hosts"))
-        guard case .failure(.invalid) = try run("touch \"$T/started\"", on: passwordServer()) else { return XCTFail() }
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file("started")))
+        for mode in [0o400, 0o200] {
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: file("known_hosts"))
+            guard case .failure(.invalid) = try run("touch \"$T/started\"", on: passwordServer()) else { return XCTFail() }
+            XCTAssertFalse(FileManager.default.fileExists(atPath: file("started")))
+        }
     }
 
-    /// 用真的 ssh 展开配置：BatchMode 要传给每一跳，其余设置与平时一样
-    func testAutomaticConfigOnlyAddsBatchMode() throws {
+    /// 用真的 ssh 展开配置：BatchMode 要传给每一跳，主机密钥只在用户没设过时放宽，其余与平时一样
+    func testAutomaticConfigOnlyAddsItsTwoSettings() throws {
         let config = file("config")
         try SSHConnection.automaticConfig.write(toFile: config, atomically: true, encoding: .utf8)
         func settings(_ arguments: [String]) throws -> Set<String> {
@@ -186,7 +188,15 @@ final class SSHConnectionTests: XCTestCase {
         XCTAssertFalse(usual.isEmpty)
         let ours = try settings(["-F", config])
         XCTAssertTrue(ours.contains("batchmode yes"))
-        XCTAssertEqual(ours.subtracting(usual).subtracting(["batchmode yes"]), [])
+        XCTAssertEqual(ours.subtracting(usual).subtracting(["batchmode yes", "stricthostkeychecking accept-new"]), [])
+
+        try "Host example.test\nStrictHostKeyChecking yes\n".write(toFile: file("user"), atomically: true, encoding: .utf8)
+        try SSHConnection.automaticConfig.replacingOccurrences(of: "~/.ssh/config", with: file("user"))
+            .write(toFile: config, atomically: true, encoding: .utf8)
+        let strict = try settings(["-F", config])
+        XCTAssertTrue(strict.contains("stricthostkeychecking true") || strict.contains("stricthostkeychecking yes"))
+        XCTAssertFalse(SSHConnection.arguments(for: SSHServer(name: "", host: "h", user: "u"), known: false, knownHosts: nil)
+            .contains { $0.hasPrefix("StrictHostKeyChecking") }, "命令行会盖过配置")
     }
 
     func testPromptMatchesTheHostAsSSHWritesIt() throws {
@@ -267,6 +277,9 @@ final class SSHConnectionTests: XCTestCase {
             (255, login + "client_loop: send disconnect: Broken pipe\n", .password, .unreachable),
             (255, login + "sh: Permission denied (x)\n", .password, .malformed),
             (255, login + denied, .automatic, .authentication),
+            (255, login + "Received disconnect from h port 22:2: Too many authentication failures\n", .automatic,
+             .authentication),
+            (255, login + "Host key verification failed.\n", .automatic, .hostKeyChanged),
         ]
         for (status, stderr, auth, expected) in cases {
             XCTAssertEqual(SSHConnection.failure(status: status, stderr: stderr, auth: auth), expected, stderr)
