@@ -15,6 +15,10 @@ struct SSHServerStore {
     @discardableResult
     func save(_ server: SSHServer) throws -> SSHServer {
         let server = try Self.validated(server)
+        // 每条同步记录有大小上限。只在保存时查，以前存下的长名称照样能连
+        guard server.name.utf8.count <= 1024, server.user.utf8.count <= 256 else {
+            throw SSHFailure.invalid(tr("名称或用户名过长", "The name or user name is too long"))
+        }
         try store.updateSSHServers { rows, sync in
             if let index = rows.firstIndex(where: { $0.id == server.id }) {
                 rows[index] = server
@@ -43,9 +47,10 @@ struct SSHServerStore {
     }
 
     func remove(id: String) throws {
+        let syncing = store.cloudServerSyncEnabled
         try store.updateSSHServers { rows, sync in
             rows.removeAll { $0.id == id }
-            sync.removed(id)
+            sync.removed(id, everywhere: syncing)
         }
     }
 
@@ -67,8 +72,6 @@ struct SSHServerStore {
         server.name = trimmed(server.name)
         if server.name.isEmpty { server.name = server.host }
         server.user = trimmed(server.user)
-        try check(server.name.utf8.count <= 256 && server.user.utf8.count <= 256, "名称或用户名过长",
-                  "The name or user name is too long")
         try check(isHost(server.host), "主机地址无效，请填写主机名或 IP，不带端口",
                   "Invalid host. Enter a host name or IP address without a port")
         try check((1...65535).contains(server.port), "端口必须在 1 到 65535 之间",

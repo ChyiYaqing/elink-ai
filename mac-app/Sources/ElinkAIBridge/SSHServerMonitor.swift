@@ -225,9 +225,14 @@ final class SSHServerMonitor: ObservableObject {
         var server = server
         let valid = (try? SSHServerStore.validated(server)) ?? server
         let old = servers.first { $0.id == server.id }
+        // 只是测试时，表单里预填的旧密码只能发给原来那台：换了端口或地址，公钥也要对得上
+        if !accepting, let old, old.auth == .password, valid.auth == .password, valid.password == old.password {
+            server.hostKeys = old.hostKeys
+            return server
+        }
         let sameHost = old.map { ($0.host, $0.port, $0.auth) == (valid.host, valid.port, valid.auth) } ?? false
         let warned = failures[server.id] == .hostKeyChanged || failures[server.id] == .hostKeyUnverified
-        server.hostKeys = sameHost && !(accepting && warned) ? old?.hostKeys : nil
+        server.hostKeys = sameHost && !warned ? old?.hostKeys : nil
         return server
     }
 

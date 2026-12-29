@@ -22,7 +22,7 @@ struct SSHServer: Codable, Equatable, Identifiable {
     /// 私钥的口令，没有就留空
     var passphrase: String = ""
     /// 核实过的主机公钥，每行「类型 公钥」，随账户同步。只在用密码登录时使用：
-    /// nil 表示在这台 Mac 上添加的，第一次连接时记下；空字符串表示同步来的，还没有可以比对的公钥。
+    /// nil 表示在这台 Mac 上添加的，第一次连接时记下；空字符串表示同步来的，还没有可以比对的公钥，不发密码。
     var hostKeys: String?
 
     var address: String { port == 22 ? "\(user)@\(host)" : "\(user)@\(host):\(port)" }

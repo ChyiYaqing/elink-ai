@@ -160,7 +160,7 @@ final class SSHConnectionTests: XCTestCase {
         XCTAssertEqual(try run(check, on: server), .success(Data("StrictHostKeyChecking=accept-new\n".utf8)))
     }
 
-    /// 同步来的密码只发给公钥对得上的那台；本机认识的主机仍以本机的 known_hosts 为准。
+    /// 同步来的密码只发给公钥对得上的那台，哪怕本机认识同一地址上的另一台。
     func testSyncedPasswordNeedsAVerifiedHostKey() throws {
         let key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAABAgMEBQYHCAkKCwwNDg8QERITFBUWFxgZGhscHR4f"
         var server = passwordServer()
@@ -180,8 +180,12 @@ final class SSHConnectionTests: XCTestCase {
         let local = "# note\n[example.test]:2222 \(key) comment\n@cert-authority [example.test]:2222 \(key)\n"
         try local.write(toFile: file("known_hosts"), atomically: true, encoding: .utf8)
         server.hostKeys = ""
-        XCTAssertEqual(try run("printf '%s\n' \"$@\" | grep StrictHost", on: server),
-                       .success(Data("StrictHostKeyChecking=yes\n".utf8)))
+        XCTAssertEqual(try run("true", on: server), .failure(.hostKeyUnverified))
+        server.hostKeys = "ssh-rsa BBBB"
+        XCTAssertEqual(try run(show, on: server),
+                       .success(Data("StrictHostKeyChecking=yes\n[example.test]:2222 ssh-rsa BBBB\n".utf8)))
+        XCTAssertEqual(try run("printf '%s\n' \"$@\" | grep GlobalKnown", on: server),
+                       .success(Data("GlobalKnownHostsFile=/dev/null\n".utf8)))
         XCTAssertEqual(SSHConnection(knownHosts: file("known_hosts")).hostKeys(of: server), key)
     }
 

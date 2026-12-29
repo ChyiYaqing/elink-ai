@@ -41,9 +41,10 @@ enum SSHServerSync {
             entries[id] = Entry(owner: entries[id]?.owner, revision: next(id, now), paused: entries[id]?.paused ?? false)
         }
 
-        mutating func removed(_ id: String, now: Date = Date()) {
+        /// `everywhere` 为 false 时只删本机的，不影响其他设备。
+        mutating func removed(_ id: String, everywhere: Bool = true, now: Date = Date()) {
             // 没进过云端的，删掉就完了
-            guard let entry = entries[id], let owner = entry.owner, !entry.paused else { return entries[id] = nil }
+            guard everywhere, let entry = entries[id], let owner = entry.owner, !entry.paused else { return entries[id] = nil }
             entries[id] = Entry(owner: owner, revision: next(id, now), deleted: true)
         }
 

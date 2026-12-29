@@ -42,6 +42,7 @@ struct SSHConnection: SSHTransport {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: askpass.path)
 
             var known = false
+            var pinned = false
             var knownHosts = knownHosts
             var config = "/dev/null"
             if server.auth == .automatic {
@@ -49,14 +50,16 @@ struct SSHConnection: SSHTransport {
                 try Data(Self.automaticConfig.utf8).write(to: URL(fileURLWithPath: config))
             } else {
                 known = try !knownKeys(server, deadline: deadline, operation: operation).isEmpty
-                // 同一个内网地址换了网络可能是别的机器，所以同步来的密码只发给公钥对得上的那台
-                if server.auth == .password, !known, let keys = server.hostKeys {
+                // 同一个内网地址换了网络可能是别的机器，本机认识的也可能是那一台，
+                // 所以有核实过的公钥时只认它，不看 known_hosts
+                if server.auth == .password, let keys = server.hostKeys {
                     guard !keys.isEmpty else { return .failure(.hostKeyUnverified) }
                     let file = directory.appendingPathComponent("known_hosts")
                     let lines = keys.split(separator: "\n").map { "\(Self.knownHostsName(server)) \($0)\n" }
                     try Data(lines.joined().utf8).write(to: file)
                     knownHosts = file.path
                     known = true
+                    pinned = true
                 }
                 // ssh 记不下主机密钥也会照常登录，那样每次都算「第一次见」，换了主机也发现不了。
                 guard known || Self.canRecord(in: userKnownHosts) else {
@@ -65,7 +68,8 @@ struct SSHConnection: SSHTransport {
                 }
             }
             let outcome = try Self.execute(
-                ssh, Self.arguments(for: server, known: known, knownHosts: knownHosts, config: config),
+                ssh, Self.arguments(for: server, known: known, knownHosts: knownHosts, pinned: pinned,
+                                    config: config),
                 environment: Self.environment(for: server, askpass: askpass.path),
                 input: input.path, deadline: deadline, operation: operation)
             if let failure = Self.failure(status: outcome.status, stderr: outcome.stderr, auth: server.auth) {
@@ -92,12 +96,13 @@ struct SSHConnection: SSHTransport {
 
     """
 
-    static func arguments(for server: SSHServer, known: Bool, knownHosts: String?,
+    static func arguments(for server: SSHServer, known: Bool, knownHosts: String?, pinned: Bool = false,
                           config: String = "/dev/null") -> [String] {
         // VERBOSE 会打印 “Authenticated to”，用来区分登录前后的失败。
         var options = ["LogLevel=VERBOSE"]
         if server.auth != .automatic { options.append("StrictHostKeyChecking=\(known ? "yes" : "accept-new")") }
         if let knownHosts { options.append("UserKnownHostsFile=\(quoted(knownHosts))") }
+        if pinned { options.append("GlobalKnownHostsFile=/dev/null") }
         var arguments = ["-T", "-a", "-x", "-F", config]
         switch server.auth {
         case .automatic:

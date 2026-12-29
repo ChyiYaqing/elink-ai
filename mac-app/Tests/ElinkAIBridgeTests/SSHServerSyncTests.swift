@@ -322,6 +322,19 @@ final class SSHServerSyncTests: XCTestCase {
         XCTAssertEqual(state.pending([row], owner: "A").map(\.id), ["a"])
     }
 
+    /// 在 B 账户下关掉，再回到 A：A 的服务器没有逐条暂停，但开关是关的，删除只算本机的。
+    func testDeletingWhileOffNeverReachesOtherMacs() async throws {
+        let a = mac("a"), b = mac("b")
+        let web = try a.servers.save(server("web"))
+        try await sync(a, b)
+        try b.usage.setCloudServerSyncEnabled(false, owner: "another account")
+        try b.servers.remove(id: web.id)
+        try b.usage.setCloudServerSyncEnabled(true, owner: SSHServerSync.owner(of: session))
+        try await sync(b, a)
+        XCTAssertEqual(a.servers.load(), [web])
+        XCTAssertEqual(b.servers.load(), [web])
+    }
+
     func testDeletionMadeBeforeTurningItOffStillReachesTheCloud() async throws {
         let a = mac("a"), b = mac("b"), owner = SSHServerSync.owner(of: session)
         let web = try a.servers.save(server("web"))
@@ -409,6 +422,16 @@ final class SSHServerSyncTests: XCTestCase {
             DispatchQueue.main.async { monitor.test(web) { _ in done.resume() } }
         }
         XCTAssertEqual(seen.keys, ["", ""])
+
+        // 改了端口而密码没动，仍按原来那台核对；换了密码就是用户新填的
+        for (password, expected) in [(web.password, ""), ("fake-new", nil)] as [(String, String?)] {
+            var edited = web
+            (edited.port, edited.password) = (2222, password)
+            await withCheckedContinuation { done in
+                DispatchQueue.main.async { monitor.test(edited) { _ in done.resume() } }
+            }
+            XCTAssertEqual(seen.keys.last, expected)
+        }
     }
 
     func testReceivedPasswordWaitsForAVerifiedHostKey() async throws {
@@ -442,6 +465,14 @@ final class SSHServerSyncTests: XCTestCase {
             try monitor.save(edited)
             XCTAssertEqual(b.servers.load().map(\.hostKeys), [nil])
         }
+    }
+
+    func testLongNamesSavedEarlierStillConnect() throws {
+        var web = server(String(repeating: "长", count: 400))
+        XCTAssertNoThrow(try SSHServerStore.validated(web))
+        XCTAssertThrowsError(try mac("a").servers.save(web))
+        web.name = String(repeating: "长", count: 100)
+        XCTAssertNoThrow(try mac("a").servers.save(web))
     }
 
     // MARK: - 坏数据
