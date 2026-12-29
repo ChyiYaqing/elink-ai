@@ -338,10 +338,11 @@ struct HistoryWorkspaceView: View {
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
-                        LazyVStack(spacing: 8) {
+                        LazyVStack(spacing: 12) {
                             ForEach(visibleMessages(for: session.key)) { row in
                                 HistoryMessageRow(row: row, excerpt: model.detail?.excerpts[row.id],
                                                   keyword: model.keyword, active: model.currentHit == row.id,
+                                                  provider: session.key.provider,
                                                   providerLabel: providerName(session.key.provider), theme: theme)
                                     .id(row.id)
                             }
@@ -398,11 +399,12 @@ struct HistoryWorkspaceView: View {
         let recordedUser = persisted?.contains { $0.message.role == .user } == true
         let recordedAssistant = persisted?.contains { $0.message.role == .assistant } == true
         if (!stored || !turn.archivedUser) && !recordedUser {
-            ConversationMessageRow(label: tr("你", "You"), color: theme.selectionForeground, isUser: true,
+            ConversationMessageRow(label: tr("你", "You"), color: theme.textPrimary, isUser: true,
                                    theme: theme, content: Text(String(turn.prompt.prefix(1_500))), sentAt: turn.sentAt)
         }
         if !turn.answer.isEmpty && (!stored || !turn.archivedAssistant) && !recordedAssistant {
-            HistoryMarkdownMessage(label: providerName(turn.target?.provider ?? session.key.provider),
+            let provider = turn.target?.provider ?? session.key.provider
+            HistoryMarkdownMessage(provider: provider, label: providerName(provider),
                                    sentAt: turn.answerSentAt, bodyText: turn.answer, keyword: "", theme: theme)
         }
         if turn.running {
@@ -577,6 +579,7 @@ private struct HistoryMessageRow: View {
     let excerpt: String?
     let keyword: String
     let active: Bool
+    let provider: HistoryProvider
     let providerLabel: String
     let theme: PanelTheme
     @State private var expanded = false
@@ -587,11 +590,11 @@ private struct HistoryMessageRow: View {
         let text = shortened ? (excerpt ?? row.shortened ?? "") : row.message.text
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
             if isUser {
-                ConversationMessageRow(label: tr("你", "You"), color: theme.selectionForeground,
+                ConversationMessageRow(label: tr("你", "You"), color: theme.textPrimary,
                                        isUser: true, theme: theme, content: historyHighlighted(text, keyword: keyword, theme: theme),
                                        sentAt: row.message.sentAt)
             } else {
-                HistoryMarkdownMessage(label: providerLabel, sentAt: row.message.sentAt,
+                HistoryMarkdownMessage(provider: provider, label: providerLabel, sentAt: row.message.sentAt,
                                        bodyText: row.message.text, keyword: keyword, theme: theme, collapsed: shortened)
             }
             if row.shortened != nil {

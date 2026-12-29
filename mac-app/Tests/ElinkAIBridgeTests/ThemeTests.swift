@@ -129,6 +129,14 @@ final class ThemeTests: XCTestCase {
                         + cards.flatMap { card in
                             [palette.selectionFill, palette.controlHoverFill].map { flatten($0, over: card) }
                         }
+                    // 提问气泡只出现在页面底色和卡片上
+                    for surface in [base] + (palette.cardStops + [palette.glassBackground]).map({ flatten($0, over: base) }) {
+                        let bubble = flatten(palette.userMessageFill, over: surface)
+                        for (name, text) in [("正文", palette.textPrimary), ("时间", palette.textSecondary)] {
+                            let ratio = Self.contrast(flatten(text, over: bubble), bubble)
+                            XCTAssertGreaterThanOrEqual(ratio, 4.5, "\(theme.rawValue) dark=\(dark) 提问气泡\(name)对比只有 \(ratio)")
+                        }
+                    }
                     for surface in surfaces {
                         for (name, text) in [("次要", palette.textSecondary), ("说明", palette.textTertiary)] {
                             let ratio = Self.contrast(flatten(text, over: surface), surface)
