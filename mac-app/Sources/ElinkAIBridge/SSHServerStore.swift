@@ -67,6 +67,8 @@ struct SSHServerStore {
         server.name = trimmed(server.name)
         if server.name.isEmpty { server.name = server.host }
         server.user = trimmed(server.user)
+        try check(server.name.utf8.count <= 256 && server.user.utf8.count <= 256, "名称或用户名过长",
+                  "The name or user name is too long")
         try check(isHost(server.host), "主机地址无效，请填写主机名或 IP，不带端口",
                   "Invalid host. Enter a host name or IP address without a port")
         try check((1...65535).contains(server.port), "端口必须在 1 到 65535 之间",

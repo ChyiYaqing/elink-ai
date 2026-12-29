@@ -311,9 +311,15 @@ final class SSHServerSyncTests: XCTestCase {
 
     /// 换账户后切换开关，不能把上一个账户的服务器解绑了传给现在这个。
     func testTogglingOnlyUnbindsTheCurrentAccount() {
-        var state = SSHServerSync.State(entries: ["a": .init(owner: "A", revision: 1, synced: true), "b": .init(owner: "B", revision: 1)])
-        state.unbind(from: "B")
-        XCTAssertEqual(state.entries.mapValues(\.owner), ["a": "A", "b": nil])
+        var state = SSHServerSync.State(entries: ["a": .init(owner: "A", revision: 1, synced: true)])
+        state.pause(owner: "B")
+        XCTAssertEqual(state.entries["a"]?.paused, false)
+        // 在 A 下关闭，换到 B 再打开
+        state.pause(owner: "A")
+        var row = server("a")
+        row.id = "a"
+        XCTAssertEqual(state.pending([row], owner: "B"), [])
+        XCTAssertEqual(state.pending([row], owner: "A").map(\.id), ["a"])
     }
 
     func testDeletionMadeBeforeTurningItOffStillReachesTheCloud() async throws {
@@ -358,7 +364,52 @@ final class SSHServerSyncTests: XCTestCase {
         XCTAssertEqual(rows, [theirs])
     }
 
+    func testMergingDoesNotReplaceThisMacsPassphrase() throws {
+        let shared = try key("id")
+        func web(_ id: String, _ passphrase: String) -> SSHServer {
+            SSHServer(id: id, name: id, host: "203.0.113.7", user: "demo", auth: .key, keyPath: shared, passphrase: passphrase)
+        }
+        for (mine, theirs) in [("1", "2"), ("2", "1")] {
+            var state = SSHServerSync.State(), rows = [web(mine, "fake-mine")]
+            _ = state.apply([.init(id: theirs, revision: 9, server: web(theirs, "fake-theirs"))], to: &rows, owner: "o")
+            XCTAssertEqual(rows.map(\.id) + rows.map(\.passphrase), ["1", "fake-mine"])
+        }
+    }
+
     // MARK: - 主机密钥
+
+    func testNewPasswordFromAnotherMacIsNotSentToAnUnverifiedHost() {
+        var mine = server("web"), theirs = mine
+        (mine.hostKeys, theirs.hostKeys) = (nil, nil)
+        for (password, expected) in [(mine.password, nil), ("fake-new", "")] as [(String, String?)] {
+            theirs.password = password
+            var state = SSHServerSync.State(), rows = [mine]
+            _ = state.apply([.init(id: mine.id, revision: 9, server: theirs)], to: &rows, owner: "o")
+            XCTAssertEqual(rows.map(\.hostKeys), [expected])
+        }
+    }
+
+    func testTestingAnUnverifiedServerKeepsTheCheck() async throws {
+        final class Seen: SSHTransport {
+            var keys: [String?] = []
+            func run(_ script: String, on server: SSHServer, timeout: TimeInterval,
+                     operation: CancellableOperation?) -> Result<Data, SSHFailure> {
+                keys.append(server.hostKeys)
+                return .failure(.hostKeyUnverified)
+            }
+        }
+        let b = mac("b"), seen = Seen()
+        var web = server("web")
+        web.hostKeys = ""
+        XCTAssertTrue(b.usage.saveSSHServersData(try JSONEncoder().encode([web])))
+        let monitor = await MainActor.run { SSHServerMonitor(store: b.servers, transport: seen) }
+        await MainActor.run { monitor.refresh() }
+        for _ in 0..<200 where await MainActor.run(body: { monitor.failures.isEmpty }) { try await Task.sleep(nanoseconds: 5_000_000) }
+        await withCheckedContinuation { done in
+            DispatchQueue.main.async { monitor.test(web) { _ in done.resume() } }
+        }
+        XCTAssertEqual(seen.keys, ["", ""])
+    }
 
     func testReceivedPasswordWaitsForAVerifiedHostKey() async throws {
         final class Recorder: SSHTransport {

@@ -206,7 +206,8 @@ final class SSHServerMonitor: ObservableObject {
     func test(_ server: SSHServer,
               completion: @escaping (Result<SSHReading, SSHFailure>) -> Void) -> CancellableOperation {
         let op = CancellableOperation()
-        let server = trusting(server)
+        // 测试不能放宽校验，否则没核实的主机会先收到密码
+        let server = trusting(server, accepting: false)
         // 不排在轮询后面：有人正等着结果
         DispatchQueue.global(qos: .userInitiated).async { [transport, clock] in
             guard !op.isCancelled else { return }
@@ -220,13 +221,13 @@ final class SSHServerMonitor: ObservableObject {
     }
 
     /// 换了地址或登录方式，或者看过主机密钥的提示后仍然保存，就重新记一次主机公钥；其余沿用已核实的。
-    private func trusting(_ server: SSHServer) -> SSHServer {
+    private func trusting(_ server: SSHServer, accepting: Bool = true) -> SSHServer {
         var server = server
         let valid = (try? SSHServerStore.validated(server)) ?? server
         let old = servers.first { $0.id == server.id }
         let sameHost = old.map { ($0.host, $0.port, $0.auth) == (valid.host, valid.port, valid.auth) } ?? false
         let warned = failures[server.id] == .hostKeyChanged || failures[server.id] == .hostKeyUnverified
-        server.hostKeys = sameHost && !warned ? old?.hostKeys : nil
+        server.hostKeys = sameHost && !(accepting && warned) ? old?.hostKeys : nil
         return server
     }
 

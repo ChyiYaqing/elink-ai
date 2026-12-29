@@ -110,7 +110,7 @@ struct CloudSync {
                         // 服务端 413 回滚整个批次，恢复发送前的状态，包括更早丢失回包的槽位。
                         try store.saveSessionSlots(beforeUpload, ifEpoch: epoch)
                         result.sessionQuotaExceeded = true
-                    } else if !batch.servers.isEmpty {
+                    } else if batch.records.contains(where: { $0.stream == SSHServerSync.stream }) {
                         serverError = .quotaExceeded
                     } else {
                         uploadError = .quotaExceeded
@@ -146,7 +146,7 @@ struct CloudSync {
                                          history: pending.historyEnabled ? decoded.history : [],
                                          historyAck: result.historySupported ? batch.history?.acknowledged ?? [] : [],
                                          servers: pending.serversEnabled ? decoded.servers : [],
-                                         serverAck: supportsServers ? batch.servers : [], serverOwner: serverOwner,
+                                         serverOwner: serverOwner,
                                          acknowledged: batch.acknowledged, ifEpoch: epoch)
                 if let history = batch.history, result.historySupported {
                     result.historyMore = history.more
@@ -212,13 +212,15 @@ struct CloudSync {
                 try await exchange()
             }
         }
-        // 到这里已经收完其他设备的，同一台服务器先合并再上传
+        // 到这里已经收完其他设备的，同一台服务器先合并再上传。云端把上传的内容传回来才算成功。
         if supportsServers {
             for server in try store.prepareSSHServers(owner: serverOwner, ifEpoch: epoch) {
-                guard let record = prepare(.server(record: server)) else { continue }
+                guard let record = try? Payload.server(record: server).seal(cipher) else {
+                    serverError = .quotaExceeded
+                    continue
+                }
                 if !batch.fits(record) { try await exchange() }
                 batch.append(record)
-                batch.servers.append(server)
             }
             if !batch.records.isEmpty { try await exchange() }
         }
@@ -252,7 +254,6 @@ struct CloudSync {
         var acknowledged: [ClusterSnapshotDescriptor] = []
         var sessionAck: UsageStore.SessionSlots?
         var history: HistorySync.Upload?
-        var servers: [SSHServerSync.Record] = []
         // CloudAPI 不转义斜杠。预留游标、订阅及外层 JSON 96 字节，每条另含 ID、版本和标点。
         private var bytes = 96
         private let recordOverhead = 128

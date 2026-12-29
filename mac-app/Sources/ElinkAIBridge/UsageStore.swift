@@ -2053,7 +2053,7 @@ final class UsageStore {
                 throw Self.cloudStoreError
             }
             var servers = sshServersLocked()
-            servers?.sync.unbind(from: owner)
+            servers?.sync.pause(owner: owner)
             // 还没有账户时只是记下选择，没有在途的请求要作废
             let generation = cloudGeneration.map { _ in UUID().uuidString }
             let saved = currentGenerationLocked()
@@ -2262,8 +2262,7 @@ final class UsageStore {
                         sessions: [ClusterSessionSnapshot] = [],
                         sessionAck: SessionSlots? = nil,
                         history: [HistorySync.Chunk] = [], historyAck: [HistorySync.Ack] = [],
-                        servers: [SSHServerSync.Record] = [], serverAck: [SSHServerSync.Record] = [],
-                        serverOwner: String = "",
+                        servers: [SSHServerSync.Record] = [], serverOwner: String = "",
                         acknowledged: [ClusterSnapshotDescriptor], ifEpoch epoch: Int) throws {
         let (changed, historyChanged, serversChanged) = try queue.sync { () -> (Bool, Bool, Bool) in
             guard let db, epoch == clusterDataEpochValue,
@@ -2293,12 +2292,11 @@ final class UsageStore {
                 throw error
             }
             var serversChanged = false
-            if !servers.isEmpty || !serverAck.isEmpty {
+            if !servers.isEmpty {
                 guard var (rows, sync) = sshServersLocked() else {
                     _ = finishTransactionLocked(false)
                     throw Self.cloudStoreError
                 }
-                sync.acknowledge(serverAck, owner: serverOwner)
                 serversChanged = sync.apply(servers, to: &rows, owner: serverOwner)
                 guard saveSSHServersLocked(rows, sync) else {
                     _ = finishTransactionLocked(false)
