@@ -21,15 +21,16 @@ final class HistoryMarkdown {
             }
         }
 
-        /// 只看真能高亮的文字：不算列表符号，也不跨表格单元格拼接。
-        func contains(_ keyword: String) -> Bool {
-            func hit(_ text: AttributedString) -> Bool { text.range(of: keyword, options: [.caseInsensitive, .literal]) != nil }
+        /// 含有关键词的那段文字。只看真能高亮的：不算列表符号，也不跨表格单元格拼接。
+        func hitText(_ keyword: String) -> String? {
+            let texts: [String]
             switch self {
-            case let .prose(text), let .heading(_, text), let .quote(text), let .item(_, _, text): return hit(text)
-            case let .code(_, text): return text.range(of: keyword, options: [.caseInsensitive, .literal]) != nil
-            case let .table(rows): return rows.contains { $0.contains(where: hit) }
-            case .rule: return false
+            case let .prose(text), let .heading(_, text), let .quote(text), let .item(_, _, text): texts = [String(text.characters)]
+            case let .code(_, text): texts = [text]
+            case let .table(rows): texts = rows.joined().map { String($0.characters) }
+            case .rule: texts = []
             }
+            return texts.first { $0.range(of: keyword, options: [.caseInsensitive, .literal]) != nil }
         }
     }
 
@@ -223,7 +224,9 @@ final class HistoryMarkdown {
         }
     }
 
-    func excerpt(_ keyword: String) -> String {
+    func excerpt(_ keyword: String) -> String { Self.excerpt(visible, keyword: keyword) }
+
+    static func excerpt(_ visible: String, keyword: String) -> String {
         guard !keyword.isEmpty, let hit = visible.range(of: keyword, options: [.caseInsensitive, .literal]) else {
             return String(visible.prefix(120))
         }
@@ -303,11 +306,10 @@ struct HistoryMarkdownMessage: View {
     var body: some View {
         let document = HistoryMarkdown.cached(bodyText)
         let preview = collapsed ? document.preview() : document.blocks
-        let containsHit = preview.contains { $0.contains(keyword) }
-        let blocks: [HistoryMarkdown.Block] = collapsed && !keyword.isEmpty && !containsHit
-            && document.visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil
-            ? [.prose(AttributedString(document.excerpt(keyword)))] : preview
-        let hit = hitID != nil && !keyword.isEmpty ? blocks.firstIndex { $0.contains(keyword) } : nil
+        let hiddenHit = collapsed && !keyword.isEmpty && !preview.contains { $0.hitText(keyword) != nil }
+            ? document.blocks.lazy.compactMap { $0.hitText(keyword) }.first : nil
+        let blocks = hiddenHit.map { [.prose(AttributedString(HistoryMarkdown.excerpt($0, keyword: keyword)))] } ?? preview
+        let hit = hitID != nil && !keyword.isEmpty ? blocks.firstIndex { $0.hitText(keyword) != nil } : nil
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 PixelPetView(art: provider.pet, color: provider.color(dark: theme.dark)).frame(width: 18, height: 13)
@@ -446,7 +448,7 @@ struct HistoryMarkdownMessage: View {
 }
 
 /// 搜索跳转的锚点：在文字上量出第一处命中的位置，放一个看不见的视图。
-struct HistoryHitMarker: View {
+struct HistoryHitMarker: View, Equatable {
     /// 区分是哪条消息、折叠还是展开，跳转时不会认错还没移除的旧锚点。
     let id: String
     let text: AttributedString
@@ -465,12 +467,12 @@ struct HistoryHitMarker: View {
     }
 
     /// 长文本排版不便宜，视图反复刷新时直接用上一次的结果。只在主线程布局时读写。
-    private static var last: (id: String, text: AttributedString, keyword: String, size: CGSize, rect: CGRect)?
+    private static var last: (marker: HistoryHitMarker, size: CGSize, rect: CGRect)?
 
     private func rect(in size: CGSize) -> CGRect {
-        if let last = Self.last, last.id == id, last.size == size, last.keyword == keyword, last.text == text { return last.rect }
+        if let last = Self.last, last.size == size, last.marker == self { return last.rect }
         let rect = measure(size)
-        Self.last = (id, text, keyword, size, rect)
+        Self.last = (self, size, rect)
         return rect
     }
 

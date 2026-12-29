@@ -200,6 +200,13 @@ final class MainWorkspaceTests: XCTestCase {
         XCTAssertTrue(follow.active, "底部回弹时来了新内容不算翻走")
         for step in 1...4 { follow.update(.init(top: 160 - CGFloat(step) * 0.6, below: 60 + CGFloat(step) * 0.6)) }
         XCTAssertFalse(follow.active, "很慢地往上翻也要停")
+        follow.update(.init(top: 200, below: 0))
+        follow.userStartedScrolling()
+        XCTAssertTrue(follow.active, "在底部碰一下不算翻走")
+        follow.update(.init(top: 230, below: 40))
+        follow.userStartedScrolling()
+        follow.update(.init(top: 220, below: 50))
+        XCTAssertFalse(follow.active, "自动滚动途中往回翻也要停")
     }
 
     @MainActor

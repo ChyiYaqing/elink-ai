@@ -35,6 +35,7 @@ struct SessionDetailView: View {
     @State private var userSelectedTab = false
     @State private var initialContextScrollPending = true
     @State private var transcriptFollow = TranscriptFollow()
+    @State private var transcriptScroll = HistoryChatScrollPosition()
     @State private var terminalNotFound = false
     @State private var expandedTools: Set<String> = []
 
@@ -352,6 +353,7 @@ struct SessionDetailView: View {
                             transcriptRows
                             Color.clear.frame(height: 1).id(Self.transcriptBottomAnchor)
                         }
+                        .background(HistoryChatScrollProbe(position: transcriptScroll))
                         .onGeometryChange(for: TranscriptFollow.Position.self) { content in
                             let frame = content.frame(in: .named("transcript"))
                             return .init(top: -frame.minY, below: frame.maxY - viewport.size.height)
@@ -364,6 +366,9 @@ struct SessionDetailView: View {
                         }
                     }
                     .coordinateSpace(name: "transcript")
+                    .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) {
+                        if transcriptScroll.owns($0) { transcriptFollow.userStartedScrolling() }
+                    }
                 }
                 .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .onAppear {
@@ -665,8 +670,15 @@ final class TranscriptFollow {
     private(set) var active = true
     /// 上次在底部时的位置。慢慢往上翻时每次只挪一点，要和它比，不能和上一次比。
     private var lowest: CGFloat = 0
+    private var atBottom = true
+
+    /// 自动滚动还没到底时用户就动手了，先停下，等用户滚回底部。
+    func userStartedScrolling() {
+        if !atBottom { active = false }
+    }
 
     func update(_ position: Position) {
+        atBottom = position.atBottom
         if position.atBottom {
             active = true
             lowest = position.top + min(0, position.below)

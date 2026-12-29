@@ -375,6 +375,8 @@ final class HistoryWorkspaceTests: XCTestCase {
             ("宽表格", [filler, wideTable, filler]), ("折叠的长回答", [filler, wrapped + wrapped + "独特词", filler]),
             ("展开的长回答", [filler, mixed + "独特词" + mixed, filler]),
             ("连续切换", [filler, code, filler, list, filler]),
+            ("用户滚走", [filler, code, filler, list, filler]),
+            ("折叠里拆在两格的词", [filler, "| 独特 | 词 |\n|---|---|\n| a | b |\n\n" + wrapped + wrapped + "独特词", filler]),
             ("拆在两格的词", [filler, "| 独特 | 词 |\n|---|---|\n| a | b |\n\n" + list, filler])
         ]
         for (name, texts) in cases {
@@ -422,6 +424,20 @@ final class HistoryWorkspaceTests: XCTestCase {
                 for step in [1, -1, 1] { model.moveHit(by: step) }
                 try await settle(0.3)
                 XCTAssertEqual(model.currentHit, 3)
+            }
+            if name == "用户滚走" {
+                try await settle(0.3)
+                let probe = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView })
+                // 代码块自己也是滚动区，要取最外层的对话列表
+                var scroll = try XCTUnwrap(probe.enclosingScrollView)
+                while let outer = scroll.enclosingScrollView { scroll = outer }
+                model.moveHit(by: 1)
+                // 只等跳转开始，不等它走完
+                try await Task.sleep(nanoseconds: 10_000_000)
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+                try await settle(0.6)
+                XCTAssertFalse(try highlightIsVisible(), "用户动手后还在自动滚动")
+                continue
             }
             if name == "展开的长回答" {
                 try await settle(0.3)

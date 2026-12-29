@@ -358,6 +358,14 @@ struct HistoryWorkspaceView: View {
                         .background(HistoryChatScrollProbe(position: scrollPosition))
                     }
                     .accessibilityIdentifier("history-messages")
+                    // 用户自己一滚动，正在进行的跳转就停手
+                    .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) {
+                        if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didLiveScrollNotification)) {
+                        if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
+                    }
+                    .onDisappear { scrollPosition.cancelReveal() }
                     .onChange(of: model.jump) { scroll(to: $0, with: proxy) }
                     .onAppear { scroll(to: model.jump, with: proxy) }
                     .onChange(of: turn?.revision) { _ in scrollToPending(with: proxy) }
@@ -478,11 +486,12 @@ struct HistoryWorkspaceView: View {
     }
 
     private func scroll(to jump: HistoryWorkspaceModel.Jump?, with proxy: ScrollViewProxy) {
+        // 换会话时 jump 会先清空，旧的跳转也要停
+        let request = scrollPosition.cancelReveal()
         guard let jump else { return }
-        scrollPosition.cancelReveal()
         // 等这一轮布局接收消息标识再滚动，避免查询刚完成时找不到目标。
         DispatchQueue.main.async {
-            guard model.jump == jump else { return }
+            guard model.jump == jump, scrollPosition.revealRequest == request else { return }
             if jump.toEnd { proxy.scrollTo(Self.endAnchor, anchor: .bottom) }
             else {
                 proxy.scrollTo(jump.sequence, anchor: .top)
@@ -657,16 +666,25 @@ final class HistoryChatScrollPosition {
 
     /// 列表当前已经生成的消息。
     var builtRows: Set<Int> = []
-    private var revealRequest = 0
+    private(set) var revealRequest = 0
 
-    func cancelReveal() { revealRequest += 1 }
+    @discardableResult
+    func cancelReveal() -> Int {
+        revealRequest += 1
+        return revealRequest
+    }
 
-    /// 滚到消息里命中的那一行。新的请求会取代旧的；最多等约 1 秒。
+    func owns(_ notification: Notification) -> Bool {
+        guard let scroll = probe?.enclosingScrollView else { return false }
+        return notification.object as? NSScrollView === scroll
+    }
+
+    /// 滚到消息里命中的那一行。新的请求会取代旧的；最多等约 2 秒。
     func reveal(_ sequence: Int, in rows: [Int], expanded: Bool? = nil, scroll: @escaping (Int, UnitPoint) -> Void) {
         revealRequest += 1
         let ids = [false, true].filter { expanded == nil || expanded == $0 }
             .map { HistoryMessageRow.hitID(sequence, expanded: $0) }
-        attempt(sequence, ids, rows, request: revealRequest, remaining: 25, scroll: scroll)
+        attempt(sequence, ids, rows, request: revealRequest, remaining: 50, scroll: scroll)
     }
 
     private func attempt(_ sequence: Int, _ ids: [String], _ rows: [Int], request: Int, remaining: Int,
@@ -681,9 +699,10 @@ final class HistoryChatScrollPosition {
             }
             // 消息长短悬殊时，懒加载列表会按估计的高度停在别的消息上，再滚一次也一样。
             // 紧挨着已生成消息的那一条位置是准的，所以每次往目标挪一条，直到目标出现。
-            if let first = self.builtRows.min(), let last = self.builtRows.max() {
-                if last < sequence, let next = rows.first(where: { $0 > last }) { scroll(next, .top) }
-                if first > sequence, let next = rows.last(where: { $0 < first }) { scroll(next, .top) }
+            if !self.builtRows.contains(sequence) {
+                if let above = self.builtRows.filter({ $0 < sequence }).max() {
+                    if let next = rows.first(where: { $0 > above }) { scroll(next, .top) }
+                } else if let below = self.builtRows.min(), let next = rows.last(where: { $0 < below }) { scroll(next, .top) }
             }
             // 目标出现过就不再挪，免得用户自己滚走后又被拉回来
             self.attempt(sequence, ids, self.builtRows.contains(sequence) ? [] : rows, request: request, remaining: remaining - 1, scroll: scroll)
@@ -720,7 +739,7 @@ final class HistoryChatScrollPosition {
     }
 }
 
-private struct HistoryChatScrollProbe: NSViewRepresentable {
+struct HistoryChatScrollProbe: NSViewRepresentable {
     let position: HistoryChatScrollPosition
 
     func makeNSView(context: Context) -> NSView {
