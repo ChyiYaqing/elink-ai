@@ -7,50 +7,41 @@ struct SSHServerStore {
     let store: UsageStore
 
     /// 读不出来时返回空列表；`save` 和 `remove` 会另外报错，不会拿空列表盖掉原来的内容。
-    func load() -> [SSHServer] { (try? rows()) ?? [] }
+    func load() -> [SSHServer] {
+        store.sshServersData().flatMap { try? JSONDecoder().decode([SSHServer].self, from: $0) } ?? []
+    }
 
     /// 新增或按 id 覆盖。返回规整后的内容。
     @discardableResult
     func save(_ server: SSHServer) throws -> SSHServer {
         let server = try Self.validated(server)
-        var rows = try rows()
-        if let index = rows.firstIndex(where: { $0.id == server.id }) {
-            rows[index] = server
-        } else {
-            guard rows.count < Self.maxServers else {
-                throw SSHFailure.invalid(tr("最多只能添加 \(Self.maxServers) 台服务器",
-                                            "At most \(Self.maxServers) servers can be added"))
+        try store.updateSSHServers { rows, sync in
+            if let index = rows.firstIndex(where: { $0.id == server.id }) {
+                rows[index] = server
+            } else {
+                guard rows.count < Self.maxServers else {
+                    throw SSHFailure.invalid(tr("最多只能添加 \(Self.maxServers) 台服务器",
+                                                "At most \(Self.maxServers) servers can be added"))
+                }
+                rows.append(server)
             }
-            rows.append(server)
+            sync.saved(server.id)
         }
-        try write(rows)
         return server
     }
 
     func remove(id: String) throws {
-        try write(rows().filter { $0.id != id })
-    }
-
-    private func rows() throws -> [SSHServer] {
-        guard let data = store.sshServersData(),
-              let rows = data.isEmpty ? [] : try? JSONDecoder().decode([SSHServer].self, from: data) else {
-            throw SSHFailure.invalid(tr("已保存的服务器列表读取失败，未做任何改动",
-                                        "The saved server list could not be read; nothing was changed"))
-        }
-        return rows
-    }
-
-    private func write(_ rows: [SSHServer]) throws {
-        guard store.saveSSHServersData(rows.isEmpty ? Data() : try JSONEncoder().encode(rows)) else {
-            throw SSHFailure.invalid(tr("无法写入本机数据库，改动未保存",
-                                        "Could not write to the local database; the change was not saved"))
+        try store.updateSSHServers { rows, sync in
+            rows.removeAll { $0.id == id }
+            sync.removed(id)
         }
     }
 
     // MARK: - 校验
 
     /// 去空白、补默认名称并检查各字段；不合法时抛 `SSHFailure.invalid`。
-    static func validated(_ server: SSHServer) throws -> SSHServer {
+    /// 从其他设备同步来的，私钥文件不一定在这台 Mac 上，用 `requiringKeyFile: false`。
+    static func validated(_ server: SSHServer, requiringKeyFile: Bool = true) throws -> SSHServer {
         func check(_ valid: Bool, _ zh: String, _ en: String) throws {
             if !valid { throw SSHFailure.invalid(tr(zh, en)) }
         }
@@ -87,7 +78,7 @@ struct SSHServerStore {
             try check(isSecret(server.password), "密码过长或含有换行", "The password is too long or contains a line break")
         case .key:
             server.keyPath = (trimmed(server.keyPath) as NSString).expandingTildeInPath
-            try check(server.keyPath.hasPrefix("/") && isReadableFile(server.keyPath),
+            try check(server.keyPath.hasPrefix("/") && (!requiringKeyFile || isReadableFile(server.keyPath)),
                       "私钥文件不存在或无法读取", "The private key file does not exist or cannot be read")
             // ssh 会展开路径里的 ${变量}，而且没有办法转义。
             try check(!server.keyPath.contains("${") && !hasControlCharacter(server.keyPath),

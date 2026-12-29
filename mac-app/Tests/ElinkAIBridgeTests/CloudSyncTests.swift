@@ -16,6 +16,8 @@ final class CloudSyncTests: XCTestCase {
     private func store(_ nodeID: String) -> UsageStore {
         let store = UsageStore(path: ":memory:")
         store.configureClusterStorage(nodeID: nodeID, nodeName: nodeID, aggregationEnabled: true)
+        // 服务器同步默认打开，单独在 SSHServerSyncTests 里测
+        XCTAssertNoThrow(try store.setCloudServerSyncEnabled(false))
         return store
     }
 
@@ -946,6 +948,8 @@ extension CloudSyncTests {
         let path = try path ?? historyPath()
         let store = UsageStore(path: path)
         store.configureClusterStorage(nodeID: nodeID, nodeName: nodeID, aggregationEnabled: true)
+        // 服务器同步默认打开，单独在 SSHServerSyncTests 里测
+        XCTAssertNoThrow(try store.setCloudServerSyncEnabled(false))
         return store
     }
 

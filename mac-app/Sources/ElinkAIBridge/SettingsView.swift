@@ -493,6 +493,18 @@ struct SettingsView: View {
                 if let warning = cloud.historySyncWarning {
                     Text(warning).font(.system(size: 11)).foregroundStyle(theme.statusWarning)
                 }
+                let serverTitle = tr("同步 SSH 服务器", "Sync SSH servers")
+                HStack(spacing: 8) {
+                    settingsHeader(theme, title: serverTitle, subtitle: tr(
+                        "服务器的地址、密码和私钥口令会端到端加密后同步，其他设备登录后不用再配置。私钥文件不会上传。关闭后，这台 Mac 上的服务器会保留。",
+                        "Addresses, passwords and key passphrases sync with end-to-end encryption, so other devices need no setup. Key files are never uploaded. Turning this off keeps the servers on this Mac."))
+                    Toggle("", isOn: Binding(get: { cloud.serverSyncEnabled }, set: { cloud.setServerSyncEnabled($0) }))
+                        .toggleStyle(.switch)
+                        .tint(theme.statusHealthy)
+                        .controlSize(.small)
+                        .labelsHidden()
+                        .accessibilityLabel(serverTitle)
+                }
                 CloudAccountView(cloud: cloud, nodes: cluster.nodes, theme: theme)
                     .task { await cloud.refreshDevices() }
             }

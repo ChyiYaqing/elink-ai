@@ -328,8 +328,8 @@ struct SSHServerCard: View {
                           "The server rejected this key. Check the user name, and that the public key is in ~/.ssh/authorized_keys on the server.")
             }
         case .keyUnreadable:
-            return tr("读不了私钥文件。请确认文件还在，并且选的是私钥，不是 .pub 公钥。",
-                      "Cannot read the key file. Check that it still exists and is the private key, not the .pub file.")
+            return tr("读不了私钥文件。请确认文件还在，并且选的是私钥，不是 .pub 公钥。从其他设备同步来的服务器，要在这台 Mac 上选一次私钥。",
+                      "Cannot read the key file. Check that it still exists and is the private key, not the .pub file. A server synced from another device needs a key chosen on this Mac once.")
         case .passphrase:
             return tr("私钥需要口令，但口令没填或不对。", "The key needs a passphrase, and it is missing or wrong.")
         case .hostKeyChanged:

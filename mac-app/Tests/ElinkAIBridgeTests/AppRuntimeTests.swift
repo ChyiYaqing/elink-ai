@@ -407,10 +407,10 @@ final class AppRuntimeTests: XCTestCase {
         CloudAPIStub.handler = { request in
             if request.url?.path == "/v1/sync" {
                 let body = try CloudAPIStub.body(request)
-                guard let streams = body["streams"] as? [String], !streams.isEmpty else {
+                guard let streams = body["streams"] as? [String], streams.contains("sessions") else {
                     return (200, #"{"records":[],"cursor":0,"has_more":false}"#)
                 }
-                XCTAssertEqual(streams, ["sessions"])
+                XCTAssertEqual(streams, ["sessions", "servers"])
                 return (200, #"{"records":[\#(response)],"cursor":1,"has_more":false,"supported_streams":["sessions"]}"#)
             }
             if request.url?.path == "/v1/sync/streams" { return (413, "") }

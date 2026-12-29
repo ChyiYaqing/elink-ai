@@ -57,6 +57,7 @@ records(account_id, record_id, revision, sealed, seq, stream, PRIMARY KEY(accoun
 - 账户内不单独删除记录，因此最新的 `seq` 始终保留在表中。写事务从该账户的最大 `seq` 开始分配序号。
 - `record_id = HMAC-SHA256(idKey, "usage\0机器\0日期\0服务商")`。服务器不知道某条记录属于哪天或哪家服务商。
 - 实时状态也是一条记录：`record_id = HMAC-SHA256(idKey, "live\0机器")`，`revision` 是毫秒时间戳。不另设接口。
+- SSH 服务器在 `servers` 流里每台一条：`record_id = HMAC-SHA256(idKey, "server\0服务器 ID")`，`revision` 是最后修改的毫秒时间戳，删除时留下空记录。包含密码和私钥口令，不含私钥文件。默认开启，可在设置中关闭。
 - 加密时把 `record_id` 和 `revision` 作为附加认证数据，服务器无法调换记录或伪造版本。
 
 ### 接口

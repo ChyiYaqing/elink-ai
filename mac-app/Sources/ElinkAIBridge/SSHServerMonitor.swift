@@ -11,7 +11,11 @@ final class SSHServerMonitor: ObservableObject {
     @Published private(set) var readings: [String: SSHReading] = [:]
     @Published private(set) var failures: [String: SSHFailure] = [:]
 
+    /// 用户在本机改动了列表
+    var onEdit: () -> Void = {}
+
     private let store: SSHServerStore?
+    private var cloudChanges: AnyCancellable?
     private let transport: SSHTransport
     private let interval: TimeInterval
     private let clock: () -> Date
@@ -45,6 +49,34 @@ final class SSHServerMonitor: ObservableObject {
         self.interval = interval
         self.clock = clock
         servers = store?.load() ?? []
+        if let store {
+            cloudChanges = NotificationCenter.default.publisher(for: SSHServerSync.didChange, object: store.store)
+                .receive(on: DispatchQueue.main).sink { [weak self] _ in self?.reload() }
+        }
+    }
+
+    /// 账户同步改动了列表：登录信息变了的丢掉旧读数，页面开着就马上读。
+    private func reload() {
+        guard let store else { return }
+        let old = Dictionary(servers.map { ($0.id, $0) }, uniquingKeysWith: { $1 })
+        servers = store.load()
+        let current = Set(servers.map(\.id))
+        for id in old.keys where !current.contains(id) { forget(id) }
+        for server in servers {
+            var previous = old[server.id]
+            previous?.name = server.name
+            guard previous != server else { continue }
+            if previous != nil { forget(server.id) }
+            if viewers > 0 { read(server.id) }
+        }
+    }
+
+    private func forget(_ id: String) {
+        readings[id] = nil
+        failures[id] = nil
+        backoff[id] = nil
+        rereads.remove(id)
+        inFlight[id]?.cancel()
     }
 
     deinit {
@@ -185,15 +217,13 @@ final class SSHServerMonitor: ObservableObject {
         backoff[saved.id] = nil
         inFlight[saved.id]?.cancel()
         read(saved.id)
+        onEdit()
     }
 
     func remove(id: String) throws {
         try store?.remove(id: id)
         servers.removeAll { $0.id == id }
-        readings[id] = nil
-        failures[id] = nil
-        backoff[id] = nil
-        rereads.remove(id)
-        inFlight[id]?.cancel()
+        forget(id)
+        onEdit()
     }
 }

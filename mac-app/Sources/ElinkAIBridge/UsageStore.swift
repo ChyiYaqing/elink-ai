@@ -1737,50 +1737,94 @@ final class UsageStore {
     }
 
     /// 没有记录时返回空数据，读取失败才返回 nil：调用方要靠它避免用空列表盖掉读不出来的内容。
-    func sshServersData() -> Data? {
-        queue.sync {
-            guard db != nil else { return nil }
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(
-                db, "SELECT payload FROM ssh_servers WHERE singleton = 1",
-                -1, &statement, nil
-            ) == SQLITE_OK else { return nil }
-            defer { sqlite3_finalize(statement) }
-            switch sqlite3_step(statement) {
-            case SQLITE_DONE: return Data()
-            case SQLITE_ROW:
-                guard let bytes = sqlite3_column_blob(statement, 0) else { return nil }
-                return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
-            default: return nil
-            }
+    func sshServersData() -> Data? { queue.sync { sshServersDataLocked() } }
+
+    private func sshServersDataLocked() -> Data? {
+        guard db != nil else { return nil }
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(
+            db, "SELECT payload FROM ssh_servers WHERE singleton = 1",
+            -1, &statement, nil
+        ) == SQLITE_OK else { return nil }
+        defer { sqlite3_finalize(statement) }
+        switch sqlite3_step(statement) {
+        case SQLITE_DONE: return Data()
+        case SQLITE_ROW:
+            guard let bytes = sqlite3_column_blob(statement, 0) else { return nil }
+            return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
+        default: return nil
         }
     }
 
     /// 空数据表示「一台都不剩」，与 `saveVPSCredentialsData` 相同。
     func saveSSHServersData(_ data: Data) -> Bool {
-        let saved = queue.sync {
-            guard db != nil else { return false }
-            guard !data.isEmpty else {
-                return sqlite3_exec(db, "DELETE FROM ssh_servers", nil, nil, nil) == SQLITE_OK
-            }
-            let sql = """
-            INSERT INTO ssh_servers (singleton, payload, updated_at)
-            VALUES (1, ?, ?)
-            ON CONFLICT(singleton) DO UPDATE SET
-              payload = excluded.payload,
-              updated_at = excluded.updated_at
-            """
-            var statement: OpaquePointer?
-            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return false }
-            defer { sqlite3_finalize(statement) }
-            _ = data.withUnsafeBytes { bytes in
-                sqlite3_bind_blob(statement, 1, bytes.baseAddress, Int32(data.count), Self.transient)
-            }
-            sqlite3_bind_double(statement, 2, Date().timeIntervalSince1970)
-            return sqlite3_step(statement) == SQLITE_DONE
-        }
+        let saved = queue.sync { saveSSHServersDataLocked(data) }
         if saved { Self.protectDatabaseFiles(at: databasePath) }
         return saved
+    }
+
+    private func saveSSHServersDataLocked(_ data: Data) -> Bool {
+        guard db != nil else { return false }
+        guard !data.isEmpty else {
+            return sqlite3_exec(db, "DELETE FROM ssh_servers", nil, nil, nil) == SQLITE_OK
+        }
+        let sql = """
+        INSERT INTO ssh_servers (singleton, payload, updated_at)
+        VALUES (1, ?, ?)
+        ON CONFLICT(singleton) DO UPDATE SET
+          payload = excluded.payload,
+          updated_at = excluded.updated_at
+        """
+        var statement: OpaquePointer?
+        guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return false }
+        defer { sqlite3_finalize(statement) }
+        _ = data.withUnsafeBytes { bytes in
+            sqlite3_bind_blob(statement, 1, bytes.baseAddress, Int32(data.count), Self.transient)
+        }
+        sqlite3_bind_double(statement, 2, Date().timeIntervalSince1970)
+        return sqlite3_step(statement) == SQLITE_DONE
+    }
+
+    private func sshServersLocked() -> (rows: [SSHServer], sync: SSHServerSync.State)? {
+        let stored = metadataValueLocked("ssh_server_sync")
+        guard stored.succeeded, let data = sshServersDataLocked(),
+              let rows = data.isEmpty ? [] : try? JSONDecoder().decode([SSHServer].self, from: data) else { return nil }
+        // 同步状态坏了不影响服务器本身，重新比对一遍即可
+        let sync = stored.value.flatMap { try? JSONDecoder().decode(SSHServerSync.State.self, from: Data($0.utf8)) }
+        return (rows, sync ?? .init())
+    }
+
+    private func saveSSHServersLocked(_ rows: [SSHServer], _ sync: SSHServerSync.State) -> Bool {
+        guard let data = rows.isEmpty ? Data() : try? JSONEncoder().encode(rows),
+              let state = try? JSONEncoder().encode(sync) else { return false }
+        return saveSSHServersDataLocked(data)
+            && setMetadataValueLocked("ssh_server_sync", value: String(decoding: state, as: UTF8.self))
+    }
+
+    /// 列表和同步状态在同一个事务里改，读不出来或 `body` 抛错时什么都不写。
+    func updateSSHServers(_ body: (inout [SSHServer], inout SSHServerSync.State) throws -> Void) throws {
+        try queue.sync {
+            let unsaved = SSHFailure.invalid(tr("无法写入本机数据库，改动未保存",
+                                                "Could not write to the local database; the change was not saved"))
+            // 先读，读不出来和写不进去要说清楚是哪一种
+            guard sshServersLocked() != nil else {
+                throw SSHFailure.invalid(tr("已保存的服务器列表读取失败，未做任何改动",
+                                            "The saved server list could not be read; nothing was changed"))
+            }
+            guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw unsaved }
+            guard var (rows, sync) = sshServersLocked() else {
+                _ = finishTransactionLocked(false)
+                throw unsaved
+            }
+            do {
+                try body(&rows, &sync)
+            } catch {
+                _ = finishTransactionLocked(false)
+                throw error
+            }
+            guard finishTransactionLocked(saveSSHServersLocked(rows, sync)) else { throw unsaved }
+        }
+        Self.protectDatabaseFiles(at: databasePath)
     }
 
     private func upsertCredentialsLocked(_ data: Data) -> Bool {
@@ -1998,6 +2042,50 @@ final class UsageStore {
         queue.sync { currentGenerationLocked() && metadataValueLocked("cloud_history_sync").value == "1" }
     }
 
+    /// 服务器同步默认打开，只有明确关过才算关。
+    var cloudServerSyncEnabled: Bool {
+        queue.sync { currentGenerationLocked() && metadataValueLocked("cloud_server_sync").value != "0" }
+    }
+
+    func setCloudServerSyncEnabled(_ enabled: Bool) throws {
+        try queue.sync {
+            guard db != nil, sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
+                throw Self.cloudStoreError
+            }
+            var servers = sshServersLocked()
+            servers?.sync.unbind()
+            // 还没有账户时只是记下选择，没有在途的请求要作废
+            let generation = cloudGeneration.map { _ in UUID().uuidString }
+            let saved = currentGenerationLocked()
+                && setMetadataValueLocked("cloud_server_sync", value: enabled ? "1" : "0")
+                && setMetadataValueLocked("cloud_server_pull", value: "0")
+                && (servers.map { saveSSHServersLocked($0.rows, $0.sync) } ?? true)
+                && (generation.map { setMetadataValueLocked("cloud_generation", value: $0) } ?? true)
+            guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
+            guard let generation else { return }
+            cloudGeneration = generation
+            clusterDataEpochValue += 1
+        }
+    }
+
+    /// 本机要上传的服务器，并把没同步过的绑定到这个账户。
+    func prepareSSHServers(owner: String, ifEpoch epoch: Int) throws -> [SSHServerSync.Record] {
+        try queue.sync {
+            guard db != nil, epoch == clusterDataEpochValue,
+                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { throw Self.cloudStoreError }
+            guard currentGenerationLocked(), var (rows, sync) = sshServersLocked() else {
+                _ = finishTransactionLocked(false)
+                throw Self.cloudStoreError
+            }
+            let before = sync
+            let records = sync.pending(rows, owner: owner)
+            guard finishTransactionLocked(sync == before || saveSSHServersLocked(rows, sync)) else {
+                throw Self.cloudStoreError
+            }
+            return records
+        }
+    }
+
     private func clearRemoteHistoryLocked(rewind: Bool = true) -> Bool {
         guard let node = clusterNodeID else { return true }
         // 历史表可能因建表失败而缺失，不能因此无法重置用量游标或切换账户。
@@ -2041,7 +2129,10 @@ final class UsageStore {
         DELETE FROM history_sent;
         UPDATE history_uploads SET synced = 0;
         """
+        var servers = sshServersLocked()
+        servers?.sync.forgetUploads()
         return clearRemoteHistoryLocked(rewind: false)
+            && (servers.map { saveSSHServersLocked($0.rows, $0.sync) } ?? true)
             && sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
             && setMetadataValueLocked("cloud_cursor", value: "0")
     }
@@ -2059,9 +2150,21 @@ final class UsageStore {
     }
 
     func cloudPending(ifEpoch epoch: Int) throws
-        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor], sessionsEnabled: Bool, historyEnabled: Bool) {
+        -> (cursor: Int64, descriptors: [ClusterSnapshotDescriptor], sessionsEnabled: Bool, historyEnabled: Bool,
+            serversEnabled: Bool) {
         try queue.sync {
-            guard db != nil, epoch == clusterDataEpochValue else { throw Self.cloudStoreError }
+            guard db != nil, epoch == clusterDataEpochValue, currentGenerationLocked() else { throw Self.cloudStoreError }
+            // 刚开始接收服务器（包括从没有这项功能的版本升级）时要从头拉，之前的游标跳过了它们。
+            // 列表读不出来时先不收，否则游标走过去就补不回来。
+            let setting = metadataValueLocked("cloud_server_sync"), pulling = metadataValueLocked("cloud_server_pull")
+            guard setting.succeeded, pulling.succeeded else { throw Self.cloudStoreError }
+            let servers = setting.value != "0" && sshServersLocked() != nil
+            if servers != (pulling.value == "1") {
+                guard !servers || setMetadataValueLocked("cloud_cursor", value: "0"),
+                      setMetadataValueLocked("cloud_server_pull", value: servers ? "1" : "0") else {
+                    throw Self.cloudStoreError
+                }
+            }
             let result = metadataValueLocked("cloud_cursor")
             guard result.succeeded, let cursor = Int64(result.value ?? "0"), cursor >= 0 else {
                 throw Self.cloudStoreError
@@ -2070,7 +2173,7 @@ final class UsageStore {
             let enabled = metadataValueLocked("cloud_session_sync")
             let history = metadataValueLocked("cloud_history_sync")
             guard enabled.succeeded, history.succeeded, currentGenerationLocked() else { throw Self.cloudStoreError }
-            return (cursor, descriptors, enabled.value == "1", history.value == "1")
+            return (cursor, descriptors, enabled.value == "1", history.value == "1", servers)
         }
     }
 
@@ -2159,8 +2262,10 @@ final class UsageStore {
                         sessions: [ClusterSessionSnapshot] = [],
                         sessionAck: SessionSlots? = nil,
                         history: [HistorySync.Chunk] = [], historyAck: [HistorySync.Ack] = [],
+                        servers: [SSHServerSync.Record] = [], serverAck: [SSHServerSync.Record] = [],
+                        serverOwner: String = "",
                         acknowledged: [ClusterSnapshotDescriptor], ifEpoch epoch: Int) throws {
-        let (changed, historyChanged) = try queue.sync { () -> (Bool, Bool) in
+        let (changed, historyChanged, serversChanged) = try queue.sync { () -> (Bool, Bool, Bool) in
             guard let db, epoch == clusterDataEpochValue,
                   sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
                 throw Self.cloudStoreError
@@ -2187,6 +2292,19 @@ final class UsageStore {
                 _ = finishTransactionLocked(false)
                 throw error
             }
+            var serversChanged = false
+            if !servers.isEmpty || !serverAck.isEmpty {
+                guard var (rows, sync) = sshServersLocked() else {
+                    _ = finishTransactionLocked(false)
+                    throw Self.cloudStoreError
+                }
+                sync.acknowledge(serverAck, owner: serverOwner)
+                serversChanged = sync.apply(servers, to: &rows, owner: serverOwner)
+                guard saveSSHServersLocked(rows, sync) else {
+                    _ = finishTransactionLocked(false)
+                    throw Self.cloudStoreError
+                }
+            }
             let saved = live.allSatisfy { status in
                 saveCloudLiveLocked(status) && upsertNodeLocked(ClusterNodeRecord(
                     nodeID: status.nodeID, name: status.nodeName, endpoint: nil,
@@ -2196,10 +2314,11 @@ final class UsageStore {
                 && acknowledgeLocked(acknowledged + received.map(\.descriptor))
                 && setMetadataValueLocked("cloud_cursor", value: String(cursor))
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
-            return (changed, historyChanged)
+            return (changed, historyChanged, serversChanged)
         }
         if changed { Self.notifyDataChanged() }
         if historyChanged { NotificationCenter.default.post(name: HistorySync.didChange, object: self) }
+        if serversChanged { NotificationCenter.default.post(name: SSHServerSync.didChange, object: self) }
     }
 
     private func saveCloudSessionLocked(_ snapshot: ClusterSessionSnapshot) -> Bool {

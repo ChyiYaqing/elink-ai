@@ -34,6 +34,7 @@ final class CloudAccount: ObservableObject {
     @Published private(set) var sessionSyncWarning: String?
     @Published private(set) var historySyncEnabled = false
     @Published private(set) var historySyncWarning: String?
+    @Published private(set) var serverSyncEnabled = false
     @Published private(set) var syncErrorMessage: String?
     @Published private(set) var accountErrorMessage: String?
     @Published private(set) var devices: [CloudDevice] = []
@@ -75,6 +76,7 @@ final class CloudAccount: ObservableObject {
         identity = credentials.cloud
         sessionSyncEnabled = credentials.cloud?.session != nil && store.cloudSessionSyncEnabled
         historySyncEnabled = credentials.cloud?.session != nil && store.cloudHistorySyncEnabled
+        serverSyncEnabled = credentials.cloud?.session != nil && store.cloudServerSyncEnabled
         deviceID = credentials.nodeID
         deviceName = String(credentials.nodeName.unicodeScalars.prefix(64))
         if sessionSyncEnabled { remoteSessions = store.cloudSessions() }
@@ -137,6 +139,7 @@ final class CloudAccount: ObservableObject {
         localSessions = nil
         identity = next
         historySyncEnabled = signedIn && store.cloudHistorySyncEnabled
+        serverSyncEnabled = signedIn && store.cloudServerSyncEnabled
         historySyncWarning = nil
         sessionSyncEnabled = signedIn && store.cloudSessionSyncEnabled
         sessionSyncWarning = nil
@@ -300,6 +303,24 @@ final class CloudAccount: ObservableObject {
         } catch {
             handle(error)
         }
+    }
+
+    @MainActor
+    func setServerSyncEnabled(_ enabled: Bool) {
+        guard signedIn, enabled != serverSyncEnabled, checkIdentity() else { return }
+        do {
+            try store.setCloudServerSyncEnabled(enabled)
+            serverSyncEnabled = enabled
+            usageChanged()
+        } catch {
+            handle(error)
+        }
+    }
+
+    /// 在本机新增、修改或删除了服务器
+    @MainActor
+    func serversChanged() {
+        if serverSyncEnabled { usageChanged(quiet: true) }
     }
 
     @MainActor @discardableResult
