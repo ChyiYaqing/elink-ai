@@ -5,7 +5,10 @@ import zlib
 
 enum HistorySync {
     static let stream = "history"
+    /// 每段正文压缩前的字节数。各段独立压缩，追加消息不影响前面的段。
     static let chunkSize = 45_000
+    /// 无法压缩的内容会略微变长，加密后仍要放得进一条 64 KiB 的云端记录。
+    static let chunkLimit = 45_100
     static let didChange = Notification.Name("ElinkHistorySyncDidChange")
     private static let log = Logger(subsystem: "local.elink-ai.bridge", category: "history-sync")
 
@@ -16,28 +19,50 @@ enum HistorySync {
             PRIMARY KEY (owner, provider, session_id)
         );
         CREATE INDEX IF NOT EXISTS history_uploads_session ON history_uploads(provider, session_id);
-        CREATE TABLE IF NOT EXISTS history_chunks (
+        CREATE TABLE IF NOT EXISTS history_sent (
+            owner TEXT NOT NULL, provider TEXT NOT NULL, session_id TEXT NOT NULL,
+            chunk INTEGER NOT NULL, revision INTEGER NOT NULL, hash BLOB NOT NULL,
+            PRIMARY KEY (owner, provider, session_id, chunk)
+        );
+        CREATE TABLE IF NOT EXISTS history_parts (
             node_id TEXT NOT NULL, provider TEXT NOT NULL, session_id TEXT NOT NULL,
-            chunk INTEGER NOT NULL, count INTEGER NOT NULL, revision INTEGER NOT NULL, data BLOB NOT NULL,
+            chunk INTEGER NOT NULL, revision INTEGER NOT NULL, data BLOB NOT NULL,
             PRIMARY KEY (node_id, provider, session_id, chunk)
         );
         """
 
+    /// 旧版把整个会话压缩后再切块，新版读不了。重传全部会话并从头拉取，补回升级前跳过的新格式记录。
+    static func migrate(_ db: OpaquePointer) throws {
+        _ = try HistorySQLite.transaction(db) {
+            guard try !HistorySQLite.query(db, "SELECT 1 FROM sqlite_master WHERE name = 'history_chunks'", [], { _ in true })
+                .isEmpty else { return }
+            try HistorySQLite.execute(db, """
+                UPDATE history_uploads SET synced = 0;
+                UPDATE usage_metadata SET value = '0' WHERE key = 'cloud_cursor';
+                DROP TABLE history_chunks;
+                """)
+        }
+    }
+
+    /// 第 0 块是头，其余各块依次是正文的一段。空块表示已删除。
     struct Chunk: Codable {
         let nodeID: String
         let provider: String
         let sessionID: String
         let index: Int
-        let count: Int
         let revision: Int64
-        let data: Data
+        let part: Data
 
         var valid: Bool {
-            index >= 0 && revision > 0
-                && ([nodeID, provider, sessionID].allSatisfy { !$0.isEmpty && !$0.utf8.contains(0) })
-                && (count == 0 ? data.isEmpty : (index < count && !data.isEmpty && data.count <= chunkSize
-                    && (index == count - 1 || data.count == chunkSize)))
+            index >= 0 && revision > 0 && part.count <= chunkLimit
+                && [nodeID, provider, sessionID].allSatisfy { !$0.isEmpty && !$0.utf8.contains(0) }
         }
+    }
+
+    /// 列出正文各段的版本。接收端凑齐这些版本才更新会话，不会混用新旧两版的段。
+    struct Head: Codable {
+        let body: Body
+        let parts: [Int64]
     }
 
     struct Body: Codable {
@@ -46,6 +71,12 @@ enum HistorySync {
             let role: HistoryMessage.Role
             let sentAt: Double?
             let text: String
+
+            /// 字符串相等会忽略组合字符的不同写法，这里要求逐字节一致。
+            func isIdentical(to other: Self) -> Bool {
+                seq == other.seq && role == other.role && sentAt == other.sentAt
+                    && text.utf8.elementsEqual(other.text.utf8)
+            }
         }
 
         let title: String
@@ -84,7 +115,12 @@ enum HistorySync {
                 SELECT \(HistoryArchive.sessionColumns) FROM history_sessions s
                 WHERE node_id = ? AND provider = ? AND session_id = ?
                 """, key.bindings, Self.init).first else { return nil }
-            body.messages = try HistorySQLite.query(db, """
+            body.messages = try messages(db, key: key)
+            return body
+        }
+
+        static func messages(_ db: OpaquePointer, key: HistoryKey) throws -> [Message] {
+            try HistorySQLite.query(db, """
                 SELECT seq, role, sent_at, text FROM history_messages
                 WHERE node_id = ? AND provider = ? AND session_id = ? ORDER BY seq
                 """, key.bindings) { row in
@@ -93,7 +129,6 @@ enum HistorySync {
                 return Message(seq: Int(row.integer(0)), role: role,
                                sentAt: row.isNull(2) ? nil : row.real(2), text: text)
             }
-            return body
         }
 
         var valid: Bool {
@@ -112,7 +147,7 @@ enum HistorySync {
 
     static func clearRemote(_ db: OpaquePointer, localID: String) throws -> Bool {
         var changed = false
-        for table in ["history_messages", "history_sessions", "history_chunks"] {
+        for table in ["history_messages", "history_sessions", "history_parts"] {
             try HistorySQLite.run(db, "DELETE FROM \(table) WHERE node_id != ?", [.text(localID)])
             changed = changed || sqlite3_changes(db) > 0
         }
@@ -124,58 +159,61 @@ enum HistorySync {
     }
 
     static func apply(_ chunks: [Chunk], to db: OpaquePointer, localID: String) throws -> Bool {
+        let scope = "node_id = ? AND provider = ? AND session_id = ?"
         var changed = false
+        var updated = Set<HistoryKey>()
         for chunk in chunks where chunk.nodeID != localID {
             guard let provider = HistoryProvider(rawValue: chunk.provider) else {
                 skipRecord()
                 continue
             }
             let key = HistoryKey(nodeID: chunk.nodeID, provider: provider, sessionID: chunk.sessionID)
-            if try apply(chunk, key: key, to: db) { changed = true }
+            if !chunk.part.isEmpty {
+                try HistorySQLite.run(db, """
+                    INSERT INTO history_parts (node_id, provider, session_id, chunk, revision, data)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(node_id, provider, session_id, chunk) DO UPDATE SET
+                        revision = excluded.revision, data = excluded.data
+                    WHERE excluded.revision > revision
+                    """, key.bindings + [.integer(Int64(chunk.index)), .integer(chunk.revision), .blob(chunk.part)])
+                if sqlite3_changes(db) > 0 { updated.insert(key) }
+            } else if chunk.index == 0 {
+                try HistoryArchive.delete(db, key: key)
+                try HistorySQLite.run(db, "DELETE FROM history_parts WHERE \(scope) AND revision <= ?",
+                                      key.bindings + [.integer(chunk.revision)])
+                changed = true
+            } else {
+                try HistorySQLite.run(db, "DELETE FROM history_parts WHERE \(scope) AND chunk = ? AND revision <= ?",
+                                      key.bindings + [.integer(Int64(chunk.index)), .integer(chunk.revision)])
+            }
         }
+        for key in updated where try assemble(key, in: db) { changed = true }
         return changed
     }
 
-    private static func apply(_ chunk: Chunk, key: HistoryKey, to db: OpaquePointer) throws -> Bool {
+    private static func assemble(_ key: HistoryKey, in db: OpaquePointer) throws -> Bool {
         let scope = "node_id = ? AND provider = ? AND session_id = ?"
-        if chunk.count == 0 {
-            guard chunk.index == 0 else { return false }
-            try HistoryArchive.delete(db, key: key)
-            try HistorySQLite.run(db, "DELETE FROM history_chunks WHERE \(scope) AND revision <= ?",
-                                  key.bindings + [.integer(chunk.revision)])
-            return true
+        guard let packed = try HistorySQLite.query(db, "SELECT data FROM history_parts WHERE \(scope) AND chunk = 0",
+                                                   key.bindings, { $0.blob(0) }).first else { return false }
+        guard let data = inflate(packed), let head = try? JSONDecoder().decode(Head.self, from: data) else {
+            skipRecord()
+            return false
         }
-
-        let version = try HistorySQLite.query(db, """
-            SELECT revision, count FROM history_chunks WHERE \(scope) LIMIT 1
-            """, key.bindings) { ($0.integer(0), Int($0.integer(1))) }.first
-        if let (revision, count) = version {
-            if revision > chunk.revision { return false }
-            if revision == chunk.revision && count != chunk.count {
-                skipRecord()
-                return false
-            }
-            if revision < chunk.revision {
-                try HistorySQLite.run(db, "DELETE FROM history_chunks WHERE \(scope)", key.bindings)
-            }
-        }
-
-        try HistorySQLite.run(db, """
-            INSERT OR REPLACE INTO history_chunks (node_id, provider, session_id, chunk, count, revision, data)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
-            """, key.bindings + [.integer(Int64(chunk.index)), .integer(Int64(chunk.count)),
-                                 .integer(chunk.revision), .blob(chunk.data)])
-        let received = try HistorySQLite.query(db, "SELECT count(*) FROM history_chunks WHERE \(scope)",
-                                               key.bindings) { Int($0.integer(0)) }.first
-        guard received == chunk.count else { return false }
+        let range = key.bindings + [.integer(Int64(head.parts.count))]
+        let revisions = try HistorySQLite.query(db, """
+            SELECT revision FROM history_parts WHERE \(scope) AND chunk BETWEEN 1 AND ? ORDER BY chunk
+            """, range) { $0.integer(0) }
+        guard revisions == head.parts else { return false }
         let parts = try HistorySQLite.query(db, """
-            SELECT data FROM history_chunks WHERE \(scope) ORDER BY chunk
-            """, key.bindings) { $0.blob(0) }
-        var compressed = Data()
-        for part in parts { compressed.append(part) }
-        try HistorySQLite.run(db, "DELETE FROM history_chunks WHERE \(scope)", key.bindings)
-        guard let data = inflate(compressed), let body = try? JSONDecoder().decode(Body.self, from: data),
-              body.valid else {
+            SELECT data FROM history_parts WHERE \(scope) AND chunk BETWEEN 1 AND ? ORDER BY chunk
+            """, range) { inflate($0.blob(0)) }
+        var body = head.body
+        guard let messages = decodeMessages(parts) else {
+            skipRecord()
+            return false
+        }
+        body.messages = messages
+        guard body.valid else {
             skipRecord()
             return false
         }
@@ -183,8 +221,30 @@ enum HistorySync {
         return true
     }
 
-    static func compress(_ body: Body) throws -> Data {
-        let data = try JSONEncoder().encode(body)
+    /// 每条消息编码后加一个逗号，追加消息只会在末尾增加字节。键的顺序必须固定，否则没变的段也会重传。
+    static func encodeMessages(_ messages: [Body.Message]) throws -> Data {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        var data = Data()
+        for message in messages {
+            data.append(try encoder.encode(message))
+            data.append(UInt8(ascii: ","))
+        }
+        return data
+    }
+
+    private static func decodeMessages(_ parts: [Data?]) -> [Body.Message]? {
+        var data = Data("[".utf8)
+        for part in parts {
+            guard let part else { return nil }
+            data.append(part)
+        }
+        if data.count > 1 { data.removeLast() }
+        data.append(UInt8(ascii: "]"))
+        return try? JSONDecoder().decode([Body.Message].self, from: data)
+    }
+
+    static func compress(_ data: Data) throws -> Data {
         var length = compressBound(uLong(data.count))
         var compressed = Data(count: Int(length))
         let status = compressed.withUnsafeMutableBytes { output in
@@ -225,16 +285,7 @@ enum HistorySync {
 extension HistorySync {
     final class Transfer {
         private let lock = NSLock()
-        private var pending: (epoch: Int, progress: Progress)?
         private var retryByOwner: [String: ContinuousClock.Instant] = [:]
-
-        func progress(ifEpoch epoch: Int) -> Progress? {
-            lock.holding { pending?.epoch == epoch ? pending?.progress : nil }
-        }
-
-        func advance(_ progress: Progress?, epoch: Int) {
-            lock.holding { pending = progress.map { (epoch, $0) } }
-        }
 
         func isCoolingDown(owner: String) -> Bool {
             lock.holding { retryByOwner[owner].map { $0 > ContinuousClock.now } ?? false }
@@ -249,20 +300,16 @@ extension HistorySync {
         let owner: String
         let key: HistoryKey
         let revision: Int64
+        /// 云端最多还有多少块。
         let chunks: Int
-    }
-
-    struct Progress {
-        let ack: Ack
-        let compressed: Data?
-        let next: Int
+        let complete: Bool
+        var sent: [(index: Int, hash: Data)] = []
     }
 
     struct Upload {
         var acknowledged: [Ack] = []
         /// 本批各会话的版本，以及发送前云端可能已有的块数。整批被拒绝时用来恢复。
         var previous: [Ack] = []
-        var progress: Progress?
         var more = false
     }
 
@@ -296,7 +343,7 @@ extension HistorySync {
     }
 
     static func prepare(_ db: OpaquePointer, owner: String, localID: String, enabled: Bool,
-                        allowUpload: Bool, continuing: Progress?, append: (Chunk) throws -> Bool) throws -> Upload {
+                        allowUpload: Bool, append: (Chunk) throws -> Bool) throws -> Upload {
         // 只取一批所能容纳的会话数，再多取一条判断是否需要下一轮。
         let limit: Int64 = 257
         let now = Date().timeIntervalSince1970
@@ -305,22 +352,16 @@ extension HistorySync {
             SELECT s.provider, s.session_id, coalesce(u.chunks, 0), coalesce(u.revision, 0), 0
             FROM history_sessions s
             LEFT JOIN history_uploads u ON u.owner = ? AND u.provider = s.provider AND u.session_id = s.session_id
-            WHERE s.node_id = ? AND coalesce(u.synced, 0) = 0 AND s.updated_at < ?
+            WHERE s.node_id = ? AND coalesce(u.synced, 0) = 0
             ORDER BY s.updated_at DESC, s.provider, s.session_id LIMIT ?
-            """, [.text(owner), .text(localID), .real(now - 300), .integer(limit)]) {
+            """, [.text(owner), .text(localID), .integer(limit)]) {
                 candidate($0, localID: localID)
             }.compactMap { $0 } : []
 
         let clearing = !clears.isEmpty
-        var candidates = clearing ? clears : uploads
+        let candidates = clearing ? clears : uploads
         var result = Upload()
         if clearing && !uploads.isEmpty { result.more = true }
-        if let continuing, continuing.ack.owner == owner, (continuing.compressed == nil) == clearing,
-           let index = candidates.firstIndex(where: { $0.key == continuing.ack.key && $0.revision == continuing.ack.revision }) {
-            let pending = candidates.remove(at: index)
-            candidates.insert(pending, at: 0)
-        }
-
         for candidate in candidates {
             // 确认存在的副本单独成批，只会腾出空间。未知的块可能是新增，配额满时会让整批被拒绝。
             if clearing, candidate.synced != candidates[0].synced {
@@ -328,55 +369,74 @@ extension HistorySync {
                 break
             }
             let key = candidate.key
-            let compressed: Data?
-            let revision: Int64
-            let start: Int
-            if let continuing, continuing.ack.owner == owner, continuing.ack.key == key,
-               continuing.ack.revision == candidate.revision, (continuing.compressed == nil) == clearing {
-                compressed = continuing.compressed
-                revision = candidate.revision
-                start = continuing.next
-            } else {
-                if clearing {
-                    compressed = nil
-                } else {
-                    guard let body = try Body.read(db, key: key) else { continue }
-                    compressed = try compress(body)
-                }
-                revision = max(candidate.revision + 1, Int64(now * 1000))
-                start = 0
+            let session: [HistorySQLite.Value] = [.text(owner), .text(key.provider.rawValue), .text(key.sessionID)]
+            let revision = max(candidate.revision + 1, Int64(now * 1000))
+            var sending: [Int] = []
+            var hashes: [(index: Int, hash: Data)] = []
+            func send(_ index: Int, _ part: Data) throws -> Bool {
+                guard try append(Chunk(nodeID: localID, provider: key.provider.rawValue, sessionID: key.sessionID,
+                                       index: index, revision: revision, part: part)) else { return false }
+                sending.append(index)
+                return true
             }
 
-            let count = compressed.map { ($0.count + chunkSize - 1) / chunkSize } ?? 0
-            let ack = Ack(owner: owner, key: key, revision: revision, chunks: count)
-            let end = max(candidate.chunks, count)
-            var next = start
-            while next < end {
-                let data: Data
-                if let compressed, next < count {
-                    let offset = next * chunkSize
-                    data = compressed.subdata(in: offset..<min(offset + chunkSize, compressed.count))
-                } else {
-                    data = Data()
+            var complete = true
+            var count = 0
+            if !clearing {
+                guard var body = try Body.read(db, key: key) else { continue }
+                let data = try encodeMessages(body.messages)
+                body.messages = []
+                let known = Dictionary(uniqueKeysWithValues: try HistorySQLite.query(db, """
+                    SELECT chunk, revision, hash FROM history_sent WHERE owner = ? AND provider = ? AND session_id = ?
+                    """, session) { (Int($0.integer(0)), (revision: $0.integer(1), hash: $0.blob(2))) })
+                var parts: [Int64] = []
+                for offset in stride(from: 0, to: data.count, by: chunkSize) {
+                    let index = parts.count + 1
+                    let slice = data.subdata(in: offset..<min(offset + chunkSize, data.count))
+                    let hash = ClusterCrypto.sha256(slice)
+                    if let sent = known[index], sent.hash == hash {
+                        parts.append(sent.revision)
+                    } else if try send(index, compress(slice)) {
+                        parts.append(revision)
+                        hashes.append((index, hash))
+                    } else {
+                        complete = false
+                        break
+                    }
                 }
-                let chunk = Chunk(nodeID: localID, provider: key.provider.rawValue, sessionID: key.sessionID,
-                                  index: next, count: next < count ? count : 0, revision: revision, data: data)
-                guard try append(chunk) else { break }
-                next += 1
+                // 头最后发送。接收端收到它时，它列出的各段都已在云端。
+                if complete {
+                    count = parts.count + 1
+                    complete = try send(0, compress(JSONEncoder().encode(Head(body: body, parts: parts))))
+                }
             }
-            if next > start {
+            let chunks = max(candidate.chunks, (sending.max() ?? -1) + 1)
+            // 从末尾往前删，中断后剩下的块仍是连续的。
+            var remaining = chunks
+            while complete, remaining > count {
+                complete = try send(remaining - 1, Data())
+                if complete { remaining -= 1 }
+            }
+
+            if !sending.isEmpty {
+                // 发出后到收到回复前，云端可能是新旧任一版，不能再当作已知内容。
+                for index in sending {
+                    try HistorySQLite.run(db, """
+                        DELETE FROM history_sent WHERE owner = ? AND provider = ? AND session_id = ? AND chunk = ?
+                        """, session + [.integer(Int64(index))])
+                }
                 try HistorySQLite.run(db, """
                     INSERT INTO history_uploads (owner, provider, session_id, chunks, revision, synced)
                     VALUES (?, ?, ?, ?, ?, 0)
                     ON CONFLICT(owner, provider, session_id) DO UPDATE SET
                         chunks = excluded.chunks, revision = excluded.revision, synced = 0
-                    """, uploadKey(ack) + [.integer(Int64(max(candidate.chunks, next))), .integer(revision)])
-                result.previous.append(Ack(owner: owner, key: key, revision: revision, chunks: candidate.chunks))
+                    """, session + [.integer(Int64(chunks)), .integer(revision)])
+                result.previous.append(Ack(owner: owner, key: key, revision: revision, chunks: candidate.chunks,
+                                           complete: false))
+                result.acknowledged.append(Ack(owner: owner, key: key, revision: revision, chunks: remaining,
+                                               complete: complete && !clearing, sent: hashes))
             }
-            if next == end {
-                result.acknowledged.append(ack)
-            } else {
-                if next > 0 { result.progress = Progress(ack: ack, compressed: compressed, next: next) }
+            guard complete else {
                 result.more = true
                 break
             }
@@ -385,19 +445,27 @@ extension HistorySync {
     }
 
     static func acknowledge(_ acks: [Ack], in db: OpaquePointer) throws {
-        // 清空后仍保留版本。服务端留有同版本的空标记，时钟回拨时新正文也必须更高。
-        for ack in acks { try setChunks(ack, synced: ack.chunks > 0, in: db) }
+        for ack in acks {
+            for part in ack.sent {
+                try HistorySQLite.run(db, """
+                    INSERT OR REPLACE INTO history_sent (owner, provider, session_id, chunk, revision, hash)
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """, uploadKey(ack) + [.integer(Int64(part.index)), .integer(ack.revision), .blob(part.hash)])
+            }
+            // 清空后仍保留版本。服务端留有同版本的空标记，时钟回拨时新正文也必须更高。
+            try setChunks(ack, in: db)
+        }
     }
 
     static func restore(_ previous: [Ack], in db: OpaquePointer) throws {
-        for state in previous { try setChunks(state, synced: false, in: db) }
+        for state in previous { try setChunks(state, in: db) }
     }
 
-    private static func setChunks(_ ack: Ack, synced: Bool, in db: OpaquePointer) throws {
+    private static func setChunks(_ ack: Ack, in db: OpaquePointer) throws {
         try HistorySQLite.run(db, """
             UPDATE history_uploads SET synced = ?, chunks = ?
             WHERE owner = ? AND provider = ? AND session_id = ? AND revision = ?
-            """, [.integer(synced ? 1 : 0), .integer(Int64(ack.chunks))] + uploadKey(ack) + [.integer(ack.revision)])
+            """, [.integer(ack.complete ? 1 : 0), .integer(Int64(ack.chunks))] + uploadKey(ack) + [.integer(ack.revision)])
     }
 
     private static func uploadKey(_ ack: Ack) -> [HistorySQLite.Value] {

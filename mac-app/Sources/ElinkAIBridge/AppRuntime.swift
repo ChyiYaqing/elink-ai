@@ -34,6 +34,7 @@ final class AppRuntime {
     private var sessionPollGeneration = 0
     private var actionInFlight = false
     private var loadingSessions = false
+    private var sessionActivity: [String: Date]?
 
     struct Hooks {
         var readClaudeToken: () throws -> String? = { try ElinkClaudeTokenStore.shared.token() }
@@ -232,6 +233,11 @@ final class AppRuntime {
     }
 
     private func observeFeedback() {
+        historyScanner?.scanResults.filter { ($0?.writes ?? 0) > 0 }.receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let cloud = self?.cluster.cloud, cloud.historySyncEnabled else { return }
+                Task { @MainActor in cloud.sessionsChanged() }
+            }.store(in: &feedbackChanges)
         cluster.cloud.$sessionSyncEnabled.dropFirst().sink { [weak self] enabled in
             if !enabled { self?.model.agentSessions.removeAll { $0.isRemote } }
         }.store(in: &feedbackChanges)
@@ -643,6 +649,7 @@ final class AppRuntime {
         syncDeviceHostIfNeeded()
         hooks.reloadSnapshot(self)
         reloadAgentSessions()
+        Task { @MainActor [cloud = cluster.cloud] in cloud.refreshIfStale() }
         model.natObservation = link.observation
         model.natUnavailable = link.unavailable
         guard model.deviceConnectionEnabled else { return }
@@ -739,6 +746,12 @@ final class AppRuntime {
             self.status.updateSessions(sessions)
             let cloud = self.cluster.cloud
             if account == self.accountGeneration && cloud.sessionSyncEnabled { cloud.localSessions = sessions }
+            let activity = Dictionary(sessions.map { ($0.id, $0.effectiveLastModified) }, uniquingKeysWith: max)
+            if activity != self.sessionActivity {
+                self.sessionActivity = activity
+                self.historyScanner?.scanSoon()
+                Task { @MainActor in cloud.sessionsChanged() }
+            }
             let remote = ClusterSessionSnapshot.roots(cloud.remoteSessions)
             withAnimation(.easeOut(duration: 0.2)) {
                 self.model.agentSessions = remote.isEmpty ? sessions

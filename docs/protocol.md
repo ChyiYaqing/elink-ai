@@ -249,16 +249,24 @@ observation time and an optional session with recent conversation entries.
 Each sealed slot is at most 32 KiB.
 
 A history chunk carries `nodeID`, `provider`, `sessionID`, zero-based `index`,
-`count`, `revision` and Base64 `data`. Encode the entire conversation as JSON
-with `title`, optional `projectDirectory` and `model`, `startedAt`, `updatedAt`,
-optional `continuedFrom` (`nodeID` and `sessionID`), and `messages` (each with
-`seq`, `role`, optional `sentAt` and `text`). Use IEEE 754 Double Unix seconds
-and preserve message text bytes. Compress the JSON as a zlib stream and split it
-into 45,000-byte chunks, using the same revision and count for all content chunks.
-An empty `data` with `count: 0` clears that index. Clearing index zero deletes the
-conversation. Clearing only surplus indices after a shorter upload preserves it.
-A receiving Mac applies the conversation once every index for one revision is
-present. It skips invalid history records without rejecting other streams.
+`revision` and Base64 `part`, which holds one zlib stream. An empty `part`
+clears that index. Clearing index zero deletes the conversation.
+
+Index zero is the head: JSON with `body` and `parts`. `body` has `title`,
+optional `projectDirectory` and `model`, `startedAt`, `updatedAt`, optional
+`continuedFrom` (`nodeID` and `sessionID`) and an empty `messages` array.
+`parts` lists the revision of each content chunk, starting with index one.
+
+For the content, encode each message (`seq`, `role`, optional `sentAt` and
+`text`) as JSON with sorted keys, append a comma to each, and concatenate them.
+Split the result every 45,000 bytes and compress each piece separately. Use IEEE
+754 Double Unix seconds and preserve message text bytes. Appending a message
+then changes only the last content chunk and the head. Upload changed content
+chunks first and the head after them. Unchanged chunks keep their revision.
+
+A receiving Mac keeps the chunks and applies the conversation once the stored
+revisions match the head’s `parts`. It skips invalid history records without
+rejecting other streams.
 
 Dates use Unix seconds with fractional precision. After decryption, recompute
 the record ID and revision from the payload before applying the page.

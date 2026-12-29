@@ -76,7 +76,7 @@ records(account_id, record_id, revision, sealed, seq, stream, PRIMARY KEY(accoun
 
 `/v1/sync` 为所有流共用账户内递增的 `seq`，同一记录的 `revision` 更大时才更新。客户端只保存一个 `cursor`，中断后重试不会产生重复。拉取始终包含未标记记录，标记记录先按 `streams` 订阅过滤，再分页。请求带 `streams` 时，响应包含 `supported_streams: ["sessions","history"]`。`/v1/sync/streams` 是同一处理器的别名，用于上传带流标记的记录。
 
-客户端每 30 秒同步一次，本地数据变化后 2 秒内补一次。在线判定仍为 90 秒。
+客户端每 30 秒同步一次，本地用量变化后 2 秒内补一次。开启会话或历史同步时，会话有新内容后约 2 至 5 秒上传，打开界面时每 5 秒左右取一次。在线判定仍为 90 秒。
 
 ### 忘记密码
 

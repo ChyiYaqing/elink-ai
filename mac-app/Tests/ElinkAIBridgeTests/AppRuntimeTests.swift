@@ -357,6 +357,39 @@ final class AppRuntimeTests: XCTestCase {
     }
 
     @MainActor
+    func testNewSessionActivitySyncsSoonWithoutShowingProgress() async throws {
+        enableSessionsForTest()
+        let account = CloudSession(email: "test@example.com", token: "test", secret: .generate(timezone: "UTC"))
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [CloudAPIStub.self]
+        CloudAPIStub.handler = { _ in
+            (200, #"{"records":[],"cursor":0,"has_more":false,"supported_streams":["sessions","history"]}"#)
+        }
+        defer { CloudAPIStub.handler = nil }
+        var current = [session("before")]
+        let runtime = try makeRuntime(cloud: .active(account), cloudAPI: CloudAPI(session: URLSession(configuration: config))) {
+            $0.pollSessions = { _, completion in completion(current) }
+        }
+        let cloud = runtime.cluster.cloud
+        cloud.setSessionSyncEnabled(true)
+        @MainActor func synced(after date: Date?) async throws -> Date? {
+            for _ in 0..<100 where cloud.lastSync == date { try await Task.sleep(nanoseconds: 100_000_000) }
+            return cloud.lastSync
+        }
+        let first = try await synced(after: nil)
+        XCTAssertNotNil(first)
+
+        var shown = false
+        let observer = cloud.$syncing.sink { shown = shown || $0 }
+        defer { observer.cancel() }
+        current = [session("before"), session("after")]
+        runtime.startBackgroundSessionPolling()
+        let second = try await synced(after: first)
+        XCTAssertNotEqual(second, first)
+        XCTAssertFalse(shown)
+    }
+
+    @MainActor
     func testCloudSessionsMergeOnlyInUIAndDisappearOnLogout() async throws {
         enableSessionsForTest()
         let account = CloudSession(email: "test@example.com", token: "test", secret: .generate(timezone: "UTC"))

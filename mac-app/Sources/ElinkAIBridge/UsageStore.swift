@@ -239,6 +239,7 @@ final class UsageStore {
                 do {
                     try HistorySQLite.execute(db, HistoryArchive.schema + HistorySync.schema)
                     try HistoryArchive.invalidateOldExtraction(in: db)
+                    try HistorySync.migrate(db)
                 } catch {
                     Log.error("history tables setup failed", category: "storage")
                 }
@@ -1990,6 +1991,7 @@ final class UsageStore {
         DELETE FROM cloud_ack;
         DELETE FROM cloud_live;
         DELETE FROM cloud_sessions;
+        DELETE FROM history_sent;
         UPDATE history_uploads SET synced = 0;
         """
         return clearRemoteHistoryLocked(rewind: false)
@@ -2067,15 +2069,15 @@ final class UsageStore {
         }
     }
 
-    func prepareHistory(owner: String, enabled: Bool, allowUpload: Bool, continuing: HistorySync.Progress?,
-                        ifEpoch epoch: Int, append: (HistorySync.Chunk) throws -> Bool) throws -> HistorySync.Upload {
+    func prepareHistory(owner: String, enabled: Bool, allowUpload: Bool, ifEpoch epoch: Int,
+                        append: (HistorySync.Chunk) throws -> Bool) throws -> HistorySync.Upload {
         try queue.sync {
             guard let db, epoch == clusterDataEpochValue, let node = clusterNodeID else { throw Self.cloudStoreError }
             var upload = HistorySync.Upload()
             _ = try HistorySQLite.transaction(db) {
                 guard currentGenerationLocked() else { throw Self.cloudStoreError }
                 upload = try HistorySync.prepare(db, owner: owner, localID: node, enabled: enabled,
-                                                 allowUpload: allowUpload, continuing: continuing, append: append)
+                                                 allowUpload: allowUpload, append: append)
             }
             return upload
         }

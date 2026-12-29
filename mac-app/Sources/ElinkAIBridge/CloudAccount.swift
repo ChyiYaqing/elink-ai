@@ -49,6 +49,8 @@ final class CloudAccount: ObservableObject {
     }
 
     static let syncInterval: TimeInterval = 30
+    /// 会话有新内容或正打开界面时，最快隔多久同步一次。
+    static let liveInterval: TimeInterval = 5
     // 首次扫描返回前不写槽位。空数组表示本机已没有可同步的会话。
     var localSessions: [AgentSession]?
     private(set) var remoteSessions: [ClusterSessionSnapshot] = []
@@ -61,6 +63,8 @@ final class CloudAccount: ObservableObject {
     private var periodic: Task<Void, Never>?
     private var pending: Task<Void, Never>?
     private var syncRequested = false
+    private var inFlight = false
+    private var lastAttempt = Date.distantPast
     private let historyTransfer = HistorySync.Transfer()
     private var accountOperationID = 0
 
@@ -93,14 +97,35 @@ final class CloudAccount: ObservableObject {
     }
 
     @MainActor
-    func usageChanged() {
+    func usageChanged(quiet: Bool = false) {
         guard signedIn, pending == nil else { return }
         pending = Task { [weak self] in
             do { try await Task.sleep(nanoseconds: 2_000_000_000) }
             catch { return }
             self?.pending = nil
-            await self?.syncNow()
+            await self?.syncNow(quiet: quiet)
         }
+    }
+
+    /// 本机会话有新内容。聊天时会频繁发生，所以限频，也不显示“同步中”。
+    @MainActor
+    func sessionsChanged() {
+        guard sessionSyncEnabled || historySyncEnabled, signedIn, pending == nil else { return }
+        let wait = max(2, Self.liveInterval + lastAttempt.timeIntervalSinceNow)
+        pending = Task { [weak self] in
+            do { try await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000)) }
+            catch { return }
+            self?.pending = nil
+            await self?.syncNow(quiet: true)
+        }
+    }
+
+    /// 界面打开时更快取回其他设备的会话。出错后交给 30 秒一次的定时同步重试。
+    @MainActor
+    func refreshIfStale() {
+        guard sessionSyncEnabled || historySyncEnabled, signedIn, !inFlight, syncErrorMessage == nil,
+              -lastAttempt.timeIntervalSinceNow >= Self.liveInterval else { return }
+        Task { [weak self] in await self?.syncNow(quiet: true) }
     }
 
     @MainActor
@@ -277,19 +302,22 @@ final class CloudAccount: ObservableObject {
     }
 
     @MainActor @discardableResult
-    func syncNow() async -> Bool {
+    func syncNow(quiet: Bool = false) async -> Bool {
         guard let session = identity?.session, let manager, checkIdentity(sync: true) else { return false }
-        guard !syncing else {
+        if !quiet { syncing = true }
+        guard !inFlight else {
             syncRequested = true
             return false
         }
-        syncing = true
+        inFlight = true
+        lastAttempt = Date()
         let epoch = store.clusterDataEpoch()
         defer {
-            syncing = false
+            inFlight = false
+            if syncing { syncing = false }
             if syncRequested {
                 syncRequested = false
-                usageChanged()
+                usageChanged(quiet: true)
             }
         }
         do {
@@ -312,7 +340,7 @@ final class CloudAccount: ObservableObject {
             } else {
                 historySyncWarning = nil
             }
-            if updates.historyMore { usageChanged() }
+            if updates.historyMore { usageChanged(quiet: true) }
             lastSync = Date()
             setError(nil, sync: true)
         } catch {

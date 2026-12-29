@@ -15,6 +15,9 @@ final class HistoryScanner {
     private let nodeID: String
     private let queue = DispatchQueue(label: "elink.history-scan", qos: .background)
     private var timer: DispatchSourceTimer?
+    private var scanRequested = false
+    private var nextRequestedScan = ContinuousClock.now
+    private var liveInterval = Duration.seconds(10)
     private var cloudChanges: AnyCancellable?
     private var codexIndex: CodexIndex?
     private var attemptedContinuations: [HistoryKey: HistoryOrigin] = [:]
@@ -30,27 +33,46 @@ final class HistoryScanner {
 
     deinit { timer?.cancel() }
 
-    func start(interval: TimeInterval = 300) {
+    func start(interval: TimeInterval = 300, liveInterval: Duration = .seconds(10)) {
         queue.async { [weak self] in
             guard let self, self.timer == nil else { return }
+            self.liveInterval = liveInterval
             let timer = DispatchSource.makeTimerSource(queue: self.queue)
             timer.schedule(deadline: .now(), repeating: interval, leeway: .seconds(15))
-            timer.setEventHandler { [weak self] in
-                guard let self else { return }
-                do {
-                    let result = try self.scanOnQueue()
-                    self.scans.send(result)
-                    if result.failedSources > 0 {
-                        Log.warning("history scan will retry \(result.failedSources) sources", category: "storage")
-                    }
-                } catch {
-                    self.scans.send(HistoryScanResult(failedSources: 1))
-                    Log.warning("history scan failed", category: "storage")
-                }
-            }
+            timer.setEventHandler { [weak self] in self?.runScan() }
             self.timer = timer
             timer.resume()
         }
+    }
+
+    /// 会话有新内容时提前扫描，不等下一轮定时扫描。
+    func scanSoon() {
+        queue.async { [weak self] in
+            guard let self, self.timer != nil, !self.scanRequested else { return }
+            self.scanRequested = true
+            let wait = max(.seconds(2), ContinuousClock.now.duration(to: self.nextRequestedScan))
+            self.queue.asyncAfter(deadline: .now() + .milliseconds(Int(wait / .milliseconds(1)))) { [weak self] in
+                self?.scanRequested = false
+                self?.runScan()
+            }
+        }
+    }
+
+    private func runScan() {
+        let start = ContinuousClock.now
+        do {
+            let result = try scanOnQueue()
+            scans.send(result)
+            if result.failedSources > 0 {
+                Log.warning("history scan will retry \(result.failedSources) sources", category: "storage")
+            }
+        } catch {
+            scans.send(HistoryScanResult(failedSources: 1))
+            Log.warning("history scan failed", category: "storage")
+        }
+        // 日志很大、扫描很慢时按耗时拉长间隔，最多占用一个核心的 5%。
+        let end = ContinuousClock.now
+        nextRequestedScan = end + max(liveInterval, start.duration(to: end) * 20)
     }
 
     func scan() throws -> HistoryScanResult {

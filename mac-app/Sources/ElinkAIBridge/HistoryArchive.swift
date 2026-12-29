@@ -378,12 +378,19 @@ struct HistoryArchive {
             """, key.bindings + [.text(body.title), .text(body.projectDirectory), .text(body.model),
                                  .real(body.startedAt), .real(body.updatedAt), .text(origin)])
         guard replaceMessages else { return }
-        try deleteMessages(db, key: key)
+        // 会话多半只在末尾追加。只改写第一处差异之后的消息，免得长会话每次更新都重写全文。
+        let old = try HistorySync.Body.messages(db, key: key)
+        let kept = zip(old, body.messages).prefix { $0.isIdentical(to: $1) }.count
+        if kept < old.count {
+            try HistorySQLite.run(db, """
+                DELETE FROM history_messages WHERE node_id = ? AND provider = ? AND session_id = ? AND seq >= ?
+                """, key.bindings + [.integer(Int64(old[kept].seq))])
+        }
         try HistorySQLite.statement(db, """
             INSERT INTO history_messages (node_id, provider, session_id, seq, role, sent_at, text)
             VALUES (?, ?, ?, ?, ?, ?, ?)
             """) { statement in
-            for message in body.messages {
+            for message in body.messages[kept...] {
                 try HistorySQLite.run(statement, key.bindings + [.integer(Int64(message.seq)),
                     .text(message.role.rawValue), message.sentAt.map(HistorySQLite.Value.real) ?? .null, .text(message.text)])
             }
