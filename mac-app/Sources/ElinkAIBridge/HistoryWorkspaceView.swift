@@ -568,7 +568,14 @@ struct HistoryWorkspaceView: View {
         return nodes.first { $0.nodeID == id }?.name ?? id
     }
 
-    private func deviceSymbol(_ id: String) -> String { id == localID ? "laptopcomputer" : "desktopcomputer" }
+    private func deviceSymbol(_ id: String) -> String { Self.deviceSymbol(name: deviceName(id), local: id == localID) }
+
+    /// 同步数据里没有机型，只能看名称。名称看不出来时，本机按笔记本、其他设备按台式机显示。
+    static func deviceSymbol(name: String, local: Bool) -> String {
+        if name.localizedCaseInsensitiveContains("MacBook") { return "laptopcomputer" }
+        let desktop = ["iMac", "Mac mini", "Mac Studio", "Mac Pro"].contains { name.localizedCaseInsensitiveContains($0) }
+        return local && !desktop ? "laptopcomputer" : "desktopcomputer"
+    }
 
     private func deviceTag(_ id: String) -> some View {
         let name = deviceName(id)

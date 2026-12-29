@@ -120,20 +120,29 @@ struct HistoryFilterPanel: View {
         let matches = matches
         return VStack(alignment: .leading, spacing: 6) {
             heading(tr("项目", "Project"))
-            HistoryProjectSearch(query: $query, theme: theme, up: { move(.up) }, down: { move(.down) },
-                                 submit: {
-                                     // 其他筛选条件变化后，光标所在的项目可能已不在列表里。
-                                     if let project = matches.first(where: { $0.id == cursor }) ?? matches.first {
-                                         toggleProject(project.id)
-                                     }
-                                 },
-                                 close: close, focusChanged: { searchFocused = $0 })
-                .padding(.horizontal, 6).frame(height: 28)
-                .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 7))
-                .overlay {
-                    if searchFocused { RoundedRectangle(cornerRadius: 7).strokeBorder(theme.statusInfo) }
+            HStack(spacing: 6) {
+                Image(systemName: "magnifyingglass").accessibilityHidden(true)
+                HistoryProjectSearch(query: $query, theme: theme, up: { move(.up) }, down: { move(.down) },
+                                     submit: {
+                                         // 其他筛选条件变化后，光标所在的项目可能已不在列表里。
+                                         if let project = matches.first(where: { $0.id == cursor }) ?? matches.first {
+                                             toggleProject(project.id)
+                                         }
+                                     },
+                                     close: close, focusChanged: { searchFocused = $0 })
+                if !query.isEmpty {
+                    Button { query = "" } label: { Image(systemName: "xmark.circle.fill") }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .accessibilityLabel(tr("清空搜索", "Clear search"))
                 }
-                .onChange(of: query) { _ in cursor = nil }
+            }
+            .foregroundStyle(theme.textSecondary)
+            .padding(.horizontal, 7).frame(height: 28)
+            .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 7))
+            .overlay {
+                if searchFocused { RoundedRectangle(cornerRadius: 7).strokeBorder(theme.statusInfo) }
+            }
+            .onChange(of: query) { _ in cursor = nil }
             ScrollViewReader { proxy in
                 ScrollView {
                     LazyVStack(spacing: 2) {
@@ -285,6 +294,9 @@ struct HistoryProjectSearch: NSViewRepresentable {
         field.isBezeled = false
         field.drawsBackground = false
         field.focusRingType = .none
+        // 去掉边框后，系统不再给自带的放大镜和清除按钮留位置，文字会压在上面。这两个图标由外层绘制。
+        (field.cell as? NSSearchFieldCell)?.searchButtonCell = nil
+        (field.cell as? NSSearchFieldCell)?.cancelButtonCell = nil
         field.placeholderString = tr("筛选项目…", "Find a project…")
         field.setAccessibilityLabel(field.placeholderString)
         return field
