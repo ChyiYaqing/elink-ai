@@ -749,7 +749,6 @@ final class AppRuntime {
             let activity = Dictionary(sessions.map { ($0.id, $0.effectiveLastModified) }, uniquingKeysWith: max)
             if activity != self.sessionActivity {
                 self.sessionActivity = activity
-                self.historyScanner?.scanSoon()
                 Task { @MainActor in cloud.sessionsChanged() }
             }
             let remote = ClusterSessionSnapshot.roots(cloud.remoteSessions)

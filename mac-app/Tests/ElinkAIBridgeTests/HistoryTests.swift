@@ -769,22 +769,21 @@ final class HistoryTests: XCTestCase {
         XCTAssertEqual(residue, Array(repeating: 0, count: prefixes.count))
     }
 
-    func testActivityArchivesNewMessagesWithoutWaitingForTheTimer() throws {
+    func testRepeatedScansArchiveNewMessagesSoon() throws {
         let file = try jsonl(".claude/projects/project/live.jsonl", [
             claude("live", "1", "user", "cli", "第一问"), claude("live", "2", "assistant", "cli", "第一答")])
         let first = expectation(description: "first scan")
         first.assertForOverFulfill = false
         let started = scanner.scanResults.compactMap { $0 }.sink { _ in first.fulfill() }
-        scanner.start(interval: 3600, liveInterval: .zero)
+        scanner.start(interval: 0.2)
         wait(for: [first], timeout: 10)
         started.cancel()
 
-        let updated = expectation(description: "archived after activity")
+        let updated = expectation(description: "new message archived")
         updated.assertForOverFulfill = false
         let observer = scanner.scanResults.dropFirst().compactMap { $0 }.filter { $0.writes > 0 }.sink { _ in updated.fulfill() }
         defer { observer.cancel() }
         try append(JSONSerialization.data(withJSONObject: claude("live", "3", "user", "cli", "第二问")) + Data([10]), to: file)
-        scanner.scanSoon()
         wait(for: [updated], timeout: 10)
         XCTAssertEqual(try texts(.claude, "live"), ["第一问", "第一答", "第二问"])
     }

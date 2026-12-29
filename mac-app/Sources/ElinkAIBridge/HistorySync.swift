@@ -32,12 +32,13 @@ enum HistorySync {
         """
 
     /// 旧版把整个会话压缩后再切块，新版读不了。重传全部会话并从头拉取，补回升级前跳过的新格式记录。
+    /// 已清空的会话也重发删除标记，否则没收到旧标记的机器会一直留着副本。
     static func migrate(_ db: OpaquePointer) throws {
         _ = try HistorySQLite.transaction(db) {
             guard try !HistorySQLite.query(db, "SELECT 1 FROM sqlite_master WHERE name = 'history_chunks'", [], { _ in true })
                 .isEmpty else { return }
             try HistorySQLite.execute(db, """
-                UPDATE history_uploads SET synced = 0;
+                UPDATE history_uploads SET synced = 0, chunks = max(chunks, 1);
                 UPDATE usage_metadata SET value = '0' WHERE key = 'cloud_cursor';
                 DROP TABLE history_chunks;
                 """)
@@ -79,7 +80,7 @@ enum HistorySync {
             }
         }
 
-        let title: String
+        var title: String
         let projectDirectory: String?
         let model: String?
         let startedAt: Double
@@ -178,6 +179,10 @@ enum HistorySync {
                     """, key.bindings + [.integer(Int64(chunk.index)), .integer(chunk.revision), .blob(chunk.part)])
                 if sqlite3_changes(db) > 0 { updated.insert(key) }
             } else if chunk.index == 0 {
+                // 同库的另一进程可能已收到重新上传的版本，迟到的删除标记不能再删它。
+                guard try HistorySQLite.query(db, """
+                    SELECT 1 FROM history_parts WHERE \(scope) AND chunk = 0 AND revision > ?
+                    """, key.bindings + [.integer(chunk.revision)], { _ in true }).isEmpty else { continue }
                 try HistoryArchive.delete(db, key: key)
                 try HistorySQLite.run(db, "DELETE FROM history_parts WHERE \(scope) AND revision <= ?",
                                       key.bindings + [.integer(chunk.revision)])
@@ -386,6 +391,8 @@ extension HistorySync {
                 guard var body = try Body.read(db, key: key) else { continue }
                 let data = try encodeMessages(body.messages)
                 body.messages = []
+                // 头必须放得进一条记录。标题可由用户任意命名，过长时只上传开头。
+                body.title = String(body.title.prefix(1000))
                 let known = Dictionary(uniqueKeysWithValues: try HistorySQLite.query(db, """
                     SELECT chunk, revision, hash FROM history_sent WHERE owner = ? AND provider = ? AND session_id = ?
                     """, session) { (Int($0.integer(0)), (revision: $0.integer(1), hash: $0.blob(2))) })
@@ -419,11 +426,12 @@ extension HistorySync {
             }
 
             if !sending.isEmpty {
-                // 发出后到收到回复前，云端可能是新旧任一版，不能再当作已知内容。
+                // 发出后到收到回复前，云端可能是新旧任一版。先留空哈希，只有本次的回包能填上。
                 for index in sending {
                     try HistorySQLite.run(db, """
-                        DELETE FROM history_sent WHERE owner = ? AND provider = ? AND session_id = ? AND chunk = ?
-                        """, session + [.integer(Int64(index))])
+                        INSERT OR REPLACE INTO history_sent (owner, provider, session_id, chunk, revision, hash)
+                        VALUES (?, ?, ?, ?, ?, x'')
+                        """, session + [.integer(Int64(index)), .integer(revision)])
                 }
                 try HistorySQLite.run(db, """
                     INSERT INTO history_uploads (owner, provider, session_id, chunks, revision, synced)
@@ -448,9 +456,9 @@ extension HistorySync {
         for ack in acks {
             for part in ack.sent {
                 try HistorySQLite.run(db, """
-                    INSERT OR REPLACE INTO history_sent (owner, provider, session_id, chunk, revision, hash)
-                    VALUES (?, ?, ?, ?, ?, ?)
-                    """, uploadKey(ack) + [.integer(Int64(part.index)), .integer(ack.revision), .blob(part.hash)])
+                    UPDATE history_sent SET hash = ?
+                    WHERE owner = ? AND provider = ? AND session_id = ? AND chunk = ? AND revision = ?
+                    """, [.blob(part.hash)] + uploadKey(ack) + [.integer(Int64(part.index)), .integer(ack.revision)])
             }
             // 清空后仍保留版本。服务端留有同版本的空标记，时钟回拨时新正文也必须更高。
             try setChunks(ack, in: db)

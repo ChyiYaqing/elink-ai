@@ -1175,6 +1175,56 @@ extension CloudSyncTests {
         XCTAssertEqual(try HistoryArchive(store: receiver).messages(for: key).last?.text, "一")
     }
 
+    func testLateRepliesFromAnotherProcessDoNotOverrideNewerState() async throws {
+        let sender = try historyStore("a")
+        try saveHistory(sender, node: "a", text: "一")
+        func prepare() throws -> HistorySync.Upload {
+            try sender.writeHistory {
+                try HistorySync.prepare($0, owner: "owner", localID: "a", enabled: true, allowUpload: true) { _ in true }
+            }
+        }
+        let early = try prepare()
+        let late = try prepare()
+        try sender.writeHistory {
+            try HistorySync.acknowledge(late.acknowledged, in: $0)
+            try HistorySync.acknowledge(early.acknowledged, in: $0)
+        }
+        let known = try sender.writeHistory {
+            try HistorySQLite.query($0, "SELECT revision FROM history_sent WHERE length(hash) > 0") { $0.integer(0) }
+        }
+        XCTAssertEqual(known, [try XCTUnwrap(late.acknowledged.first?.revision)])
+
+        let receiver = try historyStore("b")
+        let key = HistoryKey(nodeID: "a", provider: .codex, sessionID: "chat")
+        func apply(_ index: Int, _ revision: Int64, _ part: Data) throws {
+            let chunk = HistorySync.Chunk(nodeID: "a", provider: "codex", sessionID: "chat", index: index,
+                                          revision: revision, part: part)
+            try receiver.writeHistory { _ = try HistorySync.apply([chunk], to: $0, localID: "b") }
+        }
+        var body = try sender.writeHistory { try XCTUnwrap(HistorySync.Body.read($0, key: key)) }
+        let content = try HistorySync.compress(HistorySync.encodeMessages(body.messages))
+        body.messages = []
+        try apply(1, 5, content)
+        try apply(0, 5, HistorySync.compress(JSONEncoder().encode(HistorySync.Head(body: body, parts: [5]))))
+        try apply(0, 4, Data())
+        XCTAssertEqual(try HistoryArchive(store: receiver).messages(for: key).last?.text, "一", "迟到的删除标记无效")
+        try apply(0, 6, Data())
+        XCTAssertTrue(try HistoryArchive(store: receiver).sessions().isEmpty)
+    }
+
+    func testVeryLongTitleDoesNotBlockOtherConversations() async throws {
+        let store = try historyStore("a")
+        try saveHistory(store, node: "a", id: "long")
+        try saveHistory(store, node: "a", id: "normal")
+        try store.writeHistory {
+            try HistorySQLite.run($0, "UPDATE history_sessions SET title = ? WHERE session_id = 'long'", [.text(syntheticBody(100_000))])
+        }
+        try store.setCloudHistorySyncEnabled(true)
+        let client = sync(store, supportsHistory: true) { cursor, _ in CloudPage(cursor: cursor, records: [], hasMore: false) }
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+        XCTAssertEqual(try historyState(store).map(\.3), [true, true])
+    }
+
     func testUpgradeResendsHistoryAndPullsFromTheStartOnce() async throws {
         let path = try historyPath()
         try {
@@ -1185,6 +1235,7 @@ extension CloudSyncTests {
                 try HistorySQLite.execute($0, """
                     CREATE TABLE history_chunks (node_id TEXT);
                     INSERT INTO history_uploads VALUES ('owner', 'codex', 'chat', 3, 7, 1);
+                    INSERT INTO history_uploads VALUES ('owner', 'codex', 'cleared', 0, 7, 0);
                     INSERT OR REPLACE INTO usage_metadata (key, value) VALUES ('cloud_cursor', '42');
                     """)
             }
@@ -1192,8 +1243,8 @@ extension CloudSyncTests {
         for reopened in 0..<2 {
             let store = try historyStore("a", path: path)
             XCTAssertEqual(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).cursor, reopened == 0 ? 0 : 9)
-            XCTAssertEqual(try historyState(store).map(\.3), [reopened == 1])
-            XCTAssertEqual(try historyState(store).map(\.1), [3], "旧格式多出的块仍要能删除")
+            XCTAssertEqual(try historyState(store).map(\.3), [reopened == 1, reopened == 1])
+            XCTAssertEqual(try historyState(store).map(\.1), [3, 1], "旧格式多出的块仍要能删除，已清空的会话重发删除标记")
             try store.writeHistory {
                 try HistorySQLite.execute($0, """
                     UPDATE history_uploads SET synced = 1;

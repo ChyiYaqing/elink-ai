@@ -352,8 +352,8 @@ final class CloudAccount: ObservableObject {
             return false
         }
 
-        // 设备列表暂时不可用时保留上次结果，不回滚已经完成的用量同步。
-        guard !busy else { return true }
+        // 设备列表暂时不可用时保留上次结果，不回滚已经完成的用量同步。频繁的安静同步不查设备，免得被慢请求拖住。
+        guard !quiet, !busy else { return true }
         do { try await loadDevices(for: session) }
         catch {
             if error as? CloudAPIError == .unauthorized {

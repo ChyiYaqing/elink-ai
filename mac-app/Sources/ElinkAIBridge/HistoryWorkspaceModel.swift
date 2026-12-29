@@ -146,7 +146,7 @@ final class HistoryWorkspaceModel: ObservableObject {
             guard let self, let result else { return }
             let first = self.firstScanRunning
             self.firstScanRunning = false
-            self.unimported = result.skippedCompressedCodex
+            if self.unimported != result.skippedCompressedCodex { self.unimported = result.skippedCompressedCodex }
             if first || result.writes > 0 { self.refresh() }
         }
     }
