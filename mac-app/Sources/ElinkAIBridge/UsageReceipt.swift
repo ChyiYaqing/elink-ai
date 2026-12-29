@@ -8,7 +8,7 @@ struct UsageReceipt: Equatable {
     struct Line: Equatable {
         let model: String
         let tokens: Int
-        /// nil = 该模型没有公开定价，费用未计入
+        /// nil = 没有计入费用：模型没有定价，或旧设备没给分类明细
         let cost: Double?
         /// 官方没有单独标价，金额借用了另一个模型的价格
         var estimated = false
@@ -70,7 +70,7 @@ struct UsageReceipt: Equatable {
         let lines = clients.flatMap(\.lines)
         var notes = lines.filter(\.estimated).map { Self.estimateNote($0.model) }
         if !unpriced.isEmpty {
-            let tokens = lines.filter { $0.cost == nil }.reduce(0) { $0 + $1.tokens }
+            let tokens = lines.filter { unpriced.contains($0.model) }.reduce(0) { $0 + $1.tokens }
             let percent = Self.percent(tokens, of: totalTokens)
             notes.append(tr("\(unpriced.joined(separator: "、")) 的 \(UsageFormat.tokens(tokens)) tokens（占 \(percent)）没有计入金额：价格表里没有这些模型",
                             "\(UsageFormat.tokens(tokens)) tokens (\(percent)) from \(unpriced.joined(separator: ", ")) are not in the total: no known price"))
@@ -86,7 +86,7 @@ struct UsageReceipt: Equatable {
     /// 费用占比。用户自定的单价可能大到让合计变成无穷大，那时没有占比可言
     func costShare(_ client: Client) -> Double? {
         let share = client.cost / totalCost
-        return share.isFinite ? share : nil
+        return totalCost.isFinite && share.isFinite ? share : nil
     }
 
     static func percent(_ part: Int, of total: Int) -> String {
@@ -143,11 +143,13 @@ struct UsageReceipt: Equatable {
             let models = Set(tokensByModel.keys).union(categoriesByModel.keys)
             var lines = models.map { model -> Line in
                 let categories = categoriesByModel[model] ?? [:]
-                let cost = Pricing.cost(model: model, categories: categories, table: table)
-                if cost == nil { unpriced.insert(model) }
+                let price = Pricing.cost(model: model, categories: categories, table: table)
+                if price == nil { unpriced.insert(model) }
+                let cost = categories.isEmpty ? nil : price
                 return Line(model: model,
                              tokens: tokensByModel[model] ?? categories.values.reduce(0, +),
-                             cost: cost, estimated: Pricing.isEstimated(model, in: table))
+                             cost: cost,
+                             estimated: cost != nil && Pricing.isEstimated(model, in: table))
             }
             lines = lines.filter { $0.tokens > 0 }
             guard !lines.isEmpty else { continue }
@@ -173,7 +175,8 @@ struct UsageReceipt: Equatable {
             totalTokens: totalTokens, input: input, output: output, cacheRead: cacheRead,
             coverage: UsageStats.costCoverage(pricedTokens: categorized, windowTokens: totalTokens),
             unpriced: unpriced.sorted(), sessions: sessions,
-            cacheSaved: UsageStats.cacheEfficiency(rows: modelCategories.values.flatMap { $0 }, range: range,
+            cacheSaved: UsageStats.cacheEfficiency(rows: modelCategories.values.flatMap { $0 }
+                                                       .filter { !unpriced.contains($0.model) }, range: range,
                                                    now: now, table: table)?.savedCost,
             trend: trend)
     }

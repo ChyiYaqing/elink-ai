@@ -163,6 +163,15 @@ final class UsageReceiptTests: XCTestCase {
             ["codex-auto-review": ModelPricing(input: 1, output: 1, cacheRead: 0, cacheWrite: 0)]) { $1 })
         XCTAssertFalse(overridden.clients[0].lines[0].estimated)
         XCTAssertEqual(overridden.notes, [])
+
+        // 旧设备只给了日总量：金额未知，不能写成 0 也不能标「估算」
+        let bare = UsageReceipt.make(
+            range: .day,
+            usage: ["codex": [DailyModelUsage(day: today, provider: "codex", model: "codex-auto-review", tokens: 5)]],
+            modelCategories: [:], sessions: 1, table: Pricing.builtIn)
+        XCTAssertEqual(bare.clients[0].lines, [.init(model: "codex-auto-review", tokens: 5, cost: nil)])
+        XCTAssertEqual(bare.unpriced, [])
+        XCTAssertEqual(bare.notes.count, 1)
     }
 
     /// 走势图：日按小时、周按天，各客户端叠在同一根柱上

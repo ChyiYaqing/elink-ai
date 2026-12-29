@@ -51,7 +51,7 @@ enum ReceiptStyle {
     }
 
     static func money(_ cost: Double?, cents: Bool? = true) -> String {
-        cost.map { "US" + UsageFormat.money($0, cents: cents) } ?? tr("暂无价格", "No price")
+        cost.map { "US" + UsageFormat.money($0, cents: cents) } ?? tr("未计入", "Not counted")
     }
 
     static var disclaimer: String {
@@ -153,9 +153,9 @@ struct ReceiptTicket: View {
             HStack {
                 Text(tr("用量走势", "Usage over time")).font(.system(size: 12, weight: .semibold))
                 Spacer()
-                if receipt.trendCoverage < 0.95 {
+                if receipt.trendCoverage < 0.995 {
                     // 缺了一部分时最高的那根不一定真是最高，只说覆盖了多少
-                    let percent = UsageReceipt.percent(Int(receipt.trendCoverage * 100), of: 100)
+                    let percent = UsageReceipt.percent(receipt.trend.reduce(0) { $0 + $1.total }, of: receipt.totalTokens)
                     Text(tr("只含 \(percent) 的用量", "Covers \(percent) of usage"))
                         .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
                 } else if let bar = receipt.peak {
@@ -406,8 +406,8 @@ struct ReceiptStatement: View {
                 } bar: {
                     GeometryReader { geo in
                         Capsule().fill(theme.progressTrack)
-                        if let cost = line.cost, cost > 0, largest > 0 {
-                            Capsule().fill(color).frame(width: max(5, geo.size.width * cost / largest))
+                        if let cost = line.cost, cost > 0, largest.isFinite {
+                            Capsule().fill(color).frame(width: max(5, geo.size.width * (cost / largest)))
                         }
                     }
                 }
