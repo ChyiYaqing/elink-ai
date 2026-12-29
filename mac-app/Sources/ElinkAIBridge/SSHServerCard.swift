@@ -10,6 +10,7 @@ struct SSHServerCard: View {
     let reading: SSHReading?
     let failure: SSHFailure?
     let theme: PanelTheme
+    var onOpenTerminal: () -> Void = {}
     var onEdit: () -> Void = {}
     var onDelete: () -> Void = {}
 
@@ -51,6 +52,16 @@ struct SSHServerCard: View {
                 Spacer(minLength: 0)
                 StateBadge(text: Self.statusText(status), color: statusColor(status))
                     .fixedSize()
+                Button(action: onOpenTerminal) {
+                    Image(systemName: "terminal")
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(theme.textSecondary)
+                        .frame(width: 20, height: 20)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .help(tr("在终端中登录", "Log in with Terminal"))
+                .accessibilityLabel(tr("在终端中登录 \(server.name)", "Log in to \(server.name) with Terminal"))
                 Menu {
                     Button(tr("编辑…", "Edit…"), action: onEdit)
                     Button(tr("删除…", "Delete…"), role: .destructive, action: onDelete)
@@ -248,12 +259,10 @@ struct SSHServerCard: View {
         let read = flow(tr("磁盘读取", "Disk read"), "internaldrive", disk?.incomingPerSecond, disk?.incomingTotal)
         let write = flow(tr("磁盘写入", "Disk write"), "internaldrive", disk?.outgoingPerSecond,
                          disk?.outgoingTotal)
-        return ViewThatFits(in: .horizontal) {
-            HStack(alignment: .top, spacing: 12) { upload; download; read; write }
-            VStack(spacing: 12) {
-                HStack(alignment: .top, spacing: 12) { upload; download }
-                HStack(alignment: .top, spacing: 12) { read; write }
-            }
+        // 左列网络，右列磁盘，与上面的负载和内存对齐
+        return HStack(alignment: .top, spacing: 12) {
+            VStack(spacing: 12) { upload; download }
+            VStack(spacing: 12) { read; write }
         }
     }
 

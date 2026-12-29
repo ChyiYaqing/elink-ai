@@ -22,6 +22,7 @@ struct VpsDetailView: View {
     @State private var editing: SSHServer?
     @State private var pendingRemoval: SSHServer?
     @State private var removalError: String?
+    @State private var terminalFailed = false
 
     var visibleServers: [VpsSnapshot] { monitor.configured ? monitor.servers : [] }
 
@@ -115,6 +116,7 @@ struct VpsDetailView: View {
                         ForEach(ssh.servers) { server in
                             SSHServerCard(server: server, reading: ssh.readings[server.id],
                                           failure: ssh.failures[server.id], theme: theme,
+                                          onOpenTerminal: { terminalFailed = !SSHTerminal.open(server) },
                                           onEdit: { editing = server }, onDelete: { pendingRemoval = server })
                         }
                     }
@@ -161,6 +163,7 @@ struct VpsDetailView: View {
         } message: {
             Text(removalError ?? "")
         }
+        .alert(tr("没有打开终端", "Could not open Terminal"), isPresented: $terminalFailed) {}
     }
 
     private func setPolling(_ visible: Bool) {

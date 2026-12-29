@@ -113,7 +113,7 @@ struct SSHConnection: SSHTransport {
     }
 
     /// ssh 会对选项里的路径再做一次拆词和 % 展开。
-    private static func quoted(_ path: String) -> String {
+    static func quoted(_ path: String) -> String {
         let escaped = path.replacingOccurrences(of: "\\", with: "\\\\")
             .replacingOccurrences(of: "\"", with: "\\\"")
             .replacingOccurrences(of: "%", with: "%%")
