@@ -306,8 +306,10 @@ struct HistoryMarkdownMessage: View {
     var body: some View {
         let document = HistoryMarkdown.cached(bodyText)
         let preview = collapsed ? document.preview() : document.blocks
+        // 关键词跨过列表编号时（“12. 重启”）没有哪段文字单独含有它，从整篇里摘
         let hiddenHit = collapsed && !keyword.isEmpty && !preview.contains { $0.hitText(keyword) != nil }
-            ? document.blocks.lazy.compactMap { $0.hitText(keyword) }.first : nil
+            ? document.blocks.lazy.compactMap { $0.hitText(keyword) }.first
+                ?? (document.visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil ? document.visible : nil) : nil
         let blocks = hiddenHit.map { [.prose(AttributedString(HistoryMarkdown.excerpt($0, keyword: keyword)))] } ?? preview
         let hit = hitID != nil && !keyword.isEmpty ? blocks.firstIndex { $0.hitText(keyword) != nil } : nil
         VStack(alignment: .leading, spacing: 8) {
@@ -442,13 +444,14 @@ struct HistoryMarkdownMessage: View {
             .overlay {
                 if hit, let hitID {
                     HistoryHitMarker(id: hitID, text: source, keyword: keyword, font: font, lineSpacing: spacing, wraps: wraps)
+                        .allowsHitTesting(false).accessibilityHidden(true)
                 }
             }
     }
 }
 
-/// 搜索跳转的锚点：在文字上量出第一处命中的位置，放一个看不见的视图。
-struct HistoryHitMarker: View, Equatable {
+/// 搜索跳转的锚点：盖在文字上的看不见的视图，跳转时才量出第一处命中的位置。
+struct HistoryHitMarker: NSViewRepresentable {
     /// 区分是哪条消息、折叠还是展开，跳转时不会认错还没移除的旧锚点。
     let id: String
     let text: AttributedString
@@ -457,24 +460,8 @@ struct HistoryHitMarker: View, Equatable {
     var lineSpacing: CGFloat = 0
     var wraps = true
 
-    var body: some View {
-        GeometryReader { geometry in
-            let rect = rect(in: geometry.size)
-            HistoryHitProbe(id: id).frame(width: rect.width, height: rect.height).position(x: rect.midX, y: rect.midY)
-        }
-        .allowsHitTesting(false)
-        .accessibilityHidden(true)
-    }
-
-    /// 长文本排版不便宜，视图反复刷新时直接用上一次的结果。只在主线程布局时读写。
-    private static var last: (marker: HistoryHitMarker, size: CGSize, rect: CGRect)?
-
-    private func rect(in size: CGSize) -> CGRect {
-        if let last = Self.last, last.size == size, last.marker == self { return last.rect }
-        let rect = measure(size)
-        Self.last = (self, size, rect)
-        return rect
-    }
+    func makeNSView(context: Context) -> HistoryHitProbeView { HistoryHitProbeView(marker: self) }
+    func updateNSView(_ view: HistoryHitProbeView, context: Context) { view.marker = self }
 
     /// 换行点取决于每段的字体，粗体和行内代码要和正文一样排。
     private var styled: NSAttributedString {
@@ -495,37 +482,64 @@ struct HistoryHitMarker: View, Equatable {
         return result
     }
 
-    private func measure(_ size: CGSize) -> CGRect {
+    /// 用 TextKit 2 排，和 Text 实际画出来的行高一致；旧的 NSLayoutManager 遇到后备字体会撑高整行。
+    func measure(_ size: CGSize) -> CGRect {
         let styled = styled, plain = styled.string
-        guard let hit = plain.range(of: keyword, options: [.caseInsensitive, .literal]) else { return CGRect(x: 0, y: 0, width: 1, height: 1) }
-        let storage = NSTextStorage(attributedString: styled)
+        let content = NSTextContentStorage(), layout = NSTextLayoutManager()
         // 右边多留 1 点，免得取整误差让最后一个字提前换行
-        let container = NSTextContainer(size: CGSize(width: wraps ? size.width + 1 : .greatestFiniteMagnitude, height: .greatestFiniteMagnitude))
+        let container = NSTextContainer(size: CGSize(width: wraps ? size.width + 1 : .greatestFiniteMagnitude, height: 0))
         container.lineFragmentPadding = 0
-        let layout = NSLayoutManager()
-        layout.addTextContainer(container)
-        storage.addLayoutManager(layout)
-        layout.ensureLayout(for: container)
-        let glyphs = layout.glyphRange(forCharacterRange: NSRange(hit, in: plain), actualCharacterRange: nil)
-        var line = NSRange()
-        let fragment = layout.lineFragmentRect(forGlyphAt: glyphs.location, effectiveRange: &line)
-        let rect = layout.boundingRect(forGlyphRange: NSIntersectionRange(glyphs, line), in: container)
-        // 行高仍有细微差别，按总高度校正，避免在长文里越差越多
-        let scale = size.height / max(1, layout.usedRect(for: container).height)
-        return CGRect(x: min(rect.minX, size.width), y: fragment.minY * scale, width: max(1, rect.width), height: max(1, fragment.height * scale))
+        content.addTextLayoutManager(layout)
+        layout.textContainer = container
+        content.attributedString = styled
+        var result = CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard let hit = plain.range(of: keyword, options: [.caseInsensitive, .literal]) else { return result }
+        let characters = NSRange(hit, in: plain), start = content.documentRange.location
+        guard let from = content.location(start, offsetBy: characters.location),
+              let to = content.location(from, offsetBy: characters.length),
+              let range = NSTextRange(location: from, end: to),
+              let above = NSTextRange(location: start, end: to) else { return result }
+        layout.ensureLayout(for: above)
+        layout.enumerateTextSegments(in: range, type: .standard, options: []) { _, frame, _, _ in
+            result = CGRect(x: min(frame.minX, size.width), y: frame.minY, width: max(1, frame.width), height: max(1, frame.height))
+            return false
+        }
+        return result
     }
 }
 
 final class HistoryHitProbeView: NSView {
-    var id = ""
+    var marker: HistoryHitMarker { didSet { measured = nil } }
+    private var measured: (size: CGSize, rect: CGRect)?
+    var id: String { marker.id }
+    override var isFlipped: Bool { true }
+
+    init(marker: HistoryHitMarker) {
+        self.marker = marker
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    /// 不拦鼠标，正文仍可选中和点链接。
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// 命中的那一行。长文本排版不便宜，大小没变就用上一次的结果。
+    var hitRect: CGRect {
+        if let measured, measured.size == bounds.size { return measured.rect }
+        let rect = marker.measure(bounds.size)
+        measured = (bounds.size, rect)
+        return rect
+    }
 
     /// 由内到外逐层滚动：宽代码和表格先横向滚到命中处，再把那一行放到消息列表中间。
     /// 返回这次有没有移动。
     func reveal() -> Bool {
         var moved = false
+        let hit = hitRect
         var next = enclosingScrollView
         while let scroll = next, let document = scroll.documentView {
-            let target = convert(bounds, to: document), visible = scroll.documentVisibleRect
+            let target = convert(hit, to: document), visible = scroll.documentVisibleRect
             func origin(_ shown: (CGFloat, CGFloat), _ hit: (CGFloat, CGFloat), _ all: (CGFloat, CGFloat)) -> CGFloat {
                 if hit.0 >= shown.0 + 24, hit.1 <= shown.1 - 24 { return shown.0 }
                 let length = shown.1 - shown.0
@@ -542,10 +556,4 @@ final class HistoryHitProbeView: NSView {
         }
         return moved
     }
-}
-
-private struct HistoryHitProbe: NSViewRepresentable {
-    let id: String
-    func makeNSView(context: Context) -> HistoryHitProbeView { HistoryHitProbeView() }
-    func updateNSView(_ view: HistoryHitProbeView, context: Context) { view.id = id }
 }

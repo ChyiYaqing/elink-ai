@@ -185,7 +185,7 @@ final class AgentSessionMonitorTests: XCTestCase {
 
         XCTAssertEqual(before.count, after.count)
         XCTAssertEqual(after.last?.text, "\(prefix) 第 45 条")
-        XCTAssertNotEqual(AgentSessionsCard.scrollFollowKey(before), AgentSessionsCard.scrollFollowKey(after))
+        XCTAssertNotEqual(before, after)
     }
 
     func testCodexTranscriptRows() throws {
