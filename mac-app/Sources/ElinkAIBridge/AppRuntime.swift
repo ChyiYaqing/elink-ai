@@ -12,6 +12,7 @@ final class AppRuntime {
     let link: LinkMonitor
     let mesh: MeshMonitor
     let kiwi: KiwiVMMonitor
+    let sshServers: SSHServerMonitor
     let port: UInt16
     let sessionMonitor: AgentSessionMonitor
     let historyScanner: HistoryScanner?
@@ -75,6 +76,7 @@ final class AppRuntime {
     init(status: StatusService, usage: UsageFetcher, cluster: ClusterManager,
          link: LinkMonitor, mesh: MeshMonitor, kiwi: KiwiVMMonitor, port: UInt16,
          updater: UpdateChecker = UpdateChecker(), vpsStore: KiwiVMCredentialStore = .shared,
+         sshServers: SSHServerMonitor = SSHServerMonitor(),
          sessionMonitor: AgentSessionMonitor = AgentSessionMonitor(), hooks: Hooks = Hooks(),
          historyScanner: HistoryScanner? = nil) {
         self.status = status
@@ -83,6 +85,7 @@ final class AppRuntime {
         self.link = link
         self.mesh = mesh
         self.kiwi = kiwi
+        self.sshServers = sshServers
         self.port = port
         self.updater = updater
         self.vpsStore = vpsStore

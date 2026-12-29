@@ -63,6 +63,7 @@ let historyScanner = HistoryScanner(archive: HistoryArchive(store: usageStore),
                                     home: FileManager.default.homeDirectoryForCurrentUser, nodeID: cluster.nodeID)
 let runtime = AppRuntime(status: status, usage: usage, cluster: cluster,
                          link: linkMonitor, mesh: meshMonitor, kiwi: kiwiMonitor, port: port,
+                         sshServers: SSHServerMonitor(store: SSHServerStore(store: usageStore)),
                          historyScanner: historyScanner)
 runtime.startBackgroundSessionPolling()
 // 回填历史用量到 SQLite（时区标记不一致时先完成重分桶迁移）；

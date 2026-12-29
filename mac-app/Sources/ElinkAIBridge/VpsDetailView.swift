@@ -6,6 +6,9 @@ import SwiftUI
 /// 没有可画的曲线，也就没有窗口选择和时间轴。
 struct VpsDetailView: View {
     @ObservedObject var monitor: KiwiVMMonitor
+    @ObservedObject var ssh: SSHServerMonitor = SSHServerMonitor()
+    /// 所在窗口是否可见；不可见时不轮询 SSH 服务器
+    var active = true
     let theme: PanelTheme
     /// (veid, 新名字)。名字只存在本机，改它不需要再问 KiwiVM。
     let onRename: (String, String) -> Void
