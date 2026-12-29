@@ -219,12 +219,17 @@ final class MainWorkspaceTests: XCTestCase {
     /// 停在底部时，可见区域变矮或用户往下滚，都要继续停在最新内容。
     @MainActor
     func testTranscriptStaysAtBottomWhenSpaceShrinksOrUserScrollsDown() async throws {
-        for name in ["窗口变矮", "补全上下文上限", "等待输入时出现上下文栏", "自动滚动途中往下滚", "翻看时窗口变矮"] {
+        for name in ["窗口变矮", "窗口变窄", "补全上下文上限", "等待输入时出现上下文栏", "自动滚动途中往下滚", "翻看时窗口变矮"] {
             var live = session("stay-\(name)")
             live.isLive = true
             if name == "补全上下文上限" { live.metrics = SessionMetrics(contextTokens: 42_000, contextWindow: nil) }
             if name == "等待输入时出现上下文栏" { live.turn = .needsYou }
             live.transcript = [TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "Output\n", count: 80))]
+            if name == "窗口变窄" {
+                live.transcript = (1...16).map {
+                    TranscriptEntry(id: "\($0)", role: .assistant, title: "", text: String(repeating: "窗口变窄时会自动折行的长段落。", count: 24))
+                }
+            }
             var completions: [(SessionInspection) -> Void] = []
             func detail() -> SessionDetailView {
                 SessionDetailView(session: live, theme: theme, loadInspection: { _, done in completions.append(done) },
@@ -253,6 +258,8 @@ final class MainWorkspaceTests: XCTestCase {
             switch name {
             case "窗口变矮":
                 window.setContentSize(NSSize(width: 800, height: 420))
+            case "窗口变窄":
+                window.setContentSize(NSSize(width: 420, height: 620))
             case "补全上下文上限":
                 try XCTUnwrap(completions.popLast())(context)
             case "等待输入时出现上下文栏":
@@ -277,7 +284,7 @@ final class MainWorkspaceTests: XCTestCase {
                 window.setContentSize(NSSize(width: 800, height: 420))
             }
             try await settle(0.7)
-            if name != "自动滚动途中往下滚" { XCTAssertLessThan(scroll.contentSize.height, height - 10, name) }
+            if !["窗口变窄", "自动滚动途中往下滚"].contains(name) { XCTAssertLessThan(scroll.contentSize.height, height - 10, name) }
             if name == "翻看时窗口变矮" {
                 XCTAssertEqual(scroll.documentVisibleRect.minY, 100, accuracy: 1, name)
             } else {

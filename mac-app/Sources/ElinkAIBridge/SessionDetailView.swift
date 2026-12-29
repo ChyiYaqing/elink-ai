@@ -369,8 +369,8 @@ struct SessionDetailView: View {
                     .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) {
                         if transcriptScroll.owns($0) { transcriptFollow.userStartedScrolling() }
                     }
-                    // 窗口变矮、上下文栏出现都会挤掉最后几行，原来在底部就留在底部
-                    .onChange(of: viewport.size.height) { _ in
+                    // 窗口变矮、变窄后折行、上下文栏出现都会挤掉最后几行，原来在底部就留在底部
+                    .onChange(of: viewport.size) { _ in
                         if session.isLive, transcriptFollow.active { scrollToBottom(proxy, animated: false) }
                     }
                 }
