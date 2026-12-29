@@ -171,6 +171,20 @@ final class HistoryWorkspaceTests: XCTestCase {
         _ = try await Task.detached { try scanner.scan() }.value
         await fulfillment(of: [found], timeout: 2)
         foundObserver.cancel()
+
+        // 没有变化的扫描不能让打开着的页面重绘
+        await model.listTask?.value
+        var redraws = 0
+        let redrawObserver = model.objectWillChange.sink { redraws += 1 }
+        let scanned = expectation(description: "无变化的扫描")
+        let scanObserver = scanner.scanResults.dropFirst().receive(on: DispatchQueue.main).sink { _ in scanned.fulfill() }
+        let idle = try await Task.detached { try scanner.scan() }.value
+        XCTAssertEqual(idle.writes, 0)
+        await fulfillment(of: [scanned], timeout: 2)
+        XCTAssertEqual(redraws, 0)
+        redrawObserver.cancel()
+        scanObserver.cancel()
+
         model.searchText = "无匹配"
         await model.listTask?.value
         XCTAssertEqual(model.emptyState, .noResults)

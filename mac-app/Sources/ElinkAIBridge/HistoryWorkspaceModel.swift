@@ -145,7 +145,8 @@ final class HistoryWorkspaceModel: ObservableObject {
         scanSubscription = scans?.receive(on: DispatchQueue.main).sink { [weak self] result in
             guard let self, let result else { return }
             let first = self.firstScanRunning
-            self.firstScanRunning = false
+            // 频繁的扫描大多没有变化。@Published 赋相同的值也会重绘，所以只在变化时写入。
+            if first { self.firstScanRunning = false }
             if self.unimported != result.skippedCompressedCodex { self.unimported = result.skippedCompressedCodex }
             if first || result.writes > 0 { self.refresh() }
         }

@@ -1052,6 +1052,10 @@ extension CloudSyncTests {
         let refreshed = expectation(description: "history scanner notified after commit")
         let observer = scanner.scanResults.compactMap { $0 }.sink { _ in refreshed.fulfill() }
         defer { observer.cancel() }
+        let echoed = expectation(description: "下载的历史不算本机新内容，不能再触发一次同步")
+        echoed.isInverted = true
+        let localObserver = scanner.localChanges.sink { echoed.fulfill() }
+        defer { localObserver.cancel() }
         let resumed = sync(receiver, supportsHistory: true) { cursor, _ in
             XCTAssertGreaterThan(cursor, 0)
             let next = Int(cursor) + 1
@@ -1059,6 +1063,7 @@ extension CloudSyncTests {
         }
         _ = try await resumed.run(session: session, epoch: receiver.clusterDataEpoch(), live: nil)
         await fulfillment(of: [refreshed], timeout: 2)
+        await fulfillment(of: [echoed], timeout: 0.2)
         let received = try receiver.writeHistory { try XCTUnwrap(HistorySync.Body.read($0, key: key)) }
         let original = try sender.writeHistory { try XCTUnwrap(HistorySync.Body.read($0, key: key)) }
         XCTAssertEqual(received.startedAt.bitPattern, exact.bitPattern)

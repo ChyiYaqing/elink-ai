@@ -236,7 +236,7 @@ final class AppRuntime {
     }
 
     private func observeFeedback() {
-        historyScanner?.scanResults.filter { ($0?.writes ?? 0) > 0 }.receive(on: DispatchQueue.main)
+        historyScanner?.localChanges.receive(on: DispatchQueue.main)
             .sink { [weak self] _ in
                 guard let cloud = self?.cluster.cloud, cloud.historySyncEnabled else { return }
                 Task { @MainActor in cloud.sessionsChanged() }
