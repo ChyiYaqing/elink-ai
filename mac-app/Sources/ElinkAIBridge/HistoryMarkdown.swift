@@ -391,7 +391,9 @@ struct HistoryMarkdownMessage: View {
         let runs = Array(value.runs)
         let paths = runs.compactMap { run -> String? in
             if let url = run.link {
-                value[run.range].foregroundColor = theme.statusInfo
+                // 蓝字压在紫夜的卡片和表头上只有 3 点几，改用正文色加下划线
+                value[run.range].foregroundColor = theme.textPrimary
+                value[run.range].underlineStyle = Text.LineStyle(pattern: .solid, color: theme.statusInfo)
                 return HistoryMarkdown.fileTarget(url)?.path ?? url.absoluteString
             }
             return nil
