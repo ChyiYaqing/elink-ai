@@ -43,12 +43,16 @@ final class ProcessDiscovery {
         var tty = ""
         var claudeRecord: ClaudeSessionRecord?
         var pid: pid_t?
+        var grokSessionID: String?
     }
 
     private let claudeRecord: (String) -> ClaudeSessionRecord?
+    private let grokRecords: () -> [GrokSessionRecord]
 
-    init(claudeRecord: @escaping (String) -> ClaudeSessionRecord? = { ClaudeSessionRecord.load(pid: $0) }) {
+    init(claudeRecord: @escaping (String) -> ClaudeSessionRecord? = { ClaudeSessionRecord.load(pid: $0) },
+         grokRecords: @escaping () -> [GrokSessionRecord] = { GrokSessionRecord.load() }) {
         self.claudeRecord = claudeRecord
+        self.grokRecords = grokRecords
     }
 
     // 高负载下 Process 启动开销可能超过短超时导致所有 agent 误判为死亡，
@@ -63,6 +67,7 @@ final class ProcessDiscovery {
 
     func snapshots(psOut: String, loadChunks: ([String]) -> [String: String]) -> [Snapshot] {
         var candidates: [(pid: String, tty: String, kind: AgentKind, antigravity: Bool)] = []
+        var groks: [Int: String] = [:]
         for line in psOut.split(whereSeparator: \.isNewline) {
             let parts = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 .split(maxSplits: 3, whereSeparator: \.isWhitespace)
@@ -74,6 +79,7 @@ final class ProcessDiscovery {
             else if isCodex(command) { candidates.append((pid, tty, .codex, false)) }
             else if isAntigravity(command) { candidates.append((pid, tty, .gemini, true)) }
             else if Self.isGemini(command) { candidates.append((pid, tty, .gemini, false)) }
+            else if isGrok(command), let pid = Int(pid) { groks[pid] = tty }
         }
         let chunks = loadChunks(candidates.map(\.pid))
         var out: [Snapshot] = []
@@ -126,6 +132,8 @@ final class ProcessDiscovery {
                 for file in files { terminals[file, default: []].insert(tty) }
                 guard claimed.insert("codex:\(path)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: path, cwd: cwd, pid: pid_t(pid)))
+            case .grok:
+                continue // 有登记文件，不靠 lsof，见下
             case .gemini where antigravity:
                 guard claimed.insert("agy:\(tty)").inserted else { continue }
                 out.append(Snapshot(kind: kind, transcriptPath: nil, cwd: cwd, antigravity: true))
@@ -152,6 +160,12 @@ final class ProcessDiscovery {
             if let path = out[i].transcriptPath, ambiguous.contains(path) || directories[path]?.count != 1 {
                 out[i].cwd = nil
             }
+        }
+        // 异常退出会留下登记，进程还在才算数
+        for record in groks.isEmpty ? [] : grokRecords() {
+            guard let tty = groks[record.pid], claimed.insert("grok:\(record.sessionID)").inserted else { continue }
+            out.append(Snapshot(kind: .grok, transcriptPath: nil, cwd: record.cwd, tty: tty,
+                                pid: pid_t(record.pid), grokSessionID: record.sessionID))
         }
         return out
     }
@@ -189,6 +203,11 @@ final class ProcessDiscovery {
         let lowered = command.lowercased()
         guard let first = lowered.split(separator: " ").first.map(String.init) else { return false }
         return first == "codex" || first.hasSuffix("/codex") || lowered.contains("/codex/codex")
+    }
+
+    private func isGrok(_ command: String) -> Bool {
+        guard let first = command.lowercased().split(separator: " ").first else { return false }
+        return first == "grok" || first.hasSuffix("/grok")
     }
 
     private func isAntigravity(_ command: String) -> Bool {

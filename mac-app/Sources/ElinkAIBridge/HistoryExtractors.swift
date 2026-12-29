@@ -340,6 +340,21 @@ enum HistoryExtractors {
         return dates
     }
 
+    /// 真人提问的正文；不是提问时返回 nil。
+    static func grokQuery(_ content: String) -> String? {
+        let query = (leadingBlock(content, tag: "timestamp").map { String($0.remainder) } ?? content)
+            .drop(while: \.isWhitespace)
+        // 真人提问的标签各占一行。CLI 注入的后续指令写在同一行，环境说明没有这个标签。
+        let opening = "<user_query>\n", closing = "\n</user_query>"
+        guard query.hasPrefix(opening) else { return nil }
+        let body = query.dropFirst(opening.count)
+        // 提问里可以有同名标签，因此取最后一个结束标记。后面附有技能正文等内容时，取紧跟着附件的那个。
+        guard let last = body.range(of: closing, options: .backwards) else { return nil }
+        let end = body[last.upperBound...].allSatisfy(\.isWhitespace) ? last
+            : body.range(of: closing + "\n<manually_attached_skills>") ?? body.range(of: closing + "\n<") ?? last
+        return String(body[..<end.lowerBound])
+    }
+
     /// Grok 2 的会话：正文在 agent-transcripts，标题、目录和时间在 agent-host/sessions/<ID>。
     static func grokHost(_ file: URL, session: URL, origin: OriginLookup) throws -> HistoryDraft {
         func value(_ name: String) -> String? {
@@ -374,19 +389,11 @@ enum HistoryExtractors {
                 return
             }
             let stamp = leadingBlock(content, tag: "timestamp")
-            let query = (stamp.map { String($0.remainder) } ?? content).drop(while: \.isWhitespace)
-            // 真人提问的标签各占一行。CLI 注入的后续指令写在同一行，环境说明没有这个标签。
-            let opening = "<user_query>\n", closing = "\n</user_query>"
-            guard query.hasPrefix(opening) else { afterContext = stamp == nil; return }
+            guard let query = grokQuery(content) else { afterContext = stamp == nil; return }
             defer { lastQuery = content; afterContext = false }
             // 压缩上下文后，CLI 在环境说明后面重写一遍当前提问。
             if afterContext, content == lastQuery { return }
-            let body = query.dropFirst(opening.count)
-            // 提问里可以有同名标签，因此取最后一个结束标记。后面附有技能正文等内容时，取紧跟着附件的那个。
-            guard let last = body.range(of: closing, options: .backwards) else { return }
-            let end = body[last.upperBound...].allSatisfy(\.isWhitespace) ? last
-                : body.range(of: closing + "\n<manually_attached_skills>") ?? body.range(of: closing + "\n<") ?? last
-            draft.appendUser(String(body[..<end.lowerBound]),
+            draft.appendUser(query,
                              at: stamp.flatMap { sent.date(from: $0.body.replacingOccurrences(of: "UTC", with: "GMT")) },
                              origin: origin(id))
         }

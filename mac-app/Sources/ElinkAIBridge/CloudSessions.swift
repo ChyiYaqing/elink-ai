@@ -19,12 +19,15 @@ struct SyncedSession: Codable {
     let tokensPerSecond: Double?
     /// 存原始字符串：旧版本遇到将来新增的状态时当作没有记录，而不是整条解码失败
     let turn: String?
+    /// 旧版本遇到不认识的 `kind` 会让整次同步失败，所以 Grok 另用这个字段标明，`kind` 仍填旧版本认识的值
+    let isGrok: Bool?
     var transcript: [TranscriptEntry] = []
 
     init(_ session: AgentSession, parentID: String?) {
         id = Self.identifier(session.id)
         self.parentID = parentID.map(Self.identifier)
-        kind = session.kind
+        kind = session.kind == .grok ? .gemini : session.kind
+        isGrok = session.kind == .grok ? true : nil
         isAntigravity = session.isAntigravity
         title = String(session.title.unicodeScalars.prefix(128))
         snippet = String(session.snippet.unicodeScalars.prefix(256))
@@ -165,7 +168,7 @@ struct ClusterSessionSnapshot: Codable {
             guard (value.isLive && age <= history) || now.timeIntervalSince(activity) <= history else { continue }
             let id = prefix + value.id
             var session = AgentSession(
-                id: id, kind: value.kind, title: value.title, snippet: value.snippet, model: value.model,
+                id: id, kind: value.isGrok == true ? .grok : value.kind, title: value.title, snippet: value.snippet, model: value.model,
                 lastModified: value.lastModified, prompt: value.prompt, transcript: value.transcript,
                 parentID: value.parentID.map { prefix + $0 }, nickname: value.nickname, isLive: live,
                 lastActivity: value.lastActivity, tokensPerSecond: value.tokensPerSecond, metrics: value.metrics,

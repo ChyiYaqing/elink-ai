@@ -1,6 +1,6 @@
 import Foundation
 
-enum AgentKind: String, Codable { case claude = "Claude Code", codex = "Codex", gemini = "Gemini CLI" }
+enum AgentKind: String, Codable { case claude = "Claude Code", codex = "Codex", gemini = "Gemini CLI", grok = "Grok" }
 
 func sanitizedClaudeProjectPath(_ path: String) -> String {
     path.replacingOccurrences(of: "[^a-zA-Z0-9]", with: "-", options: .regularExpression)
@@ -165,7 +165,8 @@ struct AgentSession: Identifiable {
         let matches = ([self] + children).map { member in
             let name = URL(fileURLWithPath: member.id).deletingPathExtension().lastPathComponent
             return snapshots.first {
-                $0.kind == member.kind && ($0.claudeRecord.map { $0.sessionID == name } ?? ($0.transcriptPath == member.id))
+                $0.kind == member.kind
+                    && (($0.claudeRecord?.sessionID ?? $0.grokSessionID).map { $0 == name } ?? ($0.transcriptPath == member.id))
             }
         }
         let owners = Set(matches.compactMap { $0 }.map(\.pid))

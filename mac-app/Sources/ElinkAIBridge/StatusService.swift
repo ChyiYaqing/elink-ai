@@ -163,13 +163,15 @@ final class StatusService {
         case .claude: return "claude"
         case .codex: return "codex"
         case .gemini: return "gemini"
+        case .grok: return "grok"
         }
     }
 
     static func sessionSummaries(_ sessions: [AgentSession]) -> [BridgeSessionSummary] {
         // 只有三个位置，按活动时间取：等待状态已由 needs_input 单独上报，
         // 沿用界面的置顶顺序会挤掉正在运行的会话
-        sessions.filter(\.anyLive).sorted { $0.effectiveActivity > $1.effectiveActivity }.prefix(3).map { session in
+        // 设备端不认识 Grok，会丢掉这一条，不能让它占掉位置
+        sessions.filter { $0.anyLive && $0.kind != .grok }.sorted { $0.effectiveActivity > $1.effectiveActivity }.prefix(3).map { session in
             let rawID = session.threadID.isEmpty
                 ? URL(fileURLWithPath: session.id).deletingPathExtension().lastPathComponent
                 : session.threadID

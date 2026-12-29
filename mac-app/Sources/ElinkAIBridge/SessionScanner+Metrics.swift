@@ -141,6 +141,13 @@ extension SessionScanner {
         switch kind {
         case .claude:
             break
+        case .grok:
+            let id = file.deletingPathExtension().lastPathComponent
+            // projects/<项目>/agent-transcripts/<ID>/<ID>.jsonl → sessions/<ID>
+            let host = (0..<5).reduce(file) { url, _ in url.deletingLastPathComponent() }
+            let metrics = SessionScanner.grokUsage(host.appendingPathComponent("sessions/\(id)")).metrics
+            return SessionInspection(metrics: metrics, steps: [],
+                                     unpricedModels: metrics.hasUnpricedModels && !fallbackModel.isEmpty ? [fallbackModel] : [])
         case .codex:
             if let text = String(data: data, encoding: .utf8) {
                 let parsed = parseCodexSteps(text.split(separator: "\n"), pricing: pricing,
@@ -256,7 +263,7 @@ extension SessionScanner {
             if pricing[normalized] != nil { return normalized }
             let prefixed = normalized.hasPrefix("claude-") ? normalized : "claude-\(normalized)"
             return pricing[prefixed] != nil ? prefixed : normalized
-        case .codex:
+        case .codex, .grok:
             return rawModel.trimmingCharacters(in: .whitespacesAndNewlines)
         }
     }

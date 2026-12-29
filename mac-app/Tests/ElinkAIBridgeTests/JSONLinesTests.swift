@@ -99,7 +99,7 @@ final class JSONLinesTests: XCTestCase {
         try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let none = root.appendingPathComponent("none")
-        let scanner = SessionScanner(claudeRoot: none, codexRoot: root, geminiRoot: none, antigravityRoots: [])
+        let scanner = SessionScanner(claudeRoot: none, codexRoot: root, geminiRoot: none, antigravityRoots: [], grokHome: none)
         let log = root.appendingPathComponent("rollout.jsonl")
         let header = #"{"type":"session_meta","payload":{"id":"thread-1","cwd":"/work/demo"}}"#
         try Data(header.dropLast(10).utf8).write(to: log)
