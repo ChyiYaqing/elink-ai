@@ -45,9 +45,12 @@ enum SSHServerSync {
             entries[id] = Entry(owner: owner, revision: next(id, now), deleted: true)
         }
 
-        /// 关闭同步：服务器留在本机，与账户解绑。之后在本机删除不影响其他设备，重新打开时从云端补回。
-        mutating func unbind() {
-            entries = entries.filter { !$0.value.deleted }.mapValues { Entry(revision: $0.revision) }
+        /// 关闭同步：服务器留在本机，与这个账户解绑。之后在本机删除不影响其他设备，重新打开时从云端补回。
+        /// 关闭之前删的还没传上去，就留着等重新打开。
+        mutating func unbind(from owner: String) {
+            for (id, entry) in entries where entry.owner == owner && (!entry.deleted || entry.synced) {
+                entries[id] = entry.deleted ? nil : Entry(revision: entry.revision)
+            }
         }
 
         /// 云端进度作废，全部重传。
@@ -73,6 +76,7 @@ enum SSHServerSync {
                     if entry.deleted { return Record(id: id, revision: entry.revision, server: nil) }
                     guard var server = rows.first(where: { $0.id == id }) else { return nil }
                     // 各台 Mac 的用户目录不同
+                    if server.hostKeys?.isEmpty == true { server.hostKeys = nil }
                     server.keyPath = (server.keyPath as NSString).abbreviatingWithTildeInPath
                     return Record(id: id, revision: entry.revision, server: server)
                 }
@@ -81,11 +85,22 @@ enum SSHServerSync {
         /// 合并收到的记录，返回列表有没有变化。
         mutating func apply(_ records: [Record], to rows: inout [SSHServer], owner: String, now: Date = Date()) -> Bool {
             let before = rows
+            let changes = records.filter { $0.server != nil }, deletions = records.filter { $0.server == nil }
+            merge(changes, into: &rows, owner: owner)
+            // 先合并再删：本机选好的私钥要转给留下的那条。正要被删的不能当留下的那条。
+            if rows != before { mergeDuplicates(&rows, deleting: Set(deletions.map(\.id)), owner: owner, now: now) }
+            merge(deletions, into: &rows, owner: owner)
+            return rows != before
+        }
+
+        private mutating func merge(_ records: [Record], into rows: inout [SSHServer], owner: String) {
             for record in records {
                 let index = rows.firstIndex { $0.id == record.id }
                 if let bound = entries[record.id]?.owner, bound != owner { continue }
                 let local = entries[record.id]?.revision ?? (index == nil ? 0 : 1)
-                guard record.revision > local else {
+                // 版本相同而没确认过：另一台在同一毫秒也改了，以云端收下的为准
+                guard record.revision > local
+                    || (record.revision == local && entries[record.id]?.synced != true) else {
                     // 云端的旧，下次上传本机的
                     entries[record.id] = Entry(owner: owner, revision: local, synced: record.revision == local,
                                                deleted: entries[record.id]?.deleted ?? false)
@@ -93,7 +108,7 @@ enum SSHServerSync {
                 }
                 if var server = record.server {
                     guard let valid = try? SSHServerStore.validated(server, requiringKeyFile: false) else { continue }
-                    server = valid.keepingKey(of: index.map { rows[$0] })
+                    server = valid.keepingLocalLogin(of: index.map { rows[$0] })
                     if let index { rows[index] = server } else { rows.append(server) }
                 } else if let index {
                     rows.remove(at: index)
@@ -101,12 +116,11 @@ enum SSHServerSync {
                 entries[record.id] = Entry(owner: owner, revision: record.revision, synced: true,
                                            deleted: record.server == nil)
             }
-            if rows != before { mergeDuplicates(&rows, owner: owner, now: now) }
-            return rows != before
         }
 
         /// 同一台服务器在几台 Mac 上各配过一次时只留一条。都留 id 最小的，各台得出的结果才一致。
-        private mutating func mergeDuplicates(_ rows: inout [SSHServer], owner: String, now: Date) {
+        private mutating func mergeDuplicates(_ rows: inout [SSHServer], deleting: Set<String>,
+                                              owner: String, now: Date) {
             var kept: [SSHServer] = []
             for row in rows {
                 let bound = entries[row.id]?.owner
@@ -117,9 +131,10 @@ enum SSHServerSync {
                     kept.append(row)
                     continue
                 }
-                let (winner, loser) = kept[index].id < row.id ? (kept[index], row) : (row, kept[index])
-                kept[index] = winner.keepingKey(of: loser)
-                removed(loser.id, now: now)
+                func rank(_ server: SSHServer) -> (Int, String) { (deleting.contains(server.id) ? 1 : 0, server.id) }
+                let (winner, loser) = rank(kept[index]) < rank(row) ? (kept[index], row) : (row, kept[index])
+                kept[index] = winner.keepingLocalLogin(of: loser)
+                if !deleting.contains(loser.id) { removed(loser.id, now: now) }
             }
             rows = kept
         }
@@ -127,12 +142,18 @@ enum SSHServerSync {
 }
 
 private extension SSHServer {
-    /// 私钥文件不同步。这台 Mac 上选好的私钥还能用就继续用，口令属于那把私钥，也一起留下。
-    func keepingKey(of local: SSHServer?) -> SSHServer {
-        guard auth == .key, let local, local.auth == .key, local.keyPath != keyPath,
-              SSHServerStore.isReadableFile(local.keyPath) else { return self }
+    /// 收到的内容里，哪些要继续用这台 Mac 上的。
+    func keepingLocalLogin(of local: SSHServer?) -> SSHServer {
         var server = self
-        (server.keyPath, server.passphrase) = (local.keyPath, local.passphrase)
+        // 没带公钥时，本机连过的同一台照旧；否则标成待核实
+        if server.hostKeys?.isEmpty ?? true {
+            server.hostKeys = local.flatMap { ($0.host, $0.port) == (host, port) ? .some($0.hostKeys) : nil } ?? ""
+        }
+        // 私钥文件不同步。本机选好的还能用就继续用；口令属于那个文件，路径碰巧相同也不一定是同一把。
+        if auth == .key, let local, local.auth == .key, SSHServerStore.isReadableFile(local.keyPath),
+           local.keyPath != keyPath || !local.passphrase.isEmpty {
+            (server.keyPath, server.passphrase) = (local.keyPath, local.passphrase)
+        }
         return server
     }
 

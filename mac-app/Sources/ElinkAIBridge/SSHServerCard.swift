@@ -305,7 +305,7 @@ struct SSHServerCard: View {
     /// 改表单就能解决的失败，卡片上直接给编辑按钮。
     static func fixedByEditing(_ failure: SSHFailure) -> Bool {
         switch failure {
-        case .invalid, .authentication, .keyUnreadable, .passphrase: return true
+        case .invalid, .authentication, .keyUnreadable, .passphrase, .hostKeyUnverified: return true
         case .hostKeyChanged, .unreachable, .timedOut, .unsupportedSystem, .malformed: return false
         }
     }
@@ -333,8 +333,11 @@ struct SSHServerCard: View {
         case .passphrase:
             return tr("私钥需要口令，但口令没填或不对。", "The key needs a passphrase, and it is missing or wrong.")
         case .hostKeyChanged:
-            return tr("服务器的主机密钥变了，可能是重装过系统，也可能有人冒充。先核实，再在终端运行 \(forgetHostCommand(server))",
-                      "The server's host key changed: it was reinstalled, or someone is impersonating it. Verify first, then run in Terminal: \(forgetHostCommand(server))")
+            return tr("服务器的主机密钥变了，可能是重装过系统，也可能有人冒充。先核实，再在终端运行 \(forgetHostCommand(server))，然后编辑并重新保存这台服务器。",
+                      "The server's host key changed: it was reinstalled, or someone is impersonating it. Verify first, then run in Terminal: \(forgetHostCommand(server)), and edit and save this server again.")
+        case .hostKeyUnverified:
+            return tr("这台服务器是从其他设备同步来的，还没有核实过主机密钥，所以没有把密码发出去。确认当前网络能连到它，再打开编辑并重新保存一次。",
+                      "This server was synced from another device and its host key is not verified yet, so the password was not sent. Make sure this network reaches the right server, then edit and save it again.")
         case .unreachable:
             return tr("连不上 \(server.host) 的 \(server.port) 端口，请检查地址、端口和网络。",
                       "Cannot reach \(server.host) on port \(server.port). Check the address, port and network.")

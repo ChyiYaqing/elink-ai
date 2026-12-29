@@ -51,6 +51,8 @@ struct CloudSync {
         var supportsSessions = false
         var batch = Batch()
         var uploadError: CloudAPIError?
+        // 历史另有配额，服务器传不上去时照样同步历史，最后再报
+        var serverError: CloudAPIError?
         var finishedPull = false
 
         func prepare(_ payload: Payload) -> CloudRecord? {
@@ -108,6 +110,8 @@ struct CloudSync {
                         // 服务端 413 回滚整个批次，恢复发送前的状态，包括更早丢失回包的槽位。
                         try store.saveSessionSlots(beforeUpload, ifEpoch: epoch)
                         result.sessionQuotaExceeded = true
+                    } else if !batch.servers.isEmpty {
+                        serverError = .quotaExceeded
                     } else {
                         uploadError = .quotaExceeded
                     }
@@ -238,6 +242,7 @@ struct CloudSync {
                 }
             }
         }
+        if let serverError { throw serverError }
         result.historyQuotaExceeded = historyTransfer.isCoolingDown(owner: historyOwner)
         return result
     }

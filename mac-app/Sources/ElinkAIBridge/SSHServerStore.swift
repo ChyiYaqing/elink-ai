@@ -30,6 +30,18 @@ struct SSHServerStore {
         return server
     }
 
+    /// 第一次连上以后记下主机公钥。期间被修改或删除过的不动，返回 false。
+    func record(hostKeys: String, for server: SSHServer) throws -> Bool {
+        var recorded = false
+        try store.updateSSHServers { rows, sync in
+            guard let index = rows.firstIndex(of: server) else { return }
+            rows[index].hostKeys = hostKeys
+            sync.saved(server.id)
+            recorded = true
+        }
+        return recorded
+    }
+
     func remove(id: String) throws {
         try store.updateSSHServers { rows, sync in
             rows.removeAll { $0.id == id }
@@ -65,6 +77,9 @@ struct SSHServerStore {
         // ssh 会改写主机名再拿去提示密码，askpass 要对得上。自动模式不动：配置里的别名区分大小写。
         if server.auth != .automatic { server.host = canonical(server.host) }
 
+        try check(server.hostKeys?.split(separator: "\n").allSatisfy { isHostKey(String($0)) } ?? true,
+                  "主机公钥无效", "Invalid host key")
+
         if server.auth != .password { server.password = "" }
         if server.auth != .key {
             server.keyPath = ""
@@ -87,6 +102,11 @@ struct SSHServerStore {
                       "The passphrase is too long or contains a line break")
         }
         return server
+    }
+
+    static func isHostKey(_ line: String) -> Bool {
+        line.utf8.count < 8192
+            && line.range(of: "^[a-z0-9@.-]+ [A-Za-z0-9+/]+=*$", options: .regularExpression) != nil
     }
 
     static func isReadableFile(_ path: String) -> Bool {

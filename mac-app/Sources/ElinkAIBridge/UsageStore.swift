@@ -2047,13 +2047,13 @@ final class UsageStore {
         queue.sync { currentGenerationLocked() && metadataValueLocked("cloud_server_sync").value != "0" }
     }
 
-    func setCloudServerSyncEnabled(_ enabled: Bool) throws {
+    func setCloudServerSyncEnabled(_ enabled: Bool, owner: String = "") throws {
         try queue.sync {
             guard db != nil, sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else {
                 throw Self.cloudStoreError
             }
             var servers = sshServersLocked()
-            servers?.sync.unbind()
+            servers?.sync.unbind(from: owner)
             // 还没有账户时只是记下选择，没有在途的请求要作废
             let generation = cloudGeneration.map { _ in UUID().uuidString }
             let saved = currentGenerationLocked()

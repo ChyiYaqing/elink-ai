@@ -89,7 +89,7 @@ final class SSHServerSyncTests: XCTestCase {
     }
 
     private func server(_ name: String, host: String = "203.0.113.7", password: String = "fake-password") -> SSHServer {
-        SSHServer(name: name, host: host, user: "demo", auth: .password, password: password)
+        SSHServer(name: name, host: host, user: "demo", auth: .password, password: password, hostKeys: "ssh-ed25519 AAAA")
     }
 
     private func key(_ name: String) throws -> String {
@@ -217,7 +217,8 @@ final class SSHServerSyncTests: XCTestCase {
 
     func testKeyFileStaysOnEachMac() async throws {
         let a = mac("a"), b = mac("b")
-        var web = SSHServer(name: "web", host: "203.0.113.7", user: "demo", auth: .key, keyPath: try key("a-key"), passphrase: "fake-a")
+        var web = SSHServer(name: "web", host: "203.0.113.7", user: "demo", auth: .key, keyPath: try key("a-key"), passphrase: "fake-a",
+                            hostKeys: "ssh-ed25519 AAAA")
         web = try a.servers.save(web)
         try await sync(a)
         try FileManager.default.removeItem(atPath: web.keyPath)
@@ -241,7 +242,8 @@ final class SSHServerSyncTests: XCTestCase {
 
     func testKeyPathInTheHomeFolderFollowsEachUser() throws {
         var state = SSHServerSync.State()
-        let web = SSHServer(name: "web", host: "203.0.113.7", user: "demo", auth: .key, keyPath: NSHomeDirectory() + "/.ssh/none")
+        let web = SSHServer(name: "web", host: "203.0.113.7", user: "demo", auth: .key, keyPath: NSHomeDirectory() + "/.ssh/none",
+                            hostKeys: "ssh-ed25519 AAAA")
         let record = try XCTUnwrap(state.pending([web], owner: "o").first)
         XCTAssertEqual(record.server?.keyPath, "~/.ssh/none")
         var other = SSHServerSync.State(), rows: [SSHServer] = []
@@ -255,7 +257,7 @@ final class SSHServerSyncTests: XCTestCase {
         let a = mac("a"), b = mac("b")
         let web = try a.servers.save(server("web"))
         try await sync(a, b)
-        try b.usage.setCloudServerSyncEnabled(false)
+        try b.usage.setCloudServerSyncEnabled(false, owner: SSHServerSync.owner(of: session))
         XCTAssertFalse(b.usage.cloudServerSyncEnabled)
         XCTAssertEqual(b.servers.load(), [web])
         try b.servers.remove(id: web.id)
@@ -263,7 +265,7 @@ final class SSHServerSyncTests: XCTestCase {
         try await sync(b, a)
         XCTAssertEqual(a.servers.load(), [web])
 
-        try b.usage.setCloudServerSyncEnabled(true)
+        try b.usage.setCloudServerSyncEnabled(true, owner: SSHServerSync.owner(of: session))
         try await sync(b, a)
         XCTAssertEqual(Set(b.servers.load().map(\.name)), ["web", "private"], "关闭期间删掉的从云端补回")
         XCTAssertEqual(Set(a.servers.load().map(\.name)), ["web", "private"])
@@ -307,6 +309,90 @@ final class SSHServerSyncTests: XCTestCase {
         XCTAssertTrue(cloud.stored.isEmpty)
     }
 
+    /// 换账户后切换开关，不能把上一个账户的服务器解绑了传给现在这个。
+    func testTogglingOnlyUnbindsTheCurrentAccount() {
+        var state = SSHServerSync.State(entries: ["a": .init(owner: "A", revision: 1, synced: true), "b": .init(owner: "B", revision: 1)])
+        state.unbind(from: "B")
+        XCTAssertEqual(state.entries.mapValues(\.owner), ["a": "A", "b": nil])
+    }
+
+    func testDeletionMadeBeforeTurningItOffStillReachesTheCloud() async throws {
+        let a = mac("a"), b = mac("b"), owner = SSHServerSync.owner(of: session)
+        let web = try a.servers.save(server("web"))
+        try await sync(a, b)
+        try b.servers.remove(id: web.id)
+        try b.usage.setCloudServerSyncEnabled(false, owner: owner)
+        try b.usage.setCloudServerSyncEnabled(true, owner: owner)
+        try await sync(b, a)
+        XCTAssertEqual(a.servers.load() + b.servers.load(), [])
+    }
+
+    // MARK: - 合并时不丢东西
+
+    func testMergedServerInheritsTheLocalKey() throws {
+        let mine = try key("mine")
+        func web(_ id: String, _ path: String) -> SSHServer {
+            SSHServer(id: id, name: id, host: "203.0.113.7", user: "demo", auth: .key, keyPath: path, passphrase: path == mine ? "fake" : "")
+        }
+        var state = SSHServerSync.State(entries: ["2": .init(owner: "o", revision: 5, synced: true)]), rows = [web("2", mine)]
+        XCTAssertTrue(state.apply([.init(id: "2", revision: 6, server: nil), .init(id: "1", revision: 1, server: web("1", "/none"))],
+                                  to: &rows, owner: "o"))
+        XCTAssertEqual(rows.map(\.id) + rows.map(\.keyPath) + rows.map(\.passphrase), ["1", mine, "fake"])
+    }
+
+    /// 删掉旧的又新加了同一台：不能把新的当重复项一起删掉。
+    func testReplacedServerSurvivesTheDeletionOfTheOldOne() {
+        var old = server("old"), new = server("new")
+        (old.id, new.id) = ("1", "2")
+        var state = SSHServerSync.State(entries: ["1": .init(owner: "o", revision: 5, synced: true)]), rows = [old]
+        _ = state.apply([.init(id: "1", revision: 6, server: nil), .init(id: "2", revision: 1, server: new)], to: &rows, owner: "o")
+        XCTAssertEqual(rows.map(\.id), ["2"])
+        XCTAssertEqual(state.pending(rows, owner: "o"), [])
+    }
+
+    func testSameMillisecondTakesWhatTheCloudAccepted() {
+        var mine = server("mine"), theirs = server("theirs")
+        (mine.id, theirs.id) = ("1", "1")
+        var state = SSHServerSync.State(entries: ["1": .init(owner: "o", revision: 5)]), rows = [mine]
+        XCTAssertTrue(state.apply([.init(id: "1", revision: 5, server: theirs)], to: &rows, owner: "o"))
+        XCTAssertEqual(rows, [theirs])
+    }
+
+    // MARK: - 主机密钥
+
+    func testReceivedPasswordWaitsForAVerifiedHostKey() async throws {
+        final class Recorder: SSHTransport {
+            func run(_ script: String, on server: SSHServer, timeout: TimeInterval,
+                     operation: CancellableOperation?) -> Result<Data, SSHFailure> {
+                server.hostKeys == "" ? .failure(.hostKeyUnverified)
+                    : .success(Data("system=Linux\n".utf8))
+            }
+            func hostKeys(of server: SSHServer) -> String? { "ssh-ed25519 BBBB" }
+        }
+        let a = mac("a"), b = mac("b")
+        var web = server("web")
+        web.hostKeys = nil
+        web = try a.servers.save(web)
+        try await sync(a, b)
+        XCTAssertEqual(b.servers.load().map(\.hostKeys), [""])
+        XCTAssertTrue(try a.servers.record(hostKeys: "ssh-ed25519 BBBB", for: web))
+        XCTAssertFalse(try a.servers.record(hostKeys: "ssh-ed25519 CCCC", for: web), "已经变过的不动")
+        try await sync(a, b)
+        XCTAssertEqual(b.servers.load().map(\.hostKeys), ["ssh-ed25519 BBBB"])
+
+        // 只改名称不会丢掉核实过的公钥，换地址才重新记
+        try await MainActor.run {
+            let monitor = SSHServerMonitor(store: b.servers, transport: Recorder())
+            var edited = try XCTUnwrap(monitor.servers.first)
+            (edited.name, edited.hostKeys) = ("renamed", nil)
+            try monitor.save(edited)
+            XCTAssertEqual(b.servers.load().map(\.hostKeys), ["ssh-ed25519 BBBB"])
+            edited.host = "203.0.113.30"
+            try monitor.save(edited)
+            XCTAssertEqual(b.servers.load().map(\.hostKeys), [nil])
+        }
+    }
+
     // MARK: - 坏数据
 
     func testUnreadableRecordsAreSkipped() async throws {
@@ -317,7 +403,7 @@ final class SSHServerSyncTests: XCTestCase {
         let id = cipher.recordID(.server(id: "future"))
         let sealed = try cipher.seal(Data(#"{"server":{"record":{"id":"future","revision":5,"server":{"auth":"new"}}}}"#.utf8), recordID: id, revision: 5)
         let bad = try JSONSerialization.data(withJSONObject: ["cursor": cloud.seq, "streams": ["servers"],
-            "records": [["id": id, "revision": 5, "sealed": sealed, "stream": "servers"]]])
+            "records": [["record_id": id, "revision": 5, "sealed": sealed, "stream": "servers"]]])
         var request = URLRequest(url: URL(string: "https://example.invalid/v1/sync/streams")!)
         request.httpMethod = "POST"
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")

@@ -307,9 +307,9 @@ final class CloudAccount: ObservableObject {
 
     @MainActor
     func setServerSyncEnabled(_ enabled: Bool) {
-        guard signedIn, enabled != serverSyncEnabled, checkIdentity() else { return }
+        guard let session = identity?.session, enabled != serverSyncEnabled, checkIdentity() else { return }
         do {
-            try store.setCloudServerSyncEnabled(enabled)
+            try store.setCloudServerSyncEnabled(enabled, owner: SSHServerSync.owner(of: session))
             serverSyncEnabled = enabled
             usageChanged()
         } catch {

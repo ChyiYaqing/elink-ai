@@ -42,12 +42,22 @@ struct SSHConnection: SSHTransport {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: askpass.path)
 
             var known = false
+            var knownHosts = knownHosts
             var config = "/dev/null"
             if server.auth == .automatic {
                 config = directory.appendingPathComponent("config").path
                 try Data(Self.automaticConfig.utf8).write(to: URL(fileURLWithPath: config))
             } else {
-                known = try isKnown(server, deadline: deadline, operation: operation)
+                known = try !knownKeys(server, deadline: deadline, operation: operation).isEmpty
+                // 同一个内网地址换了网络可能是别的机器，所以同步来的密码只发给公钥对得上的那台
+                if server.auth == .password, !known, let keys = server.hostKeys {
+                    guard !keys.isEmpty else { return .failure(.hostKeyUnverified) }
+                    let file = directory.appendingPathComponent("known_hosts")
+                    let lines = keys.split(separator: "\n").map { "\(Self.knownHostsName(server)) \($0)\n" }
+                    try Data(lines.joined().utf8).write(to: file)
+                    knownHosts = file.path
+                    known = true
+                }
                 // ssh 记不下主机密钥也会照常登录，那样每次都算「第一次见」，换了主机也发现不了。
                 guard known || Self.canRecord(in: userKnownHosts) else {
                     throw SSHFailure.invalid(tr("无法写入 \(userKnownHosts)，记不住服务器的主机密钥，所以没有连接",
@@ -183,17 +193,30 @@ struct SSHConnection: SSHTransport {
 
     /// known_hosts 里有没有这台主机。`accept-new` 只比对同一类型的密钥，换一种类型就会被当成
     /// 新主机收下；所以已经认识的主机要改用 `yes`，免得把密码发给冒充者。
-    private func isKnown(_ server: SSHServer, deadline: TimeInterval,
-                         operation: CancellableOperation?) throws -> Bool {
+    private func knownKeys(_ server: SSHServer, deadline: TimeInterval,
+                           operation: CancellableOperation?) throws -> String {
         // 除了用户自己的，ssh 还会看系统的那份，公司的 CA 常配在那里。
         let files = [userKnownHosts, userKnownHosts + "2", "/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"]
         for file in files where FileManager.default.fileExists(atPath: file) {
-            let host = server.port == 22 ? server.host : "[\(server.host)]:\(server.port)"
-            if try Self.execute("/usr/bin/ssh-keygen", ["-F", host, "-f", file],
-                                environment: ["LC_ALL": "C"], input: "/dev/null",
-                                deadline: deadline, operation: operation).status == 0 { return true }
+            let found = try Self.execute("/usr/bin/ssh-keygen", ["-F", Self.knownHostsName(server), "-f", file],
+                                         environment: ["LC_ALL": "C"], input: "/dev/null",
+                                         deadline: deadline, operation: operation)
+            if found.status == 0 { return String(decoding: found.stdout, as: UTF8.self) }
         }
-        return false
+        return ""
+    }
+
+    private static func knownHostsName(_ server: SSHServer) -> String {
+        server.port == 22 ? server.host : "[\(server.host)]:\(server.port)"
+    }
+
+    func hostKeys(of server: SSHServer) -> String? {
+        let found = try? knownKeys(server, deadline: ProcessInfo.processInfo.systemUptime + 5, operation: nil)
+        // 去掉注释、CA 和吊销标记，以及可能加了盐的主机名
+        let keys = found?.split(separator: "\n").filter { !$0.hasPrefix("#") && !$0.hasPrefix("@") }
+            .map { $0.split(separator: " ").dropFirst().prefix(2).joined(separator: " ") }
+            .filter(SSHServerStore.isHostKey)
+        return keys.flatMap { $0.isEmpty ? nil : $0.joined(separator: "\n") }
     }
 
     private var userKnownHosts: String {

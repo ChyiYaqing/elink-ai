@@ -65,7 +65,9 @@ final class SSHServerMonitor: ObservableObject {
         for server in servers {
             var previous = old[server.id]
             previous?.name = server.name
-            guard previous != server else { continue }
+            previous?.hostKeys = server.hostKeys
+            // 收到公钥后，之前因为没核实而停下的要重试
+            guard previous != server || failures[server.id] == .hostKeyUnverified else { continue }
             if previous != nil { forget(server.id) }
             if viewers > 0 { read(server.id) }
         }
@@ -139,7 +141,14 @@ final class SSHServerMonitor: ObservableObject {
         queue.addOperation { [transport, clock, weak self] in
             let result = op.isCancelled ? .failure(.timedOut)
                 : Self.fetch(server, previous: previous, transport: transport, clock: clock, operation: op)
-            DispatchQueue.main.async { self?.finish(id, op: op, result: result) }
+            var keys: String?
+            if server.auth == .password, server.hostKeys?.isEmpty ?? true, case .success = result {
+                keys = transport.hostKeys(of: server)
+            }
+            DispatchQueue.main.async { [keys] in
+                self?.finish(id, op: op, result: result)
+                if let keys, !op.isCancelled { self?.record(hostKeys: keys, for: server) }
+            }
         }
     }
 
@@ -147,6 +156,14 @@ final class SSHServerMonitor: ObservableObject {
                               clock: () -> Date, operation: CancellableOperation) -> Result<SSHReading, SSHFailure> {
         transport.run(SSHProbe.script, on: server, timeout: timeout, operation: operation)
             .flatMap { SSHProbe.parse($0, previous: previous, now: clock()) }
+    }
+
+    /// 记下核实过的公钥，其他设备收到后才敢把密码发给它
+    private func record(hostKeys: String, for server: SSHServer) {
+        guard let index = servers.firstIndex(of: server),
+              (try? store?.record(hostKeys: hostKeys, for: server)) != false else { return }
+        servers[index].hostKeys = hostKeys
+        onEdit()
     }
 
     private func finish(_ id: String, op: CancellableOperation, result: Result<SSHReading, SSHFailure>) {
@@ -175,7 +192,7 @@ final class SSHServerMonitor: ObservableObject {
     /// 所以等用户修改或手动刷新；其余的从 30 秒起翻倍，最多 5 分钟。
     static func retryDate(after failure: SSHFailure, failures: Int, now: Date) -> Date {
         switch failure {
-        case .authentication, .passphrase, .keyUnreadable, .hostKeyChanged:
+        case .authentication, .passphrase, .keyUnreadable, .hostKeyChanged, .hostKeyUnverified:
             return .distantFuture
         default:
             return now.addingTimeInterval(min(300, 30 * pow(2, Double(failures - 1))))
@@ -189,6 +206,7 @@ final class SSHServerMonitor: ObservableObject {
     func test(_ server: SSHServer,
               completion: @escaping (Result<SSHReading, SSHFailure>) -> Void) -> CancellableOperation {
         let op = CancellableOperation()
+        let server = trusting(server)
         // 不排在轮询后面：有人正等着结果
         DispatchQueue.global(qos: .userInitiated).async { [transport, clock] in
             guard !op.isCancelled else { return }
@@ -201,8 +219,20 @@ final class SSHServerMonitor: ObservableObject {
         return op
     }
 
+    /// 换了地址或登录方式，或者看过主机密钥的提示后仍然保存，就重新记一次主机公钥；其余沿用已核实的。
+    private func trusting(_ server: SSHServer) -> SSHServer {
+        var server = server
+        let valid = (try? SSHServerStore.validated(server)) ?? server
+        let old = servers.first { $0.id == server.id }
+        let sameHost = old.map { ($0.host, $0.port, $0.auth) == (valid.host, valid.port, valid.auth) } ?? false
+        let warned = failures[server.id] == .hostKeyChanged || failures[server.id] == .hostKeyUnverified
+        server.hostKeys = sameHost && !warned ? old?.hostKeys : nil
+        return server
+    }
+
     /// 保存（新增或覆盖）并马上读一次；登录信息变了就丢掉旧读数。
     func save(_ server: SSHServer) throws {
+        let server = trusting(server)
         let saved = try store?.save(server) ?? SSHServerStore.validated(server)
         if let index = servers.firstIndex(where: { $0.id == saved.id }) {
             let old = servers[index]
