@@ -79,6 +79,10 @@ final class GrokSessionTests: XCTestCase {
         XCTAssertEqual(scan().first?.group, .working, "第一轮还没结束，没有用量文件")
         try endTurn(secondsAgo: 0.5)
         XCTAssertEqual(scan().first?.group, .open, "刚结束就是空闲，不等 30 秒")
+        let short = try String(contentsOf: transcript, encoding: .utf8)
+        try write([short, line("assistant", String(repeating: "长", count: 60_000))], to: transcript)
+        XCTAssertEqual(scan().first?.group, .open, "回答长过读取窗口")
+        try write([short], to: transcript)
 
         // 上一轮刚结束就接着问，之后长时间没有新内容
         let original = try String(contentsOf: transcript, encoding: .utf8)
@@ -103,6 +107,12 @@ final class GrokSessionTests: XCTestCase {
                    line("user", "<user_info>\nmacOS\n</user_info>"), line("user", query)], to: transcript)
         XCTAssertEqual(scan().first?.transcript.map(\.text),
                        ["{\"debug\":true}", "{\"debug\":true}", "<result>ok</result>"], "真的连问两次要保留")
+
+        let again = "<timestamp>Monday, Dec 28, 2026, 9:00 AM (UTC+8)</timestamp>\n<user_query>\n继续\n</user_query>"
+        try write([line("user", again), line("user", "<timestamp>Monday, Dec 28, 2026, 9:00 AM (UTC+8)</timestamp>\n子代理完成"),
+                   line("user", again), line("user", "<user_info>\nmacOS\n</user_info>"), line("assistant", "好"), line("user", again)],
+                  to: transcript)
+        XCTAssertEqual(scan().first?.transcript.map(\.text), ["继续", "继续", "好", "继续"])
     }
 
     func testDetailsFollowUsageWrittenBeforeTheTranscript() throws {

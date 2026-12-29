@@ -29,8 +29,8 @@ extension SessionScanner {
         var turnEnded: Date?
         /// 子代理的日志以 `turn_ended` 收尾，主会话没有这一行
         var finished = false
-        /// 最后一行是不带工具调用的回答；一轮总是这样收尾
-        var replied = false
+        /// 最后一行是不带工具调用的回答；一轮总是这样收尾。一行都没读到时，多半是回答长过了读取窗口
+        var replied = true
     }
 
     /// 会话正文在 `projects/<项目>/agent-transcripts/<ID>/<ID>.jsonl`，模型、目录和用量在 `sessions/<ID>`。
@@ -134,7 +134,8 @@ extension SessionScanner {
                 // 环境说明等由 CLI 插入的内容没有提问标签；子代理接到的任务是纯文本
                 guard let text = HistoryExtractors.text(message["content"]) else { continue }
                 guard let query = HistoryExtractors.grokQuery(text) ?? (session == nil ? text : nil) else {
-                    afterContext = true
+                    // 带时间戳的是子代理状态之类的通知，不是环境说明
+                    afterContext = HistoryExtractors.leadingBlock(text, tag: "timestamp") == nil
                     continue
                 }
                 // 压缩上下文后，CLI 在环境说明后面重写一遍当前提问
@@ -143,6 +144,7 @@ extension SessionScanner {
                 if repeated { continue }
                 record["message"] = ["content": query]
             }
+            if role == "assistant" { afterContext = false }
             let parts = message["content"] as? [[String: Any]] ?? []
             info.replied = role == "assistant" && !parts.contains { $0["type"] as? String == "tool_use" }
             // 已经标明是谁说的话，正文可以就是 JSON 或 XML
