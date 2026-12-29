@@ -69,14 +69,14 @@ private struct ReceiptShareBar: View {
     let theme: PanelTheme
 
     var body: some View {
-        let clients = receipt.clients.filter { $0.cost > 0 }
+        let clients = receipt.clients.filter { (receipt.costShare($0) ?? 0) > 0 }
         GeometryReader { geo in
             let usable = geo.size.width - 3 * CGFloat(max(0, clients.count - 1))
             HStack(spacing: 3) {
                 ForEach(clients, id: \.provider) { client in
                     RoundedRectangle(cornerRadius: 3)
                         .fill(ReceiptStyle.color(client.provider, dark: theme.dark))
-                        .frame(width: max(0, usable * client.cost / receipt.totalCost))
+                        .frame(width: max(0, usable * (receipt.costShare(client) ?? 0)))
                 }
             }
         }
@@ -97,8 +97,10 @@ struct ReceiptTicket: View {
     var body: some View {
         VStack(spacing: 0) {
             header
-            section { trend }
-            perforation
+            if receipt.peak != nil {
+                section { trend }
+                perforation
+            }
             section { clients }
             perforation
             section { totals }
@@ -151,7 +153,12 @@ struct ReceiptTicket: View {
             HStack {
                 Text(tr("用量走势", "Usage over time")).font(.system(size: 12, weight: .semibold))
                 Spacer()
-                if let bar = receipt.peak {
+                if receipt.trendCoverage < 0.95 {
+                    // 缺了一部分时最高的那根不一定真是最高，只说覆盖了多少
+                    let percent = UsageReceipt.percent(Int(receipt.trendCoverage * 100), of: 100)
+                    Text(tr("只含 \(percent) 的用量", "Covers \(percent) of usage"))
+                        .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                } else if let bar = receipt.peak {
                     Text(tr("最高 \(bar.label) · \(UsageFormat.tokens(bar.total))",
                             "Peak \(receipt.range == .day ? bar.label + ":00" : bar.label) · \(UsageFormat.tokens(bar.total))"))
                         .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
@@ -199,8 +206,8 @@ struct ReceiptTicket: View {
                                      color: ReceiptStyle.color(client.provider, dark: false))
                             .frame(width: 20, height: 15)
                         Text(client.name)
-                        if receipt.totalCost > 0 {
-                            Text("\(Int((client.cost / receipt.totalCost * 100).rounded()))%")
+                        if let share = receipt.costShare(client) {
+                            Text("\(Int((share * 100).rounded()))%")
                                 .font(.system(size: 11)).foregroundStyle(theme.textTertiary)
                         }
                         Spacer()
@@ -214,7 +221,7 @@ struct ReceiptTicket: View {
                             Spacer(minLength: 4)
                             Text(UsageFormat.tokens(line.tokens)).foregroundStyle(theme.textTertiary)
                                 .frame(width: 56, alignment: .trailing)
-                            Text(ReceiptStyle.money(line.cost)).frame(width: 76, alignment: .trailing)
+                            Text(ReceiptStyle.money(line.cost)).lineLimit(1).minimumScaleFactor(0.6).frame(width: 76, alignment: .trailing)
                         }
                         .font(.system(size: 11))
                         .foregroundStyle(theme.textSecondary)
@@ -236,7 +243,7 @@ struct ReceiptTicket: View {
                 }
                 GridRow {
                     figure(tr("缓存命中", "Cache hits"), ReceiptStyle.cacheHit(receipt))
-                    figure(tr("缓存省下", "Cache savings"), ReceiptStyle.money(receipt.cacheSaved, cents: nil))
+                    figure(tr("缓存省下", "Cache savings"), receipt.cacheSaved.map { ReceiptStyle.money($0, cents: nil) } ?? "—")
                     figure(sessionsLocalOnly ? tr("本机会话", "Sessions here") : tr("会话", "Sessions"),
                            receipt.sessions.map(String.init) ?? "—")
                 }
@@ -361,7 +368,7 @@ struct ReceiptStatement: View {
             figure(tr("总 Token", "Total tokens"), UsageFormat.tokens(receipt.totalTokens))
             figure(tr("输出", "Output"), UsageFormat.tokens(receipt.output))
             figure(tr("缓存命中", "Cache hits"), ReceiptStyle.cacheHit(receipt))
-            figure(tr("缓存省下", "Cache savings"), ReceiptStyle.money(receipt.cacheSaved, cents: nil))
+            figure(tr("缓存省下", "Cache savings"), receipt.cacheSaved.map { ReceiptStyle.money($0, cents: nil) } ?? "—")
             figure(sessionsLocalOnly ? tr("本机会话", "Sessions here") : tr("会话", "Sessions"),
                    receipt.sessions.map(String.init) ?? "—")
         }
@@ -417,7 +424,7 @@ struct ReceiptStatement: View {
             Spacer(minLength: 8)
             bar().frame(width: 96, height: 5).accessibilityHidden(true)
             Text(UsageFormat.tokens(tokens)).frame(width: 64, alignment: .trailing)
-            Text(ReceiptStyle.money(cost)).frame(width: 92, alignment: .trailing)
+            Text(ReceiptStyle.money(cost)).lineLimit(1).minimumScaleFactor(0.6).frame(width: 92, alignment: .trailing)
         }
         .frame(height: 18)
         .accessibilityElement(children: .combine)
@@ -434,10 +441,11 @@ struct ReceiptView: View {
     @AppStorage(MascotProvider.claude.defaultsKey) private var claudeMascot = PixelPet.defaultOption(for: .claude).id
     @AppStorage(MascotProvider.codex.defaultsKey) private var codexMascot = PixelPet.defaultOption(for: .codex).id
     @AppStorage(MascotProvider.gemini.defaultsKey) private var geminiMascot = PixelPet.defaultOption(for: .gemini).id
+    @AppStorage(AppTheme.defaultsKey) private var palette = ""
     @State private var range: StatsRange = .day
     @State private var receipt: UsageReceipt?
     @State private var loadGeneration: UInt64 = 0
-    /// 区分同一分钟里从多个窗口导出的文件
+    /// 每渲染一次换一个：同一分钟里多次保存或从多个窗口导出都不会互相覆盖
     @State private var exportSeed = UInt64.random(in: 1...UInt64.max)
     @State private var shareImage: NSImage?
     @State private var sharePNG: Data?
@@ -471,7 +479,13 @@ struct ReceiptView: View {
                 .debounce(for: .seconds(1), scheduler: DispatchQueue.main)
         ) { _ in load() }
         .onChange(of: clusterEnabled) { _ in load() }
-        .onChange(of: language) { _ in load() }
+        .onChange(of: language) { _ in
+            // 旧语言的图立刻作废，不等新数据读完
+            receipt = nil
+            prepareImage()
+            load()
+        }
+        .onChange(of: palette) { _ in prepareImage() }
         .onChange(of: mascots) { _ in prepareImage() }
         .onChange(of: range) { value in
             Log.user("change receipt range to \(value.rawValue)")
@@ -547,6 +561,7 @@ struct ReceiptView: View {
 
     /// 数据一到就先渲染好：分享按钮要现成的图片
     private func prepareImage() {
+        exportSeed = UInt64.random(in: 1...UInt64.max)
         shareImage = nil
         sharePNG = nil
         savedURL = nil

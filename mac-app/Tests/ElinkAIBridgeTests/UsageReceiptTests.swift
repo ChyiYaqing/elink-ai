@@ -186,4 +186,22 @@ final class UsageReceiptTests: XCTestCase {
                                      sessions: 0, table: table)
         XCTAssertEqual(week.trend.map(\.total), [0, 0, 0, 0, 0, 0, 40])
     }
+
+    /// 旧设备没有小时明细时要看得出走势不完整；离谱的自定单价不能让占比变成 NaN 而崩溃
+    @MainActor
+    func testIncompleteTrendAndOverflowingPricesStayRenderable() {
+        let today = StatusService.dayKey(Date())
+        let receipt = UsageReceipt.make(
+            range: .day,
+            usage: ["claude": [DailyModelUsage(day: today, provider: "claude", model: "huge", tokens: 4_000_000)]],
+            modelCategories: ["claude": [ModelCategoryUsage(day: today, provider: "claude", model: "huge",
+                                                            category: "output", tokens: 4_000_000)]],
+            hourly: ["claude": [HourlyModelUsage(day: today, hour: 1, provider: "claude", model: "huge", tokens: 1_000_000)]],
+            sessions: 0, table: ["huge": ModelPricing(input: 0, output: 1e308, cacheRead: 0, cacheWrite: 0)])
+        XCTAssertEqual(receipt.trendCoverage, 0.25)
+        XCTAssertNil(receipt.cacheSaved)
+        XCTAssertNil(receipt.costShare(receipt.clients[0]))
+        XCTAssertNotNil(ImageRenderer(content: ReceiptTicket(receipt: receipt)).nsImage)
+        XCTAssertNotNil(ImageRenderer(content: ReceiptStatement(receipt: receipt, theme: PanelTheme(.light))).nsImage)
+    }
 }

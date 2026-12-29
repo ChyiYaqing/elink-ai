@@ -46,13 +46,17 @@ struct UsageReceipt: Equatable {
     let unpriced: [String]
     /// 本机 transcript 统计出的会话数；nil = 尚未统计
     let sessions: Int?
-    /// 缓存读取比按输入价付费省下的金额
-    let cacheSaved: Double
+    /// 缓存读取比按输入价付费省下的金额；没有缓存明细时为 nil
+    let cacheSaved: Double?
     let trend: [Bar]
 
     var cacheHitRate: Double? { input > 0 ? Double(cacheRead) / Double(input) : nil }
     var isEmpty: Bool { totalTokens == 0 && clients.isEmpty }
     var peak: Bar? { trend.max { $0.total < $1.total }.flatMap { $0.total > 0 ? $0 : nil } }
+    /// 走势图覆盖了多少 token。旧版本的设备只上报日总量，没有小时明细
+    var trendCoverage: Double {
+        totalTokens > 0 ? Double(trend.reduce(0) { $0 + $1.total }) / Double(totalTokens) : 1
+    }
     var topModel: Line? { clients.flatMap(\.lines).max { $0.tokens < $1.tokens } }
 
     static func estimateNote(_ model: String) -> String {
@@ -77,6 +81,12 @@ struct UsageReceipt: Equatable {
                             "The breakdown covers only \(percent)% of tokens; the real figure is higher"))
         }
         return notes
+    }
+
+    /// 费用占比。用户自定的单价可能大到让合计变成无穷大，那时没有占比可言
+    func costShare(_ client: Client) -> Double? {
+        let share = client.cost / totalCost
+        return share.isFinite ? share : nil
     }
 
     static func percent(_ part: Int, of total: Int) -> String {
@@ -164,7 +174,7 @@ struct UsageReceipt: Equatable {
             coverage: UsageStats.costCoverage(pricedTokens: categorized, windowTokens: totalTokens),
             unpriced: unpriced.sorted(), sessions: sessions,
             cacheSaved: UsageStats.cacheEfficiency(rows: modelCategories.values.flatMap { $0 }, range: range,
-                                                   now: now, table: table)?.savedCost ?? 0,
+                                                   now: now, table: table)?.savedCost,
             trend: trend)
     }
 
