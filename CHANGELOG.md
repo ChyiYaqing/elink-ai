@@ -6,6 +6,16 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc18
+
+### Changed
+
+- History makes it easy to tell your messages from replies: yours are tinted
+  bubbles on the right, and each reply is a card on the left with the agent's
+  icon and name. Your messages in Agent Sessions use the same bubble.
+- Links in History replies are now underlined and use the normal text color, so
+  they stay readable in every theme.
+
 ## 0.2.1-rc17
 
 ### Fixed
