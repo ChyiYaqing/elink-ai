@@ -1735,6 +1735,53 @@ final class UsageStore {
         return saved
     }
 
+    /// 没有记录时返回空数据，读取失败才返回 nil：调用方要靠它避免用空列表盖掉读不出来的内容。
+    func sshServersData() -> Data? {
+        queue.sync {
+            guard db != nil else { return nil }
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(
+                db, "SELECT payload FROM ssh_servers WHERE singleton = 1",
+                -1, &statement, nil
+            ) == SQLITE_OK else { return nil }
+            defer { sqlite3_finalize(statement) }
+            switch sqlite3_step(statement) {
+            case SQLITE_DONE: return Data()
+            case SQLITE_ROW:
+                guard let bytes = sqlite3_column_blob(statement, 0) else { return nil }
+                return Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0)))
+            default: return nil
+            }
+        }
+    }
+
+    /// 空数据表示「一台都不剩」，与 `saveVPSCredentialsData` 相同。
+    func saveSSHServersData(_ data: Data) -> Bool {
+        let saved = queue.sync {
+            guard db != nil else { return false }
+            guard !data.isEmpty else {
+                return sqlite3_exec(db, "DELETE FROM ssh_servers", nil, nil, nil) == SQLITE_OK
+            }
+            let sql = """
+            INSERT INTO ssh_servers (singleton, payload, updated_at)
+            VALUES (1, ?, ?)
+            ON CONFLICT(singleton) DO UPDATE SET
+              payload = excluded.payload,
+              updated_at = excluded.updated_at
+            """
+            var statement: OpaquePointer?
+            guard sqlite3_prepare_v2(db, sql, -1, &statement, nil) == SQLITE_OK else { return false }
+            defer { sqlite3_finalize(statement) }
+            _ = data.withUnsafeBytes { bytes in
+                sqlite3_bind_blob(statement, 1, bytes.baseAddress, Int32(data.count), Self.transient)
+            }
+            sqlite3_bind_double(statement, 2, Date().timeIntervalSince1970)
+            return sqlite3_step(statement) == SQLITE_DONE
+        }
+        if saved { Self.protectDatabaseFiles(at: databasePath) }
+        return saved
+    }
+
     private func upsertCredentialsLocked(_ data: Data) -> Bool {
         let sql = """
         INSERT INTO cluster_credentials (singleton, payload, updated_at)
@@ -2952,6 +2999,11 @@ final class UsageStore {
           updated_at REAL NOT NULL
         );
         CREATE TABLE IF NOT EXISTS vps_credentials (
+          singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+          payload BLOB NOT NULL,
+          updated_at REAL NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS ssh_servers (
           singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
           payload BLOB NOT NULL,
           updated_at REAL NOT NULL
