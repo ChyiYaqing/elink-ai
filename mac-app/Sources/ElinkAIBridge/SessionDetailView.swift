@@ -738,7 +738,7 @@ final class TranscriptFollow {
         let old = shown.transcript
         func same(_ a: TranscriptEntry, _ b: TranscriptEntry) -> Bool { a.role == b.role && a.title == b.title && a.text == b.text }
         // 有的来源没有稳定的编号，改按内容找，至少对上两条；最后一条可能还在变长，不比
-        let kept = old.firstIndex { $0.id == first.id } ?? old.indices.dropLast(2).first { index in
+        let kept = old.firstIndex { $0.id == first.id && same($0, first) } ?? old.indices.dropLast(2).first { index in
             zip(old[index...].dropLast(), transcript).allSatisfy(same)
         }
         if let kept, kept > 0, let removed = rowTops[old[kept].id] { readingTop = (first.id, max(0, top - removed)) }
@@ -746,8 +746,8 @@ final class TranscriptFollow {
 
     /// 新内容到来前，最新消息就在眼前，继续跟随。
     func contentWillGrow() {
-        toggledRow = false
-        if last.atBottom { active = true }
+        // 刚点开的一行还没排版，等排完再看底部还在不在
+        if last.atBottom, !toggledRow { active = true }
     }
 
     func update(_ position: Position, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
@@ -755,7 +755,10 @@ final class TranscriptFollow {
         last = position
         let resized = position.viewport != old.viewport
         let contentChanged = abs(position.contentHeight - old.contentHeight) > 0.5
-        if toggledRow, contentChanged, !resized { active = position.nearBottom }
+        if toggledRow, contentChanged, !resized {
+            toggledRow = false
+            active = position.nearBottom
+        }
         // 不在拖动时，只有内容、窗口都没变，也没在自动滚动，位置变了才是用户在滚
         let byUser = userScrolling || (!contentChanged && !resized && now >= autoScrollEnd)
         if position.atBottom {

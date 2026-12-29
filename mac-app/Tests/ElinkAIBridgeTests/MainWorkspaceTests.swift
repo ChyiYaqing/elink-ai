@@ -221,6 +221,10 @@ final class MainWorkspaceTests: XCTestCase {
         toggled.userToggledRow()
         toggled.update(.init(top: 600, below: 0, viewport: size), now: 0)
         XCTAssertTrue(toggled.active, "折叠后又看到底部，恢复跟随")
+        toggled.userToggledRow()
+        toggled.contentWillGrow()
+        toggled.update(.init(top: 600, below: 900, viewport: size), now: 0)
+        XCTAssertFalse(toggled.active, "展开的同时来了新内容，也不能滚走")
     }
 
     func testReadingPositionShiftsOnlyByRemovedMessages() {
@@ -239,6 +243,8 @@ final class MainWorkspaceTests: XCTestCase {
         XCTAssertNil(target(old, old + [entry("m5", "new")]))
         // 编号按位置生成的来源，移除开头后编号全变
         XCTAssertEqual(target(old, old.dropFirst(2).enumerated().map { entry("n\($0.offset)", $0.element.text) }), 300)
+        // 按位置生成的编号可能和旧的第一条碰巧相同
+        XCTAssertEqual(target(old, old.dropFirst(2).enumerated().map { entry("m\($0.offset)", $0.element.text) }), 300)
         // 文字相同的消息不能误认成开头被移除
         let same = (0..<5).map { entry("m\($0)", "ok") }
         XCTAssertNil(target(same, same + [entry("m5", "ok")]))

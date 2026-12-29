@@ -32,6 +32,12 @@ final class HistoryMarkdown {
             }
             return texts.first { $0.range(of: keyword, options: [.caseInsensitive, .literal]) != nil }
         }
+
+        /// 关键词跨过列表编号时（“12. 重启”）没有哪段文字单独含有它，要连编号一起看。
+        func numberedHit(_ keyword: String) -> String? {
+            guard case .item = self, visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil else { return nil }
+            return visible
+        }
     }
 
     private static let cache: NSCache<NSString, HistoryMarkdown> = {
@@ -306,10 +312,9 @@ struct HistoryMarkdownMessage: View {
     var body: some View {
         let document = HistoryMarkdown.cached(bodyText)
         let preview = collapsed ? document.preview() : document.blocks
-        // 关键词跨过列表编号时（“12. 重启”）没有哪段文字单独含有它，从整篇里摘
         let hiddenHit = collapsed && !keyword.isEmpty && !preview.contains { $0.hitText(keyword) != nil }
             ? document.blocks.lazy.compactMap { $0.hitText(keyword) }.first
-                ?? (document.visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil ? document.visible : nil) : nil
+                ?? (preview.contains { $0.numberedHit(keyword) != nil } ? nil : document.blocks.lazy.compactMap { $0.numberedHit(keyword) }.first) : nil
         let blocks = hiddenHit.map { [.prose(AttributedString(HistoryMarkdown.excerpt($0, keyword: keyword)))] } ?? preview
         let hit = hitID != nil && !keyword.isEmpty ? blocks.firstIndex { $0.hitText(keyword) != nil } : nil
         VStack(alignment: .leading, spacing: 8) {
