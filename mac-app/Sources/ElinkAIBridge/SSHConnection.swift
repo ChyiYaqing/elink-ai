@@ -42,11 +42,20 @@ struct SSHConnection: SSHTransport {
             try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: askpass.path)
 
             var known = false
-            if server.auth != .automatic {
+            var config = "/dev/null"
+            if server.auth == .automatic {
+                config = directory.appendingPathComponent("config").path
+                try Data(Self.automaticConfig.utf8).write(to: URL(fileURLWithPath: config))
+            } else {
                 known = try isKnown(server, deadline: deadline, operation: operation)
+                // ssh 记不下主机密钥也会照常登录，那样每次都算「第一次见」，换了主机也发现不了。
+                guard known || Self.canRecord(in: userKnownHosts) else {
+                    throw SSHFailure.invalid(tr("无法写入 \(userKnownHosts)，记不住服务器的主机密钥，所以没有连接",
+                                                "Cannot write to \(userKnownHosts) to remember the server's host key, so no connection was made"))
+                }
             }
             let outcome = try Self.execute(
-                ssh, Self.arguments(for: server, known: known, knownHosts: knownHosts),
+                ssh, Self.arguments(for: server, known: known, knownHosts: knownHosts, config: config),
                 environment: Self.environment(for: server, askpass: askpass.path),
                 input: input.path, deadline: deadline, operation: operation)
             if let failure = Self.failure(status: outcome.status, stderr: outcome.stderr, auth: server.auth) {
@@ -60,11 +69,23 @@ struct SSHConnection: SSHTransport {
 
     // MARK: - 命令行
 
-    static func arguments(for server: SSHServer, known: Bool, knownHosts: String?) -> [String] {
+    /// 等同于不写 `-F`，只多一条 BatchMode：命令行上的选项传不到 ProxyJump 的子进程，
+    /// 而跳板机问密码时，没有终端的子进程会交一个空密码上去。
+    static let automaticConfig = """
+    Host *
+    BatchMode yes
+    Include ~/.ssh/config
+    Host *
+    Include /etc/ssh/ssh_config
+
+    """
+
+    static func arguments(for server: SSHServer, known: Bool, knownHosts: String?,
+                          config: String = "/dev/null") -> [String] {
         // VERBOSE 会打印 “Authenticated to”，用来区分登录前后的失败。
         var options = ["LogLevel=VERBOSE", "StrictHostKeyChecking=\(known ? "yes" : "accept-new")"]
         if let knownHosts { options.append("UserKnownHostsFile=\(quoted(knownHosts))") }
-        var arguments = ["-T", "-a", "-x"]
+        var arguments = ["-T", "-a", "-x", "-F", config]
         switch server.auth {
         case .automatic:
             // 沿用用户的配置，只关掉会让脚本跑不起来、连接赖着不退或顺手开转发的几项。
@@ -81,7 +102,6 @@ struct SSHConnection: SSHTransport {
             options += ["PreferredAuthentications=publickey", "IdentitiesOnly=yes", "IdentityAgent=none",
                         "NumberOfPasswordPrompts=2", "IdentityFile=\(quoted(server.keyPath))"]
         }
-        if server.auth != .automatic { arguments += ["-F", "/dev/null"] }
         arguments += options.flatMap { ["-o", $0] }
         // 自动模式下 22 是没改过的默认值，写出来会盖掉配置里给这台主机设的 Port。
         if server.auth != .automatic || server.port != 22 { arguments += ["-p", String(server.port)] }
@@ -141,7 +161,10 @@ struct SSHConnection: SSHTransport {
         guard status == 255 || status == -1 else { return nil }
         func has(_ texts: String...) -> Bool { texts.contains { stderr.contains($0) } }
         // 登录以后 stderr 里混着远端脚本的输出，不能再按登录失败去认。
-        if has("Authenticated to ") {
+        if let login = stderr.range(of: "Authenticated to ", options: .backwards) {
+            // 登录的可能只是跳板机，后面目标又拒绝了；当成别的失败会一直重试下去。
+            if stderr[login.upperBound...].range(of: #"\S+@\S+: Permission denied \("#,
+                                                 options: .regularExpression) != nil { return .authentication }
             return has("closed by remote host", "Broken pipe", "Connection reset", "not responding")
                 ? .unreachable : .malformed
         }
@@ -157,12 +180,28 @@ struct SSHConnection: SSHTransport {
     /// 新主机收下；所以已经认识的主机要改用 `yes`，免得把密码发给冒充者。
     private func isKnown(_ server: SSHServer, deadline: TimeInterval,
                          operation: CancellableOperation?) throws -> Bool {
-        let host = server.host.lowercased()
-        let file = knownHosts ?? FileManager.default.homeDirectoryForCurrentUser.path + "/.ssh/known_hosts"
-        return try Self.execute(
-            "/usr/bin/ssh-keygen", ["-F", server.port == 22 ? host : "[\(host)]:\(server.port)", "-f", file],
-            environment: ["LC_ALL": "C"], input: "/dev/null",
-            deadline: deadline, operation: operation).status == 0
+        // 除了用户自己的，ssh 还会看系统的那份，公司的 CA 常配在那里。
+        let files = [userKnownHosts, userKnownHosts + "2", "/etc/ssh/ssh_known_hosts", "/etc/ssh/ssh_known_hosts2"]
+        for file in files where FileManager.default.fileExists(atPath: file) {
+            let host = server.port == 22 ? server.host : "[\(server.host)]:\(server.port)"
+            if try Self.execute("/usr/bin/ssh-keygen", ["-F", host, "-f", file],
+                                environment: ["LC_ALL": "C"], input: "/dev/null",
+                                deadline: deadline, operation: operation).status == 0 { return true }
+        }
+        return false
+    }
+
+    private var userKnownHosts: String {
+        knownHosts ?? FileManager.default.homeDirectoryForCurrentUser.path + "/.ssh/known_hosts"
+    }
+
+    /// 文件或 ~/.ssh 还不存在时 ssh 会自己建。
+    private static func canRecord(in file: String) -> Bool {
+        let directory = (file as NSString).deletingLastPathComponent
+        for path in [file, directory] where FileManager.default.fileExists(atPath: path) {
+            return FileManager.default.isWritableFile(atPath: path)
+        }
+        return true
     }
 
     // MARK: - 子进程

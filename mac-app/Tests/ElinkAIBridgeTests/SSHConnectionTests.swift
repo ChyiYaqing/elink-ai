@@ -77,7 +77,6 @@ final class SSHConnectionTests: XCTestCase {
         for option in ["BatchMode=yes", "ControlMaster=no", "RemoteCommand=none", "ClearAllForwardings=yes"] {
             XCTAssertTrue(automatic.contains(option), option)
         }
-        XCTAssertFalse(automatic.contains("-F"), "自动模式沿用用户的配置")
         XCTAssertFalse(automatic.contains("-p"), "不能盖掉配置里的 Port")
     }
 
@@ -161,6 +160,44 @@ final class SSHConnectionTests: XCTestCase {
         XCTAssertEqual(try run(check, on: server), .success(Data("StrictHostKeyChecking=accept-new\n".utf8)))
     }
 
+    func testRefusesWhenTheHostKeyCannotBeRecorded() throws {
+        try "".write(toFile: file("known_hosts"), atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o400], ofItemAtPath: file("known_hosts"))
+        guard case .failure(.invalid) = try run("touch \"$T/started\"", on: passwordServer()) else { return XCTFail() }
+        XCTAssertFalse(FileManager.default.fileExists(atPath: file("started")))
+    }
+
+    /// 用真的 ssh 展开配置：BatchMode 要传给每一跳，其余设置与平时一样
+    func testAutomaticConfigOnlyAddsBatchMode() throws {
+        let config = file("config")
+        try SSHConnection.automaticConfig.write(toFile: config, atomically: true, encoding: .utf8)
+        func settings(_ arguments: [String]) throws -> Set<String> {
+            let process = Process()
+            let pipe = Pipe()
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            process.arguments = arguments + ["-G", "example.test"]
+            process.standardOutput = pipe
+            try process.run()
+            let data = pipe.fileHandleForReading.readDataToEndOfFile()
+            process.waitUntilExit()
+            return Set(String(decoding: data, as: UTF8.self).split(separator: "\n").map(String.init))
+        }
+        let usual = try settings([])
+        XCTAssertFalse(usual.isEmpty)
+        let ours = try settings(["-F", config])
+        XCTAssertTrue(ours.contains("batchmode yes"))
+        XCTAssertEqual(ours.subtracting(usual).subtracting(["batchmode yes"]), [])
+    }
+
+    func testPromptMatchesTheHostAsSSHWritesIt() throws {
+        for (typed, written) in [("Example.TEST", "example.test"), ("2001:DB8:0:0::1", "2001:db8::1")] {
+            var server = passwordServer()
+            server.host = typed
+            XCTAssertEqual(try run("\"$SSH_ASKPASS\" \"u@\(written)'s password: \"", on: server),
+                           .success(Data((server.password + "\n").utf8)), typed)
+        }
+    }
+
     // MARK: - 子进程
 
     func testLargeOutputOnBothStreams() throws {
@@ -229,6 +266,7 @@ final class SSHConnectionTests: XCTestCase {
             (255, "ssh: connect to host h port 22: Operation timed out\n", .password, .timedOut),
             (255, login + "client_loop: send disconnect: Broken pipe\n", .password, .unreachable),
             (255, login + "sh: Permission denied (x)\n", .password, .malformed),
+            (255, login + denied, .automatic, .authentication),
         ]
         for (status, stderr, auth, expected) in cases {
             XCTAssertEqual(SSHConnection.failure(status: status, stderr: stderr, auth: auth), expected, stderr)

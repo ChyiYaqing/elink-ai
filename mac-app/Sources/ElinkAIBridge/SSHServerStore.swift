@@ -71,6 +71,9 @@ struct SSHServerStore {
         try check(isUser(server.user), "用户名为空或含有不支持的字符",
                   "The user name is empty or contains unsupported characters")
 
+        // ssh 会改写主机名再拿去提示密码，askpass 要对得上。自动模式不动：配置里的别名区分大小写。
+        if server.auth != .automatic { server.host = canonical(server.host) }
+
         if server.auth != .password { server.password = "" }
         if server.auth != .key {
             server.keyPath = ""
@@ -113,6 +116,14 @@ struct SSHServerStore {
         }
         return host.utf8.count <= 253
             && host.range(of: "^[A-Za-z0-9_][A-Za-z0-9._-]*$", options: .regularExpression) != nil
+    }
+
+    private static func canonical(_ host: String) -> String {
+        var address = in6_addr()
+        var text = [CChar](repeating: 0, count: Int(INET6_ADDRSTRLEN))
+        guard inet_pton(AF_INET6, host, &address) == 1,
+              inet_ntop(AF_INET6, &address, &text, socklen_t(text.count)) != nil else { return host.lowercased() }
+        return String(cString: text)
     }
 
     /// 用户名同样会经过 ProxyCommand 的 %r。保留 `@` 和 `\`，域账号和部分跳板机要用。
