@@ -172,7 +172,12 @@ struct VpsDetailView: View {
     }
 
     private func remove(_ server: SSHServer) {
-        do { try ssh.remove(id: server.id) } catch { removalError = error.localizedDescription }
+        do {
+            try ssh.remove(id: server.id)
+        } catch {
+            removalError = (error as? SSHFailure).map { SSHServerCard.notice(for: $0, server: server) }
+                ?? error.localizedDescription
+        }
     }
 
     private var header: some View {
