@@ -12,6 +12,7 @@ final class SessionScanner {
     private let codexRoot: URL
     let geminiRoot: URL
     let antigravityRoots: [URL]
+    let grokHome: URL
     /// 按文件缓存的 `tailInfo` 结果，键为路径，大小或 mtime 变了才重读。
     ///
     /// 每轮 poll 都要重新判活，但活跃会话之外的 transcript 大多一个字节都没动，
@@ -30,6 +31,7 @@ final class SessionScanner {
                                     subagents: [String: AntigravitySubagentMeta])
     var geminiCache: [String: (size: Int, mtime: Date, workspaceModified: Date?,
                                        pricing: [String: ModelPricing], info: GeminiInfo)] = [:]
+    var grokCache: [String: (version: [HistorySource?], info: GrokInfo)] = [:]
     /// Codex 文件首行写下后不再变化，解析成功一次就够了。
     private var codexMetaCache: [String: (number: UInt64, size: UInt64, meta: CodexMeta)] = [:]
     var antigravitySubagentCache: [String: (size: Int, mtime: Date,
@@ -54,11 +56,13 @@ final class SessionScanner {
              .appendingPathComponent(".codex/sessions"),
          geminiRoot: URL = FileManager.default.homeDirectoryForCurrentUser
              .appendingPathComponent(".gemini/tmp"),
-         antigravityRoots: [URL] = StatusService.antigravityBrainRoots) {
+         antigravityRoots: [URL] = StatusService.antigravityBrainRoots,
+         grokHome: URL = GrokUsage.defaultHome) {
         self.claudeRoot = claudeRoot
         self.codexRoot = codexRoot
         self.geminiRoot = geminiRoot
         self.antigravityRoots = antigravityRoots
+        self.grokHome = grokHome
     }
 
     /// `live` = 运行中进程持有的 transcript 路径集合；
@@ -67,7 +71,7 @@ final class SessionScanner {
     /// Gemini CLI 进程数；`antigravityLive` = Antigravity 进程数。它们是判活的唯一依据。
     func scan(live: Set<String>, claudeCwdCounts: [String: Int],
               geminiCwdCounts: [String: Int] = [:], antigravityLive: Int = 0,
-              claudeSessions: [String: SessionTurn?] = [:],
+              claudeSessions: [String: SessionTurn?] = [:], grokSessions: Set<String> = [],
               pricing: [String: ModelPricing] = Pricing.table()) -> [AgentSession] {
         let recent: (AgentSession) -> Bool = { $0.isLive || Date().timeIntervalSince($0.lastModified) < self.recentInterval }
         touched = []
@@ -77,9 +81,11 @@ final class SessionScanner {
             + groupCodex(scanCodex(live: live, pricing: pricing).filter(recent))
             + scanGemini(live: live, cwdCounts: geminiCwdCounts,
                          antigravityLive: antigravityLive, pricing: pricing).filter(recent)
+            + scanGrok(live: grokSessions)
         tailCache = tailCache.filter { touched.contains($0.key) }
         codexMetaCache = codexMetaCache.filter { touched.contains($0.key) }
         geminiCache = geminiCache.filter { touched.contains($0.key) }
+        grokCache = grokCache.filter { touched.contains($0.key) }
         antigravitySubagentCache = antigravitySubagentCache.filter { touchedSubagents.contains($0.key) }
         stateLock.lock()
         antigravityStepEnds = antigravityStepEnds.filter { touched.contains($0.key) }
@@ -502,7 +508,8 @@ final class SessionScanner {
     /// 把一行 transcript 展开成滚动区里的若干行。一条 Claude assistant 条目
     /// 可以同时含文本块和工具块，因此返回数组而不是单条。
     /// 工具行的 id 用调用 id，其余留空，由 `tailInfo` 定位完最终顺序后统一编号。
-    private func transcriptRows(_ obj: [String: Any], outputs: inout [String: String]) -> [TranscriptEntry] {
+    func transcriptRows(_ obj: [String: Any], outputs: inout [String: String],
+                        skipMarkup: Bool = true) -> [TranscriptEntry] {
         func row(_ role: TranscriptEntry.Role, _ title: String, _ text: String) -> TranscriptEntry {
             TranscriptEntry(id: "", role: role, title: title, text: text)
         }
@@ -533,7 +540,7 @@ final class SessionScanner {
             return []
         }
         if ty == "user" {
-            if let c = msg["content"] as? String, let t = cleanLong(c) { return [row(.user, "", t)] }
+            if let c = msg["content"] as? String, let t = cleanLong(c, skipMarkup: skipMarkup) { return [row(.user, "", t)] }
             // tool_result 是工具回填给模型的，不是用户说的话
             if let arr = msg["content"] as? [[String: Any]] {
                 for part in arr where part["type"] as? String == "tool_result" {
@@ -548,13 +555,13 @@ final class SessionScanner {
             return []
         }
         guard ty == "assistant" else { return [] }
-        if let c = msg["content"] as? String, let t = cleanLong(c) { return [row(.assistant, "", t)] }
+        if let c = msg["content"] as? String, let t = cleanLong(c, skipMarkup: skipMarkup) { return [row(.assistant, "", t)] }
         guard let arr = msg["content"] as? [[String: Any]] else { return [] }
         // thinking 块不进滚动区：它是内部推理，且长到会淹没真正的输出
         return arr.compactMap { part in
             switch part["type"] as? String {
             case "text":
-                guard let s = part["text"] as? String, let t = cleanLong(s) else { return nil }
+                guard let s = part["text"] as? String, let t = cleanLong(s, skipMarkup: skipMarkup) else { return nil }
                 return row(.assistant, "", t)
             case "tool_use":
                 let name = (part["name"] as? String) ?? "tool"

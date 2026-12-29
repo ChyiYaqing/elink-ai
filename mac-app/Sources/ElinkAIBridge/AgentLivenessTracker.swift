@@ -12,6 +12,7 @@ struct LivenessTracker {
         var geminiCwdCounts: [String: Int] = [:]
         /// 运行中的 Antigravity（`agy`）进程数
         var antigravityCount = 0
+        var grokSessions = Set<String>()
     }
 
     private(set) var missCounts: [String: Int] = [:]
@@ -49,6 +50,8 @@ struct LivenessTracker {
                 claudeKey = "claude#\(record.sessionID)"
                 seen.insert("claude#\(record.sessionID)")
                 claudeTurns[record.sessionID] = record.turn
+            } else if let id = snap.grokSessionID {
+                seen.insert("grok#\(id)")
             } else if let path = snap.transcriptPath {
                 if snap.kind == .claude { claudeKey = path }
                 seen.insert(path)
@@ -87,6 +90,8 @@ struct LivenessTracker {
             } else if key.hasPrefix("claude#") {
                 let id = String(key.dropFirst(7))
                 result.claudeSessions.updateValue(claudeTurns[id], forKey: id)
+            } else if key.hasPrefix("grok#") {
+                result.grokSessions.insert(String(key.dropFirst(5)))
             } else if key.hasPrefix("agy#") {
                 result.antigravityCount += 1
             } else {

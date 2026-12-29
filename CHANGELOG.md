@@ -6,6 +6,32 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc20
+
+### Added
+
+- The Servers page can add servers over SSH, using a password, a private key or
+  your existing SSH setup. Each card shows load, CPU, memory, disk, network and
+  uptime for Linux and macOS servers while the page is open. Passwords and
+  passphrases stay on this Mac, unencrypted in Elink's local database.
+- Agent Sessions and the menu bar panel list Grok sessions that are open in a
+  terminal, with project, model, conversation, subagents and token totals. On
+  Macs that still run an older version, they appear as Gemini CLI.
+
+### Changed
+
+- The Statement page is a table that follows the app's theme, with tokens and
+  cost for each model. Copy, Save and Share produce a ticket-style image with
+  the usage trend, peak, cache savings and most-used model.
+
+### Fixed
+
+- `codex-auto-review` usage is no longer reported as unpriced. It is priced at
+  GPT-5.6 Luna rates and marked as an estimate. Models that still have no price
+  are named, with their share of tokens.
+- The project filter in History no longer draws its text over the search icon,
+  and MacBooks no longer show a desktop icon there.
+
 ## 0.2.1-rc19
 
 ### Fixed

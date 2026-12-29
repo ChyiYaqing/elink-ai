@@ -8,6 +8,7 @@ struct MainWorkspaceView: View {
     @ObservedObject private var cloud: CloudAccount
     let mesh: MeshMonitor
     let kiwi: KiwiVMMonitor
+    let sshServers: SSHServerMonitor
     var receiptSessionCounter: ((Date, Date) -> Int)? = nil
     let settingsModel: SettingsWindowModel
     let updater: UpdateChecker
@@ -17,7 +18,8 @@ struct MainWorkspaceView: View {
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
 
     init(model: PanelModel, operations: AsyncOperationStore, windowModel: MainWindowModel, cluster: ClusterManager,
-         mesh: MeshMonitor, kiwi: KiwiVMMonitor, settingsModel: SettingsWindowModel, updater: UpdateChecker,
+         mesh: MeshMonitor, kiwi: KiwiVMMonitor, sshServers: SSHServerMonitor = SSHServerMonitor(),
+         settingsModel: SettingsWindowModel, updater: UpdateChecker,
          receiptSessionCounter: ((Date, Date) -> Int)? = nil, historyScanner: HistoryScanner? = nil,
          historyChat: HistoryChatCoordinator? = nil) {
         self.model = model
@@ -27,6 +29,7 @@ struct MainWorkspaceView: View {
         self.cloud = cluster.cloud
         self.mesh = mesh
         self.kiwi = kiwi
+        self.sshServers = sshServers
         self.receiptSessionCounter = receiptSessionCounter
         self.settingsModel = settingsModel
         self.updater = updater
@@ -233,16 +236,14 @@ struct MainWorkspaceView: View {
                                  destination: windowModel.destination.historyKey, windowVisible: windowModel.isVisible)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
-                        layout: .regular, language: model.language,
-                        sessionCounter: receiptSessionCounter, onBack: {})
+                        language: model.language, sessionCounter: receiptSessionCounter)
                 .id(accountScopeKey)
-                .glassCard(theme)
         case .mesh:
             MeshDetailView(mesh: mesh, panel: model, theme: theme, layout: .regular,
                            autoReload: windowModel.isVisible, onBack: {})
                 .listSurface(theme)
         case .vps:
-            VpsDetailView(monitor: kiwi, theme: theme, onRename: { model.onRenameVPS?($0, $1) },
+            VpsDetailView(monitor: kiwi, ssh: sshServers, active: windowModel.isVisible, theme: theme, onRename: { model.onRenameVPS?($0, $1) },
                           onOpenSettings: { model.onOpenSettings?(.network) }, layout: .regular, onBack: {})
         case .settings:
             SettingsView(model: model, operations: operations, windowModel: settingsModel, updater: updater,

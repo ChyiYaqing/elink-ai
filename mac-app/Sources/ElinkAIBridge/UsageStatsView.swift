@@ -486,6 +486,8 @@ struct UsageStatsView: View {
             }
             return modelCategoryRows
         }()
+        let inWindow = UsageStats.windowFilter(range: range, now: Date())
+        let pricedModels = Set(activeModelCategories.filter { inWindow($0.day) }.map(\.model))
         let yearHeatmapWeeks = range == .year ? UsageStats.heatmapWeeks(rows: chartRows) : []
         let hasHeatmapData = yearHeatmapWeeks.contains { $0.contains { $0.tokens > 0 } }
         return VStack(spacing: 12) {
@@ -525,7 +527,8 @@ struct UsageStatsView: View {
                                     UsageStats.costTotal(rows: activeModelCategories, range: range),
                                     cacheEfficiency: UsageStats.cacheEfficiency(rows: activeModelCategories, range: range),
                                     // 与金额同一个窗口的 token 总量，用来判断覆盖了多少
-                                    windowTokens: buckets.reduce(0) { $0 + $1.total })
+                                    windowTokens: buckets.reduce(0) { $0 + $1.total },
+                                    pricedModels: pricedModels)
                                 if UsageStats.showsDeviceShare(
                                     clusterNodes: clusterNodes.count,
                                     filteredToOneHost: effectiveNodeID != nil,
@@ -880,7 +883,7 @@ struct UsageStatsView: View {
     @ViewBuilder
     private func costSection(_ result: (cost: Double, unpriced: Set<String>, pricedTokens: Int),
                              cacheEfficiency: CacheEfficiency? = nil,
-                             windowTokens: Int) -> some View {
+                             windowTokens: Int, pricedModels: Set<String>) -> some View {
         let coverage = UsageStats.costCoverage(pricedTokens: result.pricedTokens,
                                                windowTokens: windowTokens)
         if result.cost > 0 || !result.unpriced.isEmpty || cacheEfficiency != nil {
@@ -924,6 +927,12 @@ struct UsageStatsView: View {
                     ))
                     .font(.system(size: 11))
                     .foregroundStyle(theme.textTertiary)
+                }
+                let table = Pricing.table()
+                ForEach(pricedModels.sorted().filter { Pricing.isEstimated($0, in: table) }, id: \.self) { model in
+                    Text(UsageReceipt.estimateNote(model))
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textTertiary)
                 }
                 if !result.unpriced.isEmpty {
                     Text(tr("未计入无公开定价的模型：\(result.unpriced.sorted().joined(separator: "、"))",

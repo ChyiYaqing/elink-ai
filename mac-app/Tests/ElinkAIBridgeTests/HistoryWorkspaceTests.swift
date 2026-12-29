@@ -591,6 +591,30 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testProjectSearchTextDoesNotCoverTheIcons() throws {
+        let panel = HistoryFilterPanel(filter: .constant(.init()), sessions: [], providers: [.claude], devices: [], projects: [],
+                                       theme: PanelTheme(.light, .graphite), providerName: { $0.rawValue })
+        let host = NSHostingView(rootView: panel)
+        host.frame = NSRect(x: 0, y: 0, width: 300, height: 300)
+        host.layoutSubtreeIfNeeded()
+        let field = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSearchField }.first)
+        let cell = try XCTUnwrap(field.cell as? NSSearchFieldCell)
+        XCTAssertNil(cell.searchButtonCell, "无边框时系统图标会和文字重叠")
+        XCTAssertNil(cell.cancelButtonCell)
+        // 面板内边距 14，搜索框内边距 7，左侧还要放下图标
+        XCTAssertGreaterThan(field.convert(field.bounds, to: host).minX, 14 + 7 + 10)
+    }
+
+    func testDeviceSymbolFollowsTheModelInTheName() {
+        let symbol = { HistoryWorkspaceView.deviceSymbol(name: $0, local: $1) }
+        XCTAssertEqual(symbol("示例的 MacBook Pro", false), "laptopcomputer")
+        XCTAssertEqual(symbol("Demo’s Mac mini", true), "desktopcomputer")
+        XCTAssertEqual(symbol("Demo’s iMac", false), "desktopcomputer")
+        XCTAssertEqual(symbol("书房", true), "laptopcomputer")
+        XCTAssertEqual(symbol("书房", false), "desktopcomputer")
+    }
+
+    @MainActor
     func testProjectPopoverKeyboardKeepsNativeTabTraversal() throws {
         var filter = HistoryWorkspaceModel.Filter()
         var didClose = false

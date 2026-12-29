@@ -38,7 +38,8 @@ final class AgentSessionMonitorTests: XCTestCase {
     private func scanner() -> SessionScanner {
         // Gemini 两个根目录也指向临时目录，否则会扫到本机真实会话
         SessionScanner(claudeRoot: claudeRoot, codexRoot: codexRoot,
-                       geminiRoot: geminiRoot, antigravityRoots: [antigravityRoot])
+                       geminiRoot: geminiRoot, antigravityRoots: [antigravityRoot],
+                       grokHome: claudeRoot.appendingPathComponent("no-grok"))
     }
 
     @discardableResult

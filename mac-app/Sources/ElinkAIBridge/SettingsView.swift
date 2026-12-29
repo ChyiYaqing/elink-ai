@@ -1099,8 +1099,8 @@ struct SettingsView: View {
     private func agentSessionsSettings(_ theme: PanelTheme) -> some View {
         HStack(spacing: 8) {
             settingsHeader(theme, title: tr("Agent 会话", "Agent Sessions"),
-                           subtitle: tr("在面板显示运行中的 Claude Code / Codex 会话",
-                                        "Show running Claude Code / Codex sessions in the panel"))
+                           subtitle: tr("在面板显示运行中的 Claude Code、Codex、Gemini 和 Grok 会话",
+                                        "Show running Claude Code, Codex, Gemini and Grok sessions in the panel"))
             Toggle("", isOn: Binding(
                 get: { model.agentSessionsEnabled },
                 set: { model.onSetAgentSessionsEnabled?($0) }

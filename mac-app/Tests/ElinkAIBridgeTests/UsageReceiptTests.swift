@@ -111,9 +111,9 @@ final class UsageReceiptTests: XCTestCase {
             antigravityRoots: [base.appendingPathComponent("gemini/antigravity-cli/brain")]), 2)
     }
 
-    /// 超长模型名只截断，不把小票撑宽——撕下来的 PNG 宽度必须固定。
+    /// 超长模型名只截断，不把分享图撑宽。
     @MainActor
-    func testPaperKeepsItsWidthWithLongModelNames() throws {
+    func testTicketKeepsItsWidthWithLongModelNames() throws {
         let today = StatusService.dayKey(Date())
         let receipt = UsageReceipt.make(
             range: .day,
@@ -121,10 +121,10 @@ final class UsageReceiptTests: XCTestCase {
                                                model: String(repeating: "very-long-model-", count: 8),
                                                tokens: 1_000)]],
             modelCategories: [:], sessions: 1, table: table)
-        let renderer = ImageRenderer(content: ReceiptPaper(receipt: receipt, torn: 1))
+        let renderer = ImageRenderer(content: ReceiptTicket(receipt: receipt))
         renderer.scale = 1
         let image = try XCTUnwrap(renderer.nsImage)
-        XCTAssertEqual(image.size.width, ReceiptPaper.width)
+        XCTAssertEqual(image.size.width, ReceiptTicket.width + 2 * ReceiptTicket.margin)
         XCTAssertGreaterThan(image.size.height, 300)
     }
 
@@ -135,101 +135,82 @@ final class UsageReceiptTests: XCTestCase {
         let now = calendar.date(from: DateComponents(year: 2026, month: 9, day: 23, hour: 10))!
         let week = UsageReceipt.make(range: .week, now: now, usage: [:], modelCategories: [:],
                                      sessions: 0, table: table)
-        XCTAssertEqual(ReceiptPaper.periodText(week), "9月17日 – 9月23日")
+        XCTAssertEqual(ReceiptStyle.periodText(week), "9月17日 – 9月23日")
         let year = UsageReceipt.make(range: .year, now: now, usage: [:], modelCategories: [:],
                                      sessions: 0, table: table)
-        XCTAssertEqual(ReceiptPaper.periodText(year), "2025年10月 – 2026年9月")
+        XCTAssertEqual(ReceiptStyle.periodText(year), "2025年10月 – 2026年9月")
     }
 
-    /// 往右拉从左边撕起、左边先掉（逆时针）；往上推不算撕，拉过头封顶为 1
-    func testTearGeometryFollowsThePullDirection() {
-        let half = ReceiptView.tearDistance / 2
-        XCTAssertEqual(ReceiptView.tearProgress(CGSize(width: 0, height: half)), 0.5, accuracy: 1e-9)
-        XCTAssertEqual(ReceiptView.tearProgress(CGSize(width: 0, height: -200)), 0)
-        XCTAssertEqual(ReceiptView.tearProgress(CGSize(width: 500, height: 500)), 1)
-
-        XCTAssertEqual(ReceiptView.tearTip(progress: 0.25, fromRight: false, width: 300), 75)
-        XCTAssertEqual(ReceiptView.tearTip(progress: 0.25, fromRight: true, width: 300), 225)
-        XCTAssertLessThan(ReceiptView.tearAngle(progress: 0.5, fromRight: false), 0)
-        XCTAssertGreaterThan(ReceiptView.tearAngle(progress: 0.5, fromRight: true), 0)
-        XCTAssertEqual(ReceiptView.tearAngle(progress: 0, fromRight: false), 0)
-    }
-
-    /// 手撕毛边：同一个种子画出同一条线（纸身与残边才对得上），深浅落在范围内，
-    /// 齿距不等——等距等高的锯齿看起来就是机器切的
-    func testTornEdgeIsIrregularButReproducible() {
-        let line = TornEdge.line(width: 300, seed: 42)
-        XCTAssertEqual(line, TornEdge.line(width: 300, seed: 42))
-        XCTAssertNotEqual(line, TornEdge.line(width: 300, seed: 43))
-        XCTAssertEqual(line.first?.x, 0)
-        XCTAssertEqual(line.last?.x, 300)
-        XCTAssertTrue(line.allSatisfy { $0.y >= 0 && $0.y <= TornEdge.depth })
-
-        let gaps = zip(line, line.dropFirst()).map { ($1.x - $0.x).rounded(toPlaces: 1) }
-        XCTAssertGreaterThan(Set(gaps).count, 10, "齿距应当参差不齐")
-        XCTAssertGreaterThan(Set(line.map { $0.y.rounded(toPlaces: 1) }).count, 10, "深浅应当参差不齐")
-    }
-
-    /// 撕到一半：撕开的一侧跟撕口走，另一侧仍是直边
-    func testPartialTearKeepsTheUntornSideStraight() {
-        let line = TornEdge.line(width: 300, seed: 7)
-        let half = TornEdge.partial(line, width: 300, torn: 0.5, fromRight: true, untornY: -1)
-        XCTAssertTrue(half.filter { $0.x < 149 }.allSatisfy { $0.y == -1 })
-        XCTAssertFalse(half.filter { $0.x > 151 }.contains { $0.y == -1 })
-        XCTAssertTrue(TornEdge.partial(line, width: 300, torn: 0, fromRight: false, untornY: 3)
-                          .allSatisfy { $0.y == 3 })
-    }
-
-    private typealias Stage = ReceiptTearStage<DragGesture>
-
-    /// 撕下后落定：先以中心缩放、再绕断角转、再平移，四个角都必须留在出纸区里
-    func testRestingPaperStaysInsideThePanel() {
-        let paper = CGSize(width: ReceiptPaper.width, height: 560)
-        for stage in [CGSize(width: 408, height: 520), CGSize(width: 480, height: 700),
-                      CGSize(width: 408, height: 380)] {
-            for fromRight in [false, true] {
-                let pose = Stage.restPose(stage: stage, paperSize: paper, fromRight: fromRight)
-                let origin = CGPoint(x: (stage.width - paper.width) / 2,
-                                     y: Stage.cutterY + Stage.stubLength)
-                let anchor = CGPoint(x: fromRight ? 0 : paper.width, y: 0)
-                let radians = pose.angle * .pi / 180
-                for corner in [CGPoint(x: 0, y: 0), CGPoint(x: paper.width, y: 0),
-                               CGPoint(x: 0, y: paper.height), CGPoint(x: paper.width, y: paper.height)] {
-                    let scaled = CGPoint(x: paper.width / 2 + (corner.x - paper.width / 2) * pose.scale,
-                                         y: paper.height / 2 + (corner.y - paper.height / 2) * pose.scale)
-                    let dx = scaled.x - anchor.x, dy = scaled.y - anchor.y
-                    let x = origin.x + anchor.x + dx * cos(radians) - dy * sin(radians) + pose.offset.width
-                    let y = origin.y + anchor.y + dx * sin(radians) + dy * cos(radians) + pose.offset.height
-                    XCTAssertGreaterThanOrEqual(x, 0, "\(stage) fromRight=\(fromRight)")
-                    XCTAssertLessThanOrEqual(x, stage.width, "\(stage) fromRight=\(fromRight)")
-                    XCTAssertGreaterThanOrEqual(y, Stage.cutterY, "\(stage) fromRight=\(fromRight)")
-                    XCTAssertLessThanOrEqual(y, stage.height - Stage.restBottomReserve,
-                                             "\(stage) fromRight=\(fromRight)")
-                }
-            }
+    /// 借 Luna 价格的模型要计入总额、带「估算」标记；用户自己定了价就不再算估算
+    func testAutoReviewIsPricedAndMarkedAsEstimated() throws {
+        let today = StatusService.dayKey(Date())
+        func make(_ table: [String: ModelPricing]) -> UsageReceipt {
+            UsageReceipt.make(
+                range: .day,
+                usage: ["codex": [DailyModelUsage(day: today, provider: "codex", model: "codex-auto-review", tokens: 1_000_000)]],
+                modelCategories: ["codex": [ModelCategoryUsage(day: today, provider: "codex", model: "codex-auto-review",
+                                                               category: "input", tokens: 1_000_000)]],
+                sessions: 1, table: table)
         }
+        let receipt = make(Pricing.builtIn)
+        XCTAssertEqual(receipt.totalCost, 0.2, accuracy: 1e-9)
+        XCTAssertEqual(receipt.unpriced, [])
+        XCTAssertTrue(receipt.clients[0].lines[0].estimated)
+        XCTAssertEqual(receipt.notes.count, 1)
+        XCTAssertTrue(receipt.notes[0].contains("GPT-5.6 Luna"))
+
+        let overridden = make(Pricing.builtIn.merging(
+            ["codex-auto-review": ModelPricing(input: 1, output: 1, cacheRead: 0, cacheWrite: 0)]) { $1 })
+        XCTAssertFalse(overridden.clients[0].lines[0].estimated)
+        XCTAssertEqual(overridden.notes, [])
+
+        // 旧设备只给了日总量：金额未知，不能写成 0 也不能标「估算」
+        let bare = UsageReceipt.make(
+            range: .day,
+            usage: ["codex": [DailyModelUsage(day: today, provider: "codex", model: "codex-auto-review", tokens: 5)]],
+            modelCategories: [:], sessions: 1, table: Pricing.builtIn)
+        XCTAssertEqual(bare.clients[0].lines, [.init(model: "codex-auto-review", tokens: 5, cost: nil)])
+        XCTAssertEqual(bare.unpriced, [])
+        XCTAssertEqual(bare.notes.count, 1)
     }
 
-    /// 捏着纸往面板外拖很远，中心只越界一小截
-    func testHeldPaperIsHeldBackAtThePanelEdge() {
-        let stage = CGSize(width: 408, height: 520), paper = CGSize(width: 300, height: 480)
-        let offset = Stage.heldOffset(CGSize(width: 2000, height: 2000), angle: -14,
-                                      stage: stage, paperSize: paper, fromRight: false)
-        let center = Stage.paperCenter(stage: stage, paperSize: paper, fromRight: false,
-                                       angle: -14, offset: offset)
-        XCTAssertLessThanOrEqual(center.x - (stage.width - paper.width / 2), Stage.maxOvershoot + 0.001)
-        XCTAssertLessThanOrEqual(center.y - (stage.height - paper.height / 2), Stage.maxOvershoot + 0.001)
-
-        // 面板内的小幅拖动不受影响
-        let small = CGSize(width: 10, height: 20)
-        XCTAssertEqual(Stage.heldOffset(small, angle: 0, stage: CGSize(width: 408, height: 900),
-                                        paperSize: paper, fromRight: false), small)
+    /// 走势图：日按小时、周按天，各客户端叠在同一根柱上
+    func testTrendStacksClientsPerBucket() {
+        let now = Date()
+        let today = StatusService.dayKey(now)
+        let usage = [
+            "claude": [DailyModelUsage(day: today, provider: "claude", model: "claude-b", tokens: 30)],
+            "codex": [DailyModelUsage(day: today, provider: "codex", model: "gpt-a", tokens: 10)],
+        ]
+        let day = UsageReceipt.make(range: .day, now: now, usage: usage, modelCategories: [:],
+                                    hourly: ["claude": [HourlyModelUsage(day: today, hour: 9, provider: "claude",
+                                                                         model: "claude-b", tokens: 30)],
+                                             "codex": [HourlyModelUsage(day: today, hour: 9, provider: "codex",
+                                                                        model: "gpt-a", tokens: 10)]],
+                                    sessions: 0, table: table)
+        XCTAssertEqual(day.trend.count, 24)
+        XCTAssertEqual(day.trend[9].tokens, ["claude": 30, "codex": 10])
+        XCTAssertEqual(day.peak, day.trend[9])
+        let week = UsageReceipt.make(range: .week, now: now, usage: usage, modelCategories: [:],
+                                     sessions: 0, table: table)
+        XCTAssertEqual(week.trend.map(\.total), [0, 0, 0, 0, 0, 0, 40])
     }
-}
 
-private extension CGFloat {
-    func rounded(toPlaces places: Int) -> CGFloat {
-        let factor = pow(10, CGFloat(places))
-        return (self * factor).rounded() / factor
+    /// 旧设备没有小时明细时要看得出走势不完整；离谱的自定单价不能让占比变成 NaN 而崩溃
+    @MainActor
+    func testIncompleteTrendAndOverflowingPricesStayRenderable() {
+        let today = StatusService.dayKey(Date())
+        let receipt = UsageReceipt.make(
+            range: .day,
+            usage: ["claude": [DailyModelUsage(day: today, provider: "claude", model: "huge", tokens: 4_000_000)]],
+            modelCategories: ["claude": [ModelCategoryUsage(day: today, provider: "claude", model: "huge",
+                                                            category: "output", tokens: 4_000_000)]],
+            hourly: ["claude": [HourlyModelUsage(day: today, hour: 1, provider: "claude", model: "huge", tokens: 1_000_000)]],
+            sessions: 0, table: ["huge": ModelPricing(input: 0, output: 1e308, cacheRead: 0, cacheWrite: 0)])
+        XCTAssertEqual(receipt.trendCoverage, 0.25)
+        XCTAssertNil(receipt.cacheSaved)
+        XCTAssertNil(receipt.costShare(receipt.clients[0]))
+        XCTAssertNotNil(ImageRenderer(content: ReceiptTicket(receipt: receipt)).nsImage)
+        XCTAssertNotNil(ImageRenderer(content: ReceiptStatement(receipt: receipt, theme: PanelTheme(.light))).nsImage)
     }
 }

@@ -293,6 +293,7 @@ struct PixelPetSelection: Equatable {
         case .claude: return art(for: MascotProvider.claude)
         case .codex: return art(for: MascotProvider.codex)
         case .gemini: return art(for: MascotProvider.gemini)
+        case .grok: return PixelPet.grok
         }
     }
 
@@ -311,6 +312,7 @@ extension AgentKind {
         case .claude: return PixelPet.claude
         case .codex: return PixelPet.codex
         case .gemini: return PixelPet.gemini
+        case .grok: return PixelPet.grok
         }
     }
 
@@ -319,6 +321,7 @@ extension AgentKind {
         case .claude: return PanelTheme.claudeColor(dark: dark)
         case .codex: return PanelTheme.codexColor(dark: dark)
         case .gemini: return PanelTheme.geminiColor(dark: dark)
+        case .grok: return PanelTheme.grokColor(dark: dark)
         }
     }
 }

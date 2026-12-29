@@ -57,7 +57,7 @@ final class PricingTests: XCTestCase {
                        ModelPricing(input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5))
         XCTAssertEqual(table["gpt-5.4"],
                        ModelPricing(input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 2.5))
-        XCTAssertNil(table["codex-auto-review"])
+        XCTAssertEqual(table["codex-auto-review"], table["gpt-5.6-luna"])
     }
 
     func testCodexAstra63DailyCost() throws {
@@ -105,7 +105,7 @@ final class PricingTests: XCTestCase {
 
     /// 未知模型返回 nil 而不是 0：算成 0 会让总额看着正常却少一截
     func testUnknownModelHasNoPriceRatherThanZero() {
-        XCTAssertNil(Pricing.cost(model: "codex-auto-review",
+        XCTAssertNil(Pricing.cost(model: "unlisted-model",
                                   categories: ["input": 1_000_000],
                                   table: Pricing.builtIn))
         XCTAssertNil(Pricing.cost(model: "<synthetic>",
@@ -119,11 +119,11 @@ final class PricingTests: XCTestCase {
             ModelCategoryUsage(day: "2026-07-31", provider: "claude",
                                model: "claude-opus-5", category: "input", tokens: 1_000_000),
             ModelCategoryUsage(day: "2026-07-31", provider: "codex",
-                               model: "codex-auto-review", category: "input", tokens: 9_000_000),
+                               model: "unlisted-model", category: "input", tokens: 9_000_000),
         ]
         let result = Pricing.total(rows: rows, table: Pricing.builtIn)
         XCTAssertEqual(result.cost, 5, accuracy: 0.000_001)
-        XCTAssertEqual(result.unpriced, ["codex-auto-review"])
+        XCTAssertEqual(result.unpriced, ["unlisted-model"])
     }
 
     func testOverrideFileReplacesBuiltInRate() {
@@ -176,8 +176,8 @@ final class PricingTests: XCTestCase {
                        Pricing.builtIn["gemini-4-hydrogen"])
         XCTAssertEqual(Pricing.pricing(for: "gemini-helium-tiered", in: Pricing.builtIn),
                        Pricing.builtIn["gemini-helium"])
-        XCTAssertNil(Pricing.pricing(for: "codex-auto-review", in: Pricing.builtIn))
-        XCTAssertNil(Pricing.pricing(for: "codex-auto-review-tiered", in: Pricing.builtIn))
+        XCTAssertNil(Pricing.pricing(for: "unlisted-model", in: Pricing.builtIn))
+        XCTAssertNil(Pricing.pricing(for: "unlisted-model-tiered", in: Pricing.builtIn))
 
         let tieredCost = Pricing.cost(
             model: "gemini-4-hydrogen-tiered",
