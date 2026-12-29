@@ -13,27 +13,187 @@ final class SSHServerMonitor: ObservableObject {
 
     private let store: SSHServerStore?
     private let transport: SSHTransport
+    private let interval: TimeInterval
+    private let clock: () -> Date
+
+    /// 每台各占一个位置，一台卡住只占用自己的那个；同时最多连四台。
+    private let queue: OperationQueue = {
+        let queue = OperationQueue()
+        queue.name = "ai.elink.ssh"
+        queue.qualityOfService = .utility
+        queue.maxConcurrentOperationCount = 4
+        return queue
+    }()
+
+    // 以下状态只在主线程读写
+    private var viewers = 0
+    private var timer: Timer?
+    /// 正在读的服务器。取消后仍留在这里，直到连接真正结束，保证同一台不会同时连两次。
+    private var inFlight: [String: CancellableOperation] = [:]
+    /// 取消后等旧连接结束就要重读的服务器
+    private var rereads: Set<String> = []
+    /// 连续失败的次数，以及下一次自动读取不早于何时
+    private var backoff: [String: (failures: Int, until: Date)] = [:]
+
+    private static let timeout: TimeInterval = 15
 
     /// `store` 为 nil 时只存在内存里（测试和预览用），不碰用户的数据库。
-    init(store: SSHServerStore? = nil, transport: SSHTransport = SSHConnection()) {
+    init(store: SSHServerStore? = nil, transport: SSHTransport = SSHConnection(),
+         interval: TimeInterval = 10, clock: @escaping () -> Date = Date.init) {
         self.store = store
         self.transport = transport
+        self.interval = interval
+        self.clock = clock
         servers = store?.load() ?? []
     }
 
-    func start() {}
-    func stop() {}
+    deinit {
+        timer?.invalidate()
+        inFlight.values.forEach { $0.cancel() }
+    }
+
+    // MARK: - 生命周期
+
+    func start() {
+        viewers += 1
+        guard viewers == 1 else { return }
+        timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in
+            self?.poll()
+        }
+        // 来回切换页面时不重复读刚读过的
+        poll(skippingNewerThan: 5)
+    }
+
+    func stop() {
+        guard viewers > 0 else { return }
+        viewers -= 1
+        guard viewers == 0 else { return }
+        timer?.invalidate()
+        timer = nil
+        rereads.removeAll()
+        inFlight.values.forEach { $0.cancel() }
+    }
+
     /// 立即读一轮
-    func refresh() {}
+    func refresh() {
+        for server in servers {
+            backoff[server.id] = nil
+            read(server.id)
+        }
+    }
+
+    /// 自动读取的一轮：跳过还在退避的服务器。
+    func poll(skippingNewerThan age: TimeInterval = 0) {
+        let now = clock()
+        for server in servers where now >= backoff[server.id]?.until ?? .distantPast {
+            if let last = readings[server.id]?.fetchedAt, (0..<age).contains(now.timeIntervalSince(last)) { continue }
+            read(server.id)
+        }
+    }
+
+    // MARK: - 读取
+
+    private func read(_ id: String) {
+        if let running = inFlight[id] {
+            // 没取消的那次就是最新的，不用再排；已取消的要等它断开
+            if running.isCancelled { rereads.insert(id) }
+            return
+        }
+        guard let server = servers.first(where: { $0.id == id }) else { return }
+        let op = CancellableOperation()
+        inFlight[id] = op
+        // 隔了很久的读数只能算出这段时间的平均值，当成「现在的速率」显示是错的
+        let previous = readings[id].flatMap { clock().timeIntervalSince($0.fetchedAt) <= 120 ? $0 : nil }
+        queue.addOperation { [transport, clock, weak self] in
+            let result = op.isCancelled ? .failure(.timedOut)
+                : Self.fetch(server, previous: previous, transport: transport, clock: clock, operation: op)
+            DispatchQueue.main.async { self?.finish(id, op: op, result: result) }
+        }
+    }
+
+    private static func fetch(_ server: SSHServer, previous: SSHReading?, transport: SSHTransport,
+                              clock: () -> Date, operation: CancellableOperation) -> Result<SSHReading, SSHFailure> {
+        transport.run(SSHProbe.script, on: server, timeout: timeout, operation: operation)
+            .flatMap { SSHProbe.parse($0, previous: previous, now: clock()) }
+    }
+
+    private func finish(_ id: String, op: CancellableOperation, result: Result<SSHReading, SSHFailure>) {
+        inFlight[id] = nil
+        // 取消意味着页面关了，或这台服务器已经被修改、删除：结果作废
+        guard !op.isCancelled else {
+            if rereads.remove(id) != nil { read(id) }
+            return
+        }
+        switch result {
+        case let .success(reading):
+            readings[id] = reading
+            backoff[id] = nil
+            if failures[id] != nil { failures[id] = nil }
+        case let .failure(failure):
+            let count = (backoff[id]?.failures ?? 0) + 1
+            backoff[id] = (count, Self.retryDate(after: failure, failures: count, now: clock()))
+            if failures[id] != failure {
+                failures[id] = failure
+                Log.warning("ssh server \(id.prefix(8)) read failed: \(failure)", category: "ssh")
+            }
+        }
+    }
+
+    /// 登录类的失败不会自己好，反复尝试还会让这台 Mac 被 fail2ban 封掉，
+    /// 所以等用户修改或手动刷新；其余的从 30 秒起翻倍，最多 5 分钟。
+    static func retryDate(after failure: SSHFailure, failures: Int, now: Date) -> Date {
+        switch failure {
+        case .authentication, .passphrase, .keyUnreadable, .hostKeyChanged:
+            return .distantFuture
+        default:
+            return now.addingTimeInterval(min(300, 30 * pow(2, Double(failures - 1))))
+        }
+    }
+
+    // MARK: - 编辑
 
     /// 用表单里的内容连一次，不保存。completion 在主线程。
     @discardableResult
     func test(_ server: SSHServer,
               completion: @escaping (Result<SSHReading, SSHFailure>) -> Void) -> CancellableOperation {
-        CancellableOperation()
+        let op = CancellableOperation()
+        // 不排在轮询后面：有人正等着结果
+        DispatchQueue.global(qos: .userInitiated).async { [transport, clock] in
+            guard !op.isCancelled else { return }
+            let result = Self.fetch(server, previous: nil, transport: transport, clock: clock, operation: op)
+            DispatchQueue.main.async {
+                guard !op.isCancelled else { return }
+                completion(result)
+            }
+        }
+        return op
     }
 
     /// 保存（新增或覆盖）并马上读一次；登录信息变了就丢掉旧读数。
-    func save(_ server: SSHServer) throws {}
-    func remove(id: String) throws {}
+    func save(_ server: SSHServer) throws {
+        let saved = try store?.save(server) ?? SSHServerStore.validated(server)
+        if let index = servers.firstIndex(where: { $0.id == saved.id }) {
+            let old = servers[index]
+            if (old.host, old.port, old.user, old.auth) != (saved.host, saved.port, saved.user, saved.auth) {
+                readings[saved.id] = nil
+                failures[saved.id] = nil
+            }
+            servers[index] = saved
+        } else {
+            servers.append(saved)
+        }
+        backoff[saved.id] = nil
+        inFlight[saved.id]?.cancel()
+        read(saved.id)
+    }
+
+    func remove(id: String) throws {
+        try store?.remove(id: id)
+        servers.removeAll { $0.id == id }
+        readings[id] = nil
+        failures[id] = nil
+        backoff[id] = nil
+        rereads.remove(id)
+        inFlight[id]?.cancel()
+    }
 }
