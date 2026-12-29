@@ -257,7 +257,29 @@ final class HistoryMarkdown {
     }
 }
 
+private extension HistoryProvider {
+    var pet: [String] {
+        let pets = PixelPetSelection()
+        switch self {
+        case .claude: return PixelPet.option(for: .claude, id: pets.claude).art
+        case .codex: return PixelPet.option(for: .codex, id: pets.codex).art
+        case .gemini, .antigravity: return PixelPet.option(for: .gemini, id: pets.gemini).art
+        case .grok: return PixelPet.grok
+        }
+    }
+
+    func color(dark: Bool) -> Color {
+        switch self {
+        case .claude: return PanelTheme.claudeColor(dark: dark)
+        case .codex: return PanelTheme.codexColor(dark: dark)
+        case .gemini, .antigravity: return PanelTheme.geminiColor(dark: dark)
+        case .grok: return PanelTheme.grokColor(dark: dark)
+        }
+    }
+}
+
 struct HistoryMarkdownMessage: View {
+    let provider: HistoryProvider
     let label: String
     let sentAt: Date?
     let bodyText: String
@@ -274,7 +296,9 @@ struct HistoryMarkdownMessage: View {
             ? [.prose(AttributedString(document.excerpt(keyword)))] : preview
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
-                Text(label).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.statusInfo)
+                PixelPetView(art: provider.pet, color: provider.color(dark: theme.dark)).frame(width: 18, height: 13)
+                    .accessibilityHidden(true)
+                Text(label).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.textPrimary)
                 if let sentAt {
                     Text(HistoryMessageTime.label(sentAt)).font(.system(size: 10))
                         .foregroundStyle(theme.textTertiary).help(HistoryMessageTime.full(sentAt))
@@ -284,8 +308,10 @@ struct HistoryMarkdownMessage: View {
                 block(blocks[index], first: index == 0)
             }
         }
-        .padding(.horizontal, 24).padding(.vertical, 8)
+        .padding(12)
         .frame(maxWidth: .infinity, alignment: .leading)
+        .glassCard(theme)
+        .padding(.trailing, 24)
         .textSelection(.enabled)
         .environment(\.openURL, OpenURLAction { url in
             if url.isFileURL {

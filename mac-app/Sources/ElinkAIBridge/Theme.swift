@@ -110,6 +110,8 @@ extension PanelPaletteSpec {
     var selectionFill: Color { controlAccent.opacity(dark ? 0.22 : 0.11) }
     var selectionForeground: Color { dark ? textPrimary : controlAccent }
     var controlHoverFill: Color { textPrimary.opacity(dark ? 0.08 : 0.05) }
+    /// 对话里「你」的气泡底色，要和页面底色、AI 的卡片一眼分得开。
+    var userMessageFill: Color { accentStops[0].opacity(dark ? 0.2 : 0.16) }
 }
 
 private func rgb(_ hex: UInt32) -> Color {
@@ -408,6 +410,8 @@ struct PanelTheme {
     var selectionFill: Color { palette.selectionFill }
     var selectionForeground: Color { palette.selectionForeground }
     var controlHoverFill: Color { palette.controlHoverFill }
+    var userMessageFill: Color { palette.userMessageFill }
+    var userMessageBorder: Color { palette.accentStops[0].opacity(0.45) }
     /// 导航里当前页的底色。用中性灰，把彩色留给分类图标。
     var navigationFill: Color { textPrimary.opacity(dark ? 0.13 : 0.08) }
     var seriesColor: Color { palette.seriesColor }

@@ -407,7 +407,7 @@ struct SessionDetailView: View {
     }
 
     private func userMessage(_ text: String) -> some View {
-        message(text, label: tr("你", "You"), color: theme.selectionForeground, isUser: true)
+        message(text, label: tr("你", "You"), color: theme.textPrimary, isUser: true)
     }
 
     private func message(_ text: String, label: String, color: Color, isUser: Bool = false) -> some View {
@@ -656,13 +656,16 @@ struct ConversationMessageRow: View {
     var body: some View {
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
             HStack(spacing: 8) {
-                Text(label)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(color)
+                HStack(spacing: 4) {
+                    if isUser { Image(systemName: "person.crop.circle.fill").accessibilityHidden(true) }
+                    Text(label)
+                }
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(color)
                 if let sentAt {
                     Text(HistoryMessageTime.label(sentAt))
                         .font(.system(size: 11))
-                        .foregroundStyle(theme.textTertiary)
+                        .foregroundStyle(isUser ? theme.textSecondary : theme.textTertiary)
                         .help(HistoryMessageTime.full(sentAt))
                         .accessibilityLabel(HistoryMessageTime.full(sentAt))
                 }
@@ -675,7 +678,9 @@ struct ConversationMessageRow: View {
         }
         .padding(.horizontal, 12)
         .padding(.vertical, isUser ? 10 : 8)
-        .background(isUser ? theme.selectionFill.opacity(0.6) : .clear, in: RoundedRectangle(cornerRadius: 8))
+        .background(isUser ? theme.userMessageFill : .clear, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10)
+            .strokeBorder(isUser ? theme.userMessageBorder : .clear).allowsHitTesting(false))
         .padding(.leading, isUser ? 60 : 0)
         .frame(maxWidth: .infinity, alignment: isUser ? .trailing : .leading)
     }
