@@ -366,9 +366,9 @@ struct HistoryWorkspaceView: View {
                         if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
                     }
                     .onDisappear { scrollPosition.cancelReveal() }
-                    // 清空搜索后没有命中了，还在找命中行的跳转也要停
-                    .onChange(of: model.currentHit) {
-                        if $0 == nil, model.jump?.toEnd != true { scrollPosition.cancelReveal() }
+                    // 搜索词一改，还在找命中行的跳转就停，不等搜索结果回来
+                    .onChange(of: model.searchText) { _ in
+                        if model.jump?.toEnd != true { scrollPosition.cancelReveal() }
                     }
                     .onChange(of: model.jump) { scroll(to: $0, with: proxy) }
                     .onAppear { scroll(to: model.jump, with: proxy) }
@@ -498,9 +498,12 @@ struct HistoryWorkspaceView: View {
             guard model.jump == jump, scrollPosition.revealRequest == request else { return }
             if jump.toEnd { proxy.scrollTo(Self.endAnchor, anchor: .bottom) }
             else {
+                // 仍在生成的回答还没有自己的一行，没有地方可跳
+                let rows = model.selected.map { visibleMessages(for: $0).map(\.id) } ?? []
+                guard rows.contains(jump.sequence) else { return }
                 proxy.scrollTo(jump.sequence, anchor: .top)
                 // 跳转前可能已经展开过，折叠和展开的锚点都认
-                scrollPosition.reveal(jump.sequence, in: model.selected.map { visibleMessages(for: $0).map(\.id) } ?? []) { proxy.scrollTo($0, anchor: $1) }
+                scrollPosition.reveal(jump.sequence, in: rows) { proxy.scrollTo($0, anchor: $1) }
             }
         }
     }
@@ -678,9 +681,10 @@ final class HistoryChatScrollPosition {
         return revealRequest
     }
 
+    /// 列表本身，或列表里横向滚动的代码块、表格。
     func owns(_ notification: Notification) -> Bool {
-        guard let scroll = probe?.enclosingScrollView else { return false }
-        return notification.object as? NSScrollView === scroll
+        guard let scroll = probe?.enclosingScrollView, let view = notification.object as? NSView else { return false }
+        return view.isDescendant(of: scroll)
     }
 
     /// 滚到消息里命中的那一行。新的请求会取代旧的；最多等约 2 秒。

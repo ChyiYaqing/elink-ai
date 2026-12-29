@@ -381,6 +381,7 @@ struct SessionDetailView: View {
                     scrollToBottom(proxy, animated: false)
                 }
                 .onChange(of: AgentSessionsCard.scrollFollowKey(session.transcript)) { _ in
+                    transcriptFollow.contentWillGrow()
                     if session.isLive, transcriptFollow.active { scrollToBottom(proxy, animated: true) }
                 }
                 .onChange(of: activeMetrics.contextTokens != nil) { visible in
@@ -660,8 +661,8 @@ enum HistoryMessageTime {
     }
 }
 
-/// 实时对话是否跟随最新内容。只有往上翻才停下，滚回底部后恢复；
-/// 内容变长时位置没有上移，所以不会误判成用户翻走了。
+/// 实时对话是否跟随最新内容。往上翻就停下，往下滚回底部后恢复；
+/// 内容变长、窗口变大变小都不是用户在滚，不改变是否跟随。
 final class TranscriptFollow {
     struct Position: Equatable {
         let top: CGFloat
@@ -672,24 +673,34 @@ final class TranscriptFollow {
     }
 
     private(set) var active = true
-    /// 上次在底部时的位置。慢慢往上翻时每次只挪一点，要和它比，不能和上一次比。
+    /// 用来判断往上翻的基准。慢慢翻时每次只挪一点，要和它比，不能和上一次比。
     private var lowest: CGFloat = 0
     private var last = Position(top: 0, below: 0)
-    /// 自动滚动还没到底时用户就动手了。这时要和动手后到过的最低处比，往回翻才停，继续往下不停。
+    /// 用户动手后，基准改成动手以来到过的最低处，自动滚动途中往回翻也能认出来。
     private var tracksUser = false
 
     func userStartedScrolling() {
-        guard !last.atBottom else { return }
         tracksUser = true
-        lowest = max(lowest, last.top)
+        if !last.atBottom { lowest = max(lowest, last.top) }
+    }
+
+    /// 新内容到来前，最新消息就在眼前，继续跟随。
+    func contentWillGrow() {
+        if last.atBottom { active = true }
     }
 
     func update(_ position: Position) {
+        let movedDown = position.top > last.top
         last = position
-        if position.atBottom {
+        // 最后一条消息下方有几点空白，看全了就算回到底部
+        if !active, movedDown, position.below <= 12 {
             active = true
-            tracksUser = false
-            lowest = position.top + min(0, position.below)
+            lowest = position.top
+        }
+        if position.atBottom {
+            lowest = max(0, position.top + min(0, position.below))
+            // 底部回弹会自己退回来，不能当成往上翻
+            if position.below < -1 { tracksUser = false }
         } else if position.top < lowest - 1 {
             active = false
         } else if tracksUser {

@@ -377,6 +377,7 @@ final class HistoryWorkspaceTests: XCTestCase {
             ("连续切换", [filler, code, filler, list, filler]),
             ("用户滚走", [filler, code, filler, list, filler]),
             ("清空搜索", [filler, code, filler, list, filler]),
+            ("横向滚动代码块", ["开头", wideCode, "间隔", wideCode]),
             ("折叠里拆在两格的词", [filler, "| 独特 | 词 |\n|---|---|\n| a | b |\n\n" + wrapped + wrapped + "独特词", filler]),
             ("拆在两格的词", [filler, "| 独特 | 词 |\n|---|---|\n| a | b |\n\n" + list, filler])
         ]
@@ -384,12 +385,13 @@ final class HistoryWorkspaceTests: XCTestCase {
             let archive = try archive()
             let item = session("long-hit")
             _ = try archive.save(.init(session: item, messages: messages(texts)))
-            let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
+            // 用 App 里真实的搜索延迟，清空搜索不能等它过去才停
+            let model = HistoryWorkspaceModel(reader: .init(archive: archive))
             model.searchText = "独特词"
             await model.listTask?.value
             model.select(item.key)
             await model.detailTask?.value
-            let view = host(model, size: NSSize(width: 760, height: 360), scheme: .light)
+            let view = host(model, size: NSSize(width: 760, height: name == "横向滚动代码块" ? 460 : 360), scheme: .light)
             let window = ActiveWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
             window.contentView = view
             // 窗口要真的排上才收得到点击，放在屏幕外不打扰用户
@@ -448,13 +450,27 @@ final class HistoryWorkspaceTests: XCTestCase {
                 model.moveHit(by: 1)
                 try await Task.sleep(nanoseconds: 10_000_000)
                 model.searchText = ""
-                await model.listTask?.value
-                await model.detailTask?.value
-                XCTAssertNil(model.currentHit)
+                // 已经发出的那次滚动还要排一次版，之后就不能再动
                 try await settle(0.02)
                 let top = scroll.documentVisibleRect.minY
                 try await settle(0.6)
+                await model.listTask?.value
+                await model.detailTask?.value
+                XCTAssertNil(model.currentHit)
                 XCTAssertEqual(scroll.documentVisibleRect.minY, top, accuracy: 2, "清空搜索后列表还在自己滚动")
+                continue
+            }
+            if name == "横向滚动代码块" {
+                try await settle(0.3)
+                let first = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView }?.enclosingScrollView)
+                let second = try XCTUnwrap(view.descendants.compactMap { $0 as? NSScrollView }.first {
+                    $0 !== first && $0.enclosingScrollView != nil && $0.enclosingScrollView === first.enclosingScrollView
+                })
+                model.moveHit(by: 1)
+                try await Task.sleep(nanoseconds: 10_000_000)
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: second)
+                try await settle(0.5)
+                XCTAssertEqual(second.documentVisibleRect.minX, 0, accuracy: 2, "用户在横向滚动，代码块还被拉走")
                 continue
             }
             if name == "展开的长回答" {
@@ -488,6 +504,42 @@ final class HistoryWorkspaceTests: XCTestCase {
                 try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shot).appendingPathComponent("hit-\(name).png"))
             }
         }
+    }
+
+    @MainActor
+    func testJumpToAnswerStillBeingWrittenDoesNotScrollThroughOldMessages() async throws {
+        let archive = try archive()
+        let item = session("streaming-hit")
+        let old = String(repeating: "旧消息\n", count: 35)
+        _ = try archive.save(.init(session: item, messages: messages(["独特词"] + Array(repeating: old, count: 30) + ["还在写的独特词"])))
+        let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
+        model.searchText = "独特词"
+        await model.listTask?.value
+        model.select(item.key)
+        await model.detailTask?.value
+        var turn = HistoryChatCoordinator.Turn(source: item.key, prompt: "继续")
+        turn.target = item.key
+        turn.baseline = 31
+        turn.running = true
+        let view = host(model, size: NSSize(width: 760, height: 360), scheme: .light, chat: true, turn: turn)
+        let window = ActiveWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        func settle(_ steps: Int) async throws {
+            for _ in 0..<steps {
+                view.layoutSubtreeIfNeeded()
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+        try await settle(20)
+        let scroll = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView }?.enclosingScrollView)
+        let top = scroll.documentVisibleRect.minY
+        model.moveHit(by: 1)
+        XCTAssertEqual(model.currentHit, 31)
+        try await settle(40)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, top, accuracy: 2)
     }
 
     func testFilterCountsFollowOtherFiltersButIgnoreTheirOwn() {
