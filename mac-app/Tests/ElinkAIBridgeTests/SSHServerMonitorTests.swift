@@ -295,4 +295,20 @@ final class SSHServerMonitorTests: XCTestCase {
         wait("结束") { [transport] in transport.active == 0 }
         settle()
     }
+
+    /// 写不进数据库时界面上的列表也不能变，否则重启后服务器会「消失」或「复活」
+    func testFailedWritesLeaveTheListAlone() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("elink-ssh-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let store = UsageStore(path: directory.appendingPathComponent("usage.db").path)
+        let monitor = SSHServerMonitor(store: SSHServerStore(store: store), transport: transport)
+        try monitor.save(server("a"))
+        XCTAssertTrue(store.saveSSHServersData(Data("broken".utf8)))
+        XCTAssertThrowsError(try monitor.save(server("b")))
+        XCTAssertThrowsError(try monitor.remove(id: "a"))
+        XCTAssertEqual(monitor.servers.map(\.id), ["a"])
+        wait("读完") { [transport] in transport.active == 0 && transport.count("a.example") == 1 }
+        XCTAssertEqual(transport.count("b.example"), 0)
+    }
 }

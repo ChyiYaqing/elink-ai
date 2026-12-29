@@ -254,4 +254,17 @@ final class SSHServerViewTests: XCTestCase {
             XCTAssertLessThanOrEqual(host.fittingSize.width, width)
         }
     }
+
+    /// 只有 SSH 服务器、没配 KiwiVM 时，页面不能还说「尚未配置服务器」
+    func testPageWithOnlySSHServersIsNotEmpty() throws {
+        struct NoReply: SSHTransport {
+            func run(_ script: String, on server: SSHServer, timeout: TimeInterval,
+                     operation: CancellableOperation?) -> Result<Data, SSHFailure> { .failure(.unreachable) }
+        }
+        let ssh = SSHServerMonitor(transport: NoReply())
+        try ssh.save(server)
+        let page = VpsDetailView(monitor: KiwiVMMonitor(credentials: []) { _ in nil }, ssh: ssh, theme: PanelTheme(.light), onRename: { _, _ in }, onBack: {})
+        XCTAssertNil(page.emptyStateTitle)
+        XCTAssertEqual(page.headerSubtitle, VpsDetailView.summary(total: 1, online: 0, connecting: 1, failed: 0))
+    }
 }
