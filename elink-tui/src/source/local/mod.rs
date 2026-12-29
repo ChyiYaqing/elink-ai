@@ -498,14 +498,14 @@ mod cost_tests {
         let status = provider_status(
             scan(categories(&[
                 ("claude-opus-5", &[("input", 1_000_000)]),
-                ("codex-auto-review", &[("input", 9_000_000)]),
+                ("unlisted-model", &[("input", 9_000_000)]),
             ])),
             &pricing::built_in(),
         );
         assert!((status.cost_today.expect("cost") - 5.0).abs() < 1e-9);
         assert_eq!(
             status.unpriced_models,
-            vec!["codex-auto-review".to_string()]
+            vec!["unlisted-model".to_string()]
         );
     }
 

@@ -37,7 +37,7 @@ enum Pricing {
     /// OpenAI 是逐档公布的原值，这里取短上下文档。单次输入超过 272K token 的请求
     /// 官方按 2× 输入/缓存、1.5× 输出计费，而日志只有按天的分类汇总、看不出单次
     /// 请求多长，长上下文用得多时会少算。gpt-5.6-sol 的促销价已结束，这里是正式价，
-    /// 促销期内的历史用量会偏高。codex-auto-review 没有官方公布价，不收录。
+    /// 促销期内的历史用量会偏高。codex-auto-review 没有官方单价，见 `estimatedAs`。
     static let builtIn: [String: ModelPricing] = [
         "claude-fable-5-2": ModelPricing(input: 8, output: 40, cacheRead: 0.2, cacheWrite: 10),
         "claude-fable-5": ModelPricing(input: 10, output: 50, cacheRead: 1.0, cacheWrite: 12.5),
@@ -60,6 +60,7 @@ enum Pricing {
         "gpt-5.6-sol": ModelPricing(input: 5, output: 30, cacheRead: 0.5, cacheWrite: 6.25),
         "gpt-5.6-terra": ModelPricing(input: 2, output: 12, cacheRead: 0.2, cacheWrite: 2.5),
         "gpt-5.6-luna": ModelPricing(input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25),
+        "codex-auto-review": ModelPricing(input: 0.2, output: 1.2, cacheRead: 0.02, cacheWrite: 0.25),
         // 官方没有单列缓存写入价，按输入价计。
         "gpt-5.5": ModelPricing(input: 5, output: 30, cacheRead: 0.5, cacheWrite: 5),
         "gpt-5.4": ModelPricing(input: 2.5, output: 15, cacheRead: 0.25, cacheWrite: 2.5),
@@ -77,6 +78,16 @@ enum Pricing {
         "gemini-4-hydrogen": ModelPricing(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0),
         "gemini-helium": ModelPricing(input: 1.5, output: 7.5, cacheRead: 0.075, cacheWrite: 0),
     ]
+
+    /// 官方没有单独标价、借用另一个模型价格的条目，值是所借模型的显示名。
+    /// Codex 自动审查是个别名，自 Codex CLI 0.146.1 起指向 GPT-5.6 Luna；此前跑的是更贵的
+    /// GPT-5.4，那段用量会算低。OpenAI 换掉背后的模型时要跟着改。
+    static let estimatedAs = ["codex-auto-review": "GPT-5.6 Luna"]
+
+    /// 这个模型的金额是否借用了别人的价格；用户在覆盖表里自己定了价就不算。
+    static func isEstimated(_ model: String, in table: [String: ModelPricing]) -> Bool {
+        estimatedAs[model] != nil && table[model] == builtIn[model]
+    }
 
     /// 用户覆盖表所在位置，与 usage.db 同目录。
     static var overridePath: String {

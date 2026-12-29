@@ -1,15 +1,17 @@
 import Foundation
 
-/// 对账单上的一张小票：选定范围内 Claude 与 Codex 的 API 等价成本和 token 明细。
+/// 对账单：选定范围内各客户端的 API 等价成本和 token 明细。
 ///
 /// 与统计页同一个口径——费用来自 模型×分类 明细、同一张定价表，所以它**不是**
-/// 真实扣费，小票上必须写明「API 等价估算」。
+/// 真实扣费，页面和分享图都必须写明是按 API 价格估算。
 struct UsageReceipt: Equatable {
     struct Line: Equatable {
         let model: String
         let tokens: Int
         /// nil = 该模型没有公开定价，费用未计入
         let cost: Double?
+        /// 官方没有单独标价，金额借用了另一个模型的价格
+        var estimated = false
     }
 
     struct Client: Equatable {
@@ -17,6 +19,16 @@ struct UsageReceipt: Equatable {
         let name: String
         let cost: Double
         let lines: [Line]
+        var tokens: Int { lines.reduce(0) { $0 + $1.tokens } }
+        /// 全部模型都没定价时写 0 会被读成「免费」
+        var priced: Bool { lines.contains { $0.cost != nil } }
+    }
+
+    /// 走势图上的一根柱：日 = 小时，周/月 = 天，年 = 月
+    struct Bar: Equatable {
+        let label: String
+        var tokens: [String: Int] = [:]
+        var total: Int { tokens.values.reduce(0, +) }
     }
 
     let range: StatsRange
@@ -34,9 +46,44 @@ struct UsageReceipt: Equatable {
     let unpriced: [String]
     /// 本机 transcript 统计出的会话数；nil = 尚未统计
     let sessions: Int?
+    /// 缓存读取比按输入价付费省下的金额
+    let cacheSaved: Double
+    let trend: [Bar]
 
     var cacheHitRate: Double? { input > 0 ? Double(cacheRead) / Double(input) : nil }
     var isEmpty: Bool { totalTokens == 0 && clients.isEmpty }
+    var peak: Bar? { trend.max { $0.total < $1.total }.flatMap { $0.total > 0 ? $0 : nil } }
+    var topModel: Line? { clients.flatMap(\.lines).max { $0.tokens < $1.tokens } }
+
+    static func estimateNote(_ model: String) -> String {
+        let source = Pricing.estimatedAs[model] ?? ""
+        return tr("\(model) 没有官方单价，按 \(source) 的价格估算",
+                  "\(model) has no list price; estimated at \(source) rates")
+    }
+
+    /// 金额里要向读者交代的地方：借价估算、没有价格、缺少分类明细
+    var notes: [String] {
+        let lines = clients.flatMap(\.lines)
+        var notes = lines.filter(\.estimated).map { Self.estimateNote($0.model) }
+        if !unpriced.isEmpty {
+            let tokens = lines.filter { $0.cost == nil }.reduce(0) { $0 + $1.tokens }
+            let percent = Self.percent(tokens, of: totalTokens)
+            notes.append(tr("\(unpriced.joined(separator: "、")) 的 \(UsageFormat.tokens(tokens)) tokens（占 \(percent)）没有计入金额：价格表里没有这些模型",
+                            "\(UsageFormat.tokens(tokens)) tokens (\(percent)) from \(unpriced.joined(separator: ", ")) are not in the total: no known price"))
+        }
+        if coverage < 0.995 {
+            let percent = Int((coverage * 100).rounded())
+            notes.append(tr("分类明细只覆盖了 \(percent)% 的 token，实际金额更高",
+                            "The breakdown covers only \(percent)% of tokens; the real figure is higher"))
+        }
+        return notes
+    }
+
+    static func percent(_ part: Int, of total: Int) -> String {
+        guard total > 0 else { return "0%" }
+        let value = Double(part) / Double(total) * 100
+        return value > 0 && value < 1 ? "<1%" : "\(Int(value.rounded()))%"
+    }
 
     static let providers: [(key: String, name: String)] = [
         ("claude", "Claude Code"), ("codex", "Codex CLI"), ("gemini", "Gemini CLI"),
@@ -60,6 +107,7 @@ struct UsageReceipt: Equatable {
     static func make(range: StatsRange, now: Date = Date(),
                      usage: [String: [DailyModelUsage]],
                      modelCategories: [String: [ModelCategoryUsage]],
+                     hourly: [String: [HourlyModelUsage]] = [:],
                      sessions: Int?,
                      table: [String: ModelPricing] = Pricing.table()) -> UsageReceipt {
         let inWindow = UsageStats.windowFilter(range: range, now: now)
@@ -89,7 +137,7 @@ struct UsageReceipt: Equatable {
                 if cost == nil { unpriced.insert(model) }
                 return Line(model: model,
                              tokens: tokensByModel[model] ?? categories.values.reduce(0, +),
-                             cost: cost)
+                             cost: cost, estimated: Pricing.isEstimated(model, in: table))
             }
             lines = lines.filter { $0.tokens > 0 }
             guard !lines.isEmpty else { continue }
@@ -99,12 +147,25 @@ struct UsageReceipt: Equatable {
             clients.append(Client(provider: key, name: name,
                                   cost: lines.reduce(0) { $0 + ($1.cost ?? 0) }, lines: lines))
         }
+        // 花费多的客户端排在前面
+        clients.sort { ($0.cost, $0.tokens) > ($1.cost, $1.tokens) }
+        var trend: [Bar] = []
+        for client in clients {
+            let buckets = range == .day
+                ? UsageStats.hourlyBuckets(rows: hourly[client.provider] ?? [])
+                : UsageStats.buckets(rows: usage[client.provider] ?? [], range: range, now: now)
+            if trend.isEmpty { trend = buckets.map { Bar(label: $0.label) } }
+            for (index, bucket) in buckets.enumerated() { trend[index].tokens[client.provider] = bucket.total }
+        }
         return UsageReceipt(
             range: range, start: windowStart(range: range, now: now), issuedAt: now,
             clients: clients, totalCost: clients.reduce(0) { $0 + $1.cost },
             totalTokens: totalTokens, input: input, output: output, cacheRead: cacheRead,
             coverage: UsageStats.costCoverage(pricedTokens: categorized, windowTokens: totalTokens),
-            unpriced: unpriced.sorted(), sessions: sessions)
+            unpriced: unpriced.sorted(), sessions: sessions,
+            cacheSaved: UsageStats.cacheEfficiency(rows: modelCategories.values.flatMap { $0 }, range: range,
+                                                   now: now, table: table)?.savedCost ?? 0,
+            trend: trend)
     }
 
     /// `since` 之后有写入的本机会话数。

@@ -56,13 +56,13 @@ final class UsageCostTests: XCTestCase {
         let today = StatusService.dayKey(now)
         let rows = [
             row(day: today, model: "claude-opus-5", category: "input", tokens: 1_000_000),
-            row(day: today, model: "codex-auto-review", category: "input", tokens: 5_000_000),
+            row(day: today, model: "unlisted-model", category: "input", tokens: 5_000_000),
             row(day: today, model: "<synthetic>", category: "input", tokens: 1_000),
         ]
         let result = UsageStats.costTotal(rows: rows, range: .day, now: now,
                                           table: Pricing.builtIn)
         XCTAssertEqual(result.cost, 5, accuracy: 0.000_001)
-        XCTAssertEqual(result.unpriced, ["codex-auto-review", "<synthetic>"])
+        XCTAssertEqual(result.unpriced, ["unlisted-model", "<synthetic>"])
     }
 
     /// 复现报告的问题：Day 和 Week 显示同一个金额。
@@ -110,7 +110,7 @@ final class UsageCostTests: XCTestCase {
         let today = StatusService.dayKey(now)
         let rows = [
             row(day: today, model: "claude-opus-5", category: "input", tokens: 1_000_000),
-            row(day: today, model: "codex-auto-review", category: "input", tokens: 3_000_000),
+            row(day: today, model: "unlisted-model", category: "input", tokens: 3_000_000),
         ]
         let result = UsageStats.costTotal(rows: rows, range: .day, now: now, table: Pricing.builtIn)
         XCTAssertEqual(result.pricedTokens, 1_000_000)

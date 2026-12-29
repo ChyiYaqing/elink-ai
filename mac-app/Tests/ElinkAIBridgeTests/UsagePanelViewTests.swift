@@ -546,19 +546,19 @@ final class UsagePanelViewTests: XCTestCase {
                                category: "input", tokens: 1_000_000),
             ModelCategoryUsage(day: today, provider: "codex", model: "zeta-preview",
                                category: "input", tokens: 100),
-            ModelCategoryUsage(day: today, provider: "codex", model: "codex-auto-review",
+            ModelCategoryUsage(day: today, provider: "codex", model: "alpha-preview",
                                category: "input", tokens: 200),
-            ModelCategoryUsage(day: today, provider: "codex", model: "codex-auto-review",
+            ModelCategoryUsage(day: today, provider: "codex", model: "alpha-preview",
                                category: "output", tokens: 300),
         ]
         let summary = UsageStats.costSummary(rows: rows, now: now, table: Pricing.builtIn)
         XCTAssertEqual(summary.todayCost, 1.5, accuracy: 0.000_001)
         XCTAssertTrue(summary.hasUnpriced)
-        XCTAssertEqual(summary.unpricedModels, ["codex-auto-review", "zeta-preview"])
+        XCTAssertEqual(summary.unpricedModels, ["alpha-preview", "zeta-preview"])
 
         XCTAssertEqual(
             ProviderCard.unpricedTooltip(for: summary),
-            "以下模型没有定价，未计入金额：codex-auto-review、zeta-preview"
+            "以下模型没有定价，未计入金额：alpha-preview、zeta-preview"
         )
         XCTAssertEqual(
             ProviderCard.unpricedTooltip(for: CostSummary(hasUnpriced: true)),
@@ -568,7 +568,7 @@ final class UsagePanelViewTests: XCTestCase {
         UserDefaults.standard.set(AppLanguage.english.rawValue, forKey: AppLanguage.defaultsKey)
         XCTAssertEqual(
             ProviderCard.unpricedTooltip(for: summary),
-            "Unpriced models excluded from cost: codex-auto-review, zeta-preview"
+            "Unpriced models excluded from cost: alpha-preview, zeta-preview"
         )
         XCTAssertEqual(
             ProviderCard.unpricedTooltip(for: CostSummary(hasUnpriced: true)),

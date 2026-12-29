@@ -778,12 +778,10 @@ final class MainWorkspaceTests: XCTestCase {
     @MainActor
     func testReceiptExportPathChangesWithLanguage() {
         let receipt = UsageReceipt.make(range: .day, usage: [:], modelCategories: [:], sessions: 0, table: [:])
-        for layout in [WorkspaceLayoutStyle.regular, .compact] {
-            var view = ReceiptView(theme: theme, clusterEnabled: false, layout: layout, language: .chinese, onBack: {})
-            let chinese = view.exportURL(for: receipt, seed: 42)
-            view.language = .english
-            XCTAssertNotEqual(view.exportURL(for: receipt, seed: 42), chinese)
-        }
+        var view = ReceiptView(theme: theme, clusterEnabled: false, language: .chinese)
+        let chinese = view.exportURL(for: receipt, seed: 42)
+        view.language = .english
+        XCTAssertNotEqual(view.exportURL(for: receipt, seed: 42), chinese)
     }
 
     @MainActor
@@ -1079,7 +1077,7 @@ final class MainWorkspaceTests: XCTestCase {
         selector.sendAction(selector.action, to: selector.target)
         XCTAssertEqual(provider, "codex")
         render(ReceiptView(theme: theme, clusterEnabled: false, store: runtime.cluster.store,
-                           layout: .regular, sessionCounter: { _, _ in 0 }, onBack: {}), size: size, "receipt")
+                           sessionCounter: { _, _ in 0 }), size: size, "receipt")
         render(MeshDetailView(mesh: runtime.mesh, panel: runtime.model, theme: theme,
                               layout: .regular, onBack: {}), size: size, "mesh")
         render(VpsDetailView(monitor: runtime.kiwi, theme: theme, onRename: { _, _ in },

@@ -525,7 +525,8 @@ struct UsageStatsView: View {
                                     UsageStats.costTotal(rows: activeModelCategories, range: range),
                                     cacheEfficiency: UsageStats.cacheEfficiency(rows: activeModelCategories, range: range),
                                     // 与金额同一个窗口的 token 总量，用来判断覆盖了多少
-                                    windowTokens: buckets.reduce(0) { $0 + $1.total })
+                                    windowTokens: buckets.reduce(0) { $0 + $1.total },
+                                    models: order)
                                 if UsageStats.showsDeviceShare(
                                     clusterNodes: clusterNodes.count,
                                     filteredToOneHost: effectiveNodeID != nil,
@@ -880,7 +881,7 @@ struct UsageStatsView: View {
     @ViewBuilder
     private func costSection(_ result: (cost: Double, unpriced: Set<String>, pricedTokens: Int),
                              cacheEfficiency: CacheEfficiency? = nil,
-                             windowTokens: Int) -> some View {
+                             windowTokens: Int, models: [String]) -> some View {
         let coverage = UsageStats.costCoverage(pricedTokens: result.pricedTokens,
                                                windowTokens: windowTokens)
         if result.cost > 0 || !result.unpriced.isEmpty || cacheEfficiency != nil {
@@ -924,6 +925,12 @@ struct UsageStatsView: View {
                     ))
                     .font(.system(size: 11))
                     .foregroundStyle(theme.textTertiary)
+                }
+                let table = Pricing.table()
+                ForEach(models.filter { Pricing.isEstimated($0, in: table) }, id: \.self) { model in
+                    Text(UsageReceipt.estimateNote(model))
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textTertiary)
                 }
                 if !result.unpriced.isEmpty {
                     Text(tr("未计入无公开定价的模型：\(result.unpriced.sorted().joined(separator: "、"))",
