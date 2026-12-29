@@ -6,6 +6,21 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc19
+
+### Fixed
+
+- Opening a search result in History, or moving to the next match, now stops at
+  the matched line instead of the start of the message. Wide code blocks and
+  tables scroll sideways to it, and expanding a long message goes to it too.
+- Live conversations in Agent Sessions no longer pull you back to the bottom
+  while you read earlier messages. They follow new content only while you are at
+  the bottom, and start again when you return there.
+- What you are reading in a live conversation stays in place when older messages
+  drop off the top.
+- The latest message in a live conversation is no longer cut off after an
+  update, when the window gets smaller, or when the context bar appears.
+
 ## 0.2.1-rc18
 
 ### Changed
