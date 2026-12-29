@@ -50,6 +50,7 @@ extension SessionScanner {
             guard let modified = Self.modified(file),
                   isLive || Date().timeIntervalSince(modified) < recentInterval else { return nil }
             let info = grokInfo(file, session: grokHome.appendingPathComponent("agent-host/sessions/\(id)"))
+            guard isLive || !info.transcript.isEmpty else { return nil }
             var session = AgentSession(id: file.path, kind: .grok,
                                        title: info.directory.map { ($0 as NSString).lastPathComponent } ?? "Grok",
                                        snippet: info.snippet, model: info.model, lastModified: modified)
