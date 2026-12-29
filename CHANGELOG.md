@@ -6,6 +6,31 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc21
+
+### Added
+
+- SSH servers follow your Elink account: add one on a Mac and it appears on your
+  other Macs, and edits and deletions sync too. Passwords and key passphrases
+  are included and encrypted before upload. Private key files are never
+  uploaded, so a Mac without the key asks you to choose one. Sync is on by
+  default; turn it off with Sync SSH servers in Settings. Adding the same server
+  on several Macs leaves one entry.
+- A server's verified host key syncs with it, and a synced password is sent only
+  to a server whose key matches. Until a key is verified, the card explains why
+  it did not connect.
+- A terminal button on each SSH server card logs in with your default terminal
+  app.
+
+### Changed
+
+- Conversation history syncs within seconds instead of minutes, including
+  conversations still in progress, and uploads only what changed. The format is
+  not compatible with v0.2.1-rc20 and earlier, so update every Mac. The first
+  launch uploads and downloads the full history once.
+- SSH server cards stack network and disk rates vertically, and keep the 1, 5
+  and 15 minute load values next to their labels.
+
 ## 0.2.1-rc20
 
 ### Added
