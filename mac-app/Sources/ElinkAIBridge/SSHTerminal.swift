@@ -17,7 +17,10 @@ enum SSHTerminal {
     }
 
     static func script(for server: SSHServer) -> String {
-        let command = arguments(for: server).map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }
+        // 逐字节替换：引号后面跟着组合重音时，默认的匹配会漏掉它，shell 却仍当它是引号
+        let command = arguments(for: server).map {
+            "'" + $0.replacingOccurrences(of: "'", with: "'\\''", options: .literal) + "'"
+        }
         return """
         #!/bin/sh
         rm -f "$0"

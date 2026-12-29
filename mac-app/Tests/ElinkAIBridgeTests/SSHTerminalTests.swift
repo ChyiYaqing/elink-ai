@@ -45,6 +45,10 @@ final class SSHTerminalTests: XCTestCase {
         }
         XCTAssertEqual(key.filter { $0.hasPrefix("identityfile ") }.map { $0.replacingOccurrences(of: "%%", with: "%") },
                        ["identityfile /Users/me/my keys/it's 100%"])
+        // 引号后面跟组合重音
+        var accented = server(.key)
+        accented.keyPath = "/Users/me/a'\u{301} \"\u{301} b"
+        XCTAssertTrue(try resolved(accented).contains { Array($0.utf8) == Array("identityfile \(accented.keyPath)".utf8) })
 
         let password = try resolved(server(.password))
         XCTAssertTrue(password.contains("pubkeyauthentication false") || password.contains("pubkeyauthentication no"))
