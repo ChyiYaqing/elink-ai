@@ -233,10 +233,8 @@ struct MainWorkspaceView: View {
                                  destination: windowModel.destination.historyKey, windowVisible: windowModel.isVisible)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
-                        layout: .regular, language: model.language,
-                        sessionCounter: receiptSessionCounter, onBack: {})
+                        language: model.language, sessionCounter: receiptSessionCounter)
                 .id(accountScopeKey)
-                .glassCard(theme)
         case .mesh:
             MeshDetailView(mesh: mesh, panel: model, theme: theme, layout: .regular,
                            autoReload: windowModel.isVisible, onBack: {})

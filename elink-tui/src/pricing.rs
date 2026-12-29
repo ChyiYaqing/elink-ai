@@ -230,6 +230,17 @@ pub fn built_in() -> HashMap<String, ModelPricing> {
                 cache_write: 0.25,
             },
         ),
+        // Codex's reviewer alias has no list price; it has pointed at GPT-5.6 Luna
+        // since Codex CLI 0.146.1, so its rates are an estimate.
+        (
+            "codex-auto-review",
+            ModelPricing {
+                input: 0.2,
+                output: 1.2,
+                cache_read: 0.02,
+                cache_write: 0.25,
+            },
+        ),
         // No separate cache-write rate is published; writes cost the input rate.
         (
             "gpt-5.5",
@@ -734,7 +745,7 @@ mod tests {
                 cache_write: 2.5,
             }
         );
-        assert!(!table.contains_key("codex-auto-review"));
+        assert_eq!(table["codex-auto-review"], table["gpt-5.6-luna"]);
     }
 
     #[test]
@@ -764,7 +775,7 @@ mod tests {
     fn unknown_model_has_no_price_rather_than_zero() {
         assert_eq!(
             cost(
-                "codex-auto-review",
+                "unlisted-model",
                 &categories(&[("input", 1_000_000)]),
                 &built_in()
             ),
@@ -780,14 +791,14 @@ mod tests {
             [("input".to_string(), 1_000_000u64)].into_iter().collect(),
         );
         usage.insert(
-            "codex-auto-review".into(),
+            "unlisted-model".into(),
             [("input".to_string(), 9_000_000u64)].into_iter().collect(),
         );
         let result = total(&usage, &built_in());
         assert!((result.cost - 5.0).abs() < 1e-9);
         assert_eq!(
             result.unpriced,
-            ["codex-auto-review".to_string()].into_iter().collect()
+            ["unlisted-model".to_string()].into_iter().collect()
         );
     }
 
