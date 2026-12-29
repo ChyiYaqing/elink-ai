@@ -1,13 +1,6 @@
 import Foundation
 
 enum AgentSessionsCard {
-    /// 展开区跟随新条目的触发键。不能用条数：窗口满 40 条后新条目替换最旧的一条，
-    /// 条数不再变化。id 只含正文前 24 字，连续的同名工具调用可能整窗 id 不变，
-    /// 因此带上完整正文：键不变时窗口内容也完全相同，无需滚动。
-    static func scrollFollowKey(_ transcript: [TranscriptEntry]) -> [String] {
-        transcript.map { "\($0.id)\n\($0.text)" }
-    }
-
     /// 只有真的有正文可读时才把摘要行变成可展开的按钮。
     static func hasTranscript(_ session: AgentSession) -> Bool {
         !session.transcript.isEmpty

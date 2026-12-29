@@ -179,7 +179,303 @@ final class MainWorkspaceTests: XCTestCase {
     }
 
     @MainActor
-    private func checkTranscriptScroll(appendWhileBusy: Bool = false, scrollUpBeforeInspection: Bool = false) throws {
+    func testTranscriptStopsFollowingWhileReadingEarlierMessages() throws {
+        try checkTranscriptScroll(appendWhileReading: true)
+    }
+
+    func testTranscriptFollowOnlyChangesWhenUserScrolls() {
+        let size = CGSize(width: 800, height: 400)
+        func follow(_ steps: (CGFloat, CGFloat)..., in viewport: CGSize? = nil) -> TranscriptFollow {
+            let follow = TranscriptFollow()
+            for (top, below) in steps { follow.update(.init(top: top, below: below, viewport: viewport ?? size), now: 0) }
+            return follow
+        }
+        XCTAssertTrue(follow((100, 0), (100, 60)).active, "内容变长不算翻走")
+        XCTAssertFalse(follow((100, 0), (60, 40)).active, "键盘往上翻要停")
+        XCTAssertFalse(follow((100, 0), (60, 40), (80, 20)).active, "没回到底部不恢复")
+        XCTAssertTrue(follow((100, 0), (60, 40), (92, 8)).active, "差几点也算回到底部")
+        XCTAssertTrue(follow((180, -20), (170, 50), (160, 60)).active, "底部回弹时来了新内容不算翻走")
+        XCTAssertFalse(follow((160, 0), (159.4, 0.6), (158.8, 1.2), (158.2, 1.8)).active, "很慢地往上翻也要停")
+
+        let resized = follow((100, 0))
+        resized.update(.init(top: 60, below: 0, viewport: CGSize(width: 800, height: 440)), now: 0)
+        resized.update(.init(top: 60, below: 140, viewport: CGSize(width: 800, height: 300)), now: 0)
+        XCTAssertTrue(resized.active, "窗口变高再变矮不算翻走")
+
+        let animated = follow((10_940, 0))
+        animated.userStartedScrolling()
+        animated.userStoppedScrolling()
+        animated.update(.init(top: 10_940, below: 109, viewport: size), now: 1)
+        animated.autoScrollStarted(now: 1)
+        animated.update(.init(top: 10_994.5, below: 54.5, viewport: size), now: 1.1)
+        animated.update(.init(top: 10_987.5, below: 61.5, viewport: size), now: 1.15)
+        XCTAssertTrue(animated.active, "自动滚动自己退回几点不算翻走")
+        animated.userStartedScrolling()
+        animated.update(.init(top: 10_960, below: 89, viewport: size), now: 1.2)
+        XCTAssertFalse(animated.active, "自动滚动途中用户往上翻要停")
+
+        let toggled = follow((600, 0))
+        toggled.userToggledRow()
+        toggled.update(.init(top: 600, below: 900, viewport: size), now: 0)
+        XCTAssertFalse(toggled.active, "展开后看不到底部，不再跟随")
+        toggled.userToggledRow()
+        toggled.update(.init(top: 600, below: 0, viewport: size), now: 0)
+        XCTAssertTrue(toggled.active, "折叠后又看到底部，恢复跟随")
+        toggled.userToggledRow()
+        toggled.contentWillGrow()
+        toggled.update(.init(top: 600, below: 900, viewport: size), now: 0)
+        XCTAssertFalse(toggled.active, "展开的同时来了新内容，也不能滚走")
+    }
+
+    func testReadingPositionShiftsOnlyByRemovedMessages() {
+        func entry(_ id: String, _ text: String) -> TranscriptEntry { TranscriptEntry(id: id, role: .assistant, title: "", text: text) }
+        func target(_ old: [TranscriptEntry], _ new: [TranscriptEntry]) -> CGFloat? {
+            let follow = TranscriptFollow()
+            for (index, row) in old.enumerated() { follow.rowTops[row.id] = CGFloat(index * 100) }
+            follow.willShow(old, in: "s", top: nil)
+            follow.update(.init(top: 900, below: 0), now: 0)
+            follow.update(.init(top: 500, below: 400), now: 0)
+            follow.willShow(new, in: "s", top: 500)
+            return follow.readingTop?.top
+        }
+        let old = (0..<5).map { entry("m\($0)", "text \($0)") }
+        XCTAssertEqual(target(old, Array(old.dropFirst(2)) + [entry("m5", "new")]), 300)
+        XCTAssertNil(target(old, old + [entry("m5", "new")]))
+        // 编号按位置生成的来源，移除开头后编号全变
+        XCTAssertEqual(target(old, old.dropFirst(2).enumerated().map { entry("n\($0.offset)", $0.element.text) }), 300)
+        // 按位置生成的编号可能和旧的第一条碰巧相同
+        XCTAssertEqual(target(old, old.dropFirst(2).enumerated().map { entry("m\($0.offset)", $0.element.text) }), 300)
+        // 文字相同的消息不能误认成开头被移除
+        let same = (0..<5).map { entry("m\($0)", "ok") }
+        XCTAssertNil(target(same, same + [entry("m5", "ok")]))
+    }
+
+    /// App 刷新会话时带 0.2 秒动画。
+    private final class LiveSession: ObservableObject {
+        @Published var session: AgentSession
+        init(_ session: AgentSession) { self.session = session }
+    }
+    private struct LiveSessionHost: View {
+        @ObservedObject var live: LiveSession
+        let theme: PanelTheme
+        var body: some View { SessionDetailView(session: live.session, theme: theme, loadInspection: { _, _ in }, layout: .regular, onBack: {}) }
+    }
+    private final class ActiveWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+    }
+
+    @MainActor
+    func testTranscriptFollowsUpdatesAnimatedLikeTheApp() async throws {
+        try XCTSkipIf(CGDisplayIsAsleep(CGMainDisplayID()) != 0, "No awake display to drive the scroll animation")
+        func entry(_ id: Int, _ lines: Int) -> TranscriptEntry {
+            TranscriptEntry(id: "\(id)", role: .assistant, title: "", text: (0..<lines).map { "message \(id) line \($0)" }.joined(separator: "\n"))
+        }
+        func tool(_ lines: Int) -> TranscriptEntry {
+            TranscriptEntry(id: "tool", role: .tool, title: "Bash", text: "npm test", detail: (0..<lines).map { "output \($0)" }.joined(separator: "\n"))
+        }
+        for name in ["没碰过", "在底部碰过", "翻看时移除开头", "展开工具后改窗口", "折叠后变矮", "展开后输出才到"] {
+            var item = session("animated-\(name)")
+            item.isLive = true
+            let tools = name.contains("工具") || name.contains("折叠") || name.contains("输出")
+            item.transcript = tools ? [entry(1, 60), tool(name == "展开后输出才到" ? 2 : 120)] : (1...10).map { entry($0, 12) }
+            let live = LiveSession(item)
+            let host = NSHostingView(rootView: LiveSessionHost(live: live, theme: theme))
+            host.frame = NSRect(x: 0, y: 0, width: 800, height: 620)
+            let window = ActiveWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.contentView = host
+            window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+            window.orderBack(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+            func wait(_ seconds: Double) async throws { try await Task.sleep(nanoseconds: UInt64(seconds * 1e9)) }
+            host.layoutSubtreeIfNeeded()
+            try await wait(0.6)
+            let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
+            let document = try XCTUnwrap(scroll.documentView)
+            var top: CGFloat { scroll.documentVisibleRect.minY }
+            var below: CGFloat { document.bounds.maxY - scroll.documentVisibleRect.maxY }
+            func drag(to y: CGFloat) async throws {
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+                document.scroll(NSPoint(x: 0, y: y))
+                try await wait(0.1)
+                NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+                try await wait(0.2)
+            }
+            func update(_ change: (inout [TranscriptEntry]) -> Void) async throws {
+                var next = live.session
+                change(&next.transcript)
+                withAnimation(.easeOut(duration: 0.2)) { live.session = next }
+                try await wait(0.8)
+            }
+            func click(_ y: CGFloat) async throws {
+                let point = document.convert(NSPoint(x: 60, y: y), to: nil)
+                for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                    window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                        with: type, location: point, modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                        windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: 1)))
+                    try await wait(0.06)
+                }
+                try await wait(0.3)
+            }
+            XCTAssertEqual(below, 0, accuracy: 1, name)
+            let row = document.bounds.maxY - 21, start = top
+            switch name {
+            case "翻看时移除开头":
+                try await drag(to: 900)
+                let reading = top
+                let removed = document.bounds.height
+                // 移除第一条、补上同样高的一条，正在看的内容应当只跟着上移一条的高度
+                try await update { $0 = Array($0.dropFirst()) + [entry(11, 12)] }
+                XCTAssertEqual(document.bounds.height, removed, accuracy: 1, name)
+                XCTAssertGreaterThan(reading - top, 150, name)
+                let shift = reading - top
+                try await update { $0 = Array($0.dropFirst()) + [entry(12, 12)] }
+                XCTAssertEqual(reading - top, shift * 2, accuracy: 2, name)
+            case "展开工具后改窗口":
+                try await click(row)
+                XCTAssertGreaterThan(below, 500, name)
+                window.setContentSize(NSSize(width: 800, height: 700))
+                try await wait(0.4)
+                XCTAssertEqual(top, start, accuracy: 2, name)
+            case "折叠后变矮":
+                try await click(row)
+                XCTAssertGreaterThan(below, 500, name)
+                try await click(row)
+                XCTAssertEqual(below, 0, accuracy: 1, name)
+                window.setContentSize(NSSize(width: 800, height: 480))
+                try await wait(0.4)
+                XCTAssertEqual(below, 0, accuracy: 1, name)
+            case "展开后输出才到":
+                try await click(row)
+                try await drag(to: document.bounds.maxY)
+                let height = document.bounds.height
+                try await update { $0[1] = tool(40) }
+                XCTAssertGreaterThan(document.bounds.height, height + 100, name)
+                XCTAssertEqual(below, 0, accuracy: 1, name)
+            default:
+                if name == "在底部碰过" { try await drag(to: top) }
+                for id in 11...16 {
+                    try await update { $0.append(entry(id, 1 + id % 4)) }
+                    XCTAssertEqual(below, 0, accuracy: 1, "\(name) \(id)")
+                }
+            }
+        }
+    }
+
+    /// 停在底部时，可见区域变矮或用户往下滚，都要继续停在最新内容。
+    @MainActor
+    func testTranscriptStaysAtBottomWhenSpaceShrinksOrUserScrollsDown() async throws {
+        for name in ["窗口变矮", "窗口变窄", "补全上下文上限", "等待输入时出现上下文栏", "自动滚动途中往下滚", "翻看时窗口变矮",
+                     "滚回时差几点", "翻看时拉宽再拉窄", "不满一屏时往上翻"] {
+            var live = session("stay-\(name)")
+            live.isLive = true
+            if name == "补全上下文上限" { live.metrics = SessionMetrics(contextTokens: 42_000, contextWindow: nil) }
+            if name == "等待输入时出现上下文栏" { live.turn = .needsYou }
+            live.transcript = [TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "Output\n", count: 80))]
+            if name == "窗口变窄" {
+                live.transcript = (1...16).map {
+                    TranscriptEntry(id: "\($0)", role: .assistant, title: "", text: String(repeating: "窗口变窄时会自动折行的长段落。", count: 24))
+                }
+            }
+            if name == "不满一屏时往上翻" {
+                live.transcript = [TranscriptEntry(id: "1", role: .assistant, title: "", text: "开头")]
+            }
+            if name == "翻看时拉宽再拉窄" {
+                live.transcript = [TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "拉宽后折行变少的段落。", count: 110))]
+            }
+            var completions: [(SessionInspection) -> Void] = []
+            func detail() -> SessionDetailView {
+                SessionDetailView(session: live, theme: theme, loadInspection: { _, done in completions.append(done) },
+                                  layout: .regular, onBack: {})
+            }
+            let host = NSHostingView(rootView: detail())
+            host.frame = NSRect(x: 0, y: 0, width: name == "翻看时拉宽再拉窄" ? 420 : 800, height: 620)
+            let window = NSWindow(contentRect: host.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.contentView = host
+            window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+            window.orderBack(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+            func settle(_ seconds: Double) async throws {
+                for _ in 0..<Int(seconds / 0.02) {
+                    host.layoutSubtreeIfNeeded()
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                }
+            }
+            try await settle(0.4)
+            let scroll = try XCTUnwrap(host.descendants.compactMap { $0 as? NSScrollView }.first)
+            let document = try XCTUnwrap(scroll.documentView)
+            func below() -> CGFloat { document.bounds.maxY - scroll.documentVisibleRect.maxY }
+            if name != "不满一屏时往上翻" { XCTAssertEqual(below(), 0, accuracy: 1, name) }
+            let height = scroll.contentSize.height
+            let context = SessionInspection(metrics: SessionMetrics(contextTokens: 42_000, contextWindow: 200_000), steps: [])
+            switch name {
+            case "窗口变矮":
+                window.setContentSize(NSSize(width: 800, height: 420))
+            case "窗口变窄":
+                window.setContentSize(NSSize(width: 420, height: 620))
+            case "补全上下文上限":
+                try XCTUnwrap(completions.popLast())(context)
+            case "等待输入时出现上下文栏":
+                try XCTUnwrap(completions.popLast())(SessionInspection(metrics: SessionMetrics(), steps: []))
+                try await settle(0.2)
+                live.metrics.totalTokens = 100
+                host.rootView = detail()
+                try await settle(0.4)
+                try XCTUnwrap(completions.popLast())(context)
+            case "自动滚动途中往下滚":
+                live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "", text: String(repeating: "Burst\n", count: 200)))
+                host.rootView = detail()
+                host.layoutSubtreeIfNeeded()
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+                document.scroll(NSPoint(x: 0, y: scroll.documentVisibleRect.minY + 40))
+                try await settle(0.3)
+                NotificationCenter.default.post(name: NSScrollView.didEndLiveScrollNotification, object: scroll)
+                live.transcript.append(TranscriptEntry(id: "3", role: .assistant, title: "", text: String(repeating: "Final\n", count: 60)))
+                host.rootView = detail()
+            case "滚回时差几点":
+                document.scroll(NSPoint(x: 0, y: 100))
+                try await settle(0.2)
+                document.scroll(NSPoint(x: 0, y: document.bounds.maxY - height - 4))
+                try await settle(0.2)
+                XCTAssertEqual(below(), 4, accuracy: 1, name)
+                live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "", text: String(repeating: "More\n", count: 60)))
+                host.rootView = detail()
+            case "翻看时拉宽再拉窄":
+                XCTAssertGreaterThan(document.bounds.height, height + 100, name)
+                document.scroll(.zero)
+                try await settle(0.2)
+                window.setContentSize(NSSize(width: 1_400, height: 620))
+                try await settle(0.3)
+                XCTAssertLessThanOrEqual(below(), 1, "拉宽后应该一屏放得下")
+                window.setContentSize(NSSize(width: 420, height: 620))
+            case "不满一屏时往上翻":
+                live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "", text: String(repeating: "Burst\n", count: 200)))
+                host.rootView = detail()
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+                for y in [0, 260, 100] {
+                    host.layoutSubtreeIfNeeded()
+                    document.scroll(NSPoint(x: 0, y: y))
+                }
+                host.layoutSubtreeIfNeeded()
+            default:
+                document.scroll(NSPoint(x: 0, y: 100))
+                try await settle(0.2)
+                window.setContentSize(NSSize(width: 800, height: 420))
+            }
+            try await settle(0.7)
+            if ["窗口变矮", "补全上下文上限", "等待输入时出现上下文栏", "翻看时窗口变矮"].contains(name) { XCTAssertLessThan(scroll.contentSize.height, height - 10, name) }
+            if name == "翻看时拉宽再拉窄" {
+                XCTAssertGreaterThan(below(), 100, name)
+            } else if ["翻看时窗口变矮", "不满一屏时往上翻"].contains(name) {
+                XCTAssertEqual(scroll.documentVisibleRect.minY, 100, accuracy: 1, name)
+            } else {
+                XCTAssertEqual(below(), 0, accuracy: 1, name)
+            }
+        }
+    }
+
+    @MainActor
+    private func checkTranscriptScroll(appendWhileBusy: Bool = false, scrollUpBeforeInspection: Bool = false,
+                                       appendWhileReading: Bool = false) throws {
         var live = session("follow")
         live.transcript = [
             TranscriptEntry(id: "1", role: .assistant, title: "", text: String(repeating: "Output\n", count: 80))
@@ -211,6 +507,18 @@ final class MainWorkspaceTests: XCTestCase {
         let height = document.bounds.height
         XCTAssertGreaterThan(height, scroll.contentSize.height)
         XCTAssertEqual(scroll.documentVisibleRect.maxY, height, accuracy: 1)
+        if appendWhileReading {
+            document.scroll(NSPoint(x: 0, y: 100))
+            settleLayout()
+            live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "",
+                                                   text: String(repeating: "More output\n", count: 40)))
+            host.rootView = detail()
+            settleLayout { document.bounds.height > height }
+            for _ in 0..<10 { settleLayout() }
+            XCTAssertGreaterThan(document.bounds.height, height)
+            XCTAssertEqual(scroll.documentVisibleRect.minY, 100, accuracy: 1)
+            return
+        }
         if appendWhileBusy {
             live.transcript.append(TranscriptEntry(id: "2", role: .assistant, title: "",
                                                    text: String(repeating: "More output\n", count: 40)))

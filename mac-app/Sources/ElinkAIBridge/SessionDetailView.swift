@@ -34,6 +34,8 @@ struct SessionDetailView: View {
     @State private var tab: DetailTab
     @State private var userSelectedTab = false
     @State private var initialContextScrollPending = true
+    @State private var transcriptFollow = TranscriptFollow()
+    @State private var transcriptScroll = HistoryChatScrollPosition()
     @State private var terminalNotFound = false
     @State private var expandedTools: Set<String> = []
 
@@ -344,6 +346,8 @@ struct SessionDetailView: View {
                 .foregroundStyle(theme.textTertiary)
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
+            // 要赶在新内容排版之前记下位置；排版和 onChange 谁先通知并不固定
+            let _ = transcriptFollow.willShow(session.transcript, in: session.id, top: transcriptScroll.top)
             ScrollViewReader { proxy in
                 GeometryReader { viewport in
                     ScrollView(.vertical) {
@@ -351,26 +355,54 @@ struct SessionDetailView: View {
                             transcriptRows
                             Color.clear.frame(height: 1).id(Self.transcriptBottomAnchor)
                         }
-                        .onGeometryChange(for: Bool.self) { content in
-                            content.frame(in: .named("transcript")).maxY <= viewport.size.height + 1
-                        } action: { atBottom in
+                        .coordinateSpace(name: "transcript-rows")
+                        .background(HistoryChatScrollProbe(position: transcriptScroll))
+                        .onGeometryChange(for: TranscriptFollow.Position.self) { content in
+                            let frame = content.frame(in: .named("transcript"))
+                            return .init(top: -frame.minY, below: frame.maxY - viewport.size.height, viewport: viewport.size)
+                        } action: { position in
+                            transcriptFollow.update(position)
+                            let atBottom = position.atBottom
                             if activeMetrics.contextTokens == nil {
                                 initialContextScrollPending = inspection == nil && atBottom
                             }
                         }
                     }
                     .coordinateSpace(name: "transcript")
+                    // 刷新会话时带的动画会让高度慢慢变，滚动就停不准；新内容直接排好
+                    .animation(nil, value: session.transcript)
+                    .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) {
+                        if transcriptScroll.owns($0) { transcriptFollow.userStartedScrolling() }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didEndLiveScrollNotification)) {
+                        guard transcriptScroll.owns($0) else { return }
+                        // 等最后一次位置更新到了再判断；手指没离开时来的新内容，这时补上
+                        DispatchQueue.main.async {
+                            transcriptFollow.userStoppedScrolling()
+                            if session.isLive { scrollToBottom(proxy, animated: true) }
+                        }
+                    }
+                    // 窗口变矮、变窄后折行、上下文栏出现都会挤掉最后几行，原来在底部就留在底部
+                    .onChange(of: viewport.size) { _ in
+                        if session.isLive, transcriptFollow.active { scrollToBottom(proxy, animated: false) }
+                    }
                 }
                 .frame(minWidth: 0, idealWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
                 .onAppear {
+                    transcriptFollow = TranscriptFollow()
                     initialContextScrollPending = inspection == nil && activeMetrics.contextTokens == nil
                     scrollToBottom(proxy, animated: false)
                 }
-                .onChange(of: AgentSessionsCard.scrollFollowKey(session.transcript)) { _ in
-                    if session.isLive { scrollToBottom(proxy, animated: true) }
+                .onChange(of: session.transcript) { _ in
+                    // 排版时已经放回去免得闪一下；列表自己可能随后又挪动，排完再确认一次
+                    DispatchQueue.main.async {
+                        if let target = transcriptFollow.readingTop { transcriptScroll.scroll(toTop: target.top) }
+                        transcriptFollow.readingTop = nil
+                    }
+                    if session.isLive, transcriptFollow.active { scrollToBottom(proxy, animated: true) }
                 }
                 .onChange(of: activeMetrics.contextTokens != nil) { visible in
-                    guard visible, session.isBusy || initialContextScrollPending else { return }
+                    guard visible, (session.isBusy && transcriptFollow.active) || initialContextScrollPending else { return }
                     initialContextScrollPending = false
                     scrollToBottom(proxy, animated: false)
                 }
@@ -380,8 +412,10 @@ struct SessionDetailView: View {
     }
 
     private func scrollToBottom(_ proxy: ScrollViewProxy, animated: Bool) {
-        // 等新增消息和上下文栏完成布局，再按新的可见高度滚动。
+        // 等新增消息和上下文栏完成布局，再按新的可见高度滚动。这期间用户可能已经往上翻。
         DispatchQueue.main.async {
+            guard transcriptFollow.active, !transcriptFollow.userScrolling else { return }
+            if animated { transcriptFollow.autoScrollStarted() }
             withAnimation(animated ? .easeOut(duration: 0.2) : nil) {
                 proxy.scrollTo(Self.transcriptBottomAnchor, anchor: .bottom)
             }
@@ -397,10 +431,16 @@ struct SessionDetailView: View {
             }
         } else {
             ForEach(session.transcript) { entry in
-                switch entry.role {
-                case .user: userMessage(entry.text)
-                case .assistant: message(entry.text, label: session.agentName, color: accent)
-                case .tool: toolRow(entry)
+                Group {
+                    switch entry.role {
+                    case .user: userMessage(entry.text)
+                    case .assistant: message(entry.text, label: session.agentName, color: accent)
+                    case .tool: toolRow(entry)
+                    }
+                }
+                .onGeometryChange(for: CGFloat.self) { $0.frame(in: .named("transcript-rows")).minY } action: {
+                    transcriptFollow.rowTops[entry.id] = $0
+                    if let target = transcriptFollow.readingTop, target.row == entry.id { transcriptScroll.scroll(toTop: target.top) }
                 }
             }
         }
@@ -419,6 +459,7 @@ struct SessionDetailView: View {
         return VStack(alignment: .leading, spacing: 8) {
             if let detail = entry.detail {
                 Button {
+                    transcriptFollow.userToggledRow()
                     expandedTools.formSymmetricDifference([entry.id])
                 } label: {
                     toolSummary(entry, marker: expanded ? "▾ " : "▸ ")
@@ -645,6 +686,95 @@ enum HistoryMessageTime {
     }
 }
 
+/// 实时对话是否跟随最新内容。只有用户自己滚动或展开、折叠一行才会改变：
+/// 往上翻、展开后看不到底部就停下，回到底部后恢复。内容、窗口、自动滚动引起的位置变化都不算。
+final class TranscriptFollow {
+    struct Position: Equatable {
+        let top: CGFloat
+        /// 可见区域下方还有多少内容，底部回弹时是负数。
+        let below: CGFloat
+        var viewport = CGSize.zero
+
+        var atBottom: Bool { below <= 1 }
+        /// 最后一条消息下方有几点空白，看全了就算在底部。
+        var nearBottom: Bool { below <= 12 }
+        var contentHeight: CGFloat { top + below + viewport.height }
+    }
+
+    private(set) var active = true
+    /// 触控板或滚动条正在被拖动，含惯性。键盘翻页没有开始和结束的通知。
+    private(set) var userScrolling = false
+    /// 每条消息在对话里的位置，和移除开头的消息后要回到的位置。
+    var rowTops: [String: CGFloat] = [:]
+    var readingTop: (row: String, top: CGFloat)?
+    /// 用来判断往上翻的基准。慢慢翻时每次只挪一点，要和它比，不能和上一次比。
+    private var lowest: CGFloat = 0
+    private var last = Position(top: 0, below: 0)
+    private var toggledRow = false
+    private var autoScrollEnd: TimeInterval = 0
+
+    func userStartedScrolling() {
+        userScrolling = true
+        toggledRow = false
+        if !last.atBottom { lowest = max(lowest, last.top) }
+    }
+
+    func userStoppedScrolling() { userScrolling = false }
+
+    func userToggledRow() { toggledRow = true }
+
+    /// 动画 0.2 秒，多留一点余量。
+    func autoScrollStarted(now: TimeInterval = ProcessInfo.processInfo.systemUptime) { autoScrollEnd = now + 0.4 }
+
+    private var shown: (session: String, transcript: [TranscriptEntry])?
+
+    /// 新内容排版前调用。top 是列表现在的位置。
+    func willShow(_ transcript: [TranscriptEntry], in session: String, top: CGFloat?) {
+        defer { shown = (session, transcript) }
+        guard let shown, shown.session == session, shown.transcript != transcript else { return }
+        contentWillGrow()
+        guard !active, let top, let first = transcript.first else { return }
+        // 对话只留最近几十条，开头的消息移除后，正在看的内容要留在原处
+        let old = shown.transcript
+        func same(_ a: TranscriptEntry, _ b: TranscriptEntry) -> Bool { a.role == b.role && a.title == b.title && a.text == b.text }
+        // 有的来源没有稳定的编号，改按内容找，至少对上两条；最后一条可能还在变长，不比
+        let kept = old.firstIndex { $0.id == first.id && same($0, first) } ?? old.indices.dropLast(2).first { index in
+            zip(old[index...].dropLast(), transcript).allSatisfy(same)
+        }
+        if let kept, kept > 0, let removed = rowTops[old[kept].id] { readingTop = (first.id, max(0, top - removed)) }
+    }
+
+    /// 新内容到来前，最新消息就在眼前，继续跟随。
+    func contentWillGrow() {
+        // 刚点开的一行还没排版，等排完再看底部还在不在
+        if last.atBottom, !toggledRow { active = true }
+    }
+
+    func update(_ position: Position, now: TimeInterval = ProcessInfo.processInfo.systemUptime) {
+        let old = last
+        last = position
+        let resized = position.viewport != old.viewport
+        let contentChanged = abs(position.contentHeight - old.contentHeight) > 0.5
+        if toggledRow, contentChanged, !resized {
+            toggledRow = false
+            active = position.nearBottom
+        }
+        // 不在拖动时，只有内容、窗口都没变，也没在自动滚动，位置变了才是用户在滚
+        let byUser = userScrolling || (!contentChanged && !resized && now >= autoScrollEnd)
+        if position.atBottom {
+            // 底部回弹会自己退回来，不能当成往上翻
+            lowest = max(0, position.top + min(0, position.below))
+        } else if !byUser {
+            lowest = min(lowest, position.top)
+        } else if position.top > old.top {
+            lowest = max(lowest, position.top)
+        } else if position.top < lowest - 1 {
+            active = false
+        }
+        if byUser, position.top > old.top, position.nearBottom { active = true }
+    }
+}
+
 struct ConversationMessageRow: View {
     let label: String
     let color: Color
@@ -652,6 +782,7 @@ struct ConversationMessageRow: View {
     let theme: PanelTheme
     let content: Text
     var sentAt: Date?
+    var hit: HistoryHitMarker?
 
     var body: some View {
         VStack(alignment: isUser ? .trailing : .leading, spacing: 4) {
@@ -675,6 +806,7 @@ struct ConversationMessageRow: View {
                 .foregroundStyle(theme.textPrimary)
                 .textSelection(.enabled)
                 .fixedSize(horizontal: false, vertical: true)
+                .overlay { hit.allowsHitTesting(false).accessibilityHidden(true) }
         }
         .padding(.horizontal, 12)
         .padding(.vertical, isUser ? 10 : 8)

@@ -8,7 +8,7 @@ func sanitizedClaudeProjectPath(_ path: String) -> String {
 
 /// 展开会话时滚动区里的一行。transcript 里没有 token 级流式数据 —— 两家都是
 /// 整条消息写完才追加一行 —— 所以「实时」的颗粒度就是这里的一条。
-struct TranscriptEntry: Identifiable, Codable {
+struct TranscriptEntry: Identifiable, Codable, Equatable {
     enum Role: String, Codable { case user, assistant, tool }
     let id: String
     let role: Role

@@ -20,6 +20,24 @@ final class HistoryMarkdown {
             case .rule: return ""
             }
         }
+
+        /// 含有关键词的那段文字。只看真能高亮的：不算列表符号，也不跨表格单元格拼接。
+        func hitText(_ keyword: String) -> String? {
+            let texts: [String]
+            switch self {
+            case let .prose(text), let .heading(_, text), let .quote(text), let .item(_, _, text): texts = [String(text.characters)]
+            case let .code(_, text): texts = [text]
+            case let .table(rows): texts = rows.joined().map { String($0.characters) }
+            case .rule: texts = []
+            }
+            return texts.first { $0.range(of: keyword, options: [.caseInsensitive, .literal]) != nil }
+        }
+
+        /// 关键词跨过列表编号时（“12. 重启”）没有哪段文字单独含有它，要连编号一起看。
+        func numberedHit(_ keyword: String) -> String? {
+            guard case .item = self, visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil else { return nil }
+            return visible
+        }
     }
 
     private static let cache: NSCache<NSString, HistoryMarkdown> = {
@@ -212,7 +230,9 @@ final class HistoryMarkdown {
         }
     }
 
-    func excerpt(_ keyword: String) -> String {
+    func excerpt(_ keyword: String) -> String { Self.excerpt(visible, keyword: keyword) }
+
+    static func excerpt(_ visible: String, keyword: String) -> String {
         guard !keyword.isEmpty, let hit = visible.range(of: keyword, options: [.caseInsensitive, .literal]) else {
             return String(visible.prefix(120))
         }
@@ -286,14 +306,17 @@ struct HistoryMarkdownMessage: View {
     let keyword: String
     let theme: PanelTheme
     var collapsed = false
+    /// 当前命中所在的消息才有，正文里第一处命中要放锚点。
+    var hitID: String?
 
     var body: some View {
         let document = HistoryMarkdown.cached(bodyText)
         let preview = collapsed ? document.preview() : document.blocks
-        let containsHit = preview.contains { $0.visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil }
-        let blocks: [HistoryMarkdown.Block] = collapsed && !keyword.isEmpty && !containsHit
-            && document.visible.range(of: keyword, options: [.caseInsensitive, .literal]) != nil
-            ? [.prose(AttributedString(document.excerpt(keyword)))] : preview
+        let hiddenHit = collapsed && !keyword.isEmpty && !preview.contains { $0.hitText(keyword) != nil }
+            ? document.blocks.lazy.compactMap { $0.hitText(keyword) }.first
+                ?? (preview.contains { $0.numberedHit(keyword) != nil } ? nil : document.blocks.lazy.compactMap { $0.numberedHit(keyword) }.first) : nil
+        let blocks = hiddenHit.map { [.prose(AttributedString(HistoryMarkdown.excerpt($0, keyword: keyword)))] } ?? preview
+        let hit = hitID != nil && !keyword.isEmpty ? blocks.firstIndex { $0.hitText(keyword) != nil } : nil
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 6) {
                 PixelPetView(art: provider.pet, color: provider.color(dark: theme.dark)).frame(width: 18, height: 13)
@@ -305,7 +328,7 @@ struct HistoryMarkdownMessage: View {
                 }
             }
             ForEach(blocks.indices, id: \.self) { index in
-                block(blocks[index], first: index == 0)
+                block(blocks[index], first: index == 0, hit: index == hit)
             }
         }
         .padding(12)
@@ -325,23 +348,24 @@ struct HistoryMarkdownMessage: View {
     }
 
     @ViewBuilder
-    private func block(_ block: HistoryMarkdown.Block, first: Bool) -> some View {
+    private func block(_ block: HistoryMarkdown.Block, first: Bool, hit: Bool) -> some View {
         switch block {
         case let .prose(text):
-            readable(rich(text).font(.system(size: 13)).lineSpacing(4))
+            readable(rich(text, hit: hit, spacing: 4).font(.system(size: 13)).lineSpacing(4))
         case let .heading(level, text):
-            readable(rich(text).font(.system(size: level == 1 ? 17 : level == 2 ? 15 : level == 3 ? 14 : 13,
-                                              weight: level == 1 ? .bold : .semibold)))
+            let size: CGFloat = level == 1 ? 17 : level == 2 ? 15 : level == 3 ? 14 : 13
+            readable(rich(text, hit: hit, font: .systemFont(ofSize: size, weight: level == 1 ? .bold : .semibold))
+                .font(.system(size: size, weight: level == 1 ? .bold : .semibold)))
                 .padding(.top, first ? 0 : CGFloat(max(10, 18 - level * 2)))
         case let .item(level, marker, text):
             readable(HStack(alignment: .firstTextBaseline, spacing: 4) {
                 Text(marker).frame(minWidth: 16, alignment: .leading).foregroundStyle(theme.textSecondary)
-                rich(text).lineSpacing(4)
+                rich(text, hit: hit, spacing: 4).lineSpacing(4)
             }.font(.system(size: 13)).padding(.leading, CGFloat(level * 18)))
         case let .quote(text):
             readable(HStack(spacing: 12) {
                 Rectangle().fill(theme.textTertiary).frame(width: 3)
-                rich(text).font(.system(size: 13)).foregroundStyle(theme.textSecondary).lineSpacing(4)
+                rich(text, hit: hit, spacing: 4).font(.system(size: 13)).foregroundStyle(theme.textSecondary).lineSpacing(4)
             }.fixedSize(horizontal: false, vertical: true))
         case let .code(language, text):
             VStack(alignment: .leading, spacing: 0) {
@@ -350,7 +374,7 @@ struct HistoryMarkdownMessage: View {
                         .padding(.horizontal, 12).frame(height: 26)
                 }
                 ScrollView(.horizontal) {
-                    rich(AttributedString(text)).font(.system(size: 12, design: .monospaced))
+                    rich(AttributedString(text), hit: hit, font: .monospacedSystemFont(ofSize: 12, weight: .regular), wraps: false).font(.system(size: 12, design: .monospaced))
                         .fixedSize(horizontal: true, vertical: false)
                         .padding(.horizontal, 12).padding(.vertical, 10)
                 }
@@ -358,12 +382,13 @@ struct HistoryMarkdownMessage: View {
             .background(theme.selectionFill, in: RoundedRectangle(cornerRadius: 8))
             .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(theme.glassBorder))
         case let .table(rows):
+            let target = hit ? firstHit(in: rows) : nil
             ScrollView(.horizontal) {
                 Grid(alignment: .leading, horizontalSpacing: 0, verticalSpacing: 0) {
                     ForEach(rows.indices, id: \.self) { i in
                         GridRow {
                             ForEach(rows[i].indices, id: \.self) { j in
-                                rich(rows[i][j]).font(.system(size: 12, weight: i == 0 ? .semibold : .regular))
+                                rich(rows[i][j], hit: target.map { $0 == (i, j) } ?? false, font: .systemFont(ofSize: 12, weight: i == 0 ? .semibold : .regular)).font(.system(size: 12, weight: i == 0 ? .semibold : .regular))
                                     .frame(minWidth: 56, maxWidth: 260, alignment: .leading)
                                     .fixedSize(horizontal: false, vertical: true)
                                     .padding(.horizontal, 10).padding(.vertical, 6)
@@ -386,7 +411,16 @@ struct HistoryMarkdownMessage: View {
             .fixedSize(horizontal: false, vertical: true)
     }
 
-    private func rich(_ value: AttributedString) -> some View {
+    private func firstHit(in rows: [[AttributedString]]) -> (Int, Int)? {
+        for (i, row) in rows.enumerated() {
+            if let j = row.firstIndex(where: { $0.range(of: keyword, options: [.caseInsensitive, .literal]) != nil }) { return (i, j) }
+        }
+        return nil
+    }
+
+    private func rich(_ value: AttributedString, hit: Bool = false, font: NSFont = .systemFont(ofSize: 13),
+                      spacing: CGFloat = 0, wraps: Bool = true) -> some View {
+        let source = value
         var value = value
         let runs = Array(value.runs)
         let paths = runs.compactMap { run -> String? in
@@ -412,5 +446,119 @@ struct HistoryMarkdownMessage: View {
             }
         }
         return Text(value).help(Array(Set(paths)).sorted().joined(separator: "\n"))
+            .overlay {
+                if hit, let hitID {
+                    HistoryHitMarker(id: hitID, text: source, keyword: keyword, font: font, lineSpacing: spacing, wraps: wraps)
+                        .allowsHitTesting(false).accessibilityHidden(true)
+                }
+            }
+    }
+}
+
+/// 搜索跳转的锚点：盖在文字上的看不见的视图，跳转时才量出第一处命中的位置。
+struct HistoryHitMarker: NSViewRepresentable {
+    /// 区分是哪条消息、折叠还是展开，跳转时不会认错还没移除的旧锚点。
+    let id: String
+    let text: AttributedString
+    let keyword: String
+    var font = NSFont.systemFont(ofSize: 13)
+    var lineSpacing: CGFloat = 0
+    var wraps = true
+
+    func makeNSView(context: Context) -> HistoryHitProbeView { HistoryHitProbeView(marker: self) }
+    func updateNSView(_ view: HistoryHitProbeView, context: Context) { view.marker = self }
+
+    /// 换行点取决于每段的字体，粗体和行内代码要和正文一样排。
+    private var styled: NSAttributedString {
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = lineSpacing
+        let result = NSMutableAttributedString()
+        for run in text.runs {
+            let intent = run.inlinePresentationIntent ?? []
+            var runFont = font
+            if intent.contains(.code) {
+                runFont = .monospacedSystemFont(ofSize: 12, weight: .regular)
+            } else {
+                if intent.contains(.stronglyEmphasized) { runFont = .systemFont(ofSize: font.pointSize, weight: .bold) }
+                if intent.contains(.emphasized) { runFont = NSFontManager.shared.convert(runFont, toHaveTrait: .italicFontMask) }
+            }
+            result.append(NSAttributedString(string: String(text[run.range].characters), attributes: [.font: runFont, .paragraphStyle: paragraph]))
+        }
+        return result
+    }
+
+    /// 用 TextKit 2 排，和 Text 实际画出来的行高一致；旧的 NSLayoutManager 遇到后备字体会撑高整行。
+    func measure(_ size: CGSize) -> CGRect {
+        let styled = styled, plain = styled.string
+        let content = NSTextContentStorage(), layout = NSTextLayoutManager()
+        // 右边多留 1 点，免得取整误差让最后一个字提前换行
+        let container = NSTextContainer(size: CGSize(width: wraps ? size.width + 1 : .greatestFiniteMagnitude, height: 0))
+        container.lineFragmentPadding = 0
+        content.addTextLayoutManager(layout)
+        layout.textContainer = container
+        content.attributedString = styled
+        var result = CGRect(x: 0, y: 0, width: 1, height: 1)
+        guard let hit = plain.range(of: keyword, options: [.caseInsensitive, .literal]) else { return result }
+        let characters = NSRange(hit, in: plain), start = content.documentRange.location
+        guard let from = content.location(start, offsetBy: characters.location),
+              let to = content.location(from, offsetBy: characters.length),
+              let range = NSTextRange(location: from, end: to),
+              let above = NSTextRange(location: start, end: to) else { return result }
+        layout.ensureLayout(for: above)
+        layout.enumerateTextSegments(in: range, type: .standard, options: []) { _, frame, _, _ in
+            result = CGRect(x: min(frame.minX, size.width), y: frame.minY, width: max(1, frame.width), height: max(1, frame.height))
+            return false
+        }
+        return result
+    }
+}
+
+final class HistoryHitProbeView: NSView {
+    var marker: HistoryHitMarker { didSet { measured = nil } }
+    private var measured: (size: CGSize, rect: CGRect)?
+    var id: String { marker.id }
+    override var isFlipped: Bool { true }
+
+    init(marker: HistoryHitMarker) {
+        self.marker = marker
+        super.init(frame: .zero)
+    }
+
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError() }
+
+    /// 不拦鼠标，正文仍可选中和点链接。
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    /// 命中的那一行。长文本排版不便宜，大小没变就用上一次的结果。
+    var hitRect: CGRect {
+        if let measured, measured.size == bounds.size { return measured.rect }
+        let rect = marker.measure(bounds.size)
+        measured = (bounds.size, rect)
+        return rect
+    }
+
+    /// 由内到外逐层滚动：宽代码和表格先横向滚到命中处，再把那一行放到消息列表中间。
+    /// 返回这次有没有移动。
+    func reveal() -> Bool {
+        var moved = false
+        let hit = hitRect
+        var next = enclosingScrollView
+        while let scroll = next, let document = scroll.documentView {
+            let target = convert(hit, to: document), visible = scroll.documentVisibleRect
+            func origin(_ shown: (CGFloat, CGFloat), _ hit: (CGFloat, CGFloat), _ all: (CGFloat, CGFloat)) -> CGFloat {
+                if hit.0 >= shown.0 + 24, hit.1 <= shown.1 - 24 { return shown.0 }
+                let length = shown.1 - shown.0
+                return max(all.0, min((hit.0 + hit.1 - length) / 2, all.1 - length))
+            }
+            let bounds = document.bounds
+            scroll.contentView.scroll(to: NSPoint(
+                x: origin((visible.minX, visible.maxX), (target.minX, target.maxX), (bounds.minX, bounds.maxX)),
+                y: origin((visible.minY, visible.maxY), (target.minY, target.maxY), (bounds.minY, bounds.maxY))))
+            scroll.reflectScrolledClipView(scroll.contentView)
+            let now = scroll.documentVisibleRect.origin
+            if abs(now.x - visible.minX) > 1 || abs(now.y - visible.minY) > 1 { moved = true }
+            next = scroll.enclosingScrollView
+        }
+        return moved
     }
 }

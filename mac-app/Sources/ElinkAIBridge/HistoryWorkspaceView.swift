@@ -343,8 +343,11 @@ struct HistoryWorkspaceView: View {
                                 HistoryMessageRow(row: row, excerpt: model.detail?.excerpts[row.id],
                                                   keyword: model.keyword, active: model.currentHit == row.id,
                                                   provider: session.key.provider,
-                                                  providerLabel: providerName(session.key.provider), theme: theme)
+                                                  providerLabel: providerName(session.key.provider), theme: theme,
+                                                  scrollPosition: scrollPosition)
                                     .id(row.id)
+                                    .onAppear { scrollPosition.builtRows.insert(row.id) }
+                                    .onDisappear { scrollPosition.builtRows.remove(row.id) }
                             }
                             if let turn { pendingRows(turn, session: session).id(Self.pendingAnchor) }
                             Color.clear.frame(height: 1).id(Self.endAnchor)
@@ -353,8 +356,25 @@ struct HistoryWorkspaceView: View {
                         .background(HistoryChatScrollProbe(position: scrollPosition))
                     }
                     .accessibilityIdentifier("history-messages")
+                    // 用户自己一滚动，正在进行的跳转就停手
+                    .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) {
+                        if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
+                    }
+                    .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didLiveScrollNotification)) {
+                        if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
+                    }
+                    .onDisappear { scrollPosition.cancelReveal() }
+                    // 搜索词一改，还在找命中行的跳转就停，不等搜索结果回来
+                    .onChange(of: model.searchText) { text in
+                        // 只多了首尾空格，搜的还是同一个词
+                        guard text.trimmingCharacters(in: .whitespacesAndNewlines) != model.keyword else { return }
+                        if model.jump?.toEnd != true { scrollPosition.cancelReveal() }
+                    }
                     .onChange(of: model.jump) { scroll(to: $0, with: proxy) }
-                    .onAppear { scroll(to: model.jump, with: proxy) }
+                    .onAppear {
+                        scrollPosition.scrollTo = { proxy.scrollTo($0, anchor: $1) }
+                        scroll(to: model.jump, with: proxy)
+                    }
                     .onChange(of: turn?.revision) { _ in scrollToPending(with: proxy) }
                 }
                 .overlay {
@@ -473,12 +493,21 @@ struct HistoryWorkspaceView: View {
     }
 
     private func scroll(to jump: HistoryWorkspaceModel.Jump?, with proxy: ScrollViewProxy) {
+        // 换会话时 jump 会先清空，旧的跳转也要停
+        let request = scrollPosition.cancelReveal()
         guard let jump else { return }
         // 等这一轮布局接收消息标识再滚动，避免查询刚完成时找不到目标。
         DispatchQueue.main.async {
-            guard model.jump == jump else { return }
+            guard model.jump == jump, scrollPosition.revealRequest == request else { return }
             if jump.toEnd { proxy.scrollTo(Self.endAnchor, anchor: .bottom) }
-            else { proxy.scrollTo(jump.sequence, anchor: .top) }
+            else {
+                // 仍在生成的回答还没有自己的一行，没有地方可跳
+                let rows = model.selected.map { visibleMessages(for: $0).map(\.id) } ?? []
+                guard rows.contains(jump.sequence) else { return }
+                proxy.scrollTo(jump.sequence, anchor: .top)
+                // 跳转前可能已经展开过，折叠和展开的锚点都认
+                scrollPosition.reveal(jump.sequence, in: rows)
+            }
         }
     }
 
@@ -582,9 +611,14 @@ private struct HistoryMessageRow: View {
     let provider: HistoryProvider
     let providerLabel: String
     let theme: PanelTheme
+    /// 不能改成闭包：闭包没法比较，改窗口宽度时每条消息都会重新高亮、重新排版，长消息会很卡。
+    let scrollPosition: HistoryChatScrollPosition
     @State private var expanded = false
 
+    static func hitID(_ sequence: Int, expanded: Bool) -> String { "\(sequence)-\(expanded)" }
+
     var body: some View {
+        let hitID = active ? Self.hitID(row.id, expanded: expanded) : nil
         let isUser = row.message.role == .user
         let shortened = row.shortened != nil && !expanded
         let text = shortened ? (excerpt ?? row.shortened ?? "") : row.message.text
@@ -592,14 +626,18 @@ private struct HistoryMessageRow: View {
             if isUser {
                 ConversationMessageRow(label: tr("你", "You"), color: theme.textPrimary,
                                        isUser: true, theme: theme, content: historyHighlighted(text, keyword: keyword, theme: theme),
-                                       sentAt: row.message.sentAt)
+                                       sentAt: row.message.sentAt,
+                                       hit: keyword.isEmpty ? nil : hitID.map { HistoryHitMarker(id: $0, text: AttributedString(text), keyword: keyword) })
             } else {
                 HistoryMarkdownMessage(provider: provider, label: providerLabel, sentAt: row.message.sentAt,
-                                       bodyText: row.message.text, keyword: keyword, theme: theme, collapsed: shortened)
+                                       bodyText: row.message.text, keyword: keyword, theme: theme, collapsed: shortened, hitID: hitID)
             }
             if row.shortened != nil {
                 let label = expanded ? tr("折叠正文", "Collapse message") : tr("展开全文", "Expand full message")
-                Button(label) { expanded.toggle() }
+                Button(label) {
+                    expanded.toggle()
+                    if expanded, active { scrollPosition.reveal(row.id, in: [], expanded: true) }
+                }
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.statusInfo)
                     .buttonStyle(WorkspaceButtonStyle())
@@ -637,6 +675,69 @@ private func historyHighlighted(_ text: String, keyword: String, theme: PanelThe
 final class HistoryChatScrollPosition {
     weak var probe: NSView?
 
+    /// 列表当前已经生成的消息。
+    var builtRows: Set<Int> = []
+    var scrollTo: (Int, UnitPoint) -> Void = { _, _ in }
+    private(set) var revealRequest = 0
+
+    @discardableResult
+    func cancelReveal() -> Int {
+        revealRequest += 1
+        return revealRequest
+    }
+
+    /// 列表本身，或列表里横向滚动的代码块、表格。
+    func owns(_ notification: Notification) -> Bool {
+        guard let scroll = probe?.enclosingScrollView, let view = notification.object as? NSView else { return false }
+        return view.isDescendant(of: scroll)
+    }
+
+    /// 滚到消息里命中的那一行。新的请求会取代旧的；最多等约 2 秒。
+    func reveal(_ sequence: Int, in rows: [Int], expanded: Bool? = nil) {
+        revealRequest += 1
+        let ids = [false, true].filter { expanded == nil || expanded == $0 }
+            .map { HistoryMessageRow.hitID(sequence, expanded: $0) }
+        attempt(sequence, ids, rows, request: revealRequest, remaining: 50)
+    }
+
+    private func attempt(_ sequence: Int, _ ids: [String], _ rows: [Int], request: Int, remaining: Int) {
+        guard remaining > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.04) { [weak self] in
+            guard let self, request == self.revealRequest else { return }
+            // 列表自己还没做完的滚动会把位置拉回去，所以要确认一次不再需要移动才算完
+            if let hit = self.hitProbe(ids) {
+                if hit.reveal() { self.attempt(sequence, ids, [], request: request, remaining: min(remaining - 1, 5)) }
+                return
+            }
+            // 消息长短悬殊时，懒加载列表会按估计的高度停在别的消息上，再滚一次也一样。
+            // 紧挨着已生成消息的那一条位置是准的，所以每次往目标挪一条，直到目标出现。
+            if !self.builtRows.contains(sequence) {
+                if let above = self.builtRows.filter({ $0 < sequence }).max() {
+                    if let next = rows.first(where: { $0 > above }) { self.scrollTo(next, .top) }
+                } else if let below = self.builtRows.min(), let next = rows.last(where: { $0 < below }) { self.scrollTo(next, .top) }
+            }
+            // 目标出现过就不再挪，免得用户自己滚走后又被拉回来
+            self.attempt(sequence, ids, self.builtRows.contains(sequence) ? [] : rows, request: request, remaining: remaining - 1)
+        }
+    }
+
+    private func hitProbe(_ ids: [String]) -> HistoryHitProbeView? {
+        func find(_ view: NSView) -> HistoryHitProbeView? {
+            if let hit = view as? HistoryHitProbeView, ids.contains(hit.id) { return hit }
+            for child in view.subviews { if let hit = find(child) { return hit } }
+            return nil
+        }
+        return (probe?.enclosingScrollView?.documentView).flatMap(find)
+    }
+
+    var top: CGFloat? { probe?.enclosingScrollView?.documentVisibleRect.minY }
+
+    func scroll(toTop top: CGFloat) {
+        guard let scroll = probe?.enclosingScrollView else { return }
+        scroll.contentView.scroll(to: NSPoint(x: 0, y: top))
+        scroll.reflectScrolledClipView(scroll.contentView)
+    }
+
     private var metrics: (top: CGFloat, bottom: CGFloat)? {
         guard let scroll = probe?.enclosingScrollView, let document = scroll.documentView else { return nil }
         let visible = scroll.documentVisibleRect
@@ -658,7 +759,7 @@ final class HistoryChatScrollPosition {
     }
 }
 
-private struct HistoryChatScrollProbe: NSViewRepresentable {
+struct HistoryChatScrollProbe: NSViewRepresentable {
     let position: HistoryChatScrollPosition
 
     func makeNSView(context: Context) -> NSView {

@@ -351,6 +351,234 @@ final class HistoryWorkspaceTests: XCTestCase {
         XCTAssertEqual(model.jump?.sequence, 1)
     }
 
+    /// 非活动窗口会忽略第一次点击，测试又不能真的抢用户的焦点。
+    private final class ActiveWindow: NSWindow {
+        override var isKeyWindow: Bool { true }
+    }
+
+    @MainActor
+    func testJumpShowsTheMatchedLineInsideLongMessages() async throws {
+        let lines = (0..<300).map { $0 == 225 ? "独特词" : "行\($0)" }
+        let wrapped = String(repeating: "会自动换行的 mixed text 说明。", count: 90)
+        let cells = (0..<24).map { $0 == 20 ? "独特词" : "很长的单元格内容 \($0)" }.joined(separator: " | ")
+        let paragraph = String(wrapped.prefix(1_100)) + "独特词" + String(wrapped.prefix(300))
+        let filler = String(repeating: "其他内容\n", count: 60)
+        let code = "```\n" + lines.joined(separator: "\n") + "\n```"
+        let list = lines.map { "- " + $0 }.joined(separator: "\n")
+        let wideCode = "```\n" + String(repeating: "x", count: 900) + "独特词" + String(repeating: "x", count: 300) + "\n```"
+        let wideTable = "| \(cells) |\n|" + String(repeating: "---|", count: 24)
+        // 粗体、行内代码和正文宽度不同，量错字体就会差出很多行
+        let mixed = String(repeating: "**粗体 WWWW 文字** 和 `inline_code_iiii()`、*斜体* 与普通说明。", count: 60)
+        let cases: [(String, [String])] = [
+            ("代码", [filler, code, filler]), ("列表", [filler, list, filler]), ("长段落", [filler, paragraph, filler]),
+            ("提问", [filler, filler, paragraph, filler]), ("宽代码", [filler, wideCode, filler]),
+            ("宽表格", [filler, wideTable, filler]), ("折叠的长回答", [filler, wrapped + wrapped + "独特词", filler]),
+            ("展开的长回答", [filler, mixed + "独特词" + mixed, filler]),
+            ("连续切换", [filler, code, filler, list, filler]),
+            ("用户滚走", [filler, code, filler, list, filler]),
+            ("清空搜索", [filler, code, filler, list, filler]),
+            ("横向滚动代码块", ["开头", wideCode, "间隔", wideCode]),
+            ("折叠里拆在两格的词", [filler, "| 独特 | 词 |\n|---|---|\n| a | b |\n\n" + wrapped + wrapped + "独特词", filler]),
+            ("拆在两格的词", [filler, "| 独特 | 词 |\n|---|---|\n| a | b |\n\n" + list, filler]),
+            ("跳转途中多打空格", [filler, code, filler, code, filler]),
+            // 这些符号用后备字体，行高算法不对就会越差越远
+            ("后备字体", [filler, (0..<40).map { "log \($0)" }.joined(separator: "\n") + "\n独特词\n"
+                + (0..<110).map { "⏺ नमस्ते \($0)" }.joined(separator: "\n"), filler]),
+            ("折叠里带编号的步骤", [filler, wrapped + wrapped + "\n\n" + (1...14).map { "\($0). \($0 == 12 ? "重启服务" : "步骤")" }.joined(separator: "\n"), filler])
+        ]
+        for (name, texts) in cases {
+            let archive = try archive()
+            let item = session("long-hit")
+            _ = try archive.save(.init(session: item, messages: messages(texts)))
+            // 用 App 里真实的搜索延迟，清空搜索不能等它过去才停
+            let model = HistoryWorkspaceModel(reader: .init(archive: archive))
+            model.searchText = name == "折叠里带编号的步骤" ? "12. 重启" : "独特词"
+            await model.listTask?.value
+            model.select(item.key)
+            await model.detailTask?.value
+            let view = host(model, size: NSSize(width: 760, height: name == "横向滚动代码块" ? 460 : 360), scheme: .light)
+            let window = ActiveWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.contentView = view
+            // 窗口要真的排上才收得到点击，放在屏幕外不打扰用户
+            window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+            window.orderBack(nil)
+            defer { window.orderOut(nil); window.contentView = nil }
+            // 没显示出来的窗口不会自己布局，等待时要主动触发
+            func settle(_ seconds: Double) async throws {
+                for _ in 0..<Int(seconds / 0.02) {
+                    view.layoutSubtreeIfNeeded()
+                    try await Task.sleep(nanoseconds: 20_000_000)
+                }
+            }
+            // 锚点那一小块画面里要真的有搜索高亮的颜色
+            func highlightIsVisible() throws -> Bool {
+                guard let probe = view.descendants.first(where: { $0 is HistoryHitProbeView }) as? HistoryHitProbeView else { return false }
+                let shown = probe.visibleRect.intersection(probe.hitRect)
+                guard shown.height > 4, shown.width > 4 else { return false }
+                let area = probe.convert(shown, to: view)
+                let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: image)
+                let scale = CGFloat(image.pixelsWide) / view.bounds.width
+                let top = view.isFlipped ? area.minY : view.bounds.height - area.maxY
+                return stride(from: area.minX, to: area.maxX, by: 1).contains { x in
+                    stride(from: top, to: top + area.height, by: 1).contains { y in
+                        guard let color = image.colorAt(x: Int(x * scale), y: Int(y * scale))?.usingColorSpace(.sRGB) else { return false }
+                        return color.redComponent - color.greenComponent > 0.03
+                    }
+                }
+            }
+            if name == "连续切换" {
+                try await settle(0.2)
+                for step in [1, -1, 1] { model.moveHit(by: step) }
+                try await settle(0.3)
+                XCTAssertEqual(model.currentHit, 3)
+            }
+            if name == "跳转途中多打空格" {
+                try await settle(0.3)
+                model.moveHit(by: 1)
+                try await Task.sleep(nanoseconds: 10_000_000)
+                model.searchText = "独特词 "
+                try await settle(0.4)
+                XCTAssertEqual(model.currentHit, 3)
+            }
+            if name == "用户滚走" {
+                try await settle(0.3)
+                let probe = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView })
+                // 代码块自己也是滚动区，要取最外层的对话列表
+                var scroll = try XCTUnwrap(probe.enclosingScrollView)
+                while let outer = scroll.enclosingScrollView { scroll = outer }
+                model.moveHit(by: 1)
+                // 只等跳转开始，不等它走完
+                try await Task.sleep(nanoseconds: 10_000_000)
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: scroll)
+                try await settle(0.6)
+                XCTAssertFalse(try highlightIsVisible(), "用户动手后还在自动滚动")
+                continue
+            }
+            if name == "清空搜索" {
+                try await settle(0.3)
+                let probe = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView })
+                var scroll = try XCTUnwrap(probe.enclosingScrollView)
+                while let outer = scroll.enclosingScrollView { scroll = outer }
+                model.moveHit(by: 1)
+                try await Task.sleep(nanoseconds: 10_000_000)
+                model.searchText = ""
+                // 已经发出的那次滚动还要排一次版，之后就不能再动
+                try await settle(0.02)
+                let top = scroll.documentVisibleRect.minY
+                try await settle(0.6)
+                await model.listTask?.value
+                await model.detailTask?.value
+                XCTAssertNil(model.currentHit)
+                XCTAssertEqual(scroll.documentVisibleRect.minY, top, accuracy: 2, "清空搜索后列表还在自己滚动")
+                continue
+            }
+            if name == "横向滚动代码块" {
+                try await settle(0.3)
+                let first = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView }?.enclosingScrollView)
+                let second = try XCTUnwrap(view.descendants.compactMap { $0 as? NSScrollView }.first {
+                    $0 !== first && $0.enclosingScrollView != nil && $0.enclosingScrollView === first.enclosingScrollView
+                })
+                model.moveHit(by: 1)
+                try await Task.sleep(nanoseconds: 10_000_000)
+                NotificationCenter.default.post(name: NSScrollView.willStartLiveScrollNotification, object: second)
+                try await settle(0.5)
+                XCTAssertEqual(second.documentVisibleRect.minX, 0, accuracy: 2, "用户在横向滚动，代码块还被拉走")
+                continue
+            }
+            if name == "展开的长回答" {
+                try await settle(0.3)
+                let probe = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView } as? HistoryHitProbeView)
+                XCTAssertEqual(probe.id, "1-false")
+                let scroll = try XCTUnwrap(probe.enclosingScrollView)
+                let height = try XCTUnwrap(scroll.documentView).bounds.height
+                // 「展开全文」在卡片左下方，命中行往下约两行半
+                let row = probe.convert(probe.hitRect, to: nil), left = scroll.convert(scroll.bounds, to: nil).minX + 40
+                for offset in stride(from: CGFloat(40), through: 56, by: 4) where scroll.documentView!.bounds.height == height {
+                    for type in [NSEvent.EventType.leftMouseDown, .leftMouseUp] {
+                        window.sendEvent(try XCTUnwrap(NSEvent.mouseEvent(
+                            with: type, location: NSPoint(x: left, y: row.minY - offset), modifierFlags: [], timestamp: ProcessInfo.processInfo.systemUptime,
+                            windowNumber: window.windowNumber, context: nil, eventNumber: 0, clickCount: 1, pressure: type == .leftMouseDown ? 1 : 0)))
+                        try await settle(0.06)
+                    }
+                    try await settle(0.06)
+                }
+                XCTAssertGreaterThan(try XCTUnwrap(scroll.documentView).bounds.height, height + 300, "没有点到展开按钮")
+                try await settle(0.3)
+                XCTAssertTrue(view.descendants.contains { ($0 as? HistoryHitProbeView)?.id == "1-true" })
+            }
+            let deadline = Date().addingTimeInterval(3)
+            repeat { try await settle(0.1) } while try !highlightIsVisible() && Date() < deadline
+            XCTAssertTrue(try highlightIsVisible(), name)
+            if let shot = ProcessInfo.processInfo.environment["ELINK_HISTORY_SHOT"], !shot.isEmpty {
+                try FileManager.default.createDirectory(atPath: shot, withIntermediateDirectories: true)
+                let image = try XCTUnwrap(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+                view.cacheDisplay(in: view.bounds, to: image)
+                try image.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: shot).appendingPathComponent("hit-\(name).png"))
+            }
+        }
+    }
+
+    /// 量出来的高度要和正文实际画出来的一样，不然长文里会越差越远。
+    @MainActor
+    func testHitLineMatchesRenderedText() {
+        for line in ["log line", "日志一行", "⏺ Bash(ls)", "नमस्ते दुनिया", "สวัสดี", "✅ 🚀 ok"] {
+            for (spacing, font, swiftUIFont) in [(CGFloat(4), NSFont.systemFont(ofSize: 13), Font.system(size: 13)),
+                                                 (0, .monospacedSystemFont(ofSize: 12, weight: .regular), .system(size: 12, design: .monospaced))] {
+                let text = Array(repeating: line, count: 200).joined(separator: "\n") + "\n独特词"
+                let height = NSHostingView(rootView: Text(text).font(swiftUIFont).lineSpacing(spacing).fixedSize()).fittingSize.height
+                let marker = HistoryHitMarker(id: "1", text: AttributedString(text), keyword: "独特词", font: font, lineSpacing: spacing)
+                XCTAssertEqual(marker.measure(CGSize(width: 500, height: height)).maxY, height, accuracy: 6, "\(line) \(spacing)")
+            }
+        }
+    }
+
+    /// 改窗口宽度时不能重排整段长文，只在跳转时量一次。
+    @MainActor
+    func testResizingDoesNotMeasureLongText() {
+        let text = String(repeating: "很长的正文 long text。", count: 60_000) + "独特词"
+        let probe = HistoryHitProbeView(marker: HistoryHitMarker(id: "1", text: AttributedString(text), keyword: "独特词"))
+        let start = Date()
+        for width in 400..<440 { probe.setFrameSize(NSSize(width: width, height: 10_000)); probe.layoutSubtreeIfNeeded() }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 0.2)
+    }
+
+    @MainActor
+    func testJumpToAnswerStillBeingWrittenDoesNotScrollThroughOldMessages() async throws {
+        let archive = try archive()
+        let item = session("streaming-hit")
+        let old = String(repeating: "旧消息\n", count: 35)
+        _ = try archive.save(.init(session: item, messages: messages(["独特词"] + Array(repeating: old, count: 30) + ["还在写的独特词"])))
+        let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
+        model.searchText = "独特词"
+        await model.listTask?.value
+        model.select(item.key)
+        await model.detailTask?.value
+        var turn = HistoryChatCoordinator.Turn(source: item.key, prompt: "继续")
+        turn.target = item.key
+        turn.baseline = 31
+        turn.running = true
+        let view = host(model, size: NSSize(width: 760, height: 360), scheme: .light, chat: true, turn: turn)
+        let window = ActiveWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+        window.contentView = view
+        window.setFrameOrigin(NSPoint(x: -20_000, y: -20_000))
+        window.orderBack(nil)
+        defer { window.orderOut(nil); window.contentView = nil }
+        func settle(_ steps: Int) async throws {
+            for _ in 0..<steps {
+                view.layoutSubtreeIfNeeded()
+                try await Task.sleep(nanoseconds: 20_000_000)
+            }
+        }
+        try await settle(20)
+        let scroll = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView }?.enclosingScrollView)
+        let top = scroll.documentVisibleRect.minY
+        model.moveHit(by: 1)
+        XCTAssertEqual(model.currentHit, 31)
+        try await settle(40)
+        XCTAssertEqual(scroll.documentVisibleRect.minY, top, accuracy: 2)
+    }
+
     func testFilterCountsFollowOtherFiltersButIgnoreTheirOwn() {
         let sessions = [session("a", project: "/demo/x"), session("b", project: "/demo/y"),
                         session("c", provider: .codex, project: "/demo/x"),
