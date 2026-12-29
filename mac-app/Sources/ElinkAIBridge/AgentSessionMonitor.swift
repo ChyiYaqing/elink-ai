@@ -51,7 +51,8 @@ final class AgentSessionMonitor {
                                              claudeCwdCounts: tracked.claudeCwdCounts,
                                              geminiCwdCounts: tracked.geminiCwdCounts,
                                              antigravityLive: tracked.antigravityCount,
-                                             claudeSessions: tracked.claudeSessions)
+                                             claudeSessions: tracked.claudeSessions,
+                                             grokSessions: tracked.grokSessions)
             for index in sessions.indices {
                 sessions[index].resolveDirectory(from: snapshots)
                 sessions[index].resolveProcess(from: snapshots)
