@@ -63,6 +63,7 @@ final class CloudAccount: ObservableObject {
     private var periodic: Task<Void, Never>?
     private var pending: Task<Void, Never>?
     private var syncRequested = false
+    private var manualRequested = false
     private var inFlight = false
     private var lastAttempt = Date.distantPast
     private let historyTransfer = HistorySync.Transfer()
@@ -307,6 +308,7 @@ final class CloudAccount: ObservableObject {
         if !quiet { syncing = true }
         guard !inFlight else {
             syncRequested = true
+            if !quiet { manualRequested = true }
             return false
         }
         inFlight = true
@@ -317,7 +319,9 @@ final class CloudAccount: ObservableObject {
             if syncing { syncing = false }
             if syncRequested {
                 syncRequested = false
-                usageChanged(quiet: true)
+                let quiet = !manualRequested
+                manualRequested = false
+                usageChanged(quiet: quiet)
             }
         }
         do {

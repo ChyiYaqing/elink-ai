@@ -1216,8 +1216,14 @@ extension CloudSyncTests {
         let store = try historyStore("a")
         try saveHistory(store, node: "a", id: "long")
         try saveHistory(store, node: "a", id: "normal")
+        // 组合符号让一个字符占很多字节
+        var state: UInt64 = 7
+        let marks = (0..<60_000).map { _ -> Character in
+            state = state &* 6364136223846793005 &+ 1
+            return Character(Unicode.Scalar(0x300 + UInt32(state >> 33) % 0x70)!)
+        }
         try store.writeHistory {
-            try HistorySQLite.run($0, "UPDATE history_sessions SET title = ? WHERE session_id = 'long'", [.text(syntheticBody(100_000))])
+            try HistorySQLite.run($0, "UPDATE history_sessions SET title = ? WHERE session_id = 'long'", [.text("a" + String(marks))])
         }
         try store.setCloudHistorySyncEnabled(true)
         let client = sync(store, supportsHistory: true) { cursor, _ in CloudPage(cursor: cursor, records: [], hasMore: false) }

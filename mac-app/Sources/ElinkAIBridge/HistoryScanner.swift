@@ -38,7 +38,7 @@ final class HistoryScanner {
             timer.schedule(deadline: .now())
             timer.setEventHandler { [weak self] in
                 guard let self else { return }
-                let start = Date()
+                let start = SuspendingClock.now
                 do {
                     let result = try self.scanOnQueue()
                     self.scans.send(result)
@@ -50,7 +50,7 @@ final class HistoryScanner {
                     Log.warning("history scan failed", category: "storage")
                 }
                 // 正在聊的日志很大时解析会变慢。按耗时拉长间隔，最多占用一个核心的 5%。
-                let wait = max(interval, 20 * Date().timeIntervalSince(start))
+                let wait = max(interval, 20 * (start.duration(to: .now) / .seconds(1)))
                 self.timer?.schedule(deadline: .now() + wait, leeway: .seconds(1))
             }
             self.timer = timer

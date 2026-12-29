@@ -392,7 +392,7 @@ extension HistorySync {
                 let data = try encodeMessages(body.messages)
                 body.messages = []
                 // 头必须放得进一条记录。标题可由用户任意命名，过长时只上传开头。
-                body.title = String(body.title.prefix(1000))
+                body.title = String(decoding: body.title.utf8.prefix(4000), as: UTF8.self)
                 let known = Dictionary(uniqueKeysWithValues: try HistorySQLite.query(db, """
                     SELECT chunk, revision, hash FROM history_sent WHERE owner = ? AND provider = ? AND session_id = ?
                     """, session) { (Int($0.integer(0)), (revision: $0.integer(1), hash: $0.blob(2))) })
