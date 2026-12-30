@@ -22,6 +22,20 @@ struct SSHConnection: SSHTransport {
     /// 远端脚本退出码非零时仍交回标准输出，由解析方判断够不够用。取消时返回 `.timedOut`。
     func run(_ script: String, on server: SSHServer, timeout: TimeInterval,
              operation: CancellableOperation?) -> Result<Data, SSHFailure> {
+        connect(script, on: server, timeout: timeout, operation: operation)
+    }
+
+    /// 用保存的密码或口令登录，把连接留在后台，经 `socket` 给终端用，终端里就不用再输一遍。
+    /// 主机密钥的核对与读取状态时相同。最后一个用它的终端关掉一分钟后，ssh 自己断开。
+    func share(_ server: SSHServer, at socket: String, timeout: TimeInterval) -> Bool {
+        let result = connect("exit 0\n", on: server, timeout: timeout, operation: nil,
+                             options: ["ControlMaster=yes", "ControlPath=\(Self.quoted(socket))", "ControlPersist=60"])
+        guard case .success = result else { return false }
+        return FileManager.default.fileExists(atPath: socket)
+    }
+
+    private func connect(_ script: String, on server: SSHServer, timeout: TimeInterval,
+                         operation: CancellableOperation?, options: [String] = []) -> Result<Data, SSHFailure> {
         let deadline = ProcessInfo.processInfo.systemUptime + timeout
         // 保存过的私钥可能后来被移走，这不是表单填错。
         if server.auth == .key, !SSHServerStore.isReadableFile(server.keyPath) {
@@ -68,8 +82,9 @@ struct SSHConnection: SSHTransport {
                 }
             }
             let outcome = try Self.execute(
-                ssh, Self.arguments(for: server, known: known, knownHosts: knownHosts, pinned: pinned,
-                                    config: config),
+                ssh, options.flatMap { ["-o", $0] }
+                    + Self.arguments(for: server, known: known, knownHosts: knownHosts, pinned: pinned,
+                                     config: config),
                 environment: Self.environment(for: server, askpass: askpass.path),
                 input: input.path, deadline: deadline, operation: operation)
             if let failure = Self.failure(status: outcome.status, stderr: outcome.stderr, auth: server.auth) {

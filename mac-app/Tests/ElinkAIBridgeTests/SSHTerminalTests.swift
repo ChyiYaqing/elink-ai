@@ -20,16 +20,16 @@ final class SSHTerminalTests: XCTestCase {
 
     func testScriptNeverContainsSecrets() {
         for auth in SSHServer.Auth.allCases {
-            XCTAssertFalse(SSHTerminal.script(for: server(auth)).contains("s3cret"))
+            XCTAssertFalse(SSHTerminal.script(for: server(auth), sharing: "/tmp/elink-x").contains("s3cret"))
         }
     }
 
     /// 让真的 ssh 解析一遍：引号、空格和 % 都要原样到达。
     func testSSHReadsTheOptionsAsIntended() throws {
-        func resolved(_ server: SSHServer) throws -> [String] {
+        func resolved(_ server: SSHServer, sharing socket: String? = nil) throws -> [String] {
             let process = Process(), pipe = Pipe()
             process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", SSHTerminal.script(for: server)
+            process.arguments = ["-c", SSHTerminal.script(for: server, sharing: socket)
                 .replacingOccurrences(of: "rm -f \"$0\"\n", with: "")
                 .replacingOccurrences(of: "/usr/bin/ssh ", with: "/usr/bin/ssh -G ")]
             process.standardOutput = pipe
@@ -50,7 +50,9 @@ final class SSHTerminalTests: XCTestCase {
         accented.keyPath = "/Users/me/a'\u{301} \"\u{301} b"
         XCTAssertTrue(try resolved(accented).contains { Array($0.utf8) == Array("identityfile \(accented.keyPath)".utf8) })
 
-        let password = try resolved(server(.password))
+        let password = try resolved(server(.password), sharing: "/tmp/it's 100% a/elink-x")
+        XCTAssertTrue(password.contains("controlpath /tmp/it's 100% a/elink-x"), "\(password)")
+        XCTAssertTrue(password.contains("controlmaster false"), "终端只接上，自己不开")
         XCTAssertTrue(password.contains("pubkeyauthentication false") || password.contains("pubkeyauthentication no"))
 
         var odd = server(.automatic)

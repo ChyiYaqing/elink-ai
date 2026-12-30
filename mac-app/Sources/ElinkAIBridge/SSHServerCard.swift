@@ -10,6 +10,8 @@ struct SSHServerCard: View {
     let reading: SSHReading?
     let failure: SSHFailure?
     let theme: PanelTheme
+    /// 正在后台登录，终端马上打开
+    var openingTerminal = false
     var onOpenTerminal: () -> Void = {}
     var onEdit: () -> Void = {}
     var onDelete: () -> Void = {}
@@ -56,10 +58,13 @@ struct SSHServerCard: View {
                     Image(systemName: "terminal")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.textSecondary)
+                        .opacity(openingTerminal ? 0 : 1)
+                        .overlay { if openingTerminal { ProgressView().controlSize(.mini) } }
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(openingTerminal)
                 .help(tr("在终端中登录", "Log in with Terminal"))
                 .accessibilityLabel(tr("在终端中登录 \(server.name)", "Log in to \(server.name) with Terminal"))
                 Menu {
