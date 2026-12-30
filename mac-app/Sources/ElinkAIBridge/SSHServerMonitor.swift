@@ -43,7 +43,7 @@ final class SSHServerMonitor: ObservableObject {
 
     /// `store` 为 nil 时只存在内存里（测试和预览用），不碰用户的数据库。
     init(store: SSHServerStore? = nil, transport: SSHTransport = SSHConnection(),
-         interval: TimeInterval = 10, clock: @escaping () -> Date = Date.init) {
+         interval: TimeInterval = 5, clock: @escaping () -> Date = Date.init) {
         self.store = store
         self.transport = transport
         self.interval = interval

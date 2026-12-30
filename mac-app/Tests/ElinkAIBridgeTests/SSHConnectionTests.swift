@@ -144,6 +144,25 @@ final class SSHConnectionTests: XCTestCase {
 
     // MARK: - 主机密钥
 
+    func testSharedConnectionStaysInTheBackgroundForTheTerminal() throws {
+        let ssh = directory.appendingPathComponent("ssh")
+        func share(_ body: String) throws -> Bool {
+            try Data("#!/bin/sh\nT='\(directory.path)'\n\(body)\n".utf8).write(to: ssh)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: ssh.path)
+            return SSHConnection(ssh: ssh.path, knownHosts: file("known_hosts"))
+                .share(passwordServer(), at: file("socket"), timeout: 20)
+        }
+        XCTAssertFalse(try share("exit 0"), "没有留下连接")
+        XCTAssertFalse(try share("touch \"$T/socket\"; exit 255"), "没登录成功")
+        XCTAssertTrue(try share("printf '%s\\n' \"$@\" > \"$T/args\"; touch \"$T/socket\""))
+        let arguments = contents("args")
+        for option in ["ControlMaster=yes", "ControlPath=\"\(file("socket"))\"", "ControlPersist=60", "SendEnv=LANG LC_*",
+                       "StrictHostKeyChecking"] {
+            XCTAssertTrue(arguments.contains(option), option)
+        }
+        XCTAssertFalse(arguments.contains(passwordServer().password))
+    }
+
     func testKnownHostRequiresStrictChecking() throws {
         let check = "printf '%s\\n' \"$@\" | grep StrictHostKeyChecking"
         XCTAssertEqual(try run(check, on: passwordServer()), .success(Data("StrictHostKeyChecking=accept-new\n".utf8)))

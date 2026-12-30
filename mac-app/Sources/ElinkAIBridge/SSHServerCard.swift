@@ -10,6 +10,8 @@ struct SSHServerCard: View {
     let reading: SSHReading?
     let failure: SSHFailure?
     let theme: PanelTheme
+    /// 正在后台登录，终端马上打开
+    var openingTerminal = false
     var onOpenTerminal: () -> Void = {}
     var onEdit: () -> Void = {}
     var onDelete: () -> Void = {}
@@ -56,10 +58,13 @@ struct SSHServerCard: View {
                     Image(systemName: "terminal")
                         .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(theme.textSecondary)
+                        .opacity(openingTerminal ? 0 : 1)
+                        .overlay { if openingTerminal { ProgressView().controlSize(.mini) } }
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(openingTerminal)
                 .help(tr("在终端中登录", "Log in with Terminal"))
                 .accessibilityLabel(tr("在终端中登录 \(server.name)", "Log in to \(server.name) with Terminal"))
                 Menu {
@@ -120,10 +125,13 @@ struct SSHServerCard: View {
                 loadGauge(reading)
                 memoryGauge(reading.memory)
             }
-            VStack(alignment: .leading, spacing: 8) {
-                bar("CPU", percent: reading.cpuPercent, value: SSHFormat.percent(reading.cpuPercent))
-                bar(tr("磁盘", "Disk"), percent: reading.disk?.usedPercent, value: reading.disk.map(VpsFormat.pair))
-                bar("Swap", percent: reading.swap?.usedPercent, value: reading.swap.map(VpsFormat.pair))
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
+                UsageBarRow(label: "CPU", percent: reading.cpuPercent,
+                            value: SSHFormat.percent(reading.cpuPercent), theme: theme)
+                UsageBarRow(label: tr("磁盘", "Disk"), percent: reading.disk?.usedPercent,
+                            value: reading.disk.map(VpsFormat.pair) ?? SSHFormat.missing, theme: theme)
+                UsageBarRow(label: "Swap", percent: reading.swap?.usedPercent,
+                            value: reading.swap.map(VpsFormat.pair) ?? SSHFormat.missing, theme: theme)
             }
             PanelDivider(theme: theme)
             throughput(reading)
@@ -231,23 +239,6 @@ struct SSHServerCard: View {
                     .rotationEffect(.degrees(-90))
             }
         }
-    }
-
-    private func bar(_ label: String, percent: Double?, value: String?) -> some View {
-        HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(theme.textSecondary)
-                .frame(width: 44, alignment: .leading)
-            UsageBar(percent: percent ?? 0, theme: theme)
-            Text(value ?? SSHFormat.missing)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(theme.textTertiary)
-                // 数字长就让进度条短一点，不换行也不截断
-                .fixedSize()
-                .frame(minWidth: 96, alignment: .trailing)
-        }
-        .accessibilityElement(children: .combine)
     }
 
     private func throughput(_ reading: SSHReading) -> some View {
