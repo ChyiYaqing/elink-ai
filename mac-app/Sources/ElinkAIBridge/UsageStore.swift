@@ -2103,10 +2103,12 @@ final class UsageStore {
     }
 
     /// 从头拉取。云端可能回滚过，留下的高版本块会挡住它的旧版本，所以一并清掉。已拼好的对话不受影响。
+    /// 历史表出错时照样归零，不能连累用量同步。
     private func rewindCloudCursorLocked() -> Bool {
-        createHistoryTablesLocked()
-            && sqlite3_exec(db, "DELETE FROM history_parts", nil, nil, nil) == SQLITE_OK
-            && setMetadataValueLocked("cloud_cursor", value: "0")
+        if !createHistoryTablesLocked() || sqlite3_exec(db, "DELETE FROM history_parts", nil, nil, nil) != SQLITE_OK {
+            Log.error("history parts cleanup failed", category: "storage")
+        }
+        return setMetadataValueLocked("cloud_cursor", value: "0")
     }
 
     // 扩大订阅范围时从头补拉，保留用量确认。切换后旧请求和其他进程都不能再写回旧订阅的进度。
@@ -2173,8 +2175,10 @@ final class UsageStore {
             guard setting.succeeded, pulling.succeeded else { throw Self.cloudStoreError }
             let servers = setting.value != "0" && sshServersLocked() != nil
             if servers != (pulling.value == "1") {
-                guard !servers || rewindCloudCursorLocked(),
-                      setMetadataValueLocked("cloud_server_pull", value: servers ? "1" : "0") else {
+                guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK,
+                      finishTransactionLocked(currentGenerationLocked()
+                          && (!servers || rewindCloudCursorLocked())
+                          && setMetadataValueLocked("cloud_server_pull", value: servers ? "1" : "0")) else {
                     throw Self.cloudStoreError
                 }
             }

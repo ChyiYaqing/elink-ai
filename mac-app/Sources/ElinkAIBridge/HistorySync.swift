@@ -40,16 +40,26 @@ enum HistorySync {
     static func migrate(_ db: OpaquePointer) throws {
         _ = try HistorySQLite.transaction(db) {
             // 升级前下载的对话没有版本记录，趁头还在补上，否则云端回滚后会被旧副本覆盖。
-            try HistorySQLite.execute(db, """
-                INSERT OR IGNORE INTO history_applied (node_id, provider, session_id, revision)
-                SELECT node_id, provider, session_id, revision FROM history_parts
-                JOIN history_sessions USING (node_id, provider, session_id) WHERE chunk = 0;
-                """)
+            // 段不齐的头还没保存过，不能算数。
+            let unrecorded = try HistorySQLite.query(db, """
+                SELECT node_id, provider, session_id FROM history_parts
+                JOIN history_sessions USING (node_id, provider, session_id)
+                LEFT JOIN history_applied a USING (node_id, provider, session_id)
+                WHERE chunk = 0 AND a.revision IS NULL
+                """) { row -> HistoryKey? in
+                guard let node = row.text(0), let provider = row.text(1).flatMap(HistoryProvider.init(rawValue:)),
+                      let id = row.text(2) else { return nil }
+                return HistoryKey(nodeID: node, provider: provider, sessionID: id)
+            }.compactMap { $0 }
+            for key in unrecorded {
+                if let (_, revision) = try completeHead(key, in: db) { try recordApplied(key, revision: revision, in: db) }
+            }
             guard try !HistorySQLite.query(db, "SELECT 1 FROM sqlite_master WHERE name = 'history_chunks'", [], { _ in true })
                 .isEmpty else { return }
             try HistorySQLite.execute(db, """
                 UPDATE history_uploads SET synced = 0, chunks = max(chunks, 1);
                 UPDATE usage_metadata SET value = '0' WHERE key = 'cloud_cursor';
+                DELETE FROM history_parts;
                 DROP TABLE history_chunks;
                 """)
         }
@@ -192,26 +202,36 @@ enum HistorySync {
         return changed
     }
 
-    private static func assemble(_ key: HistoryKey, in db: OpaquePointer) throws -> Bool {
+    private static func recordApplied(_ key: HistoryKey, revision: Int64, in db: OpaquePointer) throws {
+        try HistorySQLite.run(db, "INSERT OR REPLACE INTO history_applied VALUES (?, ?, ?, ?)",
+                              key.bindings + [.integer(revision)])
+    }
+
+    /// 头和它的版本。它列出的各段没到齐时返回空。
+    private static func completeHead(_ key: HistoryKey, in db: OpaquePointer) throws -> (Head, Int64)? {
         let scope = "node_id = ? AND provider = ? AND session_id = ?"
         guard let (packed, revision) = try HistorySQLite.query(
             db, "SELECT data, revision FROM history_parts WHERE \(scope) AND chunk = 0",
-            key.bindings, { ($0.blob(0), $0.integer(1)) }).first else { return false }
+            key.bindings, { ($0.blob(0), $0.integer(1)) }).first else { return nil }
+        guard let data = inflate(packed), let head = try? JSONDecoder().decode(Head.self, from: data) else {
+            skipRecord()
+            return nil
+        }
+        let revisions = try HistorySQLite.query(db, """
+            SELECT revision FROM history_parts WHERE \(scope) AND chunk BETWEEN 1 AND ? ORDER BY chunk
+            """, key.bindings + [.integer(Int64(head.parts.count))]) { $0.integer(0) }
+        return revisions == head.parts ? (head, revision) : nil
+    }
+
+    private static func assemble(_ key: HistoryKey, in db: OpaquePointer) throws -> Bool {
+        let scope = "node_id = ? AND provider = ? AND session_id = ?"
+        guard let (head, revision) = try completeHead(key, in: db) else { return false }
         // 换账户或云端回滚后可能拉到更旧的副本，不能用它覆盖已保存的对话。
         guard try HistorySQLite.query(db, "SELECT 1 FROM history_applied WHERE \(scope) AND revision > ?",
                                       key.bindings + [.integer(revision)], { _ in true }).isEmpty else { return false }
-        guard let data = inflate(packed), let head = try? JSONDecoder().decode(Head.self, from: data) else {
-            skipRecord()
-            return false
-        }
-        let range = key.bindings + [.integer(Int64(head.parts.count))]
-        let revisions = try HistorySQLite.query(db, """
-            SELECT revision FROM history_parts WHERE \(scope) AND chunk BETWEEN 1 AND ? ORDER BY chunk
-            """, range) { $0.integer(0) }
-        guard revisions == head.parts else { return false }
         let parts = try HistorySQLite.query(db, """
             SELECT data FROM history_parts WHERE \(scope) AND chunk BETWEEN 1 AND ? ORDER BY chunk
-            """, range) { inflate($0.blob(0)) }
+            """, key.bindings + [.integer(Int64(head.parts.count))]) { inflate($0.blob(0)) }
         var body = head.body
         guard let messages = decodeMessages(parts) else {
             skipRecord()
@@ -223,8 +243,7 @@ enum HistorySync {
             return false
         }
         try HistoryArchive.replace(body, key: key, in: db)
-        try HistorySQLite.run(db, "INSERT OR REPLACE INTO history_applied VALUES (?, ?, ?, ?)",
-                              key.bindings + [.integer(revision)])
+        try recordApplied(key, revision: revision, in: db)
         return true
     }
 

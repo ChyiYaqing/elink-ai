@@ -1360,6 +1360,33 @@ extension CloudSyncTests {
         XCTAssertEqual(try HistoryArchive(store: store).messages(for: key).last?.text, "新", "升级后云端回滚不能覆盖已下载的对话")
     }
 
+    func testUpgradeIgnoresHeadsWhosePartsHaveNotArrived() async throws {
+        let (old, new) = try await twoVersions()
+        let key = HistoryKey(nodeID: "a", provider: .codex, sessionID: "chat")
+        let path = try historyPath()
+        do {
+            let store = try historyStore("b", path: path)
+            try saveHistory(store, node: "a", text: "更早")
+            try store.setCloudHistorySyncEnabled(true)
+            // 新版只到了头，正文还没到，本机保存的仍是更早的版本
+            try store.applyCloudPage(cursor: 2, snapshots: [], live: [], history: [try historyChunk(new[1])],
+                                     acknowledged: [], ifEpoch: store.clusterDataEpoch())
+        }
+        let store = try historyStore("b", path: path)
+        try store.resetCloudProgress(ifEpoch: store.clusterDataEpoch())
+        try await pullAll(old, into: store)
+        XCTAssertEqual(try HistoryArchive(store: store).messages(for: key).last?.text, "旧")
+    }
+
+    func testBrokenHistoryTableDoesNotStopUsageWhenPullingFromTheStart() async throws {
+        let store = try historyStore("b")
+        try store.writeHistory {
+            try HistorySQLite.execute($0, "DROP TABLE history_parts; CREATE VIEW history_parts AS SELECT 1 AS chunk")
+        }
+        try store.setCloudServerSyncEnabled(true)
+        XCTAssertEqual(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).cursor, 0)
+    }
+
     func testVeryLongTitleDoesNotBlockOtherConversations() async throws {
         let store = try historyStore("a")
         try saveHistory(store, node: "a", id: "long")
