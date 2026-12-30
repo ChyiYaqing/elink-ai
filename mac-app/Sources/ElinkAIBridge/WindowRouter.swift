@@ -281,6 +281,8 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     private func confirmQuitting() -> Bool {
         let live = MainActor.assumeIsolated { runtime.terminals.live }
         guard !live.isEmpty else { return true }
+        // 菜单栏面板的层级比弹窗高，不收起会挡住它
+        hooks.closePopover(popover)
         guard hooks.confirmClosingTerminals(live.map(\.name)) else { return false }
         quitConfirmed = true
         DispatchQueue.main.async { [weak self] in self?.quitConfirmed = false }
