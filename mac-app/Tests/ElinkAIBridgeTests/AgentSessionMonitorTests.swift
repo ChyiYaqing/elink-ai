@@ -256,6 +256,22 @@ final class AgentSessionMonitorTests: XCTestCase {
         XCTAssertEqual(s.transcript.last?.text, "第 79 条")
     }
 
+    /// 带图片的记录一条就有几百 KB，不能把前面的对话挤没。
+    func testHugeRecordsDoNotHideEarlierMessages() throws {
+        let now = Self.iso.string(from: Date())
+        let image = String(repeating: "A", count: 400_000)
+        var lines = (0..<50).map {
+            #"{"type":"assistant","message":{"content":[{"type":"text","text":"第 \#($0) 条"}]},"timestamp":"\#(now)"}"#
+        }
+        for index in [48, 49, 50] {
+            lines.insert(#"{"type":"attachment","data":"\#(image)","timestamp":"\#(now)"}"#, at: index)
+        }
+        try write(lines, to: "-Users-me-myproj/sess.jsonl", under: claudeRoot)
+
+        let s = try XCTUnwrap(scanner().scan(live: [], claudeCwdCounts: [:]).first)
+        XCTAssertEqual(s.transcript.map(\.text), (10..<50).map { "第 \($0) 条" })
+    }
+
     // MARK: - 输出速率
 
     /// 同一条 message 按内容块拆成多行，中间还夹着流式执行的 tool_result：

@@ -126,24 +126,30 @@ struct SessionsWorkspaceView: View {
     private func group(_ root: AgentSession, selectedID: String?) -> some View {
         let open = expanded.contains(root.id) || root.children.contains { $0.id == selectedID }
         return VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 4) {
-                row(root, selectedID: selectedID)
-                if !root.children.isEmpty {
-                    Button {
-                        if open {
-                            expanded.remove(root.id)
-                            if root.children.contains(where: { $0.id == selectedID }) { select(root) }
-                        } else {
-                            expanded.insert(root.id)
-                        }
-                    } label: {
-                        Image(systemName: open ? "chevron.down" : "chevron.right")
-                            .frame(width: 20, height: 28)
-                            .contentShape(Rectangle())
+            row(root, selectedID: selectedID)
+            // 单独占一行：放在卡片旁边会让有子代理的卡片比别的窄
+            if !root.children.isEmpty {
+                Button {
+                    if open {
+                        expanded.remove(root.id)
+                        if root.children.contains(where: { $0.id == selectedID }) { select(root) }
+                    } else {
+                        expanded.insert(root.id)
                     }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel(tr("子代理", "Subagents"))
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: open ? "chevron.down" : "chevron.right").frame(width: 12)
+                        Text(tr("\(root.children.count) 个子代理",
+                                root.children.count == 1 ? "1 subagent" : "\(root.children.count) subagents"))
+                    }
+                    .font(.system(size: 11))
+                    .foregroundStyle(theme.textSecondary)
+                    .padding(.horizontal, 12)
+                    .frame(maxWidth: .infinity, minHeight: 20, alignment: .leading)
+                    .contentShape(Rectangle())
                 }
+                .buttonStyle(.plain)
+                .accessibilityValue(open ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
             }
             if open {
                 ForEach(root.children) { child in

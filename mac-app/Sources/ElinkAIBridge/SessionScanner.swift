@@ -252,9 +252,11 @@ final class SessionScanner {
         return f
     }()
 
-    /// 展开区最多保留的条目数。倒序扫到这个数就停，因此长 transcript 反而
-    /// 比原来更早退出，128KB 窗口是上界而非每次都要读满。
+    /// 展开区最多保留的条目数。
     static let maxTranscriptEntries = 40
+    /// 从文件末尾往前读多少。通常第一档就够；一条带图片的记录就可能有几百 KB，
+    /// 会把对话全挤出去，凑不够条目时才读下一档。
+    static let tailWindows: [UInt64] = [131_072, 1 << 20, 8 << 20]
     /// SessionDetailView 最多保留的最近步骤数，避免超长会话撑爆 UI 与内存。
     static let maxInspectionSteps = 80
 
@@ -316,43 +318,50 @@ final class SessionScanner {
         guard let fh = try? FileHandle(forReadingFrom: file) else { return empty }
         defer { try? fh.close() }
         let size = (try? fh.seekToEnd()) ?? 0
-        let readLen: UInt64 = min(size, 131_072)
+        let readLen: UInt64 = min(size, Self.tailWindows[0])
         let turn = kind == .codex ? Self.codexTurn(in: fh, size: size) : nil
-        try? fh.seek(toOffset: size - readLen)
-        guard let data = try? fh.readToEnd() else { return empty }
-        // 窗口可能切在多字节字符中间，严格解码会让整段变空
-        let text = String(decoding: data, as: UTF8.self)
         var snippet = "", model = "", prompt = ""
         var transcript: [TranscriptEntry] = []
-        // 倒着读，输出总是先于它对应的调用出现
-        var toolOutputs: [String: String] = [:]
         var activity: Date?
-        let lines = text.split(separator: "\n")
-        for line in lines.reversed() {
-            if model.isEmpty, let r = line.range(of: #""model":"([^"]+)""#, options: .regularExpression) {
-                model = String(line[r].dropFirst(9).dropLast(1))
-                model = model.replacingOccurrences(of: "claude-", with: "")
+        // 指标和速率只看第一档
+        var lines: [Substring] = []
+        for window in Self.tailWindows {
+            // 各档都读到同一个末尾，不管期间有没有新内容写入
+            try? fh.seek(toOffset: size - min(size, window))
+            guard let data = try? fh.read(upToCount: Int(min(size, window))) else { return empty }
+            // 窗口可能切在多字节字符中间，严格解码会让整段变空
+            let tail = String(decoding: data, as: UTF8.self).split(separator: "\n")
+            if lines.isEmpty { lines = tail }
+            transcript = []
+            // 倒着读，输出总是先于它对应的调用出现
+            var toolOutputs: [String: String] = [:]
+            for line in tail.reversed() {
+                if model.isEmpty, let r = line.range(of: #""model":"([^"]+)""#, options: .regularExpression) {
+                    model = String(line[r].dropFirst(9).dropLast(1))
+                    model = model.replacingOccurrences(of: "claude-", with: "")
+                }
+                if snippet.isEmpty || prompt.isEmpty || activity == nil
+                    || transcript.count < Self.maxTranscriptEntries,
+                   let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {
+                    if kind == .claude, directory == nil {
+                        directory = AgentSession.localDirectory(obj["cwd"] as? String)
+                    }
+                    if snippet.isEmpty, let s = extractText(obj) { snippet = s }
+                    if prompt.isEmpty, let p = extractUserPrompt(obj) { prompt = p }
+                    if transcript.count < Self.maxTranscriptEntries {
+                        transcript.insert(contentsOf: transcriptRows(obj, outputs: &toolOutputs), at: 0)
+                    }
+                    // "system" 条目（away_summary、压缩记录等）是内部维护，不算活动
+                    if activity == nil, let ty = obj["type"] as? String,
+                       ty == "user" || ty == "assistant",
+                       let ts = obj["timestamp"] as? String {
+                        activity = Self.isoParser.date(from: ts)
+                    }
+                }
+                if !snippet.isEmpty && !model.isEmpty && !prompt.isEmpty && activity != nil
+                    && transcript.count >= Self.maxTranscriptEntries { break }
             }
-            if snippet.isEmpty || prompt.isEmpty || activity == nil
-                || transcript.count < Self.maxTranscriptEntries,
-               let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any] {
-                if kind == .claude, directory == nil {
-                    directory = AgentSession.localDirectory(obj["cwd"] as? String)
-                }
-                if snippet.isEmpty, let s = extractText(obj) { snippet = s }
-                if prompt.isEmpty, let p = extractUserPrompt(obj) { prompt = p }
-                if transcript.count < Self.maxTranscriptEntries {
-                    transcript.insert(contentsOf: transcriptRows(obj, outputs: &toolOutputs), at: 0)
-                }
-                // "system" 条目（away_summary、压缩记录等）是内部维护，不算活动
-                if activity == nil, let ty = obj["type"] as? String,
-                   ty == "user" || ty == "assistant",
-                   let ts = obj["timestamp"] as? String {
-                    activity = Self.isoParser.date(from: ts)
-                }
-            }
-            if !snippet.isEmpty && !model.isEmpty && !prompt.isEmpty && activity != nil
-                && transcript.count >= Self.maxTranscriptEntries { break }
+            if transcript.count >= Self.maxTranscriptEntries || size <= window { break }
         }
         transcript = Array(transcript.suffix(Self.maxTranscriptEntries))
         transcript = Self.identified(transcript)
