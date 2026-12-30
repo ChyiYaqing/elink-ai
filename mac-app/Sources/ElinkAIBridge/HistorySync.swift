@@ -29,12 +29,22 @@ enum HistorySync {
             chunk INTEGER NOT NULL, revision INTEGER NOT NULL, data BLOB NOT NULL,
             PRIMARY KEY (node_id, provider, session_id, chunk)
         );
+        CREATE TABLE IF NOT EXISTS history_applied (
+            node_id TEXT NOT NULL, provider TEXT NOT NULL, session_id TEXT NOT NULL,
+            revision INTEGER NOT NULL, PRIMARY KEY (node_id, provider, session_id)
+        );
         """
 
     /// 旧版把整个会话压缩后再切块，新版读不了。重传全部会话并从头拉取，补回升级前跳过的新格式记录。
     /// 已清空的会话也重发删除标记，否则没收到旧标记的机器会一直留着副本。
     static func migrate(_ db: OpaquePointer) throws {
         _ = try HistorySQLite.transaction(db) {
+            // 升级前下载的对话没有版本记录，趁头还在补上，否则云端回滚后会被旧副本覆盖。
+            try HistorySQLite.execute(db, """
+                INSERT OR IGNORE INTO history_applied (node_id, provider, session_id, revision)
+                SELECT node_id, provider, session_id, revision FROM history_parts
+                JOIN history_sessions USING (node_id, provider, session_id) WHERE chunk = 0;
+                """)
             guard try !HistorySQLite.query(db, "SELECT 1 FROM sqlite_master WHERE name = 'history_chunks'", [], { _ in true })
                 .isEmpty else { return }
             try HistorySQLite.execute(db, """
@@ -146,15 +156,6 @@ enum HistorySync {
             """, Array(key.bindings.dropFirst()))
     }
 
-    static func clearRemote(_ db: OpaquePointer, localID: String) throws -> Bool {
-        var changed = false
-        for table in ["history_messages", "history_sessions", "history_parts"] {
-            try HistorySQLite.run(db, "DELETE FROM \(table) WHERE node_id != ?", [.text(localID)])
-            changed = changed || sqlite3_changes(db) > 0
-        }
-        return changed
-    }
-
     static func skipRecord() {
         log.warning("Skipped an invalid conversation history record")
     }
@@ -179,14 +180,9 @@ enum HistorySync {
                     """, key.bindings + [.integer(Int64(chunk.index)), .integer(chunk.revision), .blob(chunk.part)])
                 if sqlite3_changes(db) > 0 { updated.insert(key) }
             } else if chunk.index == 0 {
-                // 同库的另一进程可能已收到重新上传的版本，迟到的删除标记不能再删它。
-                guard try HistorySQLite.query(db, """
-                    SELECT 1 FROM history_parts WHERE \(scope) AND chunk = 0 AND revision > ?
-                    """, key.bindings + [.integer(chunk.revision)], { _ in true }).isEmpty else { continue }
-                try HistoryArchive.delete(db, key: key)
+                // 对方只是撤下了云端副本，例如关闭同步。已经下载的对话留在本机。
                 try HistorySQLite.run(db, "DELETE FROM history_parts WHERE \(scope) AND revision <= ?",
                                       key.bindings + [.integer(chunk.revision)])
-                changed = true
             } else {
                 try HistorySQLite.run(db, "DELETE FROM history_parts WHERE \(scope) AND chunk = ? AND revision <= ?",
                                       key.bindings + [.integer(Int64(chunk.index)), .integer(chunk.revision)])
@@ -198,8 +194,12 @@ enum HistorySync {
 
     private static func assemble(_ key: HistoryKey, in db: OpaquePointer) throws -> Bool {
         let scope = "node_id = ? AND provider = ? AND session_id = ?"
-        guard let packed = try HistorySQLite.query(db, "SELECT data FROM history_parts WHERE \(scope) AND chunk = 0",
-                                                   key.bindings, { $0.blob(0) }).first else { return false }
+        guard let (packed, revision) = try HistorySQLite.query(
+            db, "SELECT data, revision FROM history_parts WHERE \(scope) AND chunk = 0",
+            key.bindings, { ($0.blob(0), $0.integer(1)) }).first else { return false }
+        // 换账户或云端回滚后可能拉到更旧的副本，不能用它覆盖已保存的对话。
+        guard try HistorySQLite.query(db, "SELECT 1 FROM history_applied WHERE \(scope) AND revision > ?",
+                                      key.bindings + [.integer(revision)], { _ in true }).isEmpty else { return false }
         guard let data = inflate(packed), let head = try? JSONDecoder().decode(Head.self, from: data) else {
             skipRecord()
             return false
@@ -223,6 +223,8 @@ enum HistorySync {
             return false
         }
         try HistoryArchive.replace(body, key: key, in: db)
+        try HistorySQLite.run(db, "INSERT OR REPLACE INTO history_applied VALUES (?, ?, ?, ?)",
+                              key.bindings + [.integer(revision)])
         return true
     }
 

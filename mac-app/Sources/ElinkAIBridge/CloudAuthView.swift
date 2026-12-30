@@ -169,8 +169,8 @@ struct CloudAuthView: View {
         } else if registering && !confirmation.isEmpty && confirmation != password {
             Text(tr("两次输入的密码不一致", "Passwords do not match.")).foregroundStyle(.red)
         } else if let previous = cloud.email, let next = AccountCrypto.normalizedEmail(email), previous != next {
-            Text(tr("换账号会清除其他设备的缓存，保留本机用量。",
-                    "Switching accounts clears other devices’ cached usage and keeps this Mac’s history."))
+            Text(tr("换账号会清除其他设备的用量缓存，保留本机用量和已下载的对话历史。",
+                    "Switching accounts clears other devices’ cached usage. This Mac’s usage and all downloaded conversations stay."))
         } else if cloud.manager?.enabled == true && cloud.email == nil {
             Text(tr("登录后停止直连，当前集群的用量历史会同步到该账号。",
                     "Signing in ends direct sync and adds this cluster’s usage history to your account."))
