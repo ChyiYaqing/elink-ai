@@ -6,6 +6,24 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc25
+
+### Changed
+
+- The CPU bar on Linux server cards shows time spent waiting for disk as a light
+  orange part, which explains a high load next to low CPU usage. Hover to see
+  both numbers.
+- On the Sessions page, the arrow that expands subagents is now a row below the
+  card and shows how many there are.
+
+### Fixed
+
+- The confirmation for quitting with open terminals no longer appears behind the
+  menu bar panel.
+- Live transcripts on the Sessions page no longer lose earlier messages after
+  large records such as screenshots.
+- Session cards all have the same width, with or without subagents.
+
 ## 0.2.1-rc24
 
 ### Packaging
