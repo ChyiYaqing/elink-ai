@@ -126,19 +126,23 @@ final class SSHTerminalSessionsTests: XCTestCase {
         XCTAssertNil(sessions.states[server.id])
     }
 
-    /// 服务器的输出不可信：不能改剪贴板，也不能让终端把剪贴板内容答回去。
-    func testRemoteOutputCannotReachTheClipboard() throws {
-        // 最后问一次终端型号，收到这个回答就说明前面的请求都处理完了
-        let sessions = sessions(#"stty raw -echo min 0 time 20; printf '\033]52;c;aGFja2Vk\007\033]52;c;?\007\033[c'; dd bs=1 count=5 2>/dev/null | cat -v; dd bs=256 count=1 2>/dev/null | cat -v"#)
-        let server = server(), before = NSPasteboard.general.changeCount
-        sessions.open(server)
-        let view = try terminal(sessions, server)
-        wait("结束") { sessions.states[server.id] == .ended(0) }
-        XCTAssertEqual(NSPasteboard.general.changeCount, before)
-        XCTAssertTrue(text(view).contains("^[[?"), text(view))
-        XCTAssertFalse(text(view).contains("52;"), text(view))
-        // 剪贴板恰好为空时上面也会通过，所以再直接查一次
-        XCTAssertNil(view.terminalDelegate?.clipboardRead(source: view))
+    /// 用单独的剪贴板，不碰运行测试的这台机器上的内容。
+    func testServerCanReadAndWriteTheClipboard() throws {
+        let pasteboard = NSPasteboard.withUniqueName()
+        defer { pasteboard.releaseGlobally() }
+        pasteboard.setString("来自 Mac", forType: .string)
+        let session = SSHTerminalSession(server: server(), pasteboard: pasteboard)
+        var ended = false
+        session.onEnd = { _ in ended = true }
+        let written = Data("来自服务器".utf8).base64EncodedString()
+        session.start(["/bin/sh", "-c", #"stty raw -echo min 0 time 20; printf '\033]52;c;?\007'; dd bs=256 count=1 2>/dev/null | cat -v; printf '\033]52;c;\#(written)\007'"#])
+        wait("结束") { ended }
+        XCTAssertTrue(text(session.view).contains("52;c;" + Data("来自 Mac".utf8).base64EncodedString()), text(session.view))
+        XCTAssertEqual(pasteboard.string(forType: .string), "来自服务器")
+        session.clipboardCopy(source: session.view, content: Data())
+        XCTAssertEqual(pasteboard.string(forType: .string), "来自服务器", "空内容不能把剪贴板清掉")
+        pasteboard.clearContents()
+        XCTAssertEqual(session.clipboardRead(source: session.view), Data(), "没有文字也要回答")
     }
 
     /// 不显示的图片也不能占行：输出图片之后光标还在原来的地方。

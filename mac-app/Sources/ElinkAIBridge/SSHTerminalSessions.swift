@@ -107,17 +107,18 @@ final class SSHTerminalSessions: ObservableObject {
 
 /// 一个终端：画面，加上在它里面运行的 ssh。
 ///
-/// 服务器输出的内容不可信。这里没有用 SwiftTerm 现成的 `LocalProcessTerminalView`，
-/// 因为它允许远端读写这台 Mac 的剪贴板，而且关不掉。
+/// 链接和图片不信任服务器的输出；剪贴板则允许它读写，tmux、vim 里的复制粘贴才能与这台 Mac 相通。
 @MainActor
 final class SSHTerminalSession {
     let server: SSHServer
     let view: TerminalView
     var onEnd: (Int32?) -> Void = { _ in }
     private var process: LocalProcess?
+    private let pasteboard: NSPasteboard
 
-    init(server: SSHServer) {
+    init(server: SSHServer, pasteboard: NSPasteboard = .general) {
         self.server = server
+        self.pasteboard = pasteboard
         view = RemoteTerminalView(frame: NSRect(x: 0, y: 0, width: 800, height: 500),
                             font: .monospacedSystemFont(ofSize: 12, weight: .regular), options: Self.options)
         view.terminalDelegate = self
@@ -210,9 +211,17 @@ extension SSHTerminalSession: TerminalViewDelegate {
         return url
     }
 
-    // 远端不能读写这台 Mac 的剪贴板；用户自己复制粘贴不经过这里
-    func clipboardCopy(source: TerminalView, content: Data) {}
-    func clipboardRead(source: TerminalView) -> Data? { nil }
+    // 服务器上的程序用 OSC 52 读写这台 Mac 的剪贴板，只传文字
+    func clipboardCopy(source: TerminalView, content: Data) {
+        guard let text = String(data: content, encoding: .utf8), !text.isEmpty else { return }
+        pasteboard.clearContents()
+        pasteboard.setString(text, forType: .string)
+    }
+
+    func clipboardRead(source: TerminalView) -> Data? {
+        // 没有文字也要回答，否则 Vim 会一直等
+        Data((pasteboard.string(forType: .string) ?? "").utf8)
+    }
 
     func setTerminalTitle(source: TerminalView, title: String) {}
     func hostCurrentDirectoryUpdate(source: TerminalView, directory: String?) {}
