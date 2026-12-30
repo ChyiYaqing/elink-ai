@@ -57,7 +57,11 @@ struct MainWorkspaceView: View {
                                        selected: windowModel.destination.section == .settings,
                                        onLogin: { model.onOpenCloudAccount?() },
                                        onOpenSettings: { model.onOpenSettings?($0) },
-                                       onCheckUpdates: { updater.check(); model.onOpenSettings?(.advanced) })
+                                       onCheckUpdates: {
+                                           updater.check()
+                                           model.onOpenSettings?(.advanced)
+                                           settingsModel.focus(section: .advanced, anchor: .updates)
+                                       })
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 16)
