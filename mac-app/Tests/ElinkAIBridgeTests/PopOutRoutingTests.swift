@@ -121,6 +121,30 @@ final class PopOutRoutingTests: XCTestCase {
         XCTAssertEqual(CompactPopoverView.compactSessions(from: inactive).map(\.id), ["latest", "parent", "other"])
     }
 
+    func testOutputRateComesFromTheLatestLocalSessionOfThatProvider() {
+        func rated(_ id: String, _ kind: AgentKind, _ time: TimeInterval, rate: Double?) -> AgentSession {
+            var value = AgentSession(id: id, kind: kind, title: id, snippet: "", model: "m",
+                                     lastModified: Date(timeIntervalSince1970: time))
+            value.tokensPerSecond = rate
+            return value
+        }
+        var parent = rated("parent", .claude, 10, rate: 40)
+        parent.children = [rated("child", .claude, 20, rate: 60)]
+        // 文件后来又被写过，但对话早就停了
+        var touched = rated("touched", .claude, 500, rate: 5)
+        touched.lastActivity = Date(timeIntervalSince1970: 1)
+        var remote = rated("remote", .claude, 90, rate: 99)
+        remote.remoteDevice = "Mac mini"
+        let roots = [parent, touched, remote, rated("unknown", .claude, 80, rate: nil),
+                     rated("codex", .codex, 70, rate: 30), rated("gemini", .gemini, 5, rate: 80),
+                     rated("grok", .grok, 99, rate: nil)]
+        func latest(_ key: String) -> String? { CompactPopoverView.latestRatedSession(providerKey: key, in: roots)?.id }
+        XCTAssertEqual(latest("claude"), "child")
+        XCTAssertEqual(latest("codex"), "codex")
+        XCTAssertEqual(latest("gemini"), "gemini")
+        XCTAssertNil(latest("grok"), "没有逐次用量，算不出来")
+    }
+
     func testCompactSessionTitlePrefersSubagentNickname() {
         var child = session("subagent", 1, live: true)
         child.nickname = "Atlas"
