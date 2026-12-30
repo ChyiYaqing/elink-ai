@@ -271,7 +271,7 @@ struct VpsDetailView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
-            VStack(alignment: .leading, spacing: 8) {
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
                 bar(tr("内存", "RAM"), server.memory)
                 bar(tr("Swap", "Swap"), server.swap)
                 bar(tr("磁盘", "Disk"), server.disk)
@@ -335,24 +335,16 @@ struct VpsDetailView: View {
 
     @ViewBuilder
     private func bar(_ label: String, _ pair: VpsUsagePair?, footnote: String? = nil) -> some View {
-        VStack(alignment: .leading, spacing: 4) {
-            HStack(spacing: 8) {
-                Text(label)
-                    .font(.system(size: 11, weight: .semibold))
-                    .foregroundStyle(theme.textSecondary)
-                    .frame(width: 44, alignment: .leading)
-                UsageBar(percent: pair?.usedPercent ?? 0, theme: theme)
-                Text(pair.map { VpsFormat.pair($0) } ?? tr("无读数", "no reading"))
-                    .font(.system(size: 11, design: .monospaced))
-                    .foregroundStyle(theme.textTertiary)
-                    .frame(width: 96, alignment: .trailing)
-            }
-            if let footnote {
-                Text(footnote)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.textTertiary)
-                    .padding(.leading, 52)
-            }
+        UsageBarRow(label: label, percent: pair?.usedPercent,
+                    value: pair.map(VpsFormat.pair) ?? tr("无读数", "no reading"), theme: theme)
+        if let footnote {
+            Text(footnote)
+                .font(.system(size: 11, weight: .medium))
+                .foregroundStyle(theme.textTertiary)
+                .padding(.leading, 52)
+                .padding(.top, -4)
+                // 占一整行，但不撑宽各列
+                .gridCellUnsizedAxes(.horizontal)
         }
     }
 

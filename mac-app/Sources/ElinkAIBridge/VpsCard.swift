@@ -203,6 +203,33 @@ struct VpsCard: View {
     }
 }
 
+/// 服务器卡片里的一行用量，放在 `Grid` 里用：各行共用列宽，数字列按最长的那个留，进度条因此一样长。
+struct UsageBarRow: View {
+    let label: String
+    let percent: Double?
+    let value: String
+    let theme: PanelTheme
+
+    var body: some View {
+        GridRow {
+            Text(label)
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(theme.textSecondary)
+                .frame(width: 44, alignment: .leading)
+                .accessibilityLabel("\(label), \(value)")
+            UsageBar(percent: percent ?? 0, theme: theme)
+                .accessibilityHidden(true)
+            Text(value)
+                .font(.system(size: 11, design: .monospaced))
+                .foregroundStyle(theme.textTertiary)
+                .lineLimit(1)
+                // 数字长就让进度条短一点，不换行也不截断
+                .fixedSize()
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 /// 字节量的呈现。
 enum VpsFormat {
     /// 「已用 / 总量」。

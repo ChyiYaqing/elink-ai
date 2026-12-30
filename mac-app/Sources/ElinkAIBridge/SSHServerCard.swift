@@ -125,11 +125,13 @@ struct SSHServerCard: View {
                 loadGauge(reading)
                 memoryGauge(reading.memory)
             }
-            // 三行共用列宽：数字列按最长的那个留，进度条因此一样长
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
-                bar("CPU", percent: reading.cpuPercent, value: SSHFormat.percent(reading.cpuPercent))
-                bar(tr("磁盘", "Disk"), percent: reading.disk?.usedPercent, value: reading.disk.map(VpsFormat.pair))
-                bar("Swap", percent: reading.swap?.usedPercent, value: reading.swap.map(VpsFormat.pair))
+                UsageBarRow(label: "CPU", percent: reading.cpuPercent,
+                            value: SSHFormat.percent(reading.cpuPercent), theme: theme)
+                UsageBarRow(label: tr("磁盘", "Disk"), percent: reading.disk?.usedPercent,
+                            value: reading.disk.map(VpsFormat.pair) ?? SSHFormat.missing, theme: theme)
+                UsageBarRow(label: "Swap", percent: reading.swap?.usedPercent,
+                            value: reading.swap.map(VpsFormat.pair) ?? SSHFormat.missing, theme: theme)
             }
             PanelDivider(theme: theme)
             throughput(reading)
@@ -236,26 +238,6 @@ struct SSHServerCard: View {
                             style: StrokeStyle(lineWidth: width, lineCap: .round))
                     .rotationEffect(.degrees(-90))
             }
-        }
-    }
-
-    private func bar(_ label: String, percent: Double?, value: String?) -> some View {
-        let value = value ?? SSHFormat.missing
-        return GridRow {
-            Text(label)
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(theme.textSecondary)
-                .frame(width: 44, alignment: .leading)
-                .accessibilityLabel("\(label), \(value)")
-            UsageBar(percent: percent ?? 0, theme: theme)
-                .accessibilityHidden(true)
-            Text(value)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(theme.textTertiary)
-                .lineLimit(1)
-                // 数字长就让进度条短一点，不换行也不截断
-                .fixedSize()
-                .accessibilityHidden(true)
         }
     }
 
