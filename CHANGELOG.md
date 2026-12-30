@@ -6,6 +6,21 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc23
+
+### Changed
+
+- The terminal button on SSH server cards logs in with the saved password or key
+  passphrase instead of asking for it. If that login fails, the terminal asks as
+  before.
+- SSH server cards refresh every 5 seconds instead of 10 while the Servers page
+  is open.
+
+### Fixed
+
+- Usage bars on server cards have equal length with their values left-aligned,
+  and long values no longer wrap or overlap the bar.
+
 ## 0.2.1-rc22
 
 ### Added
