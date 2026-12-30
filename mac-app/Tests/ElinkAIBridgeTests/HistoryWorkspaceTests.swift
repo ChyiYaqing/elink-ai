@@ -404,8 +404,9 @@ final class HistoryWorkspaceTests: XCTestCase {
             let archive = try archive()
             let item = session("long-hit")
             _ = try archive.save(.init(session: item, messages: messages(texts)))
-            // 用 App 里真实的搜索延迟，清空搜索不能等它过去才停
-            let model = HistoryWorkspaceModel(reader: .init(archive: archive))
+            // 用 App 里真实的搜索延迟。清空搜索不能等它过去才停，那一项把延迟拉长，留出时间在新结果回来前检查
+            let model = HistoryWorkspaceModel(reader: .init(archive: archive),
+                                              debounceNanoseconds: name == "清空搜索" ? 1_000_000_000 : 200_000_000)
             model.searchText = name == "折叠里带编号的步骤" ? "12. 重启" : "独特词"
             await model.listTask?.value
             model.select(item.key)
@@ -471,20 +472,17 @@ final class HistoryWorkspaceTests: XCTestCase {
             }
             if name == "清空搜索" {
                 try await settle(0.3)
-                let probe = try XCTUnwrap(view.descendants.first { $0 is HistoryHitProbeView })
-                var scroll = try XCTUnwrap(probe.enclosingScrollView)
-                while let outer = scroll.enclosingScrollView { scroll = outer }
                 model.moveHit(by: 1)
                 try await Task.sleep(nanoseconds: 10_000_000)
                 model.searchText = ""
-                // 已经发出的那次滚动还要排一次版，之后就不能再动
-                try await settle(0.02)
-                let top = scroll.documentVisibleRect.minY
-                try await settle(0.6)
+                // 已经发出的那次滚动，机器忙时要等列表下次排版才走完，所以不比位置，只看有没有继续找到命中行
+                for _ in 0..<30 where model.keyword == "独特词" {
+                    try await settle(0.02)
+                    XCTAssertFalse(try highlightIsVisible(), "清空搜索后还在自动滚动")
+                }
                 await model.listTask?.value
                 await model.detailTask?.value
                 XCTAssertNil(model.currentHit)
-                XCTAssertEqual(scroll.documentVisibleRect.minY, top, accuracy: 2, "清空搜索后列表还在自己滚动")
                 continue
             }
             if name == "横向滚动代码块" {

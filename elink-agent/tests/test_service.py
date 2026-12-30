@@ -446,6 +446,8 @@ def test_bridge_client_refuses_redirects_and_huge_bodies():
             self.send_header("Content-Length", str(len(body)))
             self.end_headers()
             self.wfile.write(body)
+            # 等客户端先断开。发完就关，机器忙时 macOS 会丢掉对方还没读走的部分
+            self.rfile.read()
 
         def log_message(self, *args):
             pass
