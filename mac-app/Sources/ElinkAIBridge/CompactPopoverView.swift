@@ -382,6 +382,10 @@ struct CompactPopoverView: View {
                     }
                     .padding(.top, 2)
                 }
+                if block.isFirstForProvider,
+                   let session = Self.latestRatedSession(providerKey: block.providerKey, in: model.agentSessions) {
+                    outputRate(session, theme)
+                }
                 providerSummary(block.status, theme)
                 if let note = block.loginNote {
                     Text(verbatim: note)
@@ -395,6 +399,42 @@ struct CompactPopoverView: View {
             .rowHighlight(theme, radius: 0)
         }
         .buttonStyle(.plain)
+    }
+
+    /// 这家最近一个算得出输出速率的本机会话，包括子任务。日志里没有登录账号，
+    /// 所以只按提供商算，和运行状态一样显示在第一个账号上。
+    static func latestRatedSession(providerKey: String, in roots: [AgentSession]) -> AgentSession? {
+        func activity(_ session: AgentSession) -> Date { session.lastActivity ?? session.lastModified }
+        return roots.flatMap { [$0] + $0.children }
+            .filter { !$0.isRemote && $0.tokensPerSecond != nil && providerKey == "\($0.kind)" }
+            .max { activity($0) < activity($1) }
+    }
+
+    @ViewBuilder
+    private func outputRate(_ session: AgentSession, _ theme: PanelTheme) -> some View {
+        if let rate = session.tokensPerSecond {
+            let age = AgentSessionsCard.relativeTime(session.lastActivity ?? session.lastModified)
+            let value = String(format: "%.0f tok/s", rate)
+            let detail = [session.model, age].filter { !$0.isEmpty }.joined(separator: " · ")
+            HStack(spacing: 12) {
+                Text("TPS")
+                    .foregroundStyle(theme.textSecondary)
+                    .frame(width: 52, alignment: .leading)
+                Text(verbatim: detail)
+                    .foregroundStyle(theme.textTertiary)
+                    .truncationMode(.middle)
+                Spacer(minLength: 0)
+                Text(value)
+                    .foregroundStyle(theme.textSecondary)
+                    .fixedSize()
+            }
+            .font(.system(size: 11, design: .monospaced))
+            .lineLimit(1)
+            .accessibilityElement(children: .ignore)
+            .accessibilityLabel(tr("输出速率 \(value)，\(detail)", "Output speed \(value), \(detail)"))
+            .help(tr("最近一个会话里最近几次回答的平均输出速率，含等待模型开始回答的时间",
+                     "Average output speed of the last few replies in the latest session, including the wait before each reply starts"))
+        }
     }
 
     @ViewBuilder
