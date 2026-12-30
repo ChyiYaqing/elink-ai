@@ -127,7 +127,7 @@ final class SSHTerminalSessionsTests: XCTestCase {
     }
 
     /// 用单独的剪贴板，不碰运行测试的这台机器上的内容。
-    func testServerCanReadAndWriteTheClipboard() throws {
+    func testServerCanWriteButNotReadTheClipboard() throws {
         let pasteboard = NSPasteboard.withUniqueName()
         defer { pasteboard.releaseGlobally() }
         pasteboard.setString("来自 Mac", forType: .string)
@@ -137,12 +137,10 @@ final class SSHTerminalSessionsTests: XCTestCase {
         let written = Data("来自服务器".utf8).base64EncodedString()
         session.start(["/bin/sh", "-c", #"stty raw -echo min 0 time 20; printf '\033]52;c;?\007'; dd bs=256 count=1 2>/dev/null | cat -v; printf '\033]52;c;\#(written)\007'"#])
         wait("结束") { ended }
-        XCTAssertTrue(text(session.view).contains("52;c;" + Data("来自 Mac".utf8).base64EncodedString()), text(session.view))
+        XCTAssertTrue(text(session.view).contains("52;c;^[\\"), "要回一个空的：\(text(session.view))")
         XCTAssertEqual(pasteboard.string(forType: .string), "来自服务器")
         session.clipboardCopy(source: session.view, content: Data())
         XCTAssertEqual(pasteboard.string(forType: .string), "来自服务器", "空内容不能把剪贴板清掉")
-        pasteboard.clearContents()
-        XCTAssertEqual(session.clipboardRead(source: session.view), Data(), "没有文字也要回答")
     }
 
     /// 不显示的图片也不能占行：输出图片之后光标还在原来的地方。

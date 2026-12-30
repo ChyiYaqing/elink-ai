@@ -107,7 +107,7 @@ final class SSHTerminalSessions: ObservableObject {
 
 /// 一个终端：画面，加上在它里面运行的 ssh。
 ///
-/// 链接和图片不信任服务器的输出；剪贴板则允许它读写，tmux、vim 里的复制粘贴才能与这台 Mac 相通。
+/// 服务器的输出不可信。剪贴板只许它写，tmux、vim 里复制的内容才能到这台 Mac 上；不许它读。
 @MainActor
 final class SSHTerminalSession {
     let server: SSHServer
@@ -211,7 +211,7 @@ extension SSHTerminalSession: TerminalViewDelegate {
         return url
     }
 
-    // 服务器上的程序用 OSC 52 读写这台 Mac 的剪贴板，只传文字
+    // 服务器上的程序用 OSC 52 写这台 Mac 的剪贴板，只传文字
     func clipboardCopy(source: TerminalView, content: Data) {
         guard let text = String(data: content, encoding: .utf8), !text.isEmpty else { return }
         pasteboard.clearContents()
@@ -219,8 +219,8 @@ extension SSHTerminalSession: TerminalViewDelegate {
     }
 
     func clipboardRead(source: TerminalView) -> Data? {
-        // 没有文字也要回答，否则 Vim 会一直等
-        Data((pasteboard.string(forType: .string) ?? "").utf8)
+        // 剪贴板里可能有密码，不给读。但要回一个空的，否则 Vim 会一直等
+        Data()
     }
 
     func setTerminalTitle(source: TerminalView, title: String) {}
