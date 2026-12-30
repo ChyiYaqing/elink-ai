@@ -1378,6 +1378,23 @@ extension CloudSyncTests {
         XCTAssertEqual(try HistoryArchive(store: store).messages(for: key).last?.text, "旧")
     }
 
+    func testUpgradeRecordsVersionWhenTheNextOneIsPartlyDownloaded() async throws {
+        let (old, new) = try await twoVersions()
+        let path = try historyPath()
+        do {
+            let store = try historyStore("b", path: path)
+            try store.setCloudHistorySyncEnabled(true)
+            try await pullAll(old, into: store)
+            try store.applyCloudPage(cursor: 3, snapshots: [], live: [], history: [try historyChunk(new[0])],
+                                     acknowledged: [], ifEpoch: store.clusterDataEpoch())
+            try store.writeHistory { try HistorySQLite.execute($0, "DROP TABLE history_applied") }
+        }
+        let applied = try historyStore("b", path: path).writeHistory {
+            try HistorySQLite.query($0, "SELECT revision FROM history_applied") { $0.integer(0) }
+        }
+        XCTAssertEqual(applied, [old[1].revision])
+    }
+
     func testBrokenHistoryTableDoesNotStopUsageWhenPullingFromTheStart() async throws {
         let store = try historyStore("b")
         try store.writeHistory {

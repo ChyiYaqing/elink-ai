@@ -40,7 +40,7 @@ enum HistorySync {
     static func migrate(_ db: OpaquePointer) throws {
         _ = try HistorySQLite.transaction(db) {
             // 升级前下载的对话没有版本记录，趁头还在补上，否则云端回滚后会被旧副本覆盖。
-            // 段不齐的头还没保存过，不能算数。
+            // 缺段或段比头旧，说明头还没保存过，不能算数。段比头新，说明保存后又收到了下一版的一部分。
             let unrecorded = try HistorySQLite.query(db, """
                 SELECT node_id, provider, session_id FROM history_parts
                 JOIN history_sessions USING (node_id, provider, session_id)
@@ -52,7 +52,9 @@ enum HistorySync {
                 return HistoryKey(nodeID: node, provider: provider, sessionID: id)
             }.compactMap { $0 }
             for key in unrecorded {
-                if let (_, revision) = try completeHead(key, in: db) { try recordApplied(key, revision: revision, in: db) }
+                guard let (head, revision, stored) = try storedHead(key, in: db), stored.count == head.parts.count,
+                      zip(stored, head.parts).allSatisfy({ $0 >= $1 }) else { continue }
+                try recordApplied(key, revision: revision, in: db)
             }
             guard try !HistorySQLite.query(db, "SELECT 1 FROM sqlite_master WHERE name = 'history_chunks'", [], { _ in true })
                 .isEmpty else { return }
@@ -207,8 +209,8 @@ enum HistorySync {
                               key.bindings + [.integer(revision)])
     }
 
-    /// 头和它的版本。它列出的各段没到齐时返回空。
-    private static func completeHead(_ key: HistoryKey, in db: OpaquePointer) throws -> (Head, Int64)? {
+    /// 头、它的版本，以及它列出的各段现存的版本。
+    private static func storedHead(_ key: HistoryKey, in db: OpaquePointer) throws -> (Head, Int64, [Int64])? {
         let scope = "node_id = ? AND provider = ? AND session_id = ?"
         guard let (packed, revision) = try HistorySQLite.query(
             db, "SELECT data, revision FROM history_parts WHERE \(scope) AND chunk = 0",
@@ -220,12 +222,12 @@ enum HistorySync {
         let revisions = try HistorySQLite.query(db, """
             SELECT revision FROM history_parts WHERE \(scope) AND chunk BETWEEN 1 AND ? ORDER BY chunk
             """, key.bindings + [.integer(Int64(head.parts.count))]) { $0.integer(0) }
-        return revisions == head.parts ? (head, revision) : nil
+        return (head, revision, revisions)
     }
 
     private static func assemble(_ key: HistoryKey, in db: OpaquePointer) throws -> Bool {
         let scope = "node_id = ? AND provider = ? AND session_id = ?"
-        guard let (head, revision) = try completeHead(key, in: db) else { return false }
+        guard let (head, revision, stored) = try storedHead(key, in: db), stored == head.parts else { return false }
         // 换账户或云端回滚后可能拉到更旧的副本，不能用它覆盖已保存的对话。
         guard try HistorySQLite.query(db, "SELECT 1 FROM history_applied WHERE \(scope) AND revision > ?",
                                       key.bindings + [.integer(revision)], { _ in true }).isEmpty else { return false }
