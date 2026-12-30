@@ -50,19 +50,18 @@ struct MainWorkspaceView: View {
                 .padding(.horizontal, 8)
                 group(tr("工作区", "Workspace"), [.overview, .usage, .receipt, .sessions, .history], theme)
                 group(tr("设备与网络", "Devices & Network"), [.screen, .mesh, .vps], theme)
-                group(tr("系统", "System"), [.settings], theme)
                 Spacer(minLength: 0)
                 VStack(alignment: .leading, spacing: 8) {
                     PanelDivider(theme: theme)
-                    if !cloud.signedIn || cloud.needsLogin || cloud.errorMessage != nil {
-                        Button { model.onOpenSettings?(.accounts) } label: {
-                            cloudLine(theme).rowHighlight(theme)
-                        }
-                        .buttonStyle(WorkspaceButtonStyle())
-                        .help(SettingsSection.accounts.title)
-                    } else {
-                        cloudLine(theme)
-                    }
+                    SidebarAccountView(cloud: cloud, theme: theme,
+                                       selected: windowModel.destination.section == .settings,
+                                       onLogin: { model.onOpenCloudAccount?() },
+                                       onOpenSettings: { model.onOpenSettings?($0) },
+                                       onCheckUpdates: {
+                                           updater.check()
+                                           model.onOpenSettings?(.advanced)
+                                           settingsModel.focus(section: .advanced, anchor: .updates)
+                                       })
                 }
             }
             .padding(.horizontal, 12).padding(.vertical, 16)
@@ -100,15 +99,6 @@ struct MainWorkspaceView: View {
         return "\(owner?.email ?? "")|\(owner?.keyDigest.base64EncodedString() ?? "")|\(identity?.session != nil)|\(clusterEnabled)"
     }
 
-    private var cloudStatus: String {
-        if cloud.needsLogin { return tr("登录已过期", "Sign-in expired") }
-        if cloud.syncing { return tr("云同步中…", "Syncing…") }
-        if cloud.signedIn {
-            return cloud.errorMessage == nil ? tr("已连接云端", "Cloud connected") : tr("同步失败", "Sync failed")
-        }
-        return tr("未登录云端", "Cloud signed out")
-    }
-
     private func group(_ title: String, _ sections: [WorkspaceSection], _ theme: PanelTheme) -> some View {
         VStack(alignment: .leading, spacing: 2) {
             Text(title).font(.system(size: 11, weight: .semibold)).foregroundStyle(theme.textSecondary)
@@ -119,13 +109,7 @@ struct MainWorkspaceView: View {
 
     private func navigationRow(_ section: WorkspaceSection, _ theme: PanelTheme) -> some View {
         let selected = section == windowModel.destination.section
-        return Button {
-            if section == .settings {
-                model.onOpenSettings?(nil)
-            } else {
-                windowModel.selectSection(section)
-            }
-        } label: {
+        return Button { windowModel.selectSection(section) } label: {
             HStack(spacing: 8) {
                 if section.parent == nil {
                     SectionIcon(section: section, theme: theme)
@@ -162,13 +146,6 @@ struct MainWorkspaceView: View {
             Text(text).font(.system(size: 11)).monospacedDigit().foregroundStyle(theme.textSecondary)
         }
         .lineLimit(1)
-    }
-
-    private func cloudLine(_ theme: PanelTheme) -> some View {
-        let color = cloud.needsLogin || cloud.errorMessage != nil
-            ? theme.statusWarning : cloud.signedIn ? theme.statusHealthy : theme.textTertiary
-        return statusLine(cloudStatus, color, theme)
-            .padding(.horizontal, 8).padding(.vertical, 8)
     }
 
     private func bar(_ theme: PanelTheme) -> some View {

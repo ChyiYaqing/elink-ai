@@ -118,15 +118,19 @@ struct CloudAccountView: View {
         }
     }
 
+    static func logoutAlert(_ cloud: CloudAccount) -> Alert {
+        return Alert(title: Text(tr("退出 Elink 账号？", "Sign out of Elink?")),
+                     message: Text(tr("本机将停止同步，保留本地用量历史。", "Sync will stop on this Mac. Local usage history will remain.")),
+                     primaryButton: .destructive(Text(tr("退出登录", "Sign Out"))) {
+                         Task { await cloud.logout() }
+                     }, secondaryButton: .cancel(Text(tr("取消", "Cancel"))))
+    }
+
     private func confirmationAlert(_ action: Confirmation) -> Alert {
         let cancel = Alert.Button.cancel(Text(tr("取消", "Cancel")))
         switch action {
         case .logout:
-            return Alert(title: Text(tr("退出 Elink 账号？", "Sign out of Elink?")),
-                         message: Text(tr("本机将停止同步，保留本地用量历史。", "Sync will stop on this Mac. Local usage history will remain.")),
-                         primaryButton: .destructive(Text(tr("退出登录", "Sign Out"))) {
-                             Task { await cloud.logout() }
-                         }, secondaryButton: cancel)
+            return Self.logoutAlert(cloud)
         case .remove(let device):
             return Alert(title: Text(tr("移除“\(device.name)”？", "Remove “\(device.name)”?")),
                          message: Text(tr("该设备需要重新登录才能继续同步，已下载的数据会保留。", "The device must sign in again to sync. Data already downloaded will remain.")),

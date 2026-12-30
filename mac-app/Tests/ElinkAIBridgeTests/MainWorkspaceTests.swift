@@ -702,14 +702,39 @@ final class MainWorkspaceTests: XCTestCase {
 
         let overview = try XCTUnwrap(buttonFrames["总览"], "Missing sidebar button 总览: \(buttonFrames)")
         let vps = try XCTUnwrap(buttonFrames["服务器"], "Missing sidebar button 服务器: \(buttonFrames)")
-        let settings = try XCTUnwrap(buttonFrames["设置"], "Missing sidebar button 设置: \(buttonFrames)")
-        let cloud = try XCTUnwrap(buttonFrames["未登录云端"], "Missing footer cloud status button 未登录云端: \(buttonFrames)")
+        let account = try XCTUnwrap(buttonFrames["未登录"], "Missing footer account button 未登录: \(buttonFrames)")
+        XCTAssertNil(buttonFrames["设置"], "设置 lives in the account menu")
 
         // AppKit accessibilityFrame uses bottom-left screen coordinates: higher on screen = larger minY.
         XCTAssertGreaterThan(overview.minY, vps.minY, "总览 should sit above 服务器")
-        XCTAssertGreaterThan(vps.minY, settings.minY, "设置 should sit below 设备与网络 (服务器)")
-        XCTAssertGreaterThan(settings.minY, cloud.maxY, "设置 should sit above bottom cloud status line")
-        XCTAssertGreaterThan(settings.minY - cloud.maxY, 80, "设置 should be in main sidebar flow, not pinned to bottom footer")
+        XCTAssertGreaterThan(vps.minY - account.maxY, 80, "The account row is pinned to the bottom")
+    }
+
+    @MainActor
+    func testSidebarAccountStates() throws {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
+        let session = CloudSession(email: "a.very.long.account.name@example.com", token: "t", secret: .generate(timezone: "UTC"))
+        let active = CloudIdentity.active(session)
+        let states: [(CloudIdentity?, String, String)] = [
+            (nil, "登录后可多设备同步", "Sign in to sync"),
+            (.signedOut(active.owner), "登录后可多设备同步", "Sign in to sync"),
+            (.expired(active.owner), "登录已过期", "Sign-in expired"),
+            (active, "已连接云端", "Cloud connected")
+        ]
+        for language in [AppLanguage.chinese, .english] {
+            AppLanguage.current = language
+            for (identity, chinese, english) in states {
+                let cluster = ClusterManager(store: UsageStore(path: ":memory:"),
+                                             credentials: ClusterCredentials(nodeID: "mac", nodeName: "Mac", cloud: identity))
+                XCTAssertEqual(AccountStatusLine.text(cluster.cloud), tr(chinese, english))
+                // 侧栏最窄 192，去掉两侧 12
+                let row = SidebarAccountView(cloud: cluster.cloud, theme: theme, onLogin: {},
+                                             onOpenSettings: { _ in }, onCheckUpdates: {}).frame(width: 168)
+                let host = NSHostingView(rootView: row)
+                XCTAssertLessThan(host.fittingSize.height, 52, "长邮箱不能换行")
+            }
+        }
     }
 
     @MainActor
