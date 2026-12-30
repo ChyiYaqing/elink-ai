@@ -248,9 +248,10 @@ struct SSHServerCard: View {
             Text(value ?? SSHFormat.missing)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textTertiary)
-                // 数字长就让进度条短一点，不换行也不截断
-                .fixedSize()
+                .lineLimit(1)
                 .frame(minWidth: 96, alignment: .trailing)
+                // 数字长就让进度条短一点。放在 frame 外面，否则宽度仍按 96 算，数字会压到进度条上
+                .fixedSize()
         }
         .accessibilityElement(children: .combine)
     }
