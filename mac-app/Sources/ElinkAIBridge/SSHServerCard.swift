@@ -125,7 +125,8 @@ struct SSHServerCard: View {
                 loadGauge(reading)
                 memoryGauge(reading.memory)
             }
-            VStack(alignment: .leading, spacing: 8) {
+            // 三行共用列宽：数字列按最长的那个留，进度条因此一样长
+            Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
                 bar("CPU", percent: reading.cpuPercent, value: SSHFormat.percent(reading.cpuPercent))
                 bar(tr("磁盘", "Disk"), percent: reading.disk?.usedPercent, value: reading.disk.map(VpsFormat.pair))
                 bar("Swap", percent: reading.swap?.usedPercent, value: reading.swap.map(VpsFormat.pair))
@@ -239,21 +240,23 @@ struct SSHServerCard: View {
     }
 
     private func bar(_ label: String, percent: Double?, value: String?) -> some View {
-        HStack(spacing: 8) {
+        let value = value ?? SSHFormat.missing
+        return GridRow {
             Text(label)
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
                 .frame(width: 44, alignment: .leading)
+                .accessibilityLabel("\(label), \(value)")
             UsageBar(percent: percent ?? 0, theme: theme)
-            Text(value ?? SSHFormat.missing)
+                .accessibilityHidden(true)
+            Text(value)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textTertiary)
                 .lineLimit(1)
-                .frame(minWidth: 96, alignment: .trailing)
-                // 数字长就让进度条短一点。放在 frame 外面，否则宽度仍按 96 算，数字会压到进度条上
+                // 数字长就让进度条短一点，不换行也不截断
                 .fixedSize()
+                .accessibilityHidden(true)
         }
-        .accessibilityElement(children: .combine)
     }
 
     private func throughput(_ reading: SSHReading) -> some View {
