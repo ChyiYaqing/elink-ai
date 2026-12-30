@@ -6,6 +6,19 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc22
+
+### Added
+
+- The bottom-left corner of the main window shows your account with its sync
+  status. Click it to sync now, manage your account and devices, check for
+  updates or sign out. When you are signed out, it offers to sign you in.
+
+### Changed
+
+- Settings moved from the sidebar into the account menu. ⌘, and the menu bar
+  panel still open it.
+
 ## 0.2.1-rc21
 
 ### Added
