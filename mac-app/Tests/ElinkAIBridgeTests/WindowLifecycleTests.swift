@@ -40,6 +40,8 @@ final class WindowLifecycleTests: XCTestCase {
     private var terminations = 0
     private var openedURLs: [URL] = []
     private var confirmations: [[String]] = []
+    private var popoverCloses = 0
+    private var popoverClosesBeforeAsking: [Int] = []
     private var confirmsQuit = true
     private let session = AgentSession(id: "one", kind: .claude, title: "Project", snippet: "", model: "Claude",
                                        lastModified: Date(), isLive: true)
@@ -63,6 +65,7 @@ final class WindowLifecycleTests: XCTestCase {
             },
             terminateApp: { self.terminations += 1 },
             globalHotKeyHooks: .init(register: { _, _ in .success(NSObject()) }, unregister: { _ in }),
+            closePopover: { self.popoverCloses += 1; $0.close() },
             presentMainWindow: { window in
                 XCTAssertFalse(window.isVisible)
                 XCTAssertEqual(window.frameAutosaveName, "")
@@ -70,7 +73,11 @@ final class WindowLifecycleTests: XCTestCase {
             },
             isWindowMiniaturized: { $0 === self.minimized || $0.isMiniaturized },
             openURL: { self.openedURLs.append($0); return true },
-            confirmClosingTerminals: { self.confirmations.append($0); return self.confirmsQuit }
+            confirmClosingTerminals: {
+                self.popoverClosesBeforeAsking.append(self.popoverCloses)
+                self.confirmations.append($0)
+                return self.confirmsQuit
+            }
         )
         let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: hooks)
         router.installMenuAndInitialPolicy(into: .shared)
@@ -128,6 +135,7 @@ final class WindowLifecycleTests: XCTestCase {
         confirmsQuit = true
         XCTAssertEqual(router.applicationShouldTerminate(.shared), .terminateNow)
         XCTAssertEqual(confirmations, [["web"], ["web"]])
+        XCTAssertEqual(popoverClosesBeforeAsking, [1, 2], "菜单栏面板会挡住弹窗，要先收起")
         XCTAssertTrue(terminals.live.isEmpty)
     }
 
