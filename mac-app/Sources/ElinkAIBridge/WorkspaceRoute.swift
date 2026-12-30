@@ -15,6 +15,8 @@ struct WorkspaceDestination: Equatable, Hashable {
     var showAllSessions = false
     var historyKey: HistoryKey? = nil
     var settingsSection: SettingsSection? = nil
+    /// “服务器”页正在显示哪一台的终端
+    var terminalServerID: String? = nil
 }
 
 enum SettingsSection: String, CaseIterable, Identifiable, Hashable {

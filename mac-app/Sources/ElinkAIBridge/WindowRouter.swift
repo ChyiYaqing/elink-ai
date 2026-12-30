@@ -17,6 +17,17 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         var presentMainWindow: ((NSWindow) -> Void)?
         var isWindowMiniaturized: (NSWindow) -> Bool = { $0.isMiniaturized }
         var openURL: (URL) -> Bool = { NSWorkspace.shared.open($0) }
+        /// 还有终端开着，问用户是不是真的要退出
+        var confirmClosingTerminals: ([String]) -> Bool = { names in
+            let alert = NSAlert()
+            alert.messageText = tr("退出会关掉正在使用的终端", "Quitting closes your open terminals")
+            alert.informativeText = tr("\(names.joined(separator: "、")) 的终端还开着，里面正在运行的命令可能会中断。",
+                                       "Terminals are still open for \(names.joined(separator: ", ")). Commands running in them may be interrupted.")
+            alert.addButton(withTitle: tr("退出", "Quit"))
+            alert.addButton(withTitle: tr("取消", "Cancel"))
+            NSApp.activate(ignoringOtherApps: true)
+            return alert.runModal() == .alertFirstButtonReturn
+        }
     }
 
     let runtime: AppRuntime
@@ -33,6 +44,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
     private var currentActivationPolicy: NSApplication.ActivationPolicy?
     private var appHidden = false
     private var terminating = false
+    private var quitConfirmed = false
 
     init(runtime: AppRuntime, defaults: UserDefaults = .standard, hooks: Hooks = Hooks()) {
         self.runtime = runtime
@@ -47,6 +59,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         runtime.model.onPopOut = { [weak self] destination in
             _ = self?.popOut(to: destination)
         }
+        runtime.updater.confirmRelaunch = { [weak self] in self?.confirmQuitting() ?? true }
         runtime.model.onQuitApp = { [weak self] in self?.quitApplication(nil) }
         runtime.model.onOpenSettings = { [weak self] section in self?.showSettings(section: section) }
         settingsModel.onSelectGlobalHotKeyEnabled = { [weak self] enabled in
@@ -203,7 +216,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         window.isReleasedWhenClosed = false
         window.delegate = self
         let host = NSHostingView(rootView: CloudAuthView(cloud: runtime.cluster.cloud) { [weak window] in
-            window?.close()
+            window?.performClose(nil)
         })
         host.sizingOptions = []
         window.contentView = host
@@ -217,6 +230,10 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         hooks.activateApp()
         if window.isMiniaturized { window.deminiaturize(nil) }
         window.makeKeyAndOrderFront(nil)
+    }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        sender !== accountWindow || shouldCloseWindow(.cloudAuth)
     }
 
     func windowWillClose(_ notification: Notification) {
@@ -247,6 +264,35 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
         if let mainWindow, let window = mainWindow.window, !hooks.isWindowMiniaturized(window) {
             setMainWindowVisible(mainWindow, true)
         }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard quitConfirmed || confirmQuitting() else {
+            terminating = false
+            return .terminateCancel
+        }
+        // 注销或更新重启不经过 quitApplication
+        terminating = true
+        MainActor.assumeIsolated { runtime.terminals.closeAll() }
+        return .terminateNow
+    }
+
+    /// 有终端开着时问一声。答应之后紧接着的退出不再问；没退成的话，下次还要问。
+    private func confirmQuitting() -> Bool {
+        let live = MainActor.assumeIsolated { runtime.terminals.live }
+        guard !live.isEmpty else { return true }
+        guard hooks.confirmClosingTerminals(live.map(\.name)) else { return false }
+        quitConfirmed = true
+        DispatchQueue.main.async { [weak self] in self?.quitConfirmed = false }
+        return true
+    }
+
+    /// 关掉最后一个窗口就等于退出时，要趁窗口还在的时候问。
+    private func shouldCloseWindow(_ id: UISurfaceID) -> Bool {
+        guard openRegularWindows == [id], Self.shouldTerminateWhenLastWindowCloses(
+            closeBehavior: AppBehaviorSettings.windowCloseBehavior(in: defaults), isTerminating: terminating
+        ) else { return true }
+        return confirmQuitting()
     }
 
     func applicationWillTerminate(_ notification: Notification) {
@@ -294,6 +340,7 @@ final class WindowRouter: NSObject, NSApplicationDelegate, NSWindowDelegate, App
                 guard let self, let controller = self.mainWindow, controller.id == id else { return }
                 self.setMainWindowVisible(controller, visible && !self.appHidden)
             }
+            controller.shouldClose = { [weak self] id in self?.shouldCloseWindow(.mainWindow(id)) ?? true }
             controller.onClose = { [weak self] id in
                 guard let self, self.mainWindow?.id == id else { return }
                 self.mainWindow = nil

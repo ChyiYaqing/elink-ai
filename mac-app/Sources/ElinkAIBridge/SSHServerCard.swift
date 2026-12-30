@@ -10,8 +10,8 @@ struct SSHServerCard: View {
     let reading: SSHReading?
     let failure: SSHFailure?
     let theme: PanelTheme
-    /// 正在后台登录，终端马上打开
-    var openingTerminal = false
+    /// 终端开着，按钮会回到它
+    var terminalOpen = false
     var onOpenTerminal: () -> Void = {}
     var onEdit: () -> Void = {}
     var onDelete: () -> Void = {}
@@ -57,16 +57,14 @@ struct SSHServerCard: View {
                 Button(action: onOpenTerminal) {
                     Image(systemName: "terminal")
                         .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(theme.textSecondary)
-                        .opacity(openingTerminal ? 0 : 1)
-                        .overlay { if openingTerminal { ProgressView().controlSize(.mini) } }
+                        .foregroundStyle(terminalOpen ? theme.controlAccent : theme.textSecondary)
                         .frame(width: 20, height: 20)
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .disabled(openingTerminal)
-                .help(tr("在终端中登录", "Log in with Terminal"))
-                .accessibilityLabel(tr("在终端中登录 \(server.name)", "Log in to \(server.name) with Terminal"))
+                .help(terminalOpen ? tr("回到终端", "Return to Terminal") : tr("打开终端", "Open Terminal"))
+                .accessibilityLabel(terminalOpen ? tr("回到 \(server.name) 的终端", "Return to the terminal for \(server.name)")
+                                                 : tr("打开 \(server.name) 的终端", "Open a terminal for \(server.name)"))
                 Menu {
                     Button(tr("编辑…", "Edit…"), action: onEdit)
                     Button(tr("删除…", "Delete…"), role: .destructive, action: onDelete)

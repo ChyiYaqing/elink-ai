@@ -103,6 +103,8 @@ final class UpdateChecker: ObservableObject {
     private let defaults: UserDefaults
     private let bundle: Bundle
     private let relaunch: (URL) throws -> Void
+    /// 重新启动前问一声。要在启动等本进程退出的脚本之前问，脚本只等 60 秒。
+    var confirmRelaunch: () -> Bool = { true }
     private let githubCLI: () -> URL?
     private var lastAttemptAt: Date?
     private var availableRelease: GitHubRelease?
@@ -253,6 +255,10 @@ final class UpdateChecker: ObservableObject {
     }
 
     func relaunchInstalledUpdate() {
+        guard confirmRelaunch() else {
+            installState = .relaunchFailed(tr("新版本已装好，重新启动后生效。", "The new version is installed and takes effect after a relaunch."))
+            return
+        }
         do {
             try relaunch(bundle.bundleURL)
         } catch {

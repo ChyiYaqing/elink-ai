@@ -18,9 +18,9 @@ final class SSHTerminalTests: XCTestCase {
                        ["-p", "2222", "-l", "demo", "--", "203.0.113.7"])
     }
 
-    func testScriptNeverContainsSecrets() {
+    func testArgumentsNeverContainSecrets() {
         for auth in SSHServer.Auth.allCases {
-            XCTAssertFalse(SSHTerminal.script(for: server(auth), sharing: "/tmp/elink-x").contains("s3cret"))
+            XCTAssertFalse(SSHTerminal.arguments(for: server(auth), sharing: "/tmp/elink-x").contains { $0.contains("s3cret") })
         }
     }
 
@@ -28,10 +28,8 @@ final class SSHTerminalTests: XCTestCase {
     func testSSHReadsTheOptionsAsIntended() throws {
         func resolved(_ server: SSHServer, sharing socket: String? = nil) throws -> [String] {
             let process = Process(), pipe = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/bin/sh")
-            process.arguments = ["-c", SSHTerminal.script(for: server, sharing: socket)
-                .replacingOccurrences(of: "rm -f \"$0\"\n", with: "")
-                .replacingOccurrences(of: "/usr/bin/ssh ", with: "/usr/bin/ssh -G ")]
+            process.executableURL = URL(fileURLWithPath: "/usr/bin/ssh")
+            process.arguments = ["-G"] + SSHTerminal.arguments(for: server, sharing: socket)
             process.standardOutput = pipe
             try process.run()
             let output = pipe.fileHandleForReading.readDataToEndOfFile()
@@ -54,22 +52,5 @@ final class SSHTerminalTests: XCTestCase {
         XCTAssertTrue(password.contains("controlpath /tmp/it's 100% a/elink-x"), "\(password)")
         XCTAssertTrue(password.contains("controlmaster false"), "终端只接上，自己不开")
         XCTAssertTrue(password.contains("pubkeyauthentication false") || password.contains("pubkeyauthentication no"))
-
-        var odd = server(.automatic)
-        odd.user = "a'; touch /tmp/elink-injected; '"
-        XCTAssertTrue(SSHTerminal.script(for: odd).contains(#"'a'\''; touch /tmp/elink-injected; '\'''"#))
-    }
-
-    func testScriptRemovesItself() throws {
-        let file = FileManager.default.temporaryDirectory.appendingPathComponent("elink-\(UUID().uuidString).command")
-        try SSHTerminal.script(for: server(.automatic))
-            .replacingOccurrences(of: "/usr/bin/ssh", with: "/usr/bin/true").write(to: file, atomically: true, encoding: .utf8)
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = [file.path]
-        try process.run()
-        process.waitUntilExit()
-        XCTAssertEqual(process.terminationStatus, 0)
-        XCTAssertFalse(FileManager.default.fileExists(atPath: file.path))
     }
 }

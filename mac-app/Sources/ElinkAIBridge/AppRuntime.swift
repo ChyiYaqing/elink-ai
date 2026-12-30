@@ -13,6 +13,7 @@ final class AppRuntime {
     let mesh: MeshMonitor
     let kiwi: KiwiVMMonitor
     let sshServers: SSHServerMonitor
+    let terminals: SSHTerminalSessions
     let port: UInt16
     let sessionMonitor: AgentSessionMonitor
     let historyScanner: HistoryScanner?
@@ -77,7 +78,7 @@ final class AppRuntime {
     init(status: StatusService, usage: UsageFetcher, cluster: ClusterManager,
          link: LinkMonitor, mesh: MeshMonitor, kiwi: KiwiVMMonitor, port: UInt16,
          updater: UpdateChecker = UpdateChecker(), vpsStore: KiwiVMCredentialStore = .shared,
-         sshServers: SSHServerMonitor = SSHServerMonitor(),
+         sshServers: SSHServerMonitor = SSHServerMonitor(), terminals: SSHTerminalSessions = SSHTerminalSessions(),
          sessionMonitor: AgentSessionMonitor = AgentSessionMonitor(), hooks: Hooks = Hooks(),
          historyScanner: HistoryScanner? = nil) {
         self.status = status
@@ -87,6 +88,7 @@ final class AppRuntime {
         self.mesh = mesh
         self.kiwi = kiwi
         self.sshServers = sshServers
+        self.terminals = terminals
         self.port = port
         self.updater = updater
         self.vpsStore = vpsStore
@@ -245,6 +247,13 @@ final class AppRuntime {
             guard let cloud = self?.cluster.cloud else { return }
             Task { @MainActor in cloud.serversChanged() }
         }
+        // 服务器删掉后就没有入口回到它的终端了
+        sshServers.$servers.map { Set($0.map(\.id)) }.removeDuplicates().receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in
+                guard let self else { return }
+                // 到这里时列表可能又变了，按现在的算，否则会关掉刚添加的那台
+                MainActor.assumeIsolated { self.terminals.keepOnly(Set(self.sshServers.servers.map(\.id))) }
+            }.store(in: &feedbackChanges)
         cluster.cloud.$sessionSyncEnabled.dropFirst().sink { [weak self] enabled in
             if !enabled { self?.model.agentSessions.removeAll { $0.isRemote } }
         }.store(in: &feedbackChanges)

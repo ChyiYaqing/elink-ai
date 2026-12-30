@@ -32,6 +32,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
     let model: MainWindowModel
     private(set) var window: NSWindow?
     var onVisibilityChange: ((UUID, Bool) -> Void)?
+    var shouldClose: ((UUID) -> Bool)?
     var onClose: ((UUID) -> Void)?
 
     private let runtime: AppRuntime
@@ -87,7 +88,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         window.delegate = self
         let host = NSHostingView(rootView: MainWorkspaceView(
             model: runtime.model, operations: runtime.operations, windowModel: model, cluster: runtime.cluster,
-            mesh: runtime.mesh, kiwi: runtime.kiwi, sshServers: runtime.sshServers, settingsModel: settingsModel, updater: runtime.updater,
+            mesh: runtime.mesh, kiwi: runtime.kiwi, sshServers: runtime.sshServers, terminals: runtime.terminals,
+            settingsModel: settingsModel, updater: runtime.updater,
             historyScanner: runtime.historyScanner, historyChat: runtime.historyChat
         ))
         host.sizingOptions = []
@@ -108,6 +110,8 @@ final class MainWindowController: NSObject, NSWindowDelegate {
         guard let target = notification.object as? NSWindow, target === window else { return }
         onVisibilityChange?(id, true)
     }
+
+    func windowShouldClose(_ sender: NSWindow) -> Bool { shouldClose?(id) ?? true }
 
     func windowWillClose(_ notification: Notification) {
         guard let target = notification.object as? NSWindow, target === window else { return }

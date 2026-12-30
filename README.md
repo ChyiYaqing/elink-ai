@@ -100,7 +100,7 @@ Run tests with:
 
 ## Run the macOS bridge
 
-On macOS 13 or later with Xcode command-line tools:
+On macOS 13 or later with Xcode command-line tools (Swift 6.2 or later):
 
 ```bash
 cd mac-app
