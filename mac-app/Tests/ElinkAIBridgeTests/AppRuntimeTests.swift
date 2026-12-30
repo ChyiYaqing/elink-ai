@@ -378,6 +378,8 @@ final class AppRuntimeTests: XCTestCase {
         }
         let first = try await synced(after: nil)
         XCTAssertNotNil(first)
+        // 记下时间后还要查一次设备列表，那时仍显示“同步中”，等它结束再开始观察
+        for _ in 0..<100 where cloud.syncing { try await Task.sleep(nanoseconds: 20_000_000) }
 
         var shown = false
         let observer = cloud.$syncing.sink { shown = shown || $0 }
