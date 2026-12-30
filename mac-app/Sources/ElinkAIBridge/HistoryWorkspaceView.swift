@@ -565,7 +565,7 @@ struct HistoryWorkspaceView: View {
 
     private func deviceName(_ id: String) -> String {
         if id == localID { return localName.isEmpty ? tr("本机", "This Mac") : localName }
-        return nodes.first { $0.nodeID == id }?.name ?? id
+        return nodes.first { $0.nodeID == id }?.name ?? model.deviceNames[id] ?? id
     }
 
     private func deviceSymbol(_ id: String) -> String { Self.deviceSymbol(name: deviceName(id), local: id == localID) }

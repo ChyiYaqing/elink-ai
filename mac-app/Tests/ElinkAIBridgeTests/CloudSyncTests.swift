@@ -1215,10 +1215,193 @@ extension CloudSyncTests {
         body.messages = []
         try apply(1, 5, content)
         try apply(0, 5, HistorySync.compress(JSONEncoder().encode(HistorySync.Head(body: body, parts: [5]))))
+        func parts() throws -> Int64? {
+            try receiver.writeHistory { try HistorySQLite.query($0, "SELECT count(*) FROM history_parts") { $0.integer(0) }.first }
+        }
         try apply(0, 4, Data())
-        XCTAssertEqual(try HistoryArchive(store: receiver).messages(for: key).last?.text, "一", "迟到的删除标记无效")
+        XCTAssertEqual(try parts(), 2, "迟到的撤下标记无效")
         try apply(0, 6, Data())
-        XCTAssertTrue(try HistoryArchive(store: receiver).sessions().isEmpty)
+        XCTAssertEqual(try parts(), 0)
+        XCTAssertEqual(try HistoryArchive(store: receiver).messages(for: key).last?.text, "一", "对方撤下后仍保留对话")
+    }
+
+    func testOlderCloudCopyDoesNotOverwriteLongerConversation() async throws {
+        let sender = try historyStore("a")
+        let receiver = try historyStore("b")
+        try sender.setCloudHistorySyncEnabled(true)
+        try receiver.setCloudHistorySyncEnabled(true)
+        let key = HistoryKey(nodeID: "a", provider: .codex, sessionID: "chat")
+        func save(_ count: Int) throws {
+            // 撤回消息后，会话时间也会变早
+            let session = HistorySession(key: key, title: "标题", projectDirectory: nil, model: nil,
+                                         startedAt: Date(timeIntervalSince1970: 1),
+                                         updatedAt: Date(timeIntervalSince1970: Double(count)), continuedFrom: nil)
+            _ = try HistoryArchive(store: sender).save(.init(session: session, messages: (0..<count).map {
+                HistoryMessage(seq: $0, role: .user, sentAt: nil, text: "\($0)")
+            }))
+        }
+        func upload() async throws -> [CloudRecord] {
+            var sent: [CloudRecord] = []
+            let client = sync(sender, supportsHistory: true) { cursor, records in
+                sent += records
+                return CloudPage(cursor: cursor, records: [], hasMore: false)
+            }
+            _ = try await client.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+            return sent
+        }
+        func deliver(_ records: [CloudRecord]) async throws -> Int {
+            var delivered = false
+            let client = sync(receiver, supportsHistory: true) { cursor, _ in
+                defer { delivered = true }
+                return delivered ? CloudPage(cursor: cursor, records: [], hasMore: false)
+                    : CloudPage(cursor: cursor + Int64(records.count), records: records, hasMore: false)
+            }
+            _ = try await client.run(session: session, epoch: receiver.clusterDataEpoch(), live: nil)
+            return try HistoryArchive(store: receiver).messages(for: key).count
+        }
+        try save(2)
+        let old = try await upload()
+        try save(4)
+        let new = try await upload()
+        var count = try await deliver(new)
+        XCTAssertEqual(count, 4)
+        try receiver.resetCloudProgress(ifEpoch: receiver.clusterDataEpoch())
+        count = try await deliver(old)
+        XCTAssertEqual(count, 4, "云端回滚后的旧副本不能覆盖更完整的对话")
+        try save(3)
+        count = try await deliver(try await upload())
+        XCTAssertEqual(count, 3, "来源设备撤回消息照常更新")
+
+        try receiver.setCloudHistorySyncEnabled(false)
+        try receiver.setCloudHistorySyncEnabled(true)
+        XCTAssertEqual(try receiver.writeHistory {
+            try HistorySQLite.query($0, "SELECT count(*) FROM history_parts") { $0.integer(0) }
+        }, [0])
+        XCTAssertEqual(try HistoryArchive(store: receiver).messages(for: key).count, 3)
+    }
+
+    /// 同一会话的两个版本，每个版本依次是正文块和头。
+    private func twoVersions() async throws -> (old: [CloudRecord], new: [CloudRecord]) {
+        let sender = try historyStore("a")
+        try sender.setCloudHistorySyncEnabled(true)
+        var sent: [CloudRecord] = []
+        let client = sync(sender, supportsHistory: true) { cursor, records in
+            sent += records
+            return CloudPage(cursor: cursor, records: [], hasMore: false)
+        }
+        for text in ["旧", "新"] {
+            try saveHistory(sender, node: "a", text: text)
+            _ = try await client.run(session: session, epoch: sender.clusterDataEpoch(), live: nil)
+        }
+        XCTAssertEqual(try sent.map { try historyChunk($0).index }, [1, 0, 1, 0])
+        return (Array(sent.prefix(2)), Array(sent.suffix(2)))
+    }
+
+    /// 从头拉取一次，云端只有这些记录。
+    private func pullAll(_ records: [CloudRecord], into store: UsageStore) async throws {
+        let client = sync(store, supportsHistory: true) { cursor, _ in
+            guard cursor <= Int64(records.count) else { throw Rejection.invalidCursor }
+            return CloudPage(cursor: Int64(records.count), records: Array(records.dropFirst(Int(cursor))), hasMore: false)
+        }
+        _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
+    }
+
+    func testPullingFromTheStartIgnoresLeftoverParts() async throws {
+        let (old, new) = try await twoVersions()
+        let key = HistoryKey(nodeID: "a", provider: .codex, sessionID: "chat")
+        let initial = ClusterCredentials(nodeID: "b", nodeName: "b")
+        var active = initial
+        active.cloud = .active(session)
+        var signedOut = initial
+        signedOut.cloud = .signedOut(CloudIdentity.active(session).owner)
+        let rewinds: [(String, (UsageStore) throws -> Void)] = [
+            ("重新登录", {
+                try $0.saveCloudCredentials(signedOut, replacing: active)
+                try $0.saveCloudCredentials(active, replacing: signedOut)
+            }),
+            ("打开会话同步", { try $0.setCloudSessionSyncEnabled(true) }),
+            ("打开服务器同步", { try $0.setCloudServerSyncEnabled(true) }),
+            ("重新打开历史同步", {
+                try $0.setCloudHistorySyncEnabled(false)
+                try $0.setCloudHistorySyncEnabled(true)
+            })
+        ]
+        for (name, rewind) in rewinds {
+            let store = try historyStore("b")
+            try store.saveCloudCredentials(active, replacing: initial)
+            try store.setCloudHistorySyncEnabled(true)
+            // 只收到新版的正文块，头还没到
+            let now = Date()
+            let remote = ClusterSessionSnapshot(nodeID: "a", nodeName: "a", slot: 0, observedAt: now,
+                                                session: SyncedSession(agent("one", at: now), parentID: nil))
+            try store.applyCloudPage(cursor: 2, snapshots: [], live: [], sessions: [remote],
+                                     history: [try historyChunk(new[0])], acknowledged: [], ifEpoch: store.clusterDataEpoch())
+            try rewind(store)
+            XCTAssertEqual(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).cursor, 0, name)
+            try await pullAll(old, into: store)
+            XCTAssertEqual(try HistoryArchive(store: store).messages(for: key).last?.text, "旧", name)
+        }
+    }
+
+    func testUpgradeRecordsVersionsOfDownloadedConversations() async throws {
+        let (old, new) = try await twoVersions()
+        let key = HistoryKey(nodeID: "a", provider: .codex, sessionID: "chat")
+        let path = try historyPath()
+        do {
+            let store = try historyStore("b", path: path)
+            try store.setCloudHistorySyncEnabled(true)
+            try await pullAll(new, into: store)
+            // 旧版没有这张表
+            try store.writeHistory { try HistorySQLite.execute($0, "DROP TABLE history_applied") }
+        }
+        let store = try historyStore("b", path: path)
+        try store.resetCloudProgress(ifEpoch: store.clusterDataEpoch())
+        try await pullAll(old, into: store)
+        XCTAssertEqual(try HistoryArchive(store: store).messages(for: key).last?.text, "新", "升级后云端回滚不能覆盖已下载的对话")
+    }
+
+    func testUpgradeIgnoresHeadsWhosePartsHaveNotArrived() async throws {
+        let (old, new) = try await twoVersions()
+        let key = HistoryKey(nodeID: "a", provider: .codex, sessionID: "chat")
+        let path = try historyPath()
+        do {
+            let store = try historyStore("b", path: path)
+            try saveHistory(store, node: "a", text: "更早")
+            try store.setCloudHistorySyncEnabled(true)
+            // 新版只到了头，正文还没到，本机保存的仍是更早的版本
+            try store.applyCloudPage(cursor: 2, snapshots: [], live: [], history: [try historyChunk(new[1])],
+                                     acknowledged: [], ifEpoch: store.clusterDataEpoch())
+        }
+        let store = try historyStore("b", path: path)
+        try store.resetCloudProgress(ifEpoch: store.clusterDataEpoch())
+        try await pullAll(old, into: store)
+        XCTAssertEqual(try HistoryArchive(store: store).messages(for: key).last?.text, "旧")
+    }
+
+    func testUpgradeRecordsVersionWhenTheNextOneIsPartlyDownloaded() async throws {
+        let (old, new) = try await twoVersions()
+        let path = try historyPath()
+        do {
+            let store = try historyStore("b", path: path)
+            try store.setCloudHistorySyncEnabled(true)
+            try await pullAll(old, into: store)
+            try store.applyCloudPage(cursor: 3, snapshots: [], live: [], history: [try historyChunk(new[0])],
+                                     acknowledged: [], ifEpoch: store.clusterDataEpoch())
+            try store.writeHistory { try HistorySQLite.execute($0, "DROP TABLE history_applied") }
+        }
+        let applied = try historyStore("b", path: path).writeHistory {
+            try HistorySQLite.query($0, "SELECT revision FROM history_applied") { $0.integer(0) }
+        }
+        XCTAssertEqual(applied, [old[1].revision])
+    }
+
+    func testBrokenHistoryTableDoesNotStopUsageWhenPullingFromTheStart() async throws {
+        let store = try historyStore("b")
+        try store.writeHistory {
+            try HistorySQLite.execute($0, "DROP TABLE history_parts; CREATE VIEW history_parts AS SELECT 1 AS chunk")
+        }
+        try store.setCloudServerSyncEnabled(true)
+        XCTAssertEqual(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).cursor, 0)
     }
 
     func testVeryLongTitleDoesNotBlockOtherConversations() async throws {
@@ -1369,7 +1552,7 @@ extension CloudSyncTests {
         XCTAssertEqual(cleared.map(\.index), Array((0..<expected).reversed()))
         XCTAssertTrue(cleared.allSatisfy { $0.part.isEmpty })
         XCTAssertEqual(try historyState(store).map(\.1), [0, 0])
-        XCTAssertEqual(try HistoryArchive(store: store).sessions().map(\.key.nodeID), ["a", "a"])
+        XCTAssertEqual(try HistoryArchive(store: store).sessions().map(\.key.nodeID).sorted(), ["a", "a", "b"], "关闭同步不删除已下载的对话")
 
         let peer = try historyStore("b")
         try saveHistory(peer, node: "a")
@@ -1381,7 +1564,7 @@ extension CloudSyncTests {
             CloudPage(cursor: cursor + Int64(markers.count), records: markers.reversed(), hasMore: false)
         }
         _ = try await receiver.run(session: session, epoch: peer.clusterDataEpoch(), live: nil)
-        XCTAssertEqual(try HistoryArchive(store: peer).sessions().map(\.key.nodeID), ["b"])
+        XCTAssertEqual(try HistoryArchive(store: peer).sessions().map(\.key.nodeID).sorted(), ["a", "b"], "对方关闭同步也不删除")
     }
 
     func testRejectedChunksAreNotClearedAndClearedRevisionIsKept() async throws {
@@ -1568,6 +1751,7 @@ extension CloudSyncTests {
         active.cloud = .active(session)
         try store.saveCloudCredentials(active, replacing: old)
         try store.setCloudHistorySyncEnabled(true)
+        try saveHistory(store, node: "c")
         var records: [CloudRecord] = []
         var rejected = false
         let client = sync(store, supportsHistory: true) { cursor, batch in
@@ -1585,11 +1769,15 @@ extension CloudSyncTests {
             _ = try await client.run(session: session, epoch: store.clusterDataEpoch(), live: nil)
         }
         XCTAssertTrue(rejected)
+        XCTAssertEqual(try HistoryArchive(store: store).sessions().map(\.key.nodeID).sorted(), ["a", "c"], "游标失效不删除已下载的对话")
+        try store.writeHistory { try HistoryArchive.delete($0, key: HistoryKey(nodeID: "c", provider: .codex, sessionID: "chat")) }
         XCTAssertEqual(records.count, 4)
         XCTAssertGreaterThan(records[2].revision, records[1].revision)
         XCTAssertEqual(try historyState(store).map(\.3), [true])
 
         let archive = HistoryArchive(store: store)
+        let downloaded = HistoryKey(nodeID: "b", provider: .codex, sessionID: "downloaded")
+        store.upsertClusterNode(ClusterNodeRecord(nodeID: "b", name: "书房 iMac", endpoint: nil, lastSeenAt: nil, lastSyncAt: nil))
         for identity in [CloudIdentity.expired(owner), .signedOut(owner),
                          .active(CloudSession(email: "other@gmail.com", token: "other", secret: .generate(timezone: "UTC")))] {
             try saveHistory(store, node: "b", id: "downloaded")
@@ -1600,18 +1788,33 @@ extension CloudSyncTests {
             var next = active
             next.cloud = identity
             try store.saveCloudCredentials(next, replacing: active)
-            XCTAssertEqual(try archive.sessions().map(\.key), [local])
-            XCTAssertEqual(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).cursor, 0)
+            let same = identity.owner == owner
+            XCTAssertEqual(Set(try archive.sessions().map(\.key)), [local, downloaded])
+            XCTAssertEqual(try archive.messages(for: downloaded).last?.text, "合成正文")
+            XCTAssertEqual(try store.cloudPending(ifEpoch: store.clusterDataEpoch()).cursor, same ? 20 : 0)
             XCTAssertEqual(try store.writeHistory {
                 try HistorySQLite.query($0, "SELECT count(*) FROM history_parts") { $0.integer(0) }
-            }, [0])
-            XCTAssertEqual(store.cloudHistorySyncEnabled, identity.owner == owner)
+            }, [same ? 1 : 0])
+            XCTAssertEqual(store.cloudHistorySyncEnabled, same)
             active = next
         }
+        XCTAssertFalse(store.clusterNodes().contains { $0.nodeID == "b" })
+        XCTAssertEqual(try archive.deviceNames(), ["b": "书房 iMac"])
         try store.setCloudHistorySyncEnabled(true)
         let other = try XCTUnwrap(active.cloud?.session)
-        let otherClient = sync(store, supportsHistory: true) { CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false) }
+        var uploaded: [CloudRecord] = []
+        let otherClient = sync(store, supportsHistory: true) {
+            uploaded += $1
+            return CloudPage(cursor: $0 + Int64($1.count), records: $1, hasMore: false)
+        }
         _ = try await otherClient.run(session: other, epoch: store.clusterDataEpoch(), live: nil)
+        let otherCipher = try AccountCrypto.RecordCipher(other.secret)
+        let nodes = try uploaded.map { record -> String? in
+            let data = try otherCipher.open(record.sealed, recordID: record.recordID, revision: record.revision)
+            guard case .history(let chunk) = try ClusterCrypto.decoder.decode(CloudSync.Payload.self, from: data) else { return nil }
+            return chunk.nodeID
+        }
+        XCTAssertEqual(Set(nodes), ["a"], "旧账户其他设备的对话不能传给新账户")
         XCTAssertEqual(Set(try historyState(store).map(\.0)), [
             try UsageStore.cloudOwnerDigest(owner), try UsageStore.cloudOwnerDigest(CloudIdentity.active(other).owner)
         ])

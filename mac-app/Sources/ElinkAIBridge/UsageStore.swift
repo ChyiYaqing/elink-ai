@@ -1875,7 +1875,7 @@ final class UsageStore {
     }
 
     private func resetRemoteRowsLocked(localNodeID: String) -> Bool {
-        var succeeded = clearRemoteSessionsLocked()
+        var succeeded = clearRemoteSessionsLocked() && keepHistoryDeviceNamesLocked(localNodeID: localNodeID)
         for table in ["cluster_model_usage", "cluster_hourly_usage", "cluster_model_category_usage",
                       "cluster_usage_snapshots"] {
             var statement: OpaquePointer?
@@ -1894,6 +1894,16 @@ final class UsageStore {
         } else { succeeded = false }
         sqlite3_finalize(statement)
         return succeeded
+    }
+
+    /// 其他设备的对话会保留，设备列表清空后仍要能显示它们的名称。
+    private func keepHistoryDeviceNamesLocked(localNodeID: String) -> Bool {
+        guard createHistoryTablesLocked(), let db else { return false }
+        return (try? HistorySQLite.run(db, """
+            INSERT OR REPLACE INTO history_devices (node_id, name)
+            SELECT node_id, name FROM cluster_nodes
+            WHERE node_id != ? AND node_id IN (SELECT node_id FROM history_sessions)
+            """, [.text(localNodeID)])) != nil
     }
 
     func clusterUsage(provider: String, since day: String, nodeID: String? = nil) -> [DailyModelUsage] {
@@ -2005,7 +2015,7 @@ final class UsageStore {
             let generation = UUID().uuidString
             let saved = (same || migrating || resetRemoteRowsLocked(localNodeID: node))
                 && (!migrating || promoteOriginalsLocked(node))
-                && (same ? clearRemoteSessionsLocked() && clearRemoteHistoryLocked() : clearCloudProgressLocked())
+                && (same ? clearRemoteSessionsLocked() : clearCloudProgressLocked())
                 && (same || (setMetadataValueLocked("cloud_session_sync", value: "0")
                     && setMetadataValueLocked("cloud_history_sync", value: "0")))
                 && upsertCredentialsLocked(data)
@@ -2031,7 +2041,7 @@ final class UsageStore {
     // 同账号退出也清除对话。仅在删除了快照时回退游标，重登后可重新拉取未变的槽位。
     private func clearRemoteSessionsLocked(rewind: Bool = true) -> Bool {
         sqlite3_exec(db, "DELETE FROM cloud_sessions", nil, nil, nil) == SQLITE_OK
-            && (!rewind || sqlite3_changes(db) == 0 || setMetadataValueLocked("cloud_cursor", value: "0"))
+            && (!rewind || sqlite3_changes(db) == 0 || rewindCloudCursorLocked())
     }
 
     var cloudSessionSyncEnabled: Bool {
@@ -2086,12 +2096,19 @@ final class UsageStore {
         }
     }
 
-    private func clearRemoteHistoryLocked(rewind: Bool = true) -> Bool {
-        guard let node = clusterNodeID else { return true }
-        // 历史表可能因建表失败而缺失，不能因此无法重置用量游标或切换账户。
-        guard let db, (try? HistorySQLite.execute(db, HistoryArchive.schema + HistorySync.schema)) != nil,
-              let changed = try? HistorySync.clearRemote(db, localID: node) else { return false }
-        return !rewind || !changed || setMetadataValueLocked("cloud_cursor", value: "0")
+    /// 历史表可能因建表失败而缺失，不能因此无法重置用量游标或切换账户。
+    private func createHistoryTablesLocked() -> Bool {
+        guard let db else { return false }
+        return (try? HistorySQLite.execute(db, HistoryArchive.schema + HistorySync.schema)) != nil
+    }
+
+    /// 从头拉取。云端可能回滚过，留下的高版本块会挡住它的旧版本，所以一并清掉。已拼好的对话不受影响。
+    /// 历史表出错时照样归零，不能连累用量同步。
+    private func rewindCloudCursorLocked() -> Bool {
+        if !createHistoryTablesLocked() || sqlite3_exec(db, "DELETE FROM history_parts", nil, nil, nil) != SQLITE_OK {
+            Log.error("history parts cleanup failed", category: "storage")
+        }
+        return setMetadataValueLocked("cloud_cursor", value: "0")
     }
 
     // 扩大订阅范围时从头补拉，保留用量确认。切换后旧请求和其他进程都不能再写回旧订阅的进度。
@@ -2101,7 +2118,6 @@ final class UsageStore {
 
     func setCloudHistorySyncEnabled(_ enabled: Bool) throws {
         try setCloudStreamEnabled(enabled, history: true)
-        if !enabled { NotificationCenter.default.post(name: HistorySync.didChange, object: self) }
     }
 
     private func setCloudStreamEnabled(_ enabled: Bool, history: Bool) throws {
@@ -2112,8 +2128,8 @@ final class UsageStore {
             let generation = UUID().uuidString
             let saved = currentGenerationLocked()
                 && setMetadataValueLocked(history ? "cloud_history_sync" : "cloud_session_sync", value: enabled ? "1" : "0")
-                && (enabled ? setMetadataValueLocked("cloud_cursor", value: "0")
-                    : (history ? clearRemoteHistoryLocked(rewind: false) : clearRemoteSessionsLocked(rewind: false)))
+                && (enabled ? rewindCloudCursorLocked()
+                    : (history || clearRemoteSessionsLocked(rewind: false)))
                 && setMetadataValueLocked("cloud_generation", value: generation)
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
             cloudGeneration = generation
@@ -2131,10 +2147,10 @@ final class UsageStore {
         """
         var servers = sshServersLocked()
         servers?.sync.forgetUploads()
-        return clearRemoteHistoryLocked(rewind: false)
+        return createHistoryTablesLocked()
             && (servers.map { saveSSHServersLocked($0.rows, $0.sync) } ?? true)
             && sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK
-            && setMetadataValueLocked("cloud_cursor", value: "0")
+            && rewindCloudCursorLocked()
     }
 
     func resetCloudProgress(ifEpoch epoch: Int) throws {
@@ -2146,7 +2162,6 @@ final class UsageStore {
             let saved = currentGenerationLocked() && clearCloudProgressLocked()
             guard finishTransactionLocked(saved) else { throw Self.cloudStoreError }
         }
-        NotificationCenter.default.post(name: HistorySync.didChange, object: self)
     }
 
     func cloudPending(ifEpoch epoch: Int) throws
@@ -2160,8 +2175,10 @@ final class UsageStore {
             guard setting.succeeded, pulling.succeeded else { throw Self.cloudStoreError }
             let servers = setting.value != "0" && sshServersLocked() != nil
             if servers != (pulling.value == "1") {
-                guard !servers || setMetadataValueLocked("cloud_cursor", value: "0"),
-                      setMetadataValueLocked("cloud_server_pull", value: servers ? "1" : "0") else {
+                guard sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK,
+                      finishTransactionLocked(currentGenerationLocked()
+                          && (!servers || rewindCloudCursorLocked())
+                          && setMetadataValueLocked("cloud_server_pull", value: servers ? "1" : "0")) else {
                     throw Self.cloudStoreError
                 }
             }

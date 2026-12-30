@@ -36,6 +36,7 @@ final class HistoryWorkspaceModel: ObservableObject {
         let allSessions: [HistorySession]
         let rows: [Row]
         var titles: [HistoryKey: String] = [:]
+        var deviceNames: [String: String] = [:]
     }
 
     struct Message: Identifiable {
@@ -89,7 +90,8 @@ final class HistoryWorkspaceModel: ObservableObject {
                     }
                     let openings = try archive.openings()
                     let titles = sessions.map { ($0.key, HistoryTitle.display($0.title, opening: openings[$0.key])) }
-                    return Listing(allSessions: sessions, rows: rows, titles: Dictionary(uniqueKeysWithValues: titles))
+                    return Listing(allSessions: sessions, rows: rows, titles: Dictionary(uniqueKeysWithValues: titles),
+                                   deviceNames: try archive.deviceNames())
                 }.value
             }, detail: { key, keyword in
                 try await Task.detached(priority: .utility) {
@@ -117,6 +119,7 @@ final class HistoryWorkspaceModel: ObservableObject {
     @Published private(set) var rows: [Row] = []
     @Published private(set) var allSessions: [HistorySession] = []
     private var titles: [HistoryKey: String] = [:]
+    private(set) var deviceNames: [String: String] = [:]
     @Published private(set) var selected: HistoryKey?
     @Published private(set) var detail: Detail?
     @Published private(set) var detailFailed = false
@@ -236,6 +239,7 @@ final class HistoryWorkspaceModel: ObservableObject {
                 let changedQuery = self.keyword != query
                 self.keyword = query
                 self.titles = listing.titles
+                self.deviceNames = listing.deviceNames
                 self.allSessions = listing.allSessions
                 self.rows = listing.rows
                 self.loaded = true

@@ -250,7 +250,9 @@ Each sealed slot is at most 32 KiB.
 
 A history chunk carries `nodeID`, `provider`, `sessionID`, zero-based `index`,
 `revision` and Base64 `part`, which holds one zlib stream. An empty `part`
-clears that index. Clearing index zero deletes the conversation.
+clears that index. Clearing index zero withdraws the conversation from
+the cloud. A receiving Mac discards its stored chunks and keeps the
+conversation it already has.
 
 Index zero is the head: JSON with `body` and `parts`. `body` has `title`,
 optional `projectDirectory` and `model`, `startedAt`, `updatedAt`, optional

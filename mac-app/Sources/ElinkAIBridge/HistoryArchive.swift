@@ -116,6 +116,9 @@ struct HistoryArchive {
             from_node_id TEXT NOT NULL, from_session_id TEXT NOT NULL,
             PRIMARY KEY (provider, session_id)
         );
+        CREATE TABLE IF NOT EXISTS history_devices (
+            node_id TEXT PRIMARY KEY NOT NULL, name TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS history_extraction_version (
             id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL
         );
@@ -152,6 +155,16 @@ struct HistoryArchive {
                 WHERE 1 = 1 \(filter.sql)
                 ORDER BY s.updated_at DESC, s.node_id, s.provider, s.session_id
                 """, filter.values, Self.session).compactMap { $0 }
+        }
+    }
+
+    /// 已不在当前账户里的设备名称。
+    func deviceNames() throws -> [String: String] {
+        try read { db in
+            let entries = try HistorySQLite.query(db, "SELECT node_id, name FROM history_devices") {
+                ($0.text(0) ?? "", $0.text(1) ?? "")
+            }
+            return Dictionary(uniqueKeysWithValues: entries)
         }
     }
 

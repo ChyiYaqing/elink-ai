@@ -481,8 +481,8 @@ struct SettingsView: View {
                 let historyTitle = tr("同步对话历史", "Sync conversation history")
                 HStack(spacing: 8) {
                     settingsHeader(theme, title: historyTitle, subtitle: tr(
-                        "对话正文会端到端加密后上传，包括粘贴过的密钥。两台 Mac 都要打开。关闭会删除本机上传的云端副本和从其他 Mac 下载的历史。",
-                        "Conversation text is uploaded with end-to-end encryption, including any keys you pasted. Enable this on both Macs. Turning it off deletes this Mac’s cloud copies and the history downloaded from other Macs."))
+                        "对话正文会端到端加密后上传，包括粘贴过的密钥。每台 Mac 都要打开。关闭会删除本机上传的云端副本，其他 Mac 已下载的历史会保留，旧版 App 除外。",
+                        "Conversation text is uploaded with end-to-end encryption, including any keys you pasted. Enable this on every Mac. Turning it off deletes this Mac’s cloud copies. Downloaded history stays on Macs running this version or later."))
                     Toggle("", isOn: Binding(get: { cloud.historySyncEnabled }, set: { cloud.setHistorySyncEnabled($0) }))
                         .toggleStyle(.switch)
                         .tint(theme.statusHealthy)
