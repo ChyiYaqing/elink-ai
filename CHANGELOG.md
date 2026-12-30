@@ -6,6 +6,33 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc24
+
+### Packaging
+
+- The app now includes the SwiftTerm terminal library (MIT license), which makes
+  it about 12 MB larger. Building from source needs Swift 6.2 or later.
+
+### Added
+
+- The menu bar panel shows the recent token output speed (TPS) of the latest
+  Claude, Codex and Gemini sessions on this Mac.
+
+### Changed
+
+- The terminal button on SSH server cards opens a terminal inside the app
+  instead of launching Terminal. Terminals keep running when you leave the page
+  or close the window, keep their last screen after a disconnect, and can be
+  reconnected. Copy with Command-C and paste with Command-V. Text copied in
+  programs such as tmux and vim can go straight to the Mac clipboard; servers
+  cannot read it.
+- Quitting or relaunching for an update asks first while terminals are open.
+
+### Fixed
+
+- CPU usage on Linux server cards is the average between two readings instead of
+  a one-second sample, so short spikes no longer distort it.
+
 ## 0.2.1-rc23
 
 ### Changed
