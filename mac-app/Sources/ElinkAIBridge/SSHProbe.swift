@@ -77,7 +77,7 @@ enum SSHProbe {
     } </dev/null 2>/dev/null
     """# + "\n"
 
-    /// `previous` 用来算速率；没有或计数器回退（重启过）时速率为 nil。
+    /// `previous` 用来算速率和 Linux 的平均 CPU；没有或计数器回退（重启过）时速率为 nil。
     static func parse(_ data: Data, previous: SSHReading?, now: Date) -> Result<SSHReading, SSHFailure> {
         // 正常只有几 KB；网卡和磁盘上千时也到不了 1 MB
         guard data.count <= 1 << 20, let sections = sections(data),
@@ -96,7 +96,9 @@ enum SSHProbe {
         case "Linux":
             reading.os = linuxName(sections["os"]?.first) ?? "Linux"
             reading.uptimeSeconds = seconds(tokens(sections["uptime"]?.first).first)
-            reading.cpuPercent = linuxCPU(sections["cpu"] ?? [])
+            let samples = sections["cpu"] ?? []
+            reading.cpuTicks = samples.count == 2 ? samples[1] : nil
+            reading.cpuPercent = linuxCPU(samples)
             (reading.memory, reading.swap) = linuxMemory(sections["memory"] ?? [])
             reading.disk = disk(sections["df"] ?? [], sharedContainer: false)
             network = linuxNetwork(sections["net"] ?? [], hardware: sections["nics"] ?? [])
@@ -123,6 +125,11 @@ enum SSHProbe {
         let elapsed = baseline.map { now.timeIntervalSince($0.fetchedAt) } ?? 0
         reading.network = throughput(network, since: baseline?.network, elapsed: elapsed)
         reading.diskIO = throughput(diskIO, since: baseline?.diskIO, elapsed: elapsed)
+        // 1 秒的采样会漏掉两次读数之间的忙和闲
+        if let before = baseline?.cpuTicks, let after = reading.cpuTicks,
+           let average = linuxCPU([before, after]) {
+            reading.cpuPercent = average
+        }
         return .success(reading)
     }
 
