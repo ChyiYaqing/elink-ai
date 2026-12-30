@@ -6,6 +6,19 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc26
+
+### Changed
+
+- Conversations downloaded from your other Macs now stay on this Mac. Signing
+  out, switching accounts, turning off history sync on either Mac, or a cloud
+  reset no longer deletes them. Update every Mac before turning off history sync
+  on any of them: rc25 and earlier still delete their downloaded copies.
+
+### Fixed
+
+- An older cloud copy no longer replaces a newer conversation saved on this Mac.
+
 ## 0.2.1-rc25
 
 ### Changed
