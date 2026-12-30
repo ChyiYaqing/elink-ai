@@ -98,7 +98,8 @@ enum SSHProbe {
             reading.uptimeSeconds = seconds(tokens(sections["uptime"]?.first).first)
             let samples = sections["cpu"] ?? []
             reading.cpuTicks = samples.count == 2 ? samples[1] : nil
-            reading.cpuPercent = linuxCPU(samples)
+            let cpu = linuxCPU(samples)
+            (reading.cpuPercent, reading.cpuIOWaitPercent) = (cpu?.busy, cpu?.ioWait)
             (reading.memory, reading.swap) = linuxMemory(sections["memory"] ?? [])
             reading.disk = disk(sections["df"] ?? [], sharedContainer: false)
             network = linuxNetwork(sections["net"] ?? [], hardware: sections["nics"] ?? [])
@@ -128,7 +129,7 @@ enum SSHProbe {
         // 1 秒的采样会漏掉两次读数之间的忙和闲
         if let before = baseline?.cpuTicks, let after = reading.cpuTicks,
            let average = linuxCPU([before, after]) {
-            reading.cpuPercent = average
+            (reading.cpuPercent, reading.cpuIOWaitPercent) = (average.busy, average.ioWait)
         }
         return .success(reading)
     }
@@ -159,22 +160,26 @@ enum SSHProbe {
         return text(value.trimmingCharacters(in: CharacterSet(charactersIn: "\"' ")))
     }
 
-    /// 两次 /proc/stat 的差。iowait 算空闲；steal 算占用，因为这段时间本机确实用不上；
+    /// 两次 /proc/stat 的差。iowait 不算占用，单独给出；steal 算占用，因为这段时间本机确实用不上；
     /// guest 已经包含在 user 里，不再加。
-    static func linuxCPU(_ samples: [String]) -> Double? {
+    static func linuxCPU(_ samples: [String]) -> (busy: Double, ioWait: Double?)? {
         guard samples.count == 2 else { return nil }
         let parsed = samples.map { tokens($0).prefix(8).map { number($0) } }
         guard parsed[0].count >= 4, parsed[0].count == parsed[1].count else { return nil }
         var total = 0.0
         var idle = 0.0
+        var ioWait = 0.0
         for (index, pair) in zip(parsed[0], parsed[1]).enumerated() {
             guard let before = pair.0, let after = pair.1 else { return nil }
             // 内核的 iowait 偶尔会倒退，单项按没有变化处理
             let delta = max(0, Double(after) - Double(before))
             total += delta
-            if index == 3 || index == 4 { idle += delta }
+            if index == 3 { idle += delta }
+            if index == 4 { ioWait += delta }
         }
-        return total > 0 ? (total - idle) / total * 100 : nil
+        guard total > 0 else { return nil }
+        // 很老的内核没有 iowait 这一列
+        return ((total - idle - ioWait) / total * 100, parsed[0].count > 4 ? ioWait / total * 100 : nil)
     }
 
     static func linuxMemory(_ lines: [String]) -> (memory: VpsUsagePair?, swap: VpsUsagePair?) {

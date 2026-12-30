@@ -65,6 +65,8 @@ struct SSHReading: Equatable {
     var load: [Double]
     /// 0...100。Linux 是上一次读数到现在的平均；第一次读数和 macOS 只有约 1 秒的采样
     var cpuPercent: Double?
+    /// CPU 闲着等磁盘的时间占比，不含在 `cpuPercent` 里。负载高而 CPU 不忙多半是因为它。macOS 没有这一项
+    var cpuIOWaitPercent: Double?
     /// Linux 的 /proc/stat 累计值，留给下一次读数算平均
     var cpuTicks: String?
     var memory: VpsUsagePair?

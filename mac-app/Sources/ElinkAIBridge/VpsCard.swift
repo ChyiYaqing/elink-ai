@@ -209,6 +209,10 @@ struct UsageBarRow: View {
     let percent: Double?
     let value: String
     let theme: PanelTheme
+    /// 接在已用部分后面的浅色一段
+    var waiting: Double? = nil
+    /// 悬停时的说明，也读给旁白
+    var detail: String? = nil
 
     var body: some View {
         GridRow {
@@ -216,9 +220,11 @@ struct UsageBarRow: View {
                 .font(.system(size: 11, weight: .semibold))
                 .foregroundStyle(theme.textSecondary)
                 .frame(width: 44, alignment: .leading)
-                .accessibilityLabel("\(label), \(value)")
-            UsageBar(percent: percent ?? 0, theme: theme)
+                .accessibilityLabel("\(label), \(detail ?? value)")
+                .help(detail ?? "")
+            UsageBar(percent: percent ?? 0, theme: theme, waiting: waiting ?? 0)
                 .accessibilityHidden(true)
+                .help(detail ?? "")
             Text(value)
                 .font(.system(size: 11, design: .monospaced))
                 .foregroundStyle(theme.textTertiary)
@@ -226,6 +232,7 @@ struct UsageBarRow: View {
                 // 数字长就让进度条短一点，不换行也不截断
                 .fixedSize()
                 .accessibilityHidden(true)
+                .help(detail ?? "")
         }
     }
 }

@@ -20,7 +20,7 @@ final class SSHServerViewTests: XCTestCase {
 
     private func reading() -> SSHReading {
         SSHReading(system: .linux, hostname: "web-1", os: "Ubuntu 26.04.1 LTS", cores: 4, uptimeSeconds: 1_054_800,
-                   load: [0.42, 1.38, 3.9], cpuPercent: 12.4,
+                   load: [0.42, 1.38, 3.9], cpuPercent: 12.4, cpuIOWaitPercent: 35.2,
                    memory: VpsUsagePair(used: 1_300_000_000, total: 4_100_000_000),
                    swap: VpsUsagePair(used: 99 << 20, total: 1 << 30),
                    disk: VpsUsagePair(used: 21 << 30, total: 80 << 30),
@@ -52,6 +52,13 @@ final class SSHServerViewTests: XCTestCase {
         XCTAssertNil(SSHFormat.loadFraction(nil, cores: 4))
         XCTAssertNil(SSHFormat.loadFraction(1, cores: 0))
         XCTAssertEqual(SSHFormat.percent(0), "0%")
+    }
+
+    func testCPUDetailExplainsTheWaitingPart() {
+        var value = reading()
+        XCTAssertEqual(SSHFormat.cpuDetail(value), "计算 12% · 等磁盘 35%")
+        value.cpuIOWaitPercent = nil
+        XCTAssertNil(SSHFormat.cpuDetail(value))
     }
 
     func testLoadRingIsScaledByCoresAndStopsAtAFullCircle() {

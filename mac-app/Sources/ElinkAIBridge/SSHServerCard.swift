@@ -125,7 +125,8 @@ struct SSHServerCard: View {
             }
             Grid(alignment: .leading, horizontalSpacing: 8, verticalSpacing: 8) {
                 UsageBarRow(label: "CPU", percent: reading.cpuPercent,
-                            value: SSHFormat.percent(reading.cpuPercent), theme: theme)
+                            value: SSHFormat.percent(reading.cpuPercent), theme: theme,
+                            waiting: reading.cpuIOWaitPercent, detail: SSHFormat.cpuDetail(reading))
                 UsageBarRow(label: tr("磁盘", "Disk"), percent: reading.disk?.usedPercent,
                             value: reading.disk.map(VpsFormat.pair) ?? SSHFormat.missing, theme: theme)
                 UsageBarRow(label: "Swap", percent: reading.swap?.usedPercent,
@@ -390,6 +391,14 @@ enum SSHFormat {
 
     static func percent(_ value: Double?) -> String {
         value.map { "\(Int($0.rounded()))%" } ?? missing
+    }
+
+    /// CPU 一行的说明；没有等磁盘这一项（macOS）时不需要
+    static func cpuDetail(_ reading: SSHReading) -> String? {
+        reading.cpuIOWaitPercent.map {
+            tr("计算 \(percent(reading.cpuPercent)) · 等磁盘 \(percent($0))",
+               "Computing \(percent(reading.cpuPercent)) · Waiting for disk \(percent($0))")
+        }
     }
 
     static func load(_ value: Double?) -> String {

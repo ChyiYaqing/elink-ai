@@ -47,6 +47,7 @@ final class SSHProbeTests: XCTestCase {
         XCTAssertEqual(value.load, [3.32, 3.36, 2.80])
         // 第二次采样，不是第一次的 25.47
         XCTAssertEqual(try XCTUnwrap(value.cpuPercent), 10.85, accuracy: 0.001)
+        XCTAssertNil(value.cpuIOWaitPercent, "macOS 没有这一项")
         XCTAssertEqual(value.memory, VpsUsagePair(used: (211_914 - 6881 + 121_952 + 318_061) * 16384,
                                                   total: 17_179_869_184))
         XCTAssertEqual(value.swap, VpsUsagePair(used: 636_548_546, total: 2_147_483_648))
@@ -78,14 +79,16 @@ final class SSHProbeTests: XCTestCase {
 
     // MARK: - 换算里的取舍
 
-    func testCPUCountsIowaitAsIdleAndStealAsBusy() throws {
+    func testCPUReportsIowaitSeparatelyAndCountsStealAsBusy() throws {
         // user 10（其中 guest 5）、idle 60、iowait 20、steal 10
         let value = SSHProbe.linuxCPU(["100 0 0 100 100 0 0 0 50 0", "110 0 0 160 120 0 0 10 55 0"])
-        XCTAssertEqual(try XCTUnwrap(value), 20, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(value).busy, 20, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(value?.ioWait), 20, accuracy: 0.001)
         XCTAssertNil(SSHProbe.linuxCPU(["1 2 3 4", "1 2 3 4"]), "两次相同时没有读数")
         XCTAssertNil(SSHProbe.linuxCPU(["1 2 3 4"]))
+        XCTAssertNil(try XCTUnwrap(SSHProbe.linuxCPU(["0 0 0 0", "50 0 0 50"])).ioWait, "没有这一列时不是 0")
         // iowait 倒退
-        XCTAssertEqual(try XCTUnwrap(SSHProbe.linuxCPU(["0 0 0 0 50", "50 0 0 50 40"])), 50, accuracy: 0.001)
+        XCTAssertEqual(try XCTUnwrap(SSHProbe.linuxCPU(["0 0 0 0 50", "50 0 0 50 40"])).busy, 50, accuracy: 0.001)
     }
 
     func testMemoryWithoutMemAvailable() {
@@ -154,6 +157,34 @@ final class SSHProbeTests: XCTestCase {
         XCTAssertLessThan(try XCTUnwrap(try reading(rebooted, previous: first, after: 5).cpuPercent), 1)
         XCTAssertEqual(try XCTUnwrap(try reading(Self.ubuntu, previous: first, after: 5).cpuPercent), 30.19,
                        accuracy: 0.01, "累计值没有变化")
+    }
+
+    /// 等磁盘的时间和 CPU 一样，算两次读数之间的平均，不用最后 1 秒的。
+    func testIOWaitAveragesSinceThePreviousReading() throws {
+        func text(_ before: String, _ after: String) -> String {
+            """
+            ELINK-PROBE-BEGIN
+            @system
+            Linux
+            @hostname
+            a
+            @uptime
+            100.00 0
+            @load
+            6.95 4.32 1.79 1/2 3
+            @cpu
+            \(before)
+            \(after)
+            @cores
+            4
+            ELINK-PROBE-END
+            """
+        }
+        let first = try reading(text("0 0 0 0 0", "10 0 0 90 0"))
+        XCTAssertEqual(first.cpuIOWaitPercent, 0)
+        let second = try reading(text("210 0 0 540 350", "210 0 0 640 350"), previous: first, after: 5)
+        XCTAssertEqual(try XCTUnwrap(second.cpuPercent), 18.18, accuracy: 0.01)
+        XCTAssertEqual(try XCTUnwrap(second.cpuIOWaitPercent), 31.82, accuracy: 0.01)
     }
 
     func testNoRatesAfterCounterResetRebootOrClockChange() throws {
