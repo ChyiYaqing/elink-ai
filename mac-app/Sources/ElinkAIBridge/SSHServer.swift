@@ -63,8 +63,10 @@ struct SSHReading: Equatable {
     var uptimeSeconds: Double?
     /// 1、5、15 分钟平均负载
     var load: [Double]
-    /// 0...100
+    /// 0...100。Linux 是上一次读数到现在的平均；第一次读数和 macOS 只有约 1 秒的采样
     var cpuPercent: Double?
+    /// Linux 的 /proc/stat 累计值，留给下一次读数算平均
+    var cpuTicks: String?
     var memory: VpsUsagePair?
     var swap: VpsUsagePair?
     /// 根分区（macOS 为数据卷）

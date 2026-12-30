@@ -141,6 +141,21 @@ final class SSHProbeTests: XCTestCase {
         XCTAssertEqual(second.diskIO?.outgoingPerSecond, 5120)
     }
 
+    /// CPU 算两次读数之间的平均；算不出来时退回 1 秒的采样。
+    func testCPUAveragesSinceThePreviousReading() throws {
+        let first = try reading(Self.ubuntu)
+        // 两次读数之间共 5000：忙 3000。最后 1 秒的采样全是空闲
+        let later = Self.ubuntu
+            .replacingOccurrences(of: "77150 0 4210 8947646", with: "80452 0 4211 8949349")
+            .replacingOccurrences(of: "77452 0 4211 8948349", with: "80452 0 4211 8950349")
+        XCTAssertEqual(try XCTUnwrap(try reading(later, previous: first, after: 5).cpuPercent), 60, accuracy: 0.1)
+        XCTAssertLessThan(try XCTUnwrap(try reading(later).cpuPercent), 1, "第一次读数只有 1 秒的采样")
+        let rebooted = later.replacingOccurrences(of: "9032.61", with: "30.00")
+        XCTAssertLessThan(try XCTUnwrap(try reading(rebooted, previous: first, after: 5).cpuPercent), 1)
+        XCTAssertEqual(try XCTUnwrap(try reading(Self.ubuntu, previous: first, after: 5).cpuPercent), 30.19,
+                       accuracy: 0.01, "累计值没有变化")
+    }
+
     func testNoRatesAfterCounterResetRebootOrClockChange() throws {
         let first = try reading(Self.ubuntu)
         let reset = Self.ubuntu.replacingOccurrences(of: "eth0:    1172", with: "eth0:      10")
