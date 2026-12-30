@@ -738,6 +738,8 @@ struct UsageBar: View {
     let theme: PanelTheme
     var paceFraction: Double? = nil
     var showOriginDot: Bool = false
+    /// 接在已用部分后面的浅色一段，0...100
+    var waiting: Double = 0
 
     var body: some View {
         let clampedPercent = min(100, max(0, percent))
@@ -754,6 +756,12 @@ struct UsageBar: View {
                 Capsule()
                     .fill(theme.progressTrack)
                     .frame(height: trackHeight)
+                // 一直都在，宽度才能和已用部分一起变化
+                Capsule()
+                    .fill(theme.statusWarning.opacity(0.4))
+                    .frame(width: waiting > 0 ? geo.size.width * min(100, clampedPercent + waiting) / 100 : 0,
+                           height: trackHeight)
+                    .animation(.easeOut(duration: 0.2), value: clampedPercent + waiting)
                 if showOriginDot && clampedPercent <= 0 {
                     Circle()
                         .fill(theme.progressGradient(usedPercent: 0))
