@@ -156,7 +156,8 @@ final class SSHConnectionTests: XCTestCase {
         XCTAssertFalse(try share("touch \"$T/socket\"; exit 255"), "没登录成功")
         XCTAssertTrue(try share("printf '%s\\n' \"$@\" > \"$T/args\"; touch \"$T/socket\""))
         let arguments = contents("args")
-        for option in ["ControlMaster=yes", "ControlPath=\"\(file("socket"))\"", "ControlPersist=60", "StrictHostKeyChecking"] {
+        for option in ["ControlMaster=yes", "ControlPath=\"\(file("socket"))\"", "ControlPersist=60", "SendEnv=LANG LC_*",
+                       "StrictHostKeyChecking"] {
             XCTAssertTrue(arguments.contains(option), option)
         }
         XCTAssertFalse(arguments.contains(passwordServer().password))

@@ -28,8 +28,10 @@ struct SSHConnection: SSHTransport {
     /// 用保存的密码或口令登录，把连接留在后台，经 `socket` 给终端用，终端里就不用再输一遍。
     /// 主机密钥的核对与读取状态时相同。最后一个用它的终端关掉一分钟后，ssh 自己断开。
     func share(_ server: SSHServer, at socket: String, timeout: TimeInterval) -> Bool {
+        // 终端的语言设置要这条连接也允许才传得过去
         let result = connect("exit 0\n", on: server, timeout: timeout, operation: nil,
-                             options: ["ControlMaster=yes", "ControlPath=\(Self.quoted(socket))", "ControlPersist=60"])
+                             options: ["ControlMaster=yes", "ControlPath=\(Self.quoted(socket))", "ControlPersist=60",
+                                       "SendEnv=LANG LC_*"])
         guard case .success = result else { return false }
         return FileManager.default.fileExists(atPath: socket)
     }
