@@ -9,6 +9,7 @@ struct MainWorkspaceView: View {
     let mesh: MeshMonitor
     let kiwi: KiwiVMMonitor
     let sshServers: SSHServerMonitor
+    let terminals: SSHTerminalSessions
     var receiptSessionCounter: ((Date, Date) -> Int)? = nil
     let settingsModel: SettingsWindowModel
     let updater: UpdateChecker
@@ -19,6 +20,7 @@ struct MainWorkspaceView: View {
 
     init(model: PanelModel, operations: AsyncOperationStore, windowModel: MainWindowModel, cluster: ClusterManager,
          mesh: MeshMonitor, kiwi: KiwiVMMonitor, sshServers: SSHServerMonitor = SSHServerMonitor(),
+         terminals: SSHTerminalSessions = SSHTerminalSessions(),
          settingsModel: SettingsWindowModel, updater: UpdateChecker,
          receiptSessionCounter: ((Date, Date) -> Int)? = nil, historyScanner: HistoryScanner? = nil,
          historyChat: HistoryChatCoordinator? = nil) {
@@ -30,6 +32,7 @@ struct MainWorkspaceView: View {
         self.mesh = mesh
         self.kiwi = kiwi
         self.sshServers = sshServers
+        self.terminals = terminals
         self.receiptSessionCounter = receiptSessionCounter
         self.settingsModel = settingsModel
         self.updater = updater
@@ -220,7 +223,9 @@ struct MainWorkspaceView: View {
                            autoReload: windowModel.isVisible, onBack: {})
                 .listSurface(theme)
         case .vps:
-            VpsDetailView(monitor: kiwi, ssh: sshServers, active: windowModel.isVisible, theme: theme, onRename: { model.onRenameVPS?($0, $1) },
+            VpsDetailView(monitor: kiwi, ssh: sshServers, terminals: terminals,
+                          terminalServerID: $windowModel.destination.terminalServerID,
+                          active: windowModel.isVisible, theme: theme, onRename: { model.onRenameVPS?($0, $1) },
                           onOpenSettings: { model.onOpenSettings?(.network) }, layout: .regular, onBack: {})
         case .settings:
             SettingsView(model: model, operations: operations, windowModel: settingsModel, updater: updater,

@@ -178,9 +178,11 @@ jobs:
           SCRATCH="$RUNNER_TEMP/swift-ci-x86_64-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'rm -rf "$SCRATCH"' EXIT
           swift build -c release \
+            --build-system native \
             --triple x86_64-apple-macosx13.0 \
             --scratch-path "$SCRATCH"
           BIN_DIR=$(swift build -c release \
+            --build-system native \
             --triple x86_64-apple-macosx13.0 \
             --scratch-path "$SCRATCH" \
             --show-bin-path)

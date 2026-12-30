@@ -4,6 +4,7 @@ import XCTest
 
 func makeWindowRuntime(defaults: UserDefaults, session: URLSession = .shared,
                        updater: UpdateChecker? = nil,
+                       terminals: SSHTerminalSessions = SSHTerminalSessions(command: { _, _ in ["/bin/cat"] }),
                        kiwiStop: @escaping (KiwiVMMonitor) -> Void = { $0.stop() }) -> AppRuntime {
     let store = UsageStore(path: ":memory:")
     let cluster = ClusterManager(store: store, credentials: ClusterCredentials(
@@ -24,7 +25,7 @@ func makeWindowRuntime(defaults: UserDefaults, session: URLSession = .shared,
         mesh: MeshMonitor(store: store, lighthouseURL: nil),
         kiwi: KiwiVMMonitor(credentials: [], requestHandler: { _ in nil }),
         port: 8765, updater: updater ?? UpdateChecker(session: session, defaults: defaults),
-        vpsStore: KiwiVMCredentialStore(store: store), hooks: runtimeHooks
+        vpsStore: KiwiVMCredentialStore(store: store), terminals: terminals, hooks: runtimeHooks
     )
     runtime.updater.setAutomaticallyChecks(false)
     return runtime
@@ -38,6 +39,8 @@ final class WindowLifecycleTests: XCTestCase {
     private var minimized: NSWindow?
     private var terminations = 0
     private var openedURLs: [URL] = []
+    private var confirmations: [[String]] = []
+    private var confirmsQuit = true
     private let session = AgentSession(id: "one", kind: .claude, title: "Project", snippet: "", model: "Claude",
                                        lastModified: Date(), isLive: true)
 
@@ -49,8 +52,8 @@ final class WindowLifecycleTests: XCTestCase {
         addTeardownBlock { preferences.removePersistentDomain(forName: suite) }
     }
 
-    private func makeRouter(session: URLSession = .shared) -> WindowRouter {
-        let runtime = makeWindowRuntime(defaults: defaults, session: session)
+    private func makeRouter(session: URLSession = .shared, updater: UpdateChecker? = nil) -> WindowRouter {
+        let runtime = makeWindowRuntime(defaults: defaults, session: session, updater: updater)
         let hooks = WindowRouter.Hooks(
             applyActivationPolicy: { self.policies.append($0) },
             activateApp: { XCTFail("路由测试不应激活应用") },
@@ -66,7 +69,8 @@ final class WindowLifecycleTests: XCTestCase {
                 self.mainPresentations.append(window)
             },
             isWindowMiniaturized: { $0 === self.minimized || $0.isMiniaturized },
-            openURL: { self.openedURLs.append($0); return true }
+            openURL: { self.openedURLs.append($0); return true },
+            confirmClosingTerminals: { self.confirmations.append($0); return self.confirmsQuit }
         )
         let router = WindowRouter(runtime: runtime, defaults: defaults, hooks: hooks)
         router.installMenuAndInitialPolicy(into: .shared)
@@ -86,6 +90,98 @@ final class WindowLifecycleTests: XCTestCase {
         defaults.set("unknown", forKey: AppBehaviorSettings.dockVisibilityPolicyKey)
         XCTAssertEqual(AppBehaviorSettings.windowCloseBehavior(in: defaults), .keepRunningInMenuBar)
         XCTAssertEqual(AppBehaviorSettings.dockVisibilityPolicy(in: defaults), .whileWindowsOpen)
+    }
+
+    /// 确认只管紧接着的那次退出，下一轮事件循环就作废。
+    private func nextTurn() {
+        let turn = expectation(description: "下一轮")
+        DispatchQueue.main.async { turn.fulfill() }
+        wait(for: [turn], timeout: 5)
+    }
+
+    @MainActor
+    private func openTerminal(in router: WindowRouter) throws -> SSHTerminalSessions {
+        let terminals = router.runtime.terminals
+        let server = SSHServer(name: "web", host: "203.0.113.7", user: "demo")
+        try router.runtime.sshServers.save(server)
+        terminals.open(server)
+        addTeardownBlock { @MainActor in terminals.closeAll() }
+        return terminals
+    }
+
+    @MainActor
+    func testQuittingAsksOnlyWhileTerminalsAreOpen() {
+        let router = makeRouter()
+        XCTAssertEqual(router.applicationShouldTerminate(.shared), .terminateNow)
+        XCTAssertTrue(confirmations.isEmpty)
+    }
+
+    @MainActor
+    func testCancellingQuitKeepsTerminalsAndAsksAgain() throws {
+        let router = makeRouter(), terminals = try openTerminal(in: router)
+        confirmsQuit = false
+        router.quitApplication(nil)
+        XCTAssertEqual(router.applicationShouldTerminate(.shared), .terminateCancel)
+        XCTAssertEqual(terminals.live.count, 1)
+        router.quitApplication(nil)
+        XCTAssertEqual(terminations, 2, "取消之后还能再退出")
+        confirmsQuit = true
+        XCTAssertEqual(router.applicationShouldTerminate(.shared), .terminateNow)
+        XCTAssertEqual(confirmations, [["web"], ["web"]])
+        XCTAssertTrue(terminals.live.isEmpty)
+    }
+
+    @MainActor
+    func testRelaunchAsksOnceAndKeepsTerminalsIfItFails() throws {
+        var relaunches = 0
+        let updater = UpdateChecker(defaults: defaults, relaunch: { _ in
+            relaunches += 1
+            throw UpdateInstallError.relaunchFailed
+        })
+        let router = makeRouter(updater: updater), terminals = try openTerminal(in: router)
+        confirmsQuit = false
+        updater.relaunchInstalledUpdate()
+        XCTAssertEqual(relaunches, 0)
+        guard case .relaunchFailed = updater.installState else { return XCTFail("要留下重新启动的入口") }
+        confirmsQuit = true
+        updater.relaunchInstalledUpdate()
+        XCTAssertEqual(relaunches, 1)
+        XCTAssertEqual(terminals.live.count, 1, "没能重新启动，终端要还在")
+        XCTAssertEqual(router.applicationShouldTerminate(.shared), .terminateNow)
+        XCTAssertEqual(confirmations.count, 2, "刚答应过，不再问")
+    }
+
+    @MainActor
+    func testClosingTheLastWindowAsksWhileItIsStillOpen() throws {
+        let router = makeRouter(), terminals = try openTerminal(in: router)
+        let controller = router.openMainWindow()
+        let window = try XCTUnwrap(controller.window)
+        XCTAssertTrue(controller.windowShouldClose(window), "关掉窗口只是留在菜单栏，不用问")
+        XCTAssertTrue(confirmations.isEmpty)
+
+        router.setWindowCloseBehavior(.quitApp)
+        confirmsQuit = false
+        XCTAssertFalse(controller.windowShouldClose(window))
+        confirmsQuit = true
+        XCTAssertTrue(controller.windowShouldClose(window))
+        nextTurn()
+        XCTAssertTrue(controller.windowShouldClose(window))
+        XCTAssertEqual(confirmations.count, 3, "上次答应了但没退出，要重新问")
+        window.close()
+        XCTAssertEqual(terminations, 1)
+        XCTAssertEqual(router.applicationShouldTerminate(.shared), .terminateNow)
+        XCTAssertEqual(confirmations.count, 3)
+        XCTAssertTrue(terminals.live.isEmpty)
+    }
+
+    @MainActor
+    func testDeletingAServerClosesItsTerminal() throws {
+        let router = makeRouter(), terminals = try openTerminal(in: router)
+        nextTurn()
+        XCTAssertEqual(terminals.live.count, 1, "启动时排队的空列表不能关掉它")
+        try router.runtime.sshServers.remove(id: terminals.live[0].id)
+        nextTurn()
+        XCTAssertTrue(terminals.states.isEmpty)
     }
 
     func testPolicyMatrix() {

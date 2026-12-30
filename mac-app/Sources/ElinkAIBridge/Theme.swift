@@ -382,6 +382,18 @@ struct PanelTheme {
                        startPoint: .topLeading, endPoint: .bottomTrailing)
     }
 
+    /// 终端的底色和文字色。有的配色卡片和文字是半透明的，终端要交换两者来画反色，必须先混成实色。
+    var terminalColors: (background: NSColor, text: NSColor) {
+        func flatten(_ color: Color, over base: NSColor) -> NSColor {
+            let top = NSColor(color).usingColorSpace(.sRGB) ?? base
+            return base.blended(withFraction: top.alphaComponent, of: top.withAlphaComponent(1)) ?? base
+        }
+        let stops = palette.backgroundStops
+        let base = NSColor(stops[stops.count / 2]).usingColorSpace(.sRGB) ?? .textBackgroundColor
+        let background = flatten(glassBackground, over: base)
+        return (background, flatten(textPrimary, over: background))
+    }
+
     var cardGradient: LinearGradient {
         LinearGradient(colors: palette.cardStops,
                        startPoint: .topLeading, endPoint: .bottomTrailing)

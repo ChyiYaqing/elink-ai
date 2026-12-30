@@ -7,6 +7,9 @@ import SwiftUI
 struct VpsDetailView: View {
     @ObservedObject var monitor: KiwiVMMonitor
     @ObservedObject var ssh: SSHServerMonitor = SSHServerMonitor()
+    @ObservedObject var terminals: SSHTerminalSessions = SSHTerminalSessions()
+    /// 正在显示哪一台的终端；为空时显示卡片
+    var terminalServerID: Binding<String?> = .constant(nil)
     /// 所在窗口是否可见；不可见时不轮询 SSH 服务器
     var active = true
     let theme: PanelTheme
@@ -22,16 +25,6 @@ struct VpsDetailView: View {
     @State private var editing: SSHServer?
     @State private var pendingRemoval: SSHServer?
     @State private var removalError: String?
-    @State private var terminalFailed = false
-    @State private var openingTerminals: Set<String> = []
-
-    private func openTerminal(_ server: SSHServer) {
-        openingTerminals.insert(server.id)
-        SSHTerminal.open(server) { opened in
-            openingTerminals.remove(server.id)
-            terminalFailed = !opened
-        }
-    }
 
     var visibleServers: [VpsSnapshot] { monitor.configured ? monitor.servers : [] }
 
@@ -82,6 +75,19 @@ struct VpsDetailView: View {
     }
 
     var body: some View {
+        if let server = ssh.servers.first(where: { $0.id == terminalServerID.wrappedValue }),
+           terminals.states[server.id] != nil {
+            SSHTerminalPage(server: server, terminals: terminals, theme: theme) {
+                terminalServerID.wrappedValue = nil
+                // 已经结束又看过了，下次点就直接重新连
+                if !terminals.isLive(server.id) { terminals.close(server.id) }
+            }
+        } else {
+            cards
+        }
+    }
+
+    private var cards: some View {
         VStack(alignment: .leading, spacing: 12) {
             header
             ScrollView(.vertical, showsIndicators: false) {
@@ -125,8 +131,12 @@ struct VpsDetailView: View {
                         ForEach(ssh.servers) { server in
                             SSHServerCard(server: server, reading: ssh.readings[server.id],
                                           failure: ssh.failures[server.id], theme: theme,
-                                          openingTerminal: openingTerminals.contains(server.id),
-                                          onOpenTerminal: { openTerminal(server) },
+                                          terminalOpen: terminals.states[server.id] != nil,
+                                          onOpenTerminal: {
+                                              // 在后台断开的先给看最后的画面，由用户决定要不要重连
+                                              if terminals.states[server.id] == nil { terminals.open(server) }
+                                              terminalServerID.wrappedValue = server.id
+                                          },
                                           onEdit: { editing = server }, onDelete: { pendingRemoval = server })
                         }
                     }
@@ -173,7 +183,6 @@ struct VpsDetailView: View {
         } message: {
             Text(removalError ?? "")
         }
-        .alert(tr("没有打开终端", "Could not open Terminal"), isPresented: $terminalFailed) {}
     }
 
     private func setPolling(_ visible: Bool) {

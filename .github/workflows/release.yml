@@ -90,9 +90,11 @@ jobs:
           SCRATCH="$RUNNER_TEMP/swift-release-${{ matrix.arch }}-${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
           trap 'rm -rf "$SCRATCH"' EXIT
           swift build -c release \
+            --build-system native \
             --triple "${{ matrix.triple }}" \
             --scratch-path "$SCRATCH"
           BIN_DIR=$(swift build -c release \
+            --build-system native \
             --triple "${{ matrix.triple }}" \
             --scratch-path "$SCRATCH" \
             --show-bin-path)
