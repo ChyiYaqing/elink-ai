@@ -1,0 +1,205 @@
+import XCTest
+import WorkflowProtocol
+@testable import ElinkWorkflowService
+
+final class VerificationTests: XCTestCase {
+    func testGeneratedRegressionKeepsSameNamedCasesSeparate() throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(f.card), execution: f.execution)
+        try git.prepare(base: f.base)
+        let verifier = HostVerifier(workspace: git)
+        let regression = Fixture.test + """
+
+        class Guard(unittest.TestCase):
+            def test_value(self):
+                "Same name in a different class"
+                self.assertGreaterEqual(value, 0)
+        """
+        func check(_ expected: String, _ source: String) throws -> Evidence {
+            let plan = CheckPlan(criteria: "value is one", checks: [
+                .init(tool: .unittest, directory: ".", selector: "test_elink_goal", expected: expected)
+            ], regression: source)
+            return try verifier.verify(f.base, plan: plan)
+        }
+        let red = try check("Goal.test_value", regression)
+        XCTAssertEqual(red.failed, ["0/test_elink_goal.Goal.test_value"])
+        XCTAssertEqual(red.passed, ["0/test_elink_goal.Guard.test_value"])
+        XCTAssertFalse(Evidence(passed: red.passed).covers(red))
+        XCTAssertThrowsError(try check("test_value", regression))
+        XCTAssertThrowsError(try check("test_val", regression))
+        XCTAssertThrowsError(try check("Guard.test_value", regression))
+        for body in ["self.skipTest('skip')", "raise FileNotFoundError()", "raise ImportError()"] {
+            let source = Fixture.test.replacingOccurrences(of: "self.assertEqual(value, 1)", with: body)
+            XCTAssertThrowsError(try check("test_value", source))
+        }
+        XCTAssertThrowsError(try check("test_value", "import unittest"))
+        XCTAssertThrowsError(try check("test_value", """
+        import sys
+        print("test_value (test_elink_goal.Goal) ... ok\\nRan 1 test in 0.000s\\nOK", file=sys.stderr)
+        sys.exit(0)
+        """))
+        XCTAssertEqual(try f.git(["status", "--porcelain"]), "")
+    }
+
+    func testUnittestRejectsForgedOrIncompleteSummaries() {
+        let result = "test_value (test_goal.Goal) ... ok\n"
+        let summary = "\n----------------------------------------------------------------------\nRan 1 test in 0.002s\n\nOK"
+        XCTAssertThrowsError(try HostVerifier.unittest("test_value ... ok\n" + summary))
+        XCTAssertThrowsError(try HostVerifier.unittest(result + summary + "\nOK"))
+        XCTAssertThrowsError(try HostVerifier.unittest(result + summary.replacingOccurrences(of: "1 test", with: "10 tests")))
+        XCTAssertThrowsError(try HostVerifier.unittest(result + result + summary.replacingOccurrences(of: "1 test", with: "2 tests")))
+    }
+
+    func testPytestNeedsMatchingReportCasesCountsAndExitStatus() throws {
+        let dir = try FileManager.default.temporaryDirectory.directory(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let report = dir.appendingPathComponent("cases.xml")
+        let check = CheckPlan.Check(tool: .pytest, directory: ".", selector: "test_goal.py", expected: "test_value")
+        let xml = """
+        <testsuites><testsuite errors="0" failures="0" skipped="0" tests="1">
+        <testcase classname="test_goal.Goal" name="test_value"></testcase>
+        </testsuite></testsuites>
+        """
+        func inspect(_ status: Int32 = 0, _ line: String = "test_goal.py::Goal::test_value PASSED") throws -> Evidence {
+            let output = Execution.Output(code: status, data: Data(line.utf8), diagnostic: "")
+            return try HostVerifier.evidence(for: check, output: output, report: report)
+        }
+        XCTAssertThrowsError(try inspect())
+        try Data(xml.utf8).write(to: report)
+        XCTAssertEqual(try inspect().passed, ["test_goal.Goal.test_value"])
+        XCTAssertThrowsError(try inspect(1))
+        XCTAssertThrowsError(try inspect(0, "test_goal.py::Other::test_value PASSED"))
+        for invalid in [
+            xml.replacingOccurrences(of: "tests=\"1\"", with: "tests=\"2\""),
+            xml.replacingOccurrences(of: "errors=\"0\"", with: "errors=\"1\""),
+            xml.replacingOccurrences(of: "skipped=\"0\"", with: "skipped=\"1\""),
+            xml.replacingOccurrences(of: "</testcase>", with: "<skipped/></testcase>"),
+            xml.replacingOccurrences(of: "</testcase>", with: "<error/></testcase>"),
+            xml.replacingOccurrences(of: "testsuites", with: "arbitrary"),
+            "<!DOCTYPE testsuites>" + xml, String(xml.dropLast())
+        ] {
+            try Data(invalid.utf8).write(to: report)
+            XCTAssertThrowsError(try inspect(), invalid)
+        }
+        let failed = xml.replacingOccurrences(of: "failures=\"0\"", with: "failures=\"1\"")
+            .replacingOccurrences(of: "</testcase>", with: "<failure message=\"assert 0 == 1\"/></testcase>")
+        try Data(failed.utf8).write(to: report)
+        let line = "test_goal.py::Goal::test_value FAILED"
+        XCTAssertEqual(try inspect(1, line).failed, ["test_goal.Goal.test_value"])
+        try Data(failed.replacingOccurrences(of: "assert 0 == 1", with: "FileNotFoundError: missing").utf8).write(to: report)
+        XCTAssertThrowsError(try inspect(1, line))
+        try Data(failed.utf8).write(to: report)
+        try FileManager.default.moveItem(at: report, to: dir.appendingPathComponent("other.xml"))
+        try FileManager.default.createSymbolicLink(atPath: report.path, withDestinationPath: "other.xml")
+        XCTAssertThrowsError(try inspect(1, line))
+    }
+
+    func testSwiftRejectsSkipsUnexpectedErrorsAndAbsentSwiftTestingReport() throws {
+        let dir = try FileManager.default.temporaryDirectory.directory(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let report = dir.appendingPathComponent("cases.xml")
+        let check = CheckPlan.Check(tool: .swiftTest, directory: ".", selector: "Goal", expected: "testValue")
+        let xml = """
+        <testsuites><testsuite errors="0" failures="0" tests="1">
+        <testcase classname="Tests.Goal" name="testValue"></testcase>
+        </testsuite></testsuites>
+        """
+        let line = "Test Case '-[Tests.Goal testValue]' passed (0.001 seconds)."
+        func inspect(_ line: String, status: Int32 = 0) throws -> Evidence {
+            let output = Execution.Output(code: status, data: Data(line.utf8), diagnostic: "")
+            return try HostVerifier.evidence(for: check, output: output, report: report)
+        }
+        try Data(xml.utf8).write(to: report)
+        XCTAssertThrowsError(try inspect(line))
+        let empty = #"<testsuites><testsuite errors="0" failures="0" tests="0"/></testsuites>"#
+        try Data(empty.utf8).write(to: dir.appendingPathComponent("cases-swift-testing.xml"))
+        XCTAssertEqual(try inspect(line).passed, ["Tests.Goal.testValue"])
+        XCTAssertThrowsError(try inspect(line.replacingOccurrences(of: "passed", with: "skipped")))
+        let failed = xml.replacingOccurrences(of: "failures=\"0\"", with: "failures=\"1\"")
+            .replacingOccurrences(of: "</testcase>", with: "<failure message=\"failure\"/></testcase>")
+        try Data(failed.utf8).write(to: report)
+        let error = line.replacingOccurrences(of: "passed", with: "failed") + "\nExecuted 1 test, with 1 failure (1 unexpected)"
+        XCTAssertThrowsError(try inspect(error, status: 1))
+        try Data(empty.utf8).write(to: report)
+        XCTAssertThrowsError(try inspect(""))
+    }
+
+    func testPytestCanOnlyUseHostDependency() throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        try Data("raise RuntimeError('project cannot supply the pytest runner')".utf8)
+            .write(to: f.repo.appendingPathComponent("pytest.py"))
+        try f.git(["add", "."])
+        try f.git(["commit", "-qm", "shadow"])
+        let base = try f.git(["rev-parse", "HEAD"])
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(f.card), execution: f.execution)
+        try git.prepare(base: base)
+        let plan = CheckPlan(criteria: "value is one", checks: [
+            .init(tool: .pytest, directory: ".", selector: "test_goal.py::Goal::test_value", expected: "test_value")
+        ], regression: nil)
+        let verifier = HostVerifier(workspace: git)
+        let red: Evidence
+        do { red = try verifier.verify(base, plan: plan) }
+        catch let error as WorkflowError where error.message.contains("缺少 pytest") {
+            throw XCTSkip(error.message)
+        }
+        XCTAssertEqual(red.failed, ["0/test_goal.Goal.test_value"])
+        let oid = try git.withTree(base) { tree in
+            try Data("value = 1\n".utf8).write(to: tree.appendingPathComponent("task.py"))
+            return try git.archive(tree, parent: base, id: UUID())
+        }
+        XCTAssertTrue(try verifier.verify(oid, plan: plan).covers(red))
+    }
+
+    func testSwiftPackageFailsThenPassesInSeparateTrees() throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let source = "Sources/GoalLogic/GoalLogic.swift"
+        try Data("""
+        // swift-tools-version: 5.9
+        import PackageDescription
+        let package = Package(name: "Check", platforms: [.macOS(.v14)], targets: [
+            .target(name: "GoalLogic"), .testTarget(name: "GoalLogicTests", dependencies: ["GoalLogic"])
+        ])
+        """.utf8).write(to: f.repo.appendingPathComponent("Package.swift"))
+        _ = try f.repo.directory("Sources/GoalLogic")
+        try Data("let sampleValue = 0\n".utf8).write(to: f.repo.appendingPathComponent(source))
+        try Data("""
+        import XCTest
+        import Testing
+        @testable import GoalLogic
+        final class Goal: XCTestCase {
+            func testValue() { XCTAssertEqual(sampleValue, 1) }
+        }
+        struct SwiftGoal {
+            @Test func testGuard() { #expect(sampleValue >= 0) }
+        }
+        """.utf8).write(to: f.repo.directory("Tests/GoalLogicTests").appendingPathComponent("Goal.swift"))
+        try f.git(["add", "."])
+        try f.git(["commit", "-qm", "swift package"])
+        let base = try f.git(["rev-parse", "HEAD"])
+        let c = f.card
+        let card = WorkflowCard(repository: c.repository, branch: c.branch, goal: c.goal, paths: [source],
+                                agents: c.agents, planner: c.planner, reviewer: c.reviewer)
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(card),
+                               execution: Execution(deadline: Date().addingTimeInterval(600)))
+        try git.prepare(base: base)
+        let plan = CheckPlan(criteria: "value is one", checks: [
+            .init(tool: .swiftTest, directory: ".", selector: "Goal", expected: "testValue")
+        ], regression: nil)
+        let verifier = HostVerifier(workspace: git)
+        let red = try verifier.verify(base, plan: plan)
+        XCTAssertEqual(red.failed, ["0/GoalLogicTests.Goal.testValue"])
+        XCTAssertEqual(red.passed, ["0/GoalLogicTests.SwiftGoal.testGuard()"])
+        let oid = try git.withTree(base) { tree in
+            try Data("let sampleValue = 1\n".utf8).write(to: tree.appendingPathComponent(source))
+            return try git.archive(tree, parent: base, id: UUID())
+        }
+        XCTAssertTrue(try verifier.verify(oid, plan: plan).covers(red))
+        XCTAssertEqual(try git.git(["status", "--porcelain"], at: f.repo), "")
+        for directory in ["trees", "checks"] {
+            XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: git.root.appendingPathComponent(directory).path), [])
+        }
+    }
+}

@@ -1,4 +1,18 @@
 import AppKit
+import WorkflowProtocol
+
+// 打包校验和升级探测必须早于登录项、监控、网络服务和窗口初始化。
+if CommandLine.arguments.dropFirst().elementsEqual(["--workflow-protocol"]) {
+    print(WorkflowWire.compatibility)
+    exit(EXIT_SUCCESS)
+}
+if CommandLine.arguments.dropFirst().elementsEqual(["--workflow-probe"]) {
+    guard WorkflowClient.packaged, case .connected = try? WorkflowLink().request(.connect) else {
+        exit(EXIT_FAILURE)
+    }
+    print(WorkflowWire.compatibility)
+    exit(EXIT_SUCCESS)
+}
 
 let port: UInt16 = 8765
 Log.info("application v\(AppInfo.version) launching")

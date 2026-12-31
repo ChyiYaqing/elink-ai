@@ -93,6 +93,7 @@ enum AppMenu {
         case .overview: return tr("总览", "Overview")
         case .usage: return tr("用量统计", "Usage")
         case .sessions: return tr("Agent 会话", "Agent Sessions")
+        case .workflow: return tr("工作流", "Workflows")
         case .receipt: return tr("对账单", "Receipt")
         case .mesh: return tr("Nebula 网络", "Nebula Overlay")
         case .vps: return tr("服务器", "Servers")

@@ -15,6 +15,7 @@ struct MainWorkspaceView: View {
     let updater: UpdateChecker
     private let historyScanner: HistoryScanner?
     private let historyChat: HistoryChatCoordinator?
+    private let workflow: WorkflowClient
     @Environment(\.colorScheme) private var scheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
@@ -24,7 +25,7 @@ struct MainWorkspaceView: View {
          terminals: SSHTerminalSessions = SSHTerminalSessions(),
          settingsModel: SettingsWindowModel, updater: UpdateChecker,
          receiptSessionCounter: ((Date, Date) -> Int)? = nil, historyScanner: HistoryScanner? = nil,
-         historyChat: HistoryChatCoordinator? = nil) {
+         historyChat: HistoryChatCoordinator? = nil, workflow: WorkflowClient = WorkflowClient()) {
         self.model = model
         self.operations = operations
         self.windowModel = windowModel
@@ -39,6 +40,7 @@ struct MainWorkspaceView: View {
         self.updater = updater
         self.historyScanner = historyScanner
         self.historyChat = historyChat
+        self.workflow = workflow
     }
 
     var body: some View {
@@ -52,7 +54,7 @@ struct MainWorkspaceView: View {
                     Text("Elink AI").font(.system(size: 13, weight: .semibold))
                 }
                 .padding(.horizontal, 8)
-                group(tr("工作区", "Workspace"), [.overview, .usage, .receipt, .sessions], theme)
+                group(tr("工作区", "Workspace"), [.overview, .usage, .receipt, .sessions, .workflow], theme)
                 group(tr("设备与网络", "Devices & Network"), [.screen, .mesh, .vps], theme)
                 Spacer(minLength: 0)
                 VStack(alignment: .leading, spacing: 8) {
@@ -220,6 +222,8 @@ struct MainWorkspaceView: View {
                                   archive: historyScanner?.archive ?? HistoryArchive(store: cluster.store),
                                   scanner: historyScanner, chat: historyChat, theme: theme, localID: cluster.nodeID,
                                   localName: cluster.nodeName, nodes: cluster.nodes)
+        case .workflow:
+            WorkflowWorkspaceView(client: workflow, active: windowModel.isVisible, theme: theme)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
                         language: model.language, sessionCounter: receiptSessionCounter)
@@ -248,6 +252,7 @@ extension WorkspaceSection {
         case .overview: return "square.grid.2x2"
         case .usage: return "chart.bar"
         case .sessions: return "terminal"
+        case .workflow: return "point.3.connected.trianglepath.dotted"
         case .receipt: return "doc.text"
         case .mesh: return "network"
         case .vps: return "server.rack"
@@ -269,6 +274,7 @@ extension WorkspaceSection {
         case .overview, .mesh: return PanelTheme.geminiColor(dark: theme.dark)
         case .usage, .receipt: return theme.seriesColor
         case .sessions, .vps: return PanelTheme.codexColor(dark: theme.dark)
+        case .workflow: return theme.controlAccent
         case .screen: return PanelTheme.claudeColor(dark: theme.dark)
         case .settings: return theme.textSecondary
         }

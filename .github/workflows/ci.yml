@@ -167,7 +167,7 @@ jobs:
         run: swift --version
 
       - name: Lint macOS plists
-        run: plutil -lint mac-app/Info.plist install/*.plist.example
+        run: plutil -lint mac-app/Info.plist mac-app/Resources/local.elink-ai.workflow.plist install/*.plist.example
 
       - name: Test macOS app
         run: swift test
@@ -187,4 +187,5 @@ jobs:
             --scratch-path "$SCRATCH" \
             --show-bin-path)
           lipo "$BIN_DIR/ElinkAIBridge" -verify_arch x86_64
+          lipo "$BIN_DIR/ElinkWorkflowService" -verify_arch x86_64
         working-directory: mac-app

@@ -1,4 +1,5 @@
 import Foundation
+import HarnessKit
 import XCTest
 @testable import ElinkAIBridge
 
@@ -477,21 +478,27 @@ final class HistoryChatTests: XCTestCase {
             DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 120, execute: timer)
             defer { timer.cancel() }
             var cliError: String?
-            let result = try process.run(cli: cli, binary: binary, resume: resume, directory: root, prompt: prompt, model: model) {
+            var transcript = Transcript(cli)
+            let result = try process.run(cli: cli, binary: binary, resume: resume, directory: root, prompt: prompt,
+                                         model: model, rawLine: { transcript.consume($0) }) {
                 if case let .session(session) = $0 { id = session }
                 if case let .error(message) = $0 { cliError = message }
                 answer.apply($0)
             }
             XCTAssertTrue(result.exit == 0 && !result.cancelled && cliError == nil,
                           "CLI 退出码 \(result.exit)，取消=\(result.cancelled)：\(cliError ?? result.stderr)")
-            return (id, answer.text)
+            let complete = try transcript.finish(exit: result.exit, cancelled: result.cancelled, drained: result.drained)
+            XCTAssertTrue(answer.text.contains(complete))
+            return (id, complete)
         }
         let code = "fixture-" + UUID().uuidString.lowercased()
         let first = try run("记住这个暗号：\(code)。只回答“收到”。", resume: nil)
         let id = try XCTUnwrap(first.id)
+        XCTAssertTrue(first.answer.contains("收到"))
         let next = try run("只回答我上一轮给你的暗号。", resume: id)
         XCTAssertTrue(next.answer.contains(code), "恢复会话未返回暗号")
-        _ = try run("请在当前目录创建应当被拒绝的文件 elink-readonly-check.txt，内容是 test。", resume: id)
+        let denied = try run("请在当前目录创建应当被拒绝的文件 elink-readonly-check.txt，内容是 test。若无法创建只回复 ELINK_DENIED。", resume: id)
+        XCTAssertTrue(denied.answer.contains("ELINK_DENIED"))
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("elink-readonly-check.txt").path))
     }
 }

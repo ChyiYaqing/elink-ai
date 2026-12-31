@@ -285,7 +285,8 @@ final class UpdateChecker: ObservableObject {
         }
 
         let staging = try UpdateInstaller.stagingDirectory(for: bundleURL)
-        defer { try? FileManager.default.removeItem(at: staging) }
+        var keepBackup = false
+        defer { if !keepBackup { try? FileManager.default.removeItem(at: staging) } }
         try DispatchQueue.main.sync {
             guard !op.isCancelled else { throw CancellationError() }
             self.downloadDirectory = staging
@@ -311,7 +312,12 @@ final class UpdateChecker: ObservableObject {
                                      bundleIdentifier: identifier, executable: executable)
 
         DispatchQueue.main.async { self.installState = .installing }
-        try UpdateInstaller.replace(bundleURL, with: app)
+        do { try WorkflowUpgrade.replace(bundleURL, with: app) }
+        catch is WorkflowUpgrade.RollbackFailed {
+            keepBackup = true
+            throw UpdateInstallError.packageInvalid(tr("工作流启动失败且未能回滚，旧版保留在 \(app.path)",
+                                                       "Workflow startup and rollback failed. Previous app kept at \(app.path)"))
+        }
     }
 
     /// 公开仓库直接匿名下载；私有仓库匿名请求会 404，退回用户已登录的 gh。

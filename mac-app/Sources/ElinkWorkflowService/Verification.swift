@@ -1,0 +1,315 @@
+import Foundation
+import WorkflowProtocol
+
+/// 规划模型只能从宿主已实现的测试适配器中选择，不能提交 shell、环境变量或可执行路径。
+struct CheckPlan: Codable, Equatable {
+    struct Check: Codable, Equatable {
+        enum Tool: String, Codable { case unittest, pytest, swiftTest }
+        let tool: Tool
+        let directory: String
+        let selector: String
+        let expected: String
+    }
+    let criteria: String
+    let checks: [Check]
+    let regression: String?
+
+    func protects(_ file: String) -> Bool {
+        let path = file.lowercased()
+        return checks.contains { check in
+            let root = check.directory == "." ? "" : check.directory.lowercased() + "/"
+            guard path.hasPrefix(root) else { return false }
+            let relative = path.dropFirst(root.count)
+            let selector = check.selector.lowercased()
+            switch check.tool {
+            case .unittest:
+                guard relative.hasSuffix(".py") else { return false }
+                let module = selector.replacingOccurrences(of: ".", with: "/")
+                let stem = relative.dropLast(3)
+                if stem.hasSuffix("/__init__") { return module.hasPrefix(stem.dropLast("__init__".count)) }
+                return module == stem || module.hasPrefix(stem + "/")
+            case .pytest:
+                let selected = selector.components(separatedBy: "::")[0]
+                let entry = selected.hasPrefix("./") ? String(selected.dropFirst(2)) : selected
+                return relative == entry || relative.hasPrefix(entry + "/")
+            case .swiftTest:
+                return relative.hasSuffix(".xctestplan")
+            }
+        }
+    }
+
+    func validate() throws {
+        guard (1...4).contains(checks.count), !criteria.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+              criteria.utf8.count <= 3000, (regression?.utf8.count ?? 0) <= 24_000 else {
+            throw WorkflowError("验收计划缺少目标或超出限制")
+        }
+        for c in checks {
+            guard (c.directory == "." || GitWorkspace.allowedPath(c.directory)),
+                  !c.expected.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                  c.expected.count <= 180, c.selector.count <= 300,
+                  !c.selector.hasPrefix("-"), !c.selector.hasPrefix("/"), !c.selector.contains(".."),
+                  c.selector.wholeMatch(of: #/[A-Za-z0-9._:/-]+/#) != nil else {
+                throw WorkflowError("验收计划包含无效的测试选择器或路径")
+            }
+        }
+        if regression != nil {
+            guard checks.contains(where: { $0.tool == .unittest && $0.selector == "test_elink_goal" }) else {
+                throw WorkflowError("生成的回归用例没有对应的验收检查")
+            }
+        }
+    }
+}
+
+struct Evidence: Codable, Equatable {
+    var passed: [String] = []
+    var failed: [String] = []
+    var description: String {
+        let count = "\(passed.count)/\(failed.count + passed.count)"
+        return failed.isEmpty ? count + " 通过" : count + " · " + failed.prefix(5).joined(separator: ", ")
+    }
+
+    func covers(_ baseline: Evidence) -> Bool {
+        failed.isEmpty && !passed.isEmpty && Set(baseline.passed + baseline.failed).isSubset(of: Set(passed))
+    }
+}
+
+struct HostVerifier {
+    let workspace: GitWorkspace
+
+    func verify(_ oid: String, plan: CheckPlan) throws -> Evidence {
+        try plan.validate()
+        var result = Evidence()
+        for (index, check) in plan.checks.enumerated() {
+            let evidence = try workspace.withTree(oid) { tree in
+                try run(check, in: tree, regression: plan.regression)
+            }
+            result.passed += evidence.passed.map { "\(index)/" + $0 }
+            result.failed += evidence.failed.map { "\(index)/" + $0 }
+        }
+        return result
+    }
+
+    private func run(_ check: CheckPlan.Check, in tree: URL, regression: String?) throws -> Evidence {
+        let directory = tree.appendingPathComponent(check.directory).standardizedFileURL
+        guard directory.resolvingSymlinksInPath().path == directory.path,
+              FileManager.default.fileExists(atPath: directory.path) else { throw WorkflowError("测试目录不可用") }
+        let home = try workspace.root.directory("checks/" + UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let report = home.appendingPathComponent(check.tool == .unittest ? "cases.txt" : "cases.xml")
+        let binary: String
+        let args: [String]
+        var env = Sandbox.environment(home: home)
+        switch check.tool {
+        case .unittest:
+            if check.selector == "test_elink_goal", let regression {
+                try Data(regression.utf8).write(to: directory.appendingPathComponent("test_elink_goal.py"),
+                                                options: .withoutOverwriting)
+            }
+            binary = try developerTool("python3")
+            // 先从宿主加载 unittest，再加入工作树。用例写入 stderr 的内容不能充当测试结果。
+            args = ["-I", "-B", "-c", """
+                import sys, unittest
+                sys.path.insert(0, ".")
+                with open(sys.argv.pop(1), "x", encoding="utf-8") as report:
+                    runner = unittest.TextTestRunner(stream=report, verbosity=2, descriptions=False)
+                    unittest.main(module=None, testRunner=runner)
+                """, report.path, check.selector]
+        case .pytest:
+            binary = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3")
+                ? "/opt/homebrew/bin/python3" : try developerTool("python3")
+            args = ["-I", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-o", "addopts=",
+                    "-o", "pythonpath=. src elink-agent/src", "-o", "console_output_style=classic",
+                    "-v", "--color=no", "--junitxml", report.path, check.selector]
+        case .swiftTest:
+            binary = try developerTool("swift")
+            let developer = "/Applications/Xcode.app/Contents/Developer"
+            env["DEVELOPER_DIR"] = developer
+            env["SDKROOT"] = developer + "/Platforms/MacOSX.platform/Developer/SDKs/MacOSX.sdk"
+            env["xcrun_nocache"] = "1"
+            // 宿主外层已隔离整个进程组。SwiftPM 再次套用沙箱会失败，Swift Build 会写到独立 TMPDIR 之外。
+            args = ["test", "--disable-automatic-resolution", "--disable-sandbox", "--build-system", "native",
+                    "--enable-xctest", "--enable-swift-testing", "--parallel", "--num-workers", "1", "--verbose", "--scratch-path",
+                    home.appendingPathComponent("build").path, "--filter", check.selector, "--xunit-output", report.path]
+            env["CLANG_MODULE_CACHE_PATH"] = home.appendingPathComponent("modules").path
+        }
+        let prefix = Sandbox.arguments(worktree: tree, home: home, binary: binary, role: nil)
+        let output = try workspace.execution.run(Sandbox.path, prefix + args, in: directory,
+                                                 environment: env, timeout: 600)
+        return try Self.evidence(for: check, output: output, report: report)
+    }
+
+    static func evidence(for check: CheckPlan.Check, output: Execution.Output, report: URL) throws -> Evidence {
+        if check.tool == .pytest, output.diagnostic.contains("No module named pytest") {
+            throw WorkflowError("宿主 Python 缺少 pytest，无法执行验收")
+        }
+        var evidence: Evidence
+        switch check.tool {
+        case .unittest:
+            evidence = try unittest(String(decoding: read(report), as: UTF8.self))
+        case .pytest:
+            evidence = try Report.parse(read(report), tool: .pytest)
+            try confirm(evidence, in: output.text, tool: .pytest)
+        case .swiftTest:
+            evidence = try Report.parse(read(report), tool: .swiftTest)
+            let testing = report.deletingLastPathComponent().appendingPathComponent("cases-swift-testing.xml")
+            let other = try Report.parse(read(testing), tool: .swiftTest)
+            try confirm(evidence, in: output.text, tool: .swiftTest, testing: other)
+            evidence.passed += other.passed
+            evidence.failed += other.failed
+        }
+        let cases = evidence.passed + evidence.failed
+        let expected = check.expected.replacingOccurrences(of: "::", with: ".").replacingOccurrences(of: "/", with: ".")
+        func method(_ name: String) -> String { String(name.prefix(while: { $0 != "[" && $0 != "(" })) }
+        let target = cases.filter { name in
+            name == expected || name.hasSuffix("." + expected)
+                || method(name) == expected || method(name).hasSuffix("." + expected)
+        }
+        guard (1...5000).contains(cases.count), Set(cases).count == cases.count,
+              Set(target.map(method)).count == 1,
+              evidence.failed.isEmpty || !Set(target).isDisjoint(with: evidence.failed),
+              output.code == (evidence.failed.isEmpty ? 0 : 1) else {
+            throw WorkflowError("没有命中预期用例，或报告与退出状态不符")
+        }
+        return Evidence(passed: evidence.passed.sorted(), failed: evidence.failed.sorted())
+    }
+
+    private static func read(_ report: URL) throws -> Data {
+        let invalid = WorkflowError("未生成有效的测试报告，请检查宿主依赖和隔离权限")
+        let fd = open(report.path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK)
+        guard fd >= 0 else { throw invalid }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        defer { try? file.close() }
+        var info = stat()
+        guard fstat(fd, &info) == 0, (info.st_mode & S_IFMT) == S_IFREG, info.st_nlink == 1,
+              (1...2_000_000).contains(info.st_size), let data = try file.read(upToCount: 2_000_001),
+              data.count == info.st_size else { throw invalid }
+        return data
+    }
+
+    // SwiftPM 的 XCTest XML 会把 XCTSkip 标作通过，抛出的环境异常也只记为 failure。
+    private static func confirm(_ report: Evidence, in output: String, tool: CheckPlan.Check.Tool,
+                                testing: Evidence = Evidence()) throws {
+        var seen = Evidence()
+        var swift = Evidence()
+        for line in output.split(separator: "\n") {
+            if tool == .pytest {
+                guard let test = line.wholeMatch(of: #/(.+)\.py::(.+) (PASSED|FAILED)/#) else { continue }
+                let name = test.1.replacingOccurrences(of: "/", with: ".") + "." +
+                    test.2.replacingOccurrences(of: "::", with: ".")
+                if test.3 == "PASSED" { seen.passed.append(name) } else { seen.failed.append(name) }
+            } else {
+                if line.contains(" skipped (") || line.contains(" test skipped ") || line.contains(" tests skipped ")
+                    || (line.contains(" unexpected)") && !line.contains("(0 unexpected)")) {
+                    throw WorkflowError("XCTest 跳过用例或执行出现意外错误")
+                }
+                if let test = line.wholeMatch(of: #/[✔✘] Test (\S+\)) (passed|failed) after .+/#) {
+                    if test.2 == "passed" { swift.passed.append(String(test.1)) } else { swift.failed.append(String(test.1)) }
+                }
+                guard let test = line.wholeMatch(of: #/Test Case '-\[([^ ]+) ([^\]]+)\]' (passed|failed) \(.+\)\./#) else { continue }
+                let name = "\(test.1).\(test.2)"
+                if test.3 == "passed" { seen.passed.append(name) } else { seen.failed.append(name) }
+            }
+        }
+        func methods(_ names: [String]) -> [String] {
+            names.compactMap { $0.split(separator: ".").last.map(String.init) }.sorted()
+        }
+        guard seen == report, swift.passed.sorted() == methods(testing.passed),
+              swift.failed.sorted() == methods(testing.failed) else { throw WorkflowError("实际执行用例与测试报告不符") }
+    }
+
+    // /usr/bin 的工具包装器需要读写 xcrun 的用户缓存，隔离前先解析实际的系统工具。
+    private func developerTool(_ name: String) throws -> String {
+        let output = try workspace.execution.run("/usr/bin/xcrun", ["--find", name], in: workspace.root,
+                                                 environment: Sandbox.environment(home: workspace.root))
+        guard output.code == 0, output.text.hasPrefix("/Applications/Xcode.app/")
+                || output.text.hasPrefix("/Library/Developer/") else { throw WorkflowError("宿主缺少开发工具 " + name) }
+        return output.text
+    }
+
+    static func unittest(_ output: String) throws -> Evidence {
+        var result = Evidence()
+        let lines = output.split(separator: "\n")
+        for line in lines.prefix(while: { !$0.hasPrefix("=") && !$0.hasPrefix("-") }) {
+            guard let test = line.wholeMatch(of: #/(\w+) \(([\w.]+)\) \.\.\. (ok|FAIL)/#) else {
+                throw WorkflowError("用例跳过或执行异常，不能作为验收依据")
+            }
+            let method = "." + test.1
+            let name = test.2.hasSuffix(method) ? String(test.2) : test.2 + method
+            if test.3 == "ok" { result.passed.append(name) } else { result.failed.append(name) }
+        }
+        let count = result.passed.count + result.failed.count
+        let status = result.failed.isEmpty ? "OK" : "FAILED (failures=\(result.failed.count))"
+        guard count > 0, Set(result.passed + result.failed).count == count,
+              let summary = lines.dropLast().last?.wholeMatch(of: #/Ran (\d+) tests? in [0-9.]+s/#),
+              Int(summary.1) == count, lines.last == Substring(status) else {
+            throw WorkflowError("未取得完整的 unittest 结果，请检查环境或用例")
+        }
+        return result
+    }
+}
+
+private final class Report: NSObject, XMLParserDelegate {
+    private var result = Evidence()
+    private var stack: [String] = []
+    private var tests: Int?
+    private var failures: Int?
+    private var name: String?
+    private var failure = false
+    private let tool: CheckPlan.Check.Tool
+
+    private init(_ tool: CheckPlan.Check.Tool) { self.tool = tool }
+
+    static func parse(_ data: Data, tool: CheckPlan.Check.Tool) throws -> Evidence {
+        let report = Report(tool)
+        let parser = XMLParser(data: data)
+        parser.shouldResolveExternalEntities = false
+        parser.delegate = report
+        guard !data.contains(0), data.range(of: Data("<!DOCTYPE".utf8)) == nil,
+              parser.parse(), parser.parserError == nil, report.stack.isEmpty,
+              report.failures == report.result.failed.count,
+              report.tests == report.result.passed.count + report.result.failed.count else {
+            throw WorkflowError("测试报告损坏、跳过用例或环境出错")
+        }
+        return report.result
+    }
+
+    func parser(_ parser: XMLParser, didStartElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?, attributes attrs: [String: String]) {
+        switch (stack.last, elementName) {
+        case (nil, "testsuites"):
+            guard attrs.keys.allSatisfy({ $0 == "name" }) else { parser.abortParsing(); return }
+        case ("testsuites", "testsuite"):
+            guard tests == nil, attrs["errors"] == "0", (attrs["skipped"] ?? "0") == "0",
+                  let total = Int(attrs["tests"] ?? ""), let failed = Int(attrs["failures"] ?? "") else {
+                parser.abortParsing(); return
+            }
+            tests = total
+            failures = failed
+        case ("testsuite", "testcase"):
+            guard let type = attrs["classname"], !type.isEmpty, let value = attrs["name"], !value.isEmpty,
+                  attrs["status"] == nil else {
+                parser.abortParsing(); return
+            }
+            name = type + "." + value
+            failure = false
+        case ("testcase", "failure"):
+            let message = attrs["message"] ?? ""
+            let assertion = tool == .pytest
+                ? message.hasPrefix("assert ") || message.contains("\nassert ")
+                    || message.hasPrefix("AssertionError") || message.hasPrefix("Failed:")
+                : message == "failure" || message.hasPrefix("Expectation failed:")
+            guard !failure && assertion else { parser.abortParsing(); return }
+            failure = true
+        default: parser.abortParsing(); return
+        }
+        stack.append(elementName)
+    }
+
+    func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?,
+                qualifiedName qName: String?) {
+        _ = stack.popLast()
+        guard elementName == "testcase", let name else { return }
+        if failure { result.failed.append(name) } else { result.passed.append(name) }
+        self.name = nil
+    }
+}

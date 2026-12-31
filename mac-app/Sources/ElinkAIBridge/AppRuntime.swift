@@ -6,6 +6,7 @@ final class AppRuntime {
     let model = PanelModel()
     let updater: UpdateChecker
     let operations = AsyncOperationStore()
+    let workflow = WorkflowClient()
     let status: StatusService
     let usage: UsageFetcher
     let cluster: ClusterManager

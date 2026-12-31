@@ -93,7 +93,7 @@ final class AppMenuTests: XCTestCase {
             XCTAssertNil(item.target)
         }
         XCTAssertFalse(items.contains { $0.keyEquivalent == "n" && $0.keyEquivalentModifierMask == .command })
-        XCTAssertEqual(WorkspaceSection.workspaceCases, [.overview, .usage, .sessions, .receipt, .mesh, .vps, .screen])
+        XCTAssertEqual(WorkspaceSection.workspaceCases, [.overview, .usage, .sessions, .receipt, .mesh, .vps, .screen, .workflow])
         XCTAssertEqual(WorkspaceSection.allCases, WorkspaceSection.workspaceCases + [.settings])
         for (index, section) in WorkspaceSection.workspaceCases.enumerated() {
             let item = try binding(String(index + 1))
@@ -106,6 +106,7 @@ final class AppMenuTests: XCTestCase {
     func testTitlesFollowAppLanguage() {
         AppLanguage.current = .chinese
         let chinese = AppMenu.makeMainMenu(target: nil)
+        XCTAssertEqual(chinese.item(withTitle: "视图")?.submenu?.item(withTitle: "工作流")?.keyEquivalent, "8")
         XCTAssertEqual(chinese.items.map(\.title), ["Elink AI", "文件", "编辑", "视图", "窗口", "帮助"])
         XCTAssertEqual(chinese.items.compactMap { $0.submenu?.items.first?.title },
                        ["关于 Elink AI", "打开对账单", "撤销", "总览", "最小化", "打开日志文件"])
@@ -113,6 +114,7 @@ final class AppMenuTests: XCTestCase {
                        ["打开主窗口", "设置…", "立即刷新用量", "", "退出 Elink AI"])
         AppLanguage.current = .english
         let english = AppMenu.makeMainMenu(target: nil)
+        XCTAssertEqual(english.item(withTitle: "View")?.submenu?.item(withTitle: "Workflows")?.keyEquivalent, "8")
         XCTAssertEqual(english.items.compactMap { $0.submenu?.items.first?.title },
                        ["About Elink AI", "Open Receipt", "Undo", "Overview", "Minimize", "Open Log File"])
     }
