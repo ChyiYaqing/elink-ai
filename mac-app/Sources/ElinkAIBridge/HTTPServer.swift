@@ -123,10 +123,15 @@ final class HTTPServer {
         for item in components?.queryItems ?? [] { query[item.name] = item.value ?? "" }
         var headers: [String: String] = [:]
         for line in lines.dropFirst() {
-            let pair = line.split(separator: ":", maxSplits: 1)
+            let pair = line.split(separator: ":", maxSplits: 1, omittingEmptySubsequences: false)
             guard pair.count == 2 else { continue }
-            headers[String(pair[0]).lowercased()] = pair[1]
-                .trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = pair[0].trimmingCharacters(in: .whitespaces).lowercased()
+            if name == "host", headers[name] != nil { return .invalid }
+            headers[name] = pair[1].trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if WebsiteGuard.isFromWebsite(headers) {
+            // 反正要拒绝，不等请求体
+            return .complete(method: method, path: path, query: query, headers: headers, body: Data())
         }
         guard let length = Int(headers["content-length"] ?? "0"), length >= 0, length <= 1_000_000 else {
             return .invalid
@@ -166,16 +171,17 @@ final class HTTPServer {
     private func respond(_ connection: NWConnection, method: String, path: String,
                          query: [String: String], headers: [String: String], body: Data) {
         let startedAt = Date()
+        let fromWebsite = WebsiteGuard.isFromWebsite(headers)
         var peer = "unknown"
         if case let .hostPort(host, _) = connection.endpoint {
             let ip = String(host.debugDescription.split(separator: "%").first ?? "")
             if !ip.isEmpty { peer = ip }
-            if !ip.isEmpty { onRequest?(path, ip) }
+            if !ip.isEmpty, !fromWebsite { onRequest?(path, ip) }
         }
         let request = HTTPRequest(
             method: method, path: path, query: query, headers: headers, body: body, peer: peer
         )
-        let response = WebsiteGuard.isFromWebsite(headers)
+        let response = fromWebsite
             ? HTTPResponse.error("requests from websites are not allowed", status: 403)
             : routes[HTTPRouteKey(method, path)]?(request) ?? HTTPResponse.error("not found", status: 404)
         let phrase: String

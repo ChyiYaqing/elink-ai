@@ -13,12 +13,13 @@ enum WebsiteGuard {
     }
 
     private static func isLocalName(_ host: String) -> Bool {
-        var name = host.hasPrefix("[")
-            ? String(host.dropFirst().prefix { $0 != "]" })
-            : String(host.prefix { $0 != ":" })
-        while name.hasSuffix(".") { name.removeLast() }
-        name = name.lowercased()
-        return !name.contains(".") || IPv4Address(name) != nil || IPv6Address(name) != nil
+        let pattern = #"^(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9._-]+)(:[0-9]*)?$"#
+        guard host.range(of: pattern, options: .regularExpression) != nil else { return false }
+        if host.hasPrefix("[") { return IPv6Address(String(host.dropFirst().prefix { $0 != "]" })) != nil }
+        var name = host.prefix { $0 != ":" }.lowercased()
+        if name.hasSuffix(".") { name.removeLast() }
+        guard !name.isEmpty else { return false }
+        return !name.contains(".") || IPv4Address(name) != nil
             || localSuffixes.contains { name.hasSuffix($0) }
     }
 }

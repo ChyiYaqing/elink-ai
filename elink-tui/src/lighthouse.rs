@@ -725,7 +725,9 @@ pub fn run_headless(database: &Path, config: LighthouseConfig) -> anyhow::Result
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let now = crate::util::epoch_now();
-                let request = read_request(&mut stream);
+                let Some(request) = read_request(&mut stream) else {
+                    continue;
+                };
                 if request_from_website(&request) {
                     let _ = respond(stream, "403 Forbidden", "{}");
                     continue;
@@ -809,32 +811,46 @@ fn spawn_prober(database: &Path, interval: Duration) {
     });
 }
 
-/// The start of the request, or nothing when it never arrives.
-fn read_request(stream: &mut TcpStream) -> String {
-    let mut buffer = [0u8; 4096];
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let read = stream.read(&mut buffer).unwrap_or(0);
-    String::from_utf8_lossy(&buffer[..read]).into_owned()
+/// The complete request head. A partial one is refused, because the headers
+/// that tell a website apart may still be missing.
+fn read_request(stream: &mut TcpStream) -> Option<String> {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    stream.set_nonblocking(false).ok()?;
+    let mut request = Vec::new();
+    let mut chunk = [0u8; 4096];
+    while !request.windows(4).any(|window| window == b"\r\n\r\n") {
+        let remaining = deadline.checked_duration_since(Instant::now())?;
+        stream
+            .set_read_timeout(Some(remaining.max(Duration::from_millis(1))))
+            .ok()?;
+        let read = stream.read(&mut chunk).ok()?;
+        if read == 0 || request.len() > 64 * 1024 {
+            return None;
+        }
+        request.extend_from_slice(&chunk[..read]);
+    }
+    Some(String::from_utf8_lossy(&request).into_owned())
 }
 
 fn request_from_website(request: &str) -> bool {
-    let header = |wanted: &str| {
+    let values = |wanted: &'static str| {
         request
             .lines()
             .skip(1)
             .take_while(|line| !line.is_empty())
             .filter_map(|line| line.split_once(':'))
-            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .filter(move |(name, _)| name.trim().eq_ignore_ascii_case(wanted))
             .map(|(_, value)| value.trim())
     };
-    crate::http_guard::from_website(header("host"), header("origin"))
+    values("host").count() > 1
+        || crate::http_guard::from_website(values("host").next(), values("origin").next())
 }
 
 /// The target in the request line, e.g. `/history?window=86400`.
 ///
-/// `None` for a request that never arrives or does not parse; the caller serves
-/// the roster in that case, which is what this endpoint answered to every
-/// request before history existed.
+/// `None` for a request that does not parse; the caller serves the roster in
+/// that case, which is what this endpoint answered to every request before
+/// history existed.
 fn request_target(request: &str) -> Option<String> {
     let mut fields = request.lines().next()?.split_whitespace();
     let _method = fields.next()?;
@@ -855,12 +871,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_request_is_read_until_its_headers_are_complete() {
+        let read = |parts: &'static [&'static str]| {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let mut client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+            let writer = std::thread::spawn(move || {
+                for part in parts {
+                    client.write_all(part.as_bytes()).unwrap();
+                    std::thread::sleep(Duration::from_millis(50));
+                }
+            });
+            let request = read_request(&mut listener.accept().unwrap().0);
+            writer.join().unwrap();
+            request
+        };
+        let request = read(&["GET / HTTP/1.1\r\n", "Host: evil.example\r\n\r\n"]).unwrap();
+        assert!(request_from_website(&request));
+        assert_eq!(read(&["GET / HTTP/1.1\r\n"]), None);
+    }
+
+    #[test]
     fn a_rebinding_website_cannot_read_the_roster() {
         let request =
             |host: &str| format!("GET /history?window=60 HTTP/1.1\r\nHost: {host}\r\n\r\n");
         assert!(request_from_website(&request("evil.example:8767")));
         assert!(!request_from_website(&request("192.0.2.200:8767")));
         assert!(!request_from_website(""));
+        assert!(request_from_website(&request("x\r\nHost: y")));
         assert_eq!(
             request_target(&request("x")).as_deref(),
             Some("/history?window=60")

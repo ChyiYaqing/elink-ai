@@ -3,6 +3,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import logging
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -28,13 +29,17 @@ def from_website(host: str | None, origin: str | None) -> bool:
 
 
 def _is_local_name(host: str) -> bool:
-    host = host.strip()
-    name = host[1:].split("]")[0] if host.startswith("[") else host.split(":")[0]
-    name = name.rstrip(".").lower()
-    if "." not in name or name.endswith(LOCAL_SUFFIXES):
-        return True
+    match = re.fullmatch(r"(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9._-]+))(?::[0-9]*)?", host.strip())
+    if not match:
+        return False
+    address, name = match[1], (match[2] or "").lower().removesuffix(".")
+    if address is None:
+        if not name:
+            return False
+        if "." not in name or name.endswith(LOCAL_SUFFIXES):
+            return True
     try:
-        ipaddress.ip_address(name)
+        ipaddress.ip_address(address or name)
     except ValueError:
         return False
     return True
@@ -102,7 +107,8 @@ class AgentHTTPServer:
             def parse_request(self) -> bool:
                 if not super().parse_request():
                     return False
-                if from_website(self.headers.get("Host"), self.headers.get("Origin")):
+                hosts = self.headers.get_all("Host", [])
+                if len(hosts) > 1 or from_website(self.headers.get("Host"), self.headers.get("Origin")):
                     self._json(403, {"error": "requests from websites are not allowed"})
                     return False
                 return True

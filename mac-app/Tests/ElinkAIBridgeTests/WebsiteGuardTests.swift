@@ -14,12 +14,25 @@ final class WebsiteGuardTests: XCTestCase {
             XCTAssertFalse(blocked(host), host)
         }
         XCTAssertFalse(blocked(nil))
-        for host in ["evil.example", "evil.example.:8765", "127.0.0.1.evil.example", "local.evil.example"] {
+        for host in ["evil.example", "evil.example.:8765", "127.0.0.1.evil.example", "local.evil.example", "", ":8765", "mac:80.evil.example",
+                     "mac/evil.example", "[evil.example]", "[::1", "evil.example.."] {
             XCTAssertTrue(blocked(host), host)
         }
-        for origin in ["https://evil.example", "null", "http://127.0.0.1:8765"] {
+        for origin in ["https://evil.example", "null", "", "http://127.0.0.1:8765"] {
             XCTAssertTrue(blocked("127.0.0.1:8765", origin: origin), origin)
         }
+    }
+
+    func testRequestIsJudgedFromItsHeaders() {
+        func parse(_ headers: String) -> HTTPServer.ParseOutcome {
+            HTTPServer.parseRequest(from: Data("POST /v1/event HTTP/1.1\r\n\(headers)\r\n\r\n".utf8))
+        }
+        XCTAssertEqual(parse("Host: mac\r\nHost: evil.example"), .invalid)
+        XCTAssertEqual(parse("Host: mac\r\nContent-Length: 9"), .incomplete)
+        XCTAssertEqual(parse("Host: mac\r\nOrigin:\r\nContent-Length: 9"),
+                       .complete(method: "POST", path: "/v1/event", query: [:],
+                                 headers: ["host": "mac", "origin": "", "content-length": "9"], body: Data()),
+                       "网页请求不等请求体，直接交给服务器拒绝")
     }
 
     func testServerRejectsWebsitesBeforeTheRoute() async throws {

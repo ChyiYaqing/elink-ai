@@ -51,6 +51,10 @@ def test_device_api_and_mode_change():
                 assert error.value.code == 403
             assert service.runtime.mode == "claude"
 
+            with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
+                conn.sendall(b"GET /v1/device HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n")
+                assert b"403" in conn.makefile("rb").readline()
+
             raw = (b"POST /v1/display/refresh HTTP/1.1\r\n"
                    b"Host: localhost\r\nContent-Length: -1\r\n\r\n")
             with socket.create_connection(("127.0.0.1", port), timeout=5) as conn:
@@ -65,7 +69,8 @@ def test_local_names_pass_and_websites_do_not():
     for host in ("127.0.0.1:8766", "192.0.2.5", "[::1]:8766", "localhost:8766", "pi:8766",
                  "Epaper.local.:8766", "pi.lan", None):
         assert not from_website(host, None), host
-    for host in ("evil.example", "evil.example.:8766", "127.0.0.1.evil.example", "local.evil.example"):
+    for host in ("evil.example", "evil.example.:8765", "127.0.0.1.evil.example", "local.evil.example",
+                 "", ":8765", "mac:80.evil.example", "mac/evil.example", "[evil.example]", "[::1", "evil.example.."):
         assert from_website(host, None), host
-    for origin in ("https://evil.example", "null", "http://127.0.0.1:8766"):
+    for origin in ("https://evil.example", "null", "", "http://127.0.0.1:8766"):
         assert from_website("127.0.0.1:8766", origin), origin

@@ -1,4 +1,4 @@
-use std::net::IpAddr;
+use std::net::{Ipv4Addr, Ipv6Addr};
 
 /// Names that only resolve inside a local network.
 const LOCAL_SUFFIXES: [&str; 4] = [".local", ".lan", ".internal", ".home.arpa"];
@@ -14,13 +14,27 @@ pub fn from_website(host: Option<&str>, origin: Option<&str>) -> bool {
 }
 
 fn is_local_name(host: &str) -> bool {
-    let name = match host.strip_prefix('[') {
-        Some(rest) => rest.split(']').next().unwrap_or_default(),
-        None => host.split(':').next().unwrap_or_default(),
+    let (name, port) = match host.strip_prefix('[') {
+        Some(rest) => match rest.split_once(']') {
+            Some((name, port)) if name.parse::<Ipv6Addr>().is_ok() => ("v6", port),
+            _ => return false,
+        },
+        None => host.split_at(host.find(':').unwrap_or(host.len())),
     };
-    let name = name.trim_end_matches('.').to_ascii_lowercase();
+    let port_ok = port.is_empty()
+        || port
+            .strip_prefix(':')
+            .is_some_and(|port| port.bytes().all(|byte| byte.is_ascii_digit()));
+    let name = name.strip_suffix('.').unwrap_or(name).to_ascii_lowercase();
+    let name_ok = !name.is_empty()
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte));
+    if !port_ok || !name_ok {
+        return false;
+    }
     !name.contains('.')
-        || name.parse::<IpAddr>().is_ok()
+        || name.parse::<Ipv4Addr>().is_ok()
         || LOCAL_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
 }
 
@@ -47,10 +61,17 @@ mod tests {
             "evil.example.:8765",
             "127.0.0.1.evil.example",
             "local.evil.example",
+            "",
+            ":8765",
+            "mac:80.evil.example",
+            "mac/evil.example",
+            "[evil.example]",
+            "[::1",
+            "evil.example..",
         ] {
             assert!(from_website(Some(host), None), "{host}");
         }
-        for origin in ["https://evil.example", "null", "http://127.0.0.1:8765"] {
+        for origin in ["https://evil.example", "null", "", "http://127.0.0.1:8765"] {
             assert!(
                 from_website(Some("127.0.0.1:8765"), Some(origin)),
                 "{origin}"

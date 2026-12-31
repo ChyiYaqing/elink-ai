@@ -5,8 +5,8 @@ The host bridge listens on TCP 8765 and the Raspberry Pi agent listens on TCP
 
 Both reject requests that a website could have sent, with `403`: any request
 with an `Origin` header, and any `Host` that is not an IP address, a name without
-dots, or a name ending in `.local`, `.lan`, `.internal` or `.home.arpa`. Signed
-cluster requests between `elink-tui` hosts are exempt.
+dots, or a name ending in `.local`, `.lan`, `.internal` or `.home.arpa`. The
+signed cluster routes between `elink-tui` hosts accept any `Host`.
 
 ## Bridge
 
