@@ -40,6 +40,10 @@ final class LiveActivityTests: XCTestCase {
         let merged = merge([ai("第一步完成"), user("继续"), tool("Bash"), ai("第二步完成"), user("继续"), tool("Read")], messages)
         XCTAssertEqual(attached(merged), [2: ["Bash"]])
         XCTAssertEqual(tail(merged), ["继续", "[Read]"], "还没保存的同一句话不能当成已经保存")
+
+        let again = merge([user("问题"), ai("继续处理"), tool("Edit"), ai("继续处理")], saved((.user, "问题"), (.assistant, "继续处理")))
+        XCTAssertEqual(attached(again), [1: ["Edit"]])
+        XCTAssertEqual(tail(again), ["继续处理"], "分不清时保留较新的一条")
     }
 
     func testLongTextMatchesByItsBeginning() {
@@ -56,6 +60,12 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(attached(skipped), [1: ["Bash"]])
         let reworded = merge([user("问题"), ai("原样回答"), user("新问题")], messages)
         XCTAssertEqual(tail(reworded), ["新问题"], "正文整理得不一样时按顺序对应，不重复显示")
+
+        let parts = merge([user("问题"), ai("第一段"), ai("第二段"), tool("Bash")], saved((.user, "问题"), (.assistant, "第一段第二段")))
+        XCTAssertEqual(tail(parts), [], "归档把几段拼成一条，不重复显示")
+        XCTAssertEqual(attached(parts), [1: ["Bash"]])
+        let early = merge([tool("Lost"), ai("没有保存的旧消息"), tool("Read"), user("问题")], saved((.user, "更早"), (.user, "问题")))
+        XCTAssertEqual(attached(early), [0: ["Read"]], "找不到归属的旧调用不乱挂")
 
         let unrelated = merge([tool("Read"), user("别的问题"), ai("别的回答")], messages)
         XCTAssertTrue(unrelated.separated)
@@ -74,21 +84,25 @@ final class LiveActivityTests: XCTestCase {
         items = LiveActivity.extend(items, with: [tool("B"), ai("写完了"), tool("C")])
         XCTAssertEqual(items.map(\.entry.text), ["问题", "A", "B", "写完了", "C"], "移出窗口的内容还在，变长的最后一条更新")
         XCTAssertEqual(items.map(\.id), [0, 1, 2, 3, 4])
+        items = LiveActivity.extend(items, with: [tool("C"), tool("E"), tool("F")])
+        XCTAssertEqual(items.map(\.entry.text), ["问题", "A", "B", "写完了", "C", "E", "F"], "只重叠一条也接得上")
+        let repeated = TranscriptEntry(id: "other", role: .tool, title: "F", text: "F")
+        XCTAssertEqual(LiveActivity.extend(items, with: [repeated, tool("G")]).map(\.entry.text), ["F", "G"], "摘要相同但不是同一次调用")
         items = LiveActivity.extend(items, with: [user("全新"), tool("D")])
         XCTAssertEqual(items.map(\.entry.text), ["全新", "D"], "接不上时不拼在一起")
-        XCTAssertEqual(items.first?.id, 5)
+        XCTAssertEqual(items.first?.id, 7)
     }
 
     func testUpdateOnlyRecomputesWhenContentChanges() {
         var session = AgentSession(id: "one", kind: .claude, title: "", snippet: "", model: "", lastModified: Date())
         session.transcript = [user("问题"), tool("Read")]
-        let messages = saved((.user, "问题"))
+        let detail = HistoryWorkspaceModel.Detail(messages: saved((.user, "问题")), excerpts: [:])
         let activity = LiveActivity()
-        XCTAssertEqual(attached(activity.update(session, messages: messages)), [0: ["Read"]])
+        XCTAssertEqual(attached(activity.update(session, detail: detail.id, messages: detail.messages[...])), [0: ["Read"]])
         let version = activity.version
-        _ = activity.update(session, messages: messages)
+        _ = activity.update(session, detail: detail.id, messages: detail.messages[...])
         XCTAssertEqual(activity.version, version)
-        XCTAssertEqual(activity.update(nil, messages: messages), .init())
+        XCTAssertEqual(activity.update(nil, detail: detail.id, messages: detail.messages[...]), .init())
         XCTAssertGreaterThan(activity.version, version)
     }
 

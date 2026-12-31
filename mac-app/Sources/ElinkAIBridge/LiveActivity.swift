@@ -32,31 +32,40 @@ final class LiveActivity {
 
     /// 日志窗口只有几十条，打开期间累积下来，正在看的工具调用不会消失
     private static let limit = 200
-    private static let searchDepth = 120
+    /// 比累积的条数多，窗口里的消息都能找到对应的位置
+    private static let searchDepth = 400
     private var session: String?
     private var transcript: [TranscriptEntry] = []
     private var items: [Item] = []
-    private var messages: [HistoryMessage] = []
+    private var source: (detail: UUID?, count: Int) = (nil, 0)
     private(set) var merged = Merged()
     /// 内容每变一次加一
     private(set) var version = 0
 
-    func update(_ live: AgentSession?, messages: [HistoryMessage]) -> Merged {
-        guard live?.id != session || live?.transcript ?? [] != transcript || messages != self.messages else { return merged }
+    /// 每次重绘都会调用，内容没变就直接返回。`detail` 标明消息来自哪一次读取，免得逐条比较正文。
+    func update(_ live: AgentSession?, detail: UUID?, messages: ArraySlice<HistoryWorkspaceModel.Message>) -> Merged {
+        guard live?.id != session || live?.transcript ?? [] != transcript || source != (detail, messages.count) else { return merged }
         if live?.id != session { items = [] }
         items = Self.extend(items, with: live?.transcript ?? [])
-        (session, transcript, self.messages) = (live?.id, live?.transcript ?? [], messages)
-        merged = live == nil ? Merged() : Self.merge(items, into: messages)
+        (session, transcript, source) = (live?.id, live?.transcript ?? [], (detail, messages.count))
+        merged = live == nil ? Merged() : Self.merge(items, into: messages.map(\.message))
         version += 1
         return merged
     }
 
     static func extend(_ items: [Item], with transcript: [TranscriptEntry]) -> [Item] {
-        func same(_ a: TranscriptEntry, _ b: TranscriptEntry) -> Bool { a.role == b.role && a.title == b.title && a.text == b.text }
+        func same(_ a: TranscriptEntry, _ b: TranscriptEntry) -> Bool {
+            guard a.role == b.role, a.title == b.title, a.text == b.text else { return false }
+            // 工具调用大多有自己的编号，摘要相同也可能是两次调用；没有编号的由扫描器按位置编，不能比
+            return a.role != .tool || a.id == b.id || a.id.contains("|tool|") || b.id.contains("|tool|")
+        }
         // 窗口只会往后移，找到新内容的开头在旧内容里的位置；最后一条可能还在变长，不比
         let start = items.indices.first { index in
             let kept = items[index...].dropLast()
             return !kept.isEmpty && kept.count <= transcript.count && zip(kept, transcript).allSatisfy { same($0.entry, $1) }
+        } ?? items.indices.last { index in
+            // 两次读取之间推进得很快，只剩一条重叠
+            transcript.first.map { same(items[index].entry, $0) } == true && index == items.count - 1
         } ?? items.endIndex
         let base = start < items.endIndex ? items[start].id : (items.last?.id ?? -1) + 1
         // 接不上就整段换掉，旧内容和新内容之间可能缺了一截
@@ -71,6 +80,8 @@ final class LiveActivity {
         let matched = Dictionary(uniqueKeysWithValues: pairs.map { (spoken[$0.0], $0.1) })
         let lastMatch = pairs.last.map { spoken[$0.0] }
         result.separated = pairs.isEmpty && !spoken.isEmpty && !messages.isEmpty
+        // 更早的消息没对上时，它们之前的工具调用也找不到归属
+        let unplaced = pairs.first.flatMap { first in first.0 > 0 ? spoken[first.0 - 1] : nil } ?? -1
         // 对上的第一条之前的工具调用，属于它前面那条消息
         var position = pairs.first.map { $0.1 - 1 } ?? messages.count - 1
 
@@ -81,6 +92,9 @@ final class LiveActivity {
             if entry.role != .tool {
                 // 夹在已保存的消息之间却没有保存的，是归档时有意略过的内容
                 if let lastMatch, index < lastMatch { continue }
+                // 一条回复分成几段时，归档会拼成一条
+                if index > 0, items[index - 1].entry.role == entry.role, messages.indices.contains(position),
+                   messages[position].role.rawValue == entry.role.rawValue, messages[position].text.contains(spokenText(entry)) { continue }
                 // 归档里已经有更新的消息，只是正文整理得不一样，按顺序对应
                 if position + 1 < messages.count, messages[position + 1].role.rawValue == entry.role.rawValue {
                     position += 1
@@ -90,7 +104,7 @@ final class LiveActivity {
                 result.tail.append(.message(item))
             } else if position < messages.count, !(result.separated || messages.isEmpty) {
                 // 第一条消息之前的调用没有地方可挂
-                if position >= 0 { result.attached[messages[position].seq, default: []].append(item) }
+                if position >= 0, index > unplaced { result.attached[messages[position].seq, default: []].append(item) }
             } else if case let .tools(group)? = result.tail.last {
                 result.tail[result.tail.count - 1] = .tools(group + [item])
             } else {
@@ -100,15 +114,29 @@ final class LiveActivity {
         return result
     }
 
+    /// 实时内容过长时只留开头，后面加省略号
+    private static func isCut(_ text: String) -> Bool { text.count > 600 && text.hasSuffix("…") }
+
+    private static func spokenText(_ entry: TranscriptEntry) -> String {
+        let text = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isCut(text) ? String(text.dropLast()) : text
+    }
+
+    static func matches(_ entry: TranscriptEntry, _ body: String) -> Bool {
+        let body = body.trimmingCharacters(in: .whitespacesAndNewlines)
+        let text = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return isCut(text) ? body.hasPrefix(text.dropLast()) : body == text
+    }
+
     /// 最长公共子序列：同样的短句出现多次时，靠前后文决定对上哪一条。返回两边的下标，从旧到新。
+    /// 分不清时让较新的实时消息落空：多显示一条好过漏掉还没保存的新消息。
     private static func align(_ live: [TranscriptEntry], _ messages: [HistoryMessage]) -> [(Int, Int)] {
         let offset = max(0, messages.count - searchDepth)
         let saved = messages[offset...].map { ($0.role.rawValue, $0.text.trimmingCharacters(in: .whitespacesAndNewlines)) }
         guard !live.isEmpty, !saved.isEmpty else { return [] }
         let same = live.map { entry -> [Bool] in
-            let text = entry.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            // 实时内容过长时只留开头，后面加省略号
-            let head = text.count > 600 && text.hasSuffix("…") ? String(text.dropLast()) : nil
+            let text = spokenText(entry)
+            let head = isCut(entry.text.trimmingCharacters(in: .whitespacesAndNewlines)) ? text : nil
             return saved.map { role, body in role == entry.role.rawValue && (head.map(body.hasPrefix) ?? (body == text)) }
         }
         var length = Array(repeating: Array(repeating: 0, count: saved.count + 1), count: live.count + 1)
@@ -120,10 +148,12 @@ final class LiveActivity {
         var pairs: [(Int, Int)] = []
         var (i, j) = (live.count, saved.count)
         while i > 0, j > 0 {
-            if same[i - 1][j - 1] {
+            if length[i - 1][j] == length[i][j] {
+                i -= 1
+            } else if same[i - 1][j - 1] {
                 pairs.append((i - 1, offset + j - 1))
                 (i, j) = (i - 1, j - 1)
-            } else if length[i - 1][j] >= length[i][j - 1] { i -= 1 } else { j -= 1 }
+            } else { j -= 1 }
         }
         return pairs.reversed()
     }

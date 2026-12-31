@@ -263,10 +263,10 @@ struct SessionsWorkspaceView: View {
 
     // MARK: - 右侧
 
-    /// 近期会话已保存的完整对话。读不出来时仍显示日志里最近的一段。
+    /// 近期会话已保存的完整对话。读不出来时仍显示日志里最近的一段，除非正在续聊。
     private func savedConversation(_ current: Current) -> AnyView? {
         guard let live = current.session, let saved = history.selectedSession, saved.key == current.key,
-              !history.detailFailed else { return nil }
+              !history.detailFailed || turn != nil else { return nil }
         return AnyView(conversationBody(saved, live: live).id(saved.key))
     }
 

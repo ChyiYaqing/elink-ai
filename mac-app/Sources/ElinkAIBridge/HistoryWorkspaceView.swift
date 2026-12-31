@@ -62,8 +62,7 @@ extension SessionsWorkspaceView {
     /// 正文和输入框。`live` 是同一个会话的实时内容，会话还在近期列表里时才有。
     func conversationBody(_ session: HistorySession, live: AgentSession? = nil) -> some View {
         let messages = visibleMessages(for: session.key)
-        // 这一轮由 App 发出时，正在生成的内容由下面的流式视图显示
-        let merged = activity.update(turn?.running == true ? nil : live, messages: messages.map(\.message))
+        let merged = activity.update(live, detail: history.detail?.id, messages: messages)
         let version = activity.version
         // 要赶在新内容排版之前记下是不是停在末尾
         let _ = scrollPosition.willShow(version, in: live == nil || messages.isEmpty ? nil : session.key)
@@ -96,7 +95,7 @@ extension SessionsWorkspaceView {
                                     .onAppear { scrollPosition.builtRows.insert(row.id) }
                                     .onDisappear { scrollPosition.builtRows.remove(row.id) }
                             }
-                            liveTail(merged, busy: live?.isBusy == true, provider: session.key.provider)
+                            liveTail(merged, busy: live?.isBusy == true, session: session)
                             if let turn { pendingRows(turn, session: session).id(Self.pendingAnchor) }
                             Color.clear.frame(height: 1).id(Self.endAnchor)
                         }
@@ -162,13 +161,9 @@ extension SessionsWorkspaceView {
 
     /// 还没保存的最新内容
     @ViewBuilder
-    private func liveTail(_ merged: LiveActivity.Merged, busy: Bool, provider: HistoryProvider) -> some View {
-        // 刚在 App 里发出的一轮还没保存时，下面已经显示了这两条
-        let shown = turn.map { [$0.prompt, $0.answer] } ?? []
-        let tail = merged.tail.filter { chunk in
-            guard case let .message(item) = chunk else { return true }
-            return !shown.contains(item.entry.text)
-        }
+    private func liveTail(_ merged: LiveActivity.Merged, busy: Bool, session: HistorySession) -> some View {
+        let provider = session.key.provider
+        let tail = unshown(merged.tail, session: session)
         if merged.separated, !tail.isEmpty {
             HStack(spacing: 8) {
                 PanelDivider(theme: theme)
@@ -191,6 +186,22 @@ extension SessionsWorkspaceView {
         }
     }
 
+    /// 去掉下面流式视图已经显示的内容
+    private func unshown(_ tail: [LiveActivity.Chunk], session: HistorySession) -> [LiveActivity.Chunk] {
+        guard let turn, turn.target == nil || turn.target == session.key else { return tail }
+        if turn.running { return [] }
+        let pending = pendingMessages(turn, session: session)
+        var shown: [(TranscriptEntry.Role, String)] = (pending.user ? [(.user, turn.prompt)] : [])
+            + (pending.assistant ? [(.assistant, turn.answer)] : [])
+        return tail.filter { chunk in
+            guard case let .message(item) = chunk, let index = shown.firstIndex(where: {
+                $0.0 == item.entry.role && LiveActivity.matches(item.entry, $0.1)
+            }) else { return true }
+            shown.remove(at: index)
+            return false
+        }
+    }
+
     func visibleMessages(for key: HistoryKey) -> ArraySlice<HistoryWorkspaceModel.Message> {
         let messages = history.detail?.messages ?? []
         // 周期归档可能先看到这一轮仍在生成的正文。发送中的消息只由流式视图显示。
@@ -200,19 +211,26 @@ extension SessionsWorkspaceView {
         return messages[...]
     }
 
-    @ViewBuilder
-    func pendingRows(_ turn: HistoryChatCoordinator.Turn, session: HistorySession) -> some View {
+    /// 这一轮的提问和回答是否还要由流式视图显示
+    private func pendingMessages(_ turn: HistoryChatCoordinator.Turn, session: HistorySession) -> (user: Bool, assistant: Bool) {
         let stored = turn.target == session.key && turn.archiveCount > 0
             && (history.detail?.messages.count ?? 0) >= turn.archiveCount
         let persisted = !turn.running && turn.target == session.key
             ? history.detail?.messages.dropFirst(turn.baseline ?? Int.max) : nil
         let recordedUser = persisted?.contains { $0.message.role == .user } == true
         let recordedAssistant = persisted?.contains { $0.message.role == .assistant } == true
-        if (!stored || !turn.archivedUser) && !recordedUser {
+        return ((!stored || !turn.archivedUser) && !recordedUser,
+                !turn.answer.isEmpty && (!stored || !turn.archivedAssistant) && !recordedAssistant)
+    }
+
+    @ViewBuilder
+    func pendingRows(_ turn: HistoryChatCoordinator.Turn, session: HistorySession) -> some View {
+        let pending = pendingMessages(turn, session: session)
+        if pending.user {
             ConversationMessageRow(label: tr("你", "You"), color: theme.textPrimary, isUser: true,
                                    theme: theme, content: Text(String(turn.prompt.prefix(1_500))), sentAt: turn.sentAt)
         }
-        if !turn.answer.isEmpty && (!stored || !turn.archivedAssistant) && !recordedAssistant {
+        if pending.assistant {
             let provider = turn.target?.provider ?? session.key.provider
             HistoryMarkdownMessage(provider: provider, label: providerName(provider),
                                    sentAt: turn.answerSentAt, bodyText: turn.answer, keyword: "", theme: theme)
@@ -286,6 +304,7 @@ extension SessionsWorkspaceView {
         // 换会话时 jump 会先清空，旧的跳转也要停
         let request = scrollPosition.cancelReveal()
         guard let jump else { return }
+        scrollPosition.followsContent = false
         // 等这一轮布局接收消息标识再滚动，避免查询刚完成时找不到目标。
         DispatchQueue.main.async {
             guard history.jump == jump, scrollPosition.revealRequest == request else { return }
