@@ -23,17 +23,26 @@ final class CodexTurn {
 
     // 部分模型没有 phase。增量完成事件和结束快照必须采用相同的取值规则。
     private struct Answer {
-        var text: String?
+        private var messages: [String: String] = [:]
+        private var lastID: String?
         private var explicit = false
+        var text: String? { lastID.flatMap { messages[$0] } }
 
         mutating func record(_ item: Object) throws {
             guard item["type"] as? String == "agentMessage" else { return }
             if let phase = item["phase"] as? String, ["commentary", "partial_answer"].contains(phase) { return }
-            guard !explicit, let value = item["text"] as? String,
+            guard !explicit, let id = item["id"] as? String, !id.isEmpty, messages[id] == nil,
+                  let value = item["text"] as? String,
                   item["phase"] == nil || item["phase"] is NSNull || item["phase"] as? String == "final_answer"
             else { throw HarnessFailure.malformed }
             explicit = item["phase"] as? String == "final_answer"
-            text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+            lastID = id
+            messages[id] = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+
+        func agrees(with summary: Answer) -> Bool {
+            (summary.lastID == nil || summary.lastID == lastID)
+                && summary.messages.allSatisfy { messages[$0.key] == $0.value }
         }
     }
 
@@ -141,7 +150,7 @@ final class CodexTurn {
                 guard let items = raw as? [Object] else { throw HarnessFailure.malformed }
                 var summary = Answer()
                 for item in items { try summary.record(item) }
-                if let text = summary.text, text != answer.text { throw HarnessFailure.rejected }
+                guard answer.agrees(with: summary) else { throw HarnessFailure.rejected }
             }
             ended = true
             try pipe.fileHandleForWriting.close()

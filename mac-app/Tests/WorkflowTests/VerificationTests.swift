@@ -3,6 +3,41 @@ import WorkflowProtocol
 @testable import ElinkWorkflowService
 
 final class VerificationTests: XCTestCase {
+    func testImportedUnittestAndLoadTestsProtectTheDefiningModule() throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["."],
+                                agents: f.card.agents, planner: f.card.planner, reviewer: f.card.reviewer)
+        try Data(Fixture.test.utf8).write(to: f.repo.appendingPathComponent("pricing_cases.py"))
+        for entry in ["from pricing_cases import Goal\n", """
+            def load_tests(loader, tests, pattern):
+                from pricing_cases import Goal
+                return loader.loadTestsFromTestCase(Goal)
+            """] {
+            try Data(entry.utf8).write(to: f.repo.appendingPathComponent("test_goal.py"))
+            try f.git(["add", "."])
+            try f.git(["commit", "-qm", "indirect test entry"])
+            let git = GitWorkspace(root: f.root, run: WorkflowRun(card), execution: f.execution)
+            let base = try git.target()
+            try git.prepare(base: base)
+            let verifier = HostVerifier(workspace: git)
+            let red = try verifier.verify(base, plan: Fixture.plan)
+            XCTAssertEqual(red.failed, ["0/pricing_cases.Goal.test_value"])
+            XCTAssertEqual(red.pythonSources, ["pricing_cases.py"])
+            func check(_ file: String, _ body: String) throws -> Bool {
+                let oid = try git.withTree(base) { tree in
+                    try Data(body.utf8).write(to: tree.appendingPathComponent(file))
+                    return try git.archive(tree, parent: base, id: UUID())
+                }
+                _ = try git.reviewDiff(base, oid, plan: Fixture.plan, baseline: red)
+                return try verifier.verify(oid, plan: Fixture.plan, changedFrom: base).covers(red)
+            }
+            let changed = Fixture.test.replacingOccurrences(of: "value, 1", with: "value, 0")
+            XCTAssertThrowsError(try check("pricing_cases.py", changed))
+            XCTAssertTrue(try check("task.py", "value = 1\n"))
+        }
+    }
+
     func testGeneratedRegressionCannotBeShadowedByPackage() throws {
         let f = try Fixture()
         try f.requireSandbox()
@@ -63,8 +98,8 @@ final class VerificationTests: XCTestCase {
         try Data(xml.utf8).write(to: report)
         let evidence = try HostVerifier.evidence(for: check, output: output, report: report)
         XCTAssertEqual(evidence.failed, ["lib.qa.test_sub.Goal.test_value"])
-        XCTAssertEqual(evidence.pytestSources, ["lib/qa/test_sub.py"])
-        let moved = Evidence(passed: evidence.failed, pytestSources: ["lib/qa.test_sub.py"])
+        XCTAssertEqual(evidence.pythonSources, ["lib/qa/test_sub.py"])
+        let moved = Evidence(passed: evidence.failed, pythonSources: ["lib/qa.test_sub.py"])
         XCTAssertFalse(moved.covers(evidence))
         try Data(xml.replacingOccurrences(of: "lib.", with: "other.").utf8).write(to: report)
         XCTAssertThrowsError(try HostVerifier.evidence(for: check, output: output, report: report))
@@ -97,6 +132,17 @@ final class VerificationTests: XCTestCase {
         XCTAssertThrowsError(try inspect(line.replacingOccurrences(of: "testValue", with: "other")))
         try Data(xml.replacingOccurrences(of: "failures=\"3\"", with: "failures=\"2\"").utf8).write(to: testing)
         XCTAssertThrowsError(try inspect(line))
+        // 目标已通过，另一用例失败。候选需退回重试，该报告不能作为目标失败的基线。
+        let regression = xml.replacingOccurrences(of: "failures=\"3\"", with: "failures=\"2\"")
+            .replacingOccurrences(of: #"<failure message="Expectation failed: value"/>"#, with: "")
+        try Data(regression.utf8).write(to: testing)
+        let log = line.replacingOccurrences(of: "✘ Test \"value", with: "✔ Test \"value")
+            .replacingOccurrences(of: "failed after 0.001 seconds with 1 issue.", with: "passed after 0.001 seconds.")
+        XCTAssertThrowsError(try inspect(log))
+        let output = Execution.Output(code: 1, data: Data(log.utf8), diagnostic: "")
+        let evidence = try HostVerifier.evidence(for: check, output: output, report: report, isBaseline: false)
+        XCTAssertEqual(evidence.passed, ["Cases.Goal.testValue()"])
+        XCTAssertEqual(evidence.failed, ["Cases.Goal.testRange(_:)"])
     }
 
     func testSwiftPMProtectsTestTargetSourcesInCustomDirectory() throws {
@@ -264,6 +310,8 @@ final class VerificationTests: XCTestCase {
         try f.requireSandbox()
         try Data("raise RuntimeError('project cannot supply the pytest runner')".utf8)
             .write(to: f.repo.appendingPathComponent("pytest.py"))
+        try Data(Fixture.test.utf8).write(to: f.repo.appendingPathComponent("pricing_cases.py"))
+        try Data("from pricing_cases import Goal\n".utf8).write(to: f.repo.appendingPathComponent("test_goal.py"))
         try f.git(["add", "."])
         try f.git(["commit", "-qm", "shadow"])
         let base = try f.git(["rev-parse", "HEAD"])
@@ -279,6 +327,7 @@ final class VerificationTests: XCTestCase {
             throw XCTSkip(error.message)
         }
         XCTAssertEqual(red.failed, ["0/test_goal.Goal.test_value"])
+        XCTAssertEqual(red.pythonSources, ["pricing_cases.py", "test_goal.py"])
         let oid = try git.withTree(base) { tree in
             try Data("value = 1\n".utf8).write(to: tree.appendingPathComponent("task.py"))
             return try git.archive(tree, parent: base, id: UUID())

@@ -110,9 +110,15 @@ final class CodexTurnTests: XCTestCase {
                 #""items":[{"id":"m","type":"agentMessage","phase":"final_answer","text":"different"}]"#)
             let implicit = answer.replacingOccurrences(of: #","phase":"final_answer""#, with: "")
             let unphased = answer.replacingOccurrences(of: #""final_answer""#, with: "null")
+            let conflicting = unphased.replacingOccurrences(of: "OK", with: "REJECT")
+            let earlier = conflicting.replacingOccurrences(of: #""id":"m""#, with: #""id":"first""#)
+            XCTAssertEqual(try run([earlier, implicit, end]).text, "OK")
             let otherText = mismatch.replacingOccurrences(of: #""phase":"final_answer""#, with: #""phase":null"#)
-            XCTAssertEqual(try run([implicit, otherText.replacingOccurrences(of: "different", with: "OK")]).text, "OK")
+            let matching = otherText.replacingOccurrences(of: "different", with: "OK")
+            XCTAssertEqual(try run([implicit, matching]).text, "OK")
             for rows in [[answer], [progress, end], [answer, answer, end], [answer, mismatch],
+                         [conflicting, unphased, end], [conflicting, implicit, end], [conflicting, answer, end],
+                         [implicit, matching.replacingOccurrences(of: #""id":"m""#, with: #""id":"other""#)],
                          [implicit, otherText], [unphased, otherText], [answer, otherText],
                          [implicit, otherText.replacingOccurrences(of: #""phase":null,"#, with: "")],
                          [answer, end, end], [other, end], [answer, failed],

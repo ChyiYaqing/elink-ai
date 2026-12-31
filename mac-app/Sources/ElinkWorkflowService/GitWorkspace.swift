@@ -223,7 +223,7 @@ struct GitWorkspace {
         let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-z"]
         let stats = try git(args + ["--numstat", base, head])
         let added = try git(args + ["--name-only", "--diff-filter=A", base, head]).split(separator: "\0")
-        let pytestSources = Set((baseline.pytestSources ?? []).map { $0.lowercased() })
+        let pythonSources = Set((baseline.pythonSources ?? []).map { $0.lowercased() })
         var modified: Set<String> = []
         for row in stats.split(separator: "\0") {
             let fields = row.split(separator: "\t", maxSplits: 2)
@@ -239,7 +239,7 @@ struct GitWorkspace {
             let entry = ["package.swift", "package.resolved", "pyproject.toml", "pytest.ini", "conftest.py",
                          "setup.cfg", "tox.ini", "sitecustomize.py", "usercustomize.py", "agents.md",
                          ".gitattributes", ".gitignore", "claude.md", "gemini.md"]
-            if plan.protects(String(path)) || pytestSources.contains(path.lowercased()) || entry.contains(String(name))
+            if plan.protects(String(path)) || pythonSources.contains(path.lowercased()) || entry.contains(String(name))
                 || (name.hasPrefix("package@") && name.hasSuffix(".swift"))
                 || parts.contains(where: { [".github", ".codex", ".claude", ".grok", ".agents"].contains($0) })
                 || (test && !added.contains(path)) {

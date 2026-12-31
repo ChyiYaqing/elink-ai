@@ -63,8 +63,8 @@ struct CheckPlan: Codable, Equatable {
 struct Evidence: Codable, Equatable {
     var passed: [String] = []
     var failed: [String] = []
-    // pytest 的目录选择器可以通过项目配置发现任意命名的测试。冻结实际运行的相对路径。
-    var pytestSources: [String]?
+    // 冻结测试入口和实际定义测试的模块，覆盖自定义收集、转导入和继承。
+    var pythonSources: [String]?
     var description: String {
         let count = "\(passed.count)/\(failed.count + passed.count)"
         return failed.isEmpty ? count + " 通过" : count + " · " + failed.prefix(5).joined(separator: ", ")
@@ -72,7 +72,7 @@ struct Evidence: Codable, Equatable {
 
     func covers(_ baseline: Evidence) -> Bool {
         failed.isEmpty && !passed.isEmpty && Set(baseline.passed + baseline.failed).isSubset(of: Set(passed))
-            && Set(baseline.pytestSources ?? []).isSubset(of: Set(pytestSources ?? []))
+            && Set(baseline.pythonSources ?? []).isSubset(of: Set(pythonSources ?? []))
     }
 }
 
@@ -141,22 +141,41 @@ struct HostVerifier {
         var result = Evidence()
         for (index, check) in plan.checks.enumerated() {
             let evidence = try workspace.withTree(oid) { tree in
-                try run(check, in: tree, regression: plan.regression, changed: changed)
+                try run(check, in: tree, regression: plan.regression, changed: changed, isBaseline: base == nil)
             }
             result.passed += evidence.passed.map { "\(index)/" + $0 }
             result.failed += evidence.failed.map { "\(index)/" + $0 }
-            if let files = evidence.pytestSources { result.pytestSources = (result.pytestSources ?? []) + files }
+            if let files = evidence.pythonSources { result.pythonSources = (result.pythonSources ?? []) + files }
         }
         return result
     }
 
-    private func run(_ check: CheckPlan.Check, in tree: URL, regression: String?, changed: [String]) throws -> Evidence {
+    private static let pythonCollector = """
+        import inspect, json, os, sys
+        root, manifest = sys.argv.pop(1), sys.argv.pop(1)
+        sources = set()
+        def record(obj):
+            path = inspect.getsourcefile(inspect.unwrap(obj))
+            if not path or not os.path.isfile(path):
+                raise RuntimeError("unknown test source")
+            sources.add(os.path.relpath(os.path.realpath(path), root))
+
+        def finish(status):
+            with open(manifest, "x", encoding="utf-8") as file:
+                json.dump(sorted(sources), file)
+            sys.exit(status)
+
+        """
+
+    private func run(_ check: CheckPlan.Check, in tree: URL, regression: String?, changed: [String],
+                     isBaseline: Bool) throws -> Evidence {
         let directory = tree.appendingPathComponent(check.directory).standardizedFileURL
         guard directory.resolvingSymlinksInPath().path == directory.path,
               FileManager.default.fileExists(atPath: directory.path) else { throw WorkflowError("测试目录不可用") }
         let home = try workspace.root.directory("checks/" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: home) }
         let report = home.appendingPathComponent(check.tool == .unittest ? "cases.txt" : "cases.xml")
+        let manifest = home.appendingPathComponent("sources.json")
         let binary: String
         let args: [String]
         var env = Sandbox.environment(home: home)
@@ -171,16 +190,24 @@ struct HostVerifier {
             binary = try developerTool("python3")
             input = try encoded(changed.map { tree.appendingPathComponent($0).path })
             // 按父用例统计 subTest。仅将明确起源于本次改动的计算异常视作候选失败。
-            args = ["-I", "-B", "-c", """
-                import importlib.util, json, os, sys, unittest
+            args = ["-I", "-B", "-c", Self.pythonCollector + """
+                import importlib.util, unittest
                 changed = {os.path.realpath(path) for path in json.load(sys.stdin)}
                 class Result(unittest.TextTestResult):
+                    def startTest(self, test):
+                        record(type(test))
+                        record(getattr(test, test._testMethodName))
+                        super().startTest(test)
+
+                    def addFailure(self, test, err):
+                        if not any(case is test for case, _ in self.failures):
+                            super().addFailure(test, err)
+
                     def addSubTest(self, test, subtest, err):
                         if err is None:
                             return
                         if issubclass(err[0], test.failureException):
-                            if not any(case is test for case, _ in self.failures):
-                                self.addFailure(test, err)
+                            self.addFailure(test, err)
                         else:
                             self.addError(test, err)
 
@@ -201,12 +228,22 @@ struct HostVerifier {
                         raise ImportError("generated unittest is shadowed")
                 with open(sys.argv.pop(1), "x", encoding="utf-8") as report:
                     runner = unittest.TextTestRunner(stream=report, verbosity=2, descriptions=False, resultclass=Result)
-                    unittest.main(module=None, testRunner=runner)
-                """, generated == nil ? "module" : "generated", report.path, check.selector]
+                    program = unittest.main(module=None, testRunner=runner, exit=False)
+                finish(not program.result.wasSuccessful())
+                """, tree.physicalPath, manifest.path, generated == nil ? "module" : "generated", report.path, check.selector]
         case .pytest:
             binary = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3")
                 ? "/opt/homebrew/bin/python3" : try developerTool("python3")
-            args = ["-I", "-B", "-m", "pytest", "-p", "no:cacheprovider", "-o", "addopts=",
+            args = ["-I", "-B", "-c", Self.pythonCollector + """
+                import pytest
+                class Sources:
+                    def pytest_collection_finish(self, session):
+                        for item in session.items:
+                            record(item.obj)
+                            if item.cls is not None:
+                                record(item.cls)
+                finish(pytest.main(sys.argv[1:], plugins=[Sources()]))
+                """, tree.physicalPath, manifest.path, "-p", "no:cacheprovider", "-o", "addopts=",
                     "-o", "pythonpath=. src elink-agent/src", "-o", "console_output_style=classic",
                     "-v", "--color=no", "--junitxml", report.path, check.selector]
         case .swiftTest:
@@ -220,12 +257,20 @@ struct HostVerifier {
         let prefix = Sandbox.arguments(worktree: tree, home: home, binary: binary, role: nil)
         let output = try workspace.execution.run(Sandbox.path, prefix + args, in: directory,
                                                  environment: env, input: input, timeout: 600)
-        return try Self.evidence(for: check, output: output, report: report, directory: directory)
+        var evidence = try Self.evidence(for: check, output: output, report: report, directory: directory, isBaseline: isBaseline)
+        if check.tool != .swiftTest {
+            guard let files = try? JSONDecoder().decode([String].self, from: Self.read(manifest)),
+                  !files.isEmpty, files.allSatisfy(GitWorkspace.allowedPath) else {
+                throw WorkflowError("无法核对工作树中的 Python 测试源文件")
+            }
+            evidence.pythonSources = Set(files + (evidence.pythonSources ?? [])).sorted()
+        }
+        return evidence
     }
 
     static func evidence(for check: CheckPlan.Check, output: Execution.Output, report: URL,
-                         directory: URL? = nil) throws -> Evidence {
-        if check.tool == .pytest, output.diagnostic.contains("No module named pytest") {
+                         directory: URL? = nil, isBaseline: Bool = true) throws -> Evidence {
+        if check.tool == .pytest, output.diagnostic.contains("No module named 'pytest'") {
             throw WorkflowError("宿主 Python 缺少 pytest，无法执行验收")
         }
         var evidence: Evidence
@@ -243,7 +288,7 @@ struct HostVerifier {
                 if cwd != root { prefix = cwd.dropFirst(root.count + 1).replacingOccurrences(of: "/", with: ".") + "." }
             }
             let files = try confirm(evidence, in: output.text, tool: .pytest, prefix: prefix)
-            evidence.pytestSources = files.map { check.directory == "." ? $0 : check.directory + "/" + $0 }
+            evidence.pythonSources = files.map { check.directory == "." ? $0 : check.directory + "/" + $0 }
         case .swiftTest:
             evidence = try Report.parse(read(report), tool: .swiftTest)
             let testing = report.deletingLastPathComponent().appendingPathComponent("cases-swift-testing.xml")
@@ -261,7 +306,7 @@ struct HostVerifier {
         }
         guard (1...5000).contains(cases.count), Set(cases).count == cases.count,
               Set(target.map(method)).count == 1,
-              evidence.failed.isEmpty || !Set(target).isDisjoint(with: evidence.failed),
+              !isBaseline || evidence.failed.isEmpty || !Set(target).isDisjoint(with: evidence.failed),
               output.code == (evidence.failed.isEmpty ? 0 : 1) else {
             throw WorkflowError("没有命中预期用例，或报告与退出状态不符")
         }

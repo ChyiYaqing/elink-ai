@@ -4,6 +4,33 @@ import WorkflowProtocol
 @testable import ElinkWorkflowService
 
 final class EngineTests: XCTestCase {
+    func testCandidateThatRegressesAPassingCaseCanRetry() async throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let test = Fixture.test + """
+
+            def test_guard(self):
+                import task
+                self.assertFalse(getattr(task, "regression", False))
+        """
+        try Data(test.utf8).write(to: f.repo.appendingPathComponent("test_goal.py"))
+        try f.git(["commit", "-qam", "preserve existing behavior"])
+        var card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["task.py"],
+                                agents: [Seat(.codex)], planner: f.card.planner, reviewer: f.card.reviewer)
+        card.rounds = 2
+        card.authorizeModels = true
+        let harness = FakeHarness()
+        harness.firstSource = "value = 1\nregression = True\n"
+        let engine = try WorkflowEngine(root: f.root.appendingPathComponent("service"), harness: harness)
+        let id = try await engine.accept(UUID(), .enqueue(card))
+        let run = try await waitFor(id, engine, until: [.blocked, .ready, .exhausted])
+        XCTAssertEqual(run.phase, .ready, run.detail)
+        XCTAssertEqual(harness.events.filter { $0 == .implement }.count, 2)
+        XCTAssertEqual(run.attempts.map(\.passed), [false, true])
+        XCTAssertTrue(run.attempts.first?.summary.contains("test_guard") == true)
+        XCTAssertEqual(try f.git(["status", "--porcelain"]), "")
+    }
+
     func testInvalidatedDependencyCannotBeQueuedOrWaitForever() async throws {
         for phase in [WorkflowPhase.cancelled, .exhausted] {
             let f = try Fixture()
@@ -27,9 +54,17 @@ final class EngineTests: XCTestCase {
     }
 
     func testOnlyBusinessErrorsInChangedCandidateCodeConsumeAnotherRound() async throws {
-        for operation in ["return max([])", "raise FileNotFoundError()", "raise ImportError()"] {
+        for (operation, subtests) in [("return max([])", false), ("raise FileNotFoundError()", false),
+                                      ("raise ImportError()", false), ("return max([])", true),
+                                      ("raise FileNotFoundError()", true)] {
             let f = try Fixture()
             try f.requireSandbox()
+            if subtests {
+                let test = Fixture.test.replacingOccurrences(of: "self.assertEqual(value, 1)",
+                    with: "for n in (1, 2):\n            with self.subTest(n=n):\n                self.assertEqual(value, 1)")
+                try Data(test.utf8).write(to: f.repo.appendingPathComponent("test_goal.py"))
+                try f.git(["commit", "-qam", "repeat the check in subtests"])
+            }
             var card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["task.py"],
                                     agents: [Seat(.codex)], planner: f.card.planner, reviewer: f.card.reviewer)
             card.authorizeModels = true

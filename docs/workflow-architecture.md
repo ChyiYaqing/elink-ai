@@ -20,8 +20,8 @@ macOS 进程沙箱限制目录、写入权限和网络。模型调用允许访�
 
 ### 已实现范围与限制
 
-- [验收器](../mac-app/Sources/ElinkWorkflowService/Verification.swift)接受一到四项受限的 Python unittest、pytest 或 SwiftPM 测试，支持规划者补充独立 Python unittest。用户无需输入命令。宿主按冻结基线的 SwiftPM 测试源清单、Python 模块和 pytest 实际收集的文件保护验收入口。生成的 unittest 遇到同名包遮蔽时会阻塞验收。依赖须在宿主允许的路径中离线可用，服务不安装依赖、不使用仓库虚拟环境。零命中、跳过、编译失败、报告不匹配和不可复现的失败都会阻塞。基线已通过时结束为「目标已满足」。
-- [执行流程](../mac-app/Sources/ElinkWorkflowService/Pipeline.swift)目前按单阶段工作。基线无论通过或失败都须两次一致。每个候选都从归档提交另建干净副本验证，通过后才读累计 Diff 独审。按风险、复杂度、差异行数和固定席位顺序择优。最终复验或复审明确否决时改验下一名，整轮落选后在轮数和时间内从原检查点重试。协议、登录、权限异常不会直接触发该席位重试。中断后按席位核对本轮进度，已归档且有正常结束记录的实现可直接送验。结果不明的实现只供回看。每次调用最多 20 分钟，连续约 4 分钟无工具或文件进展时停止。当前限制轮数与时长，未实现按金额封顶。
+- [验收器](../mac-app/Sources/ElinkWorkflowService/Verification.swift)接受一到四项受限的 Python unittest、pytest 或 SwiftPM 测试，支持规划者补充独立 Python unittest。用户无需输入命令。宿主保护基线中的 SwiftPM 测试源、Python 测试入口及实际定义测试类和方法的文件。unittest 和 pytest 通过其他模块收集的用例也在保护范围内。生成的 unittest 遇到同名包遮蔽时会阻塞验收。依赖须在宿主允许的路径中离线可用，服务不安装依赖、不使用仓库虚拟环境。零命中、跳过、编译失败、报告不匹配和不可复现的失败都会阻塞。基线已通过时结束为「目标已满足」。
+- [执行流程](../mac-app/Sources/ElinkWorkflowService/Pipeline.swift)目前按单阶段工作。基线无论通过或失败都须两次一致。每个候选都从归档提交另建干净副本验证，通过后才读累计 Diff 独审。按风险、复杂度、差异行数和固定席位顺序择优。修复目标但引入其他用例回归的候选会被淘汰，仍可在预算内重试。最终复验或复审明确否决时改验下一名，整轮落选后在轮数和时间内从原检查点重试。协议、登录、权限异常不会直接触发该席位重试。中断后按席位核对本轮进度，已归档且有正常结束记录的实现可直接送验。结果不明的实现只供回看。每次调用最多 20 分钟，连续约 4 分钟无工具或文件进展时停止。当前限制轮数与时长，未实现按金额封顶。
 - [任务库](../mac-app/Sources/ElinkWorkflowService/WorkflowStore.swift)位于 `~/Library/Application Support/ElinkAI/Workflow/workflow.sqlite`。私有裸库在同目录的 `<RunID>/objects.git`，引用前缀为 `refs/elink/runs/<RunID>/bases/<epoch>/`，包括 `base`、`attempts/<AttemptID>` 和 `best`。验证与独审证据随检查点保存，交付前重新核对。已验收但归档尚未完成的任务可在截止后恢复归档，不再请求模型。安全范围内的失败候选可回看。越界或特殊文件只隔离现场。主仓库只在显式确认本地快进时写入。
 - [交付](../mac-app/Sources/ElinkWorkflowService/Delivery.swift)支持策略允许的本地快进和 GitHub PR。同目标分支的交付依次处理，每次确认有效 180 秒，包含排队时间。PR 正文包含变更统计、宿主通过用例数、验收提交和摘要，有 Issue 时附加关闭关联。须有可识别的 GitHub `origin` 和已登录的 `gh` 才能创建 PR。不认识的相关 `AGENTS.md` 会禁用自动交付。本仓库当前规则要求 `main` 和已有 Issue，必须经 PR。真实独立 PR 审查凭据尚未接入，合并 PR 按钮保持关闭。候选独审不能代替 PR 审批。
 - App 和服务检查协议、数据库版本与配套签名。当前版本不跨数据库版本迁移。服务注册、App 退出后续跑、真实升级回滚、四家登录后的端到端写入和远程交付尚未在用户环境实测。
@@ -397,7 +397,7 @@ refs/elink/runs/<run>/bases/<epoch>/best
 - 四家均在断网、空 HOME 的环境中通过本机帮助参数检查。四种模拟 CLI 各走规划、实现及独审三个角色，验证参数、输入、只读限制、允许的写路径、跨账号隔离和临时文件清理。真实 Grok 另做过一次只读合成调用，观察到顶层 `type=result`、`subtype=success` 和 `is_error=false`，原始合成流由严格解析器离线回放通过。没有用真实登录态执行项目任务。
 - [引擎测试](../mac-app/Tests/WorkflowTests/EngineTests.swift)使用临时 Git 仓库、真实宿主 Python 和模拟模型，覆盖早停、择优、复审淘汰、拒绝自动复用授权、连续两次基线前进后重新验收，以及最后一次显式快进。[交付测试](../mac-app/Tests/WorkflowTests/DeliveryTests.swift)覆盖私有引用更新前后恢复、过期交付、前置依赖合入后重试、脏工作区、子目录规则和模拟 GitHub 回执丢失。
 - 四路并发使用独立模拟 CLI 进程和合成账号，四个席位须全部到达屏障后才会执行。一轮包含规划、四次实现、四次独审与一次复审，合计十次模拟调用。Git 工作树的登记和移除在每个私有库内互斥，实际模型调用与宿主检查可并发。连续五轮检查四路竞写、十二个工作树并发申请和两张卡向同一分支交付，均通过。
-- [验收器测试](../mac-app/Tests/WorkflowTests/VerificationTests.swift)在宿主实跑过 unittest 和同时含 XCTest、Swift Testing 的 Swift 包。pytest 报告解析有离线测试，宿主默认解释器缺少 pytest 时，对应集成用例跳过，产品明确阻塞该检查。依赖完整的隔离测试环境另测过 pytest 从失败到通过。
+- [验收器测试](../mac-app/Tests/WorkflowTests/VerificationTests.swift)在宿主实跑过 unittest 和同时含 XCTest、Swift Testing 的 Swift 包。pytest 报告解析有离线测试，宿主默认解释器缺少 pytest 时，对应集成用例跳过，产品明确阻塞该检查。隔离测试环境用 pytest 9.1.1 验证过根目录和子目录收集、转导入用例、修改断言被拒、其他用例回归和正常修复。
 - [通信测试](../mac-app/Tests/WorkflowTests/TransportTests.swift)用匿名 XPC 验证双方代码签名、错误签名拒绝、断线恢复和重复命令。实际安装后的 Mach 服务仍需单独验收。界面用合成数据检查了中英文、日夜模式、常规和最小窗口下的新建与详情。
 
 在允许 `sandbox-exec` 的 macOS 宿主上，从仓库根目录运行下列命令。测试默认使用模拟模型和临时仓库，不注册服务。第二条仅在无账号、无网络的隔离目录中读取四个已安装程序的帮助。
