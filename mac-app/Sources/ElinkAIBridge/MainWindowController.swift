@@ -17,6 +17,10 @@ final class MainWindowModel: ObservableObject {
         self.destination = destination
     }
 
+    func toggleSidebar() {
+        columnVisibility = columnVisibility == .detailOnly ? .all : .detailOnly
+    }
+
     func selectSection(_ section: WorkspaceSection) {
         let provider = destination.section == .usage ? destination.provider : nil
         navigate(to: WorkspaceDestination(section: section, provider: section == .usage ? provider ?? "claude" : nil))
