@@ -57,7 +57,9 @@ final class LiveActivity {
         func same(_ a: TranscriptEntry, _ b: TranscriptEntry) -> Bool {
             guard a.role == b.role, a.title == b.title, a.text == b.text else { return false }
             // 工具调用大多有自己的编号，摘要相同也可能是两次调用；没有编号的由扫描器按位置编，不能比
-            return a.role != .tool || a.id == b.id || a.id.contains("|tool|") || b.id.contains("|tool|")
+            // 恢复会话会重写同一次调用，旧的那份编号后面会加上 #1
+            func call(_ entry: TranscriptEntry) -> Substring { entry.id.prefix { $0 != "#" } }
+            return a.role != .tool || call(a) == call(b) || a.id.contains("|tool|") || b.id.contains("|tool|")
         }
         // 窗口只会往后移，找到新内容的开头在旧内容里的位置；最后一条可能还在变长，不比
         let start = items.indices.first { index in
@@ -92,9 +94,10 @@ final class LiveActivity {
             if entry.role != .tool {
                 // 夹在已保存的消息之间却没有保存的，是归档时有意略过的内容
                 if let lastMatch, index < lastMatch { continue }
-                // 一条回复分成几段时，归档会拼成一条
+                // 一条回复分成几段时，归档会拼成一条。上一条已经对上整条正文时，这一条就是新的
                 if index > 0, items[index - 1].entry.role == entry.role, messages.indices.contains(position),
-                   messages[position].role.rawValue == entry.role.rawValue, messages[position].text.contains(spokenText(entry)) { continue }
+                   messages[position].role.rawValue == entry.role.rawValue, messages[position].text.contains(spokenText(entry)),
+                   !Self.matches(items[index - 1].entry, messages[position].text) { continue }
                 // 归档里已经有更新的消息，只是正文整理得不一样，按顺序对应
                 if position + 1 < messages.count, messages[position + 1].role.rawValue == entry.role.rawValue {
                     position += 1

@@ -64,6 +64,8 @@ final class LiveActivityTests: XCTestCase {
         let parts = merge([user("问题"), ai("第一段"), ai("第二段"), tool("Bash")], saved((.user, "问题"), (.assistant, "第一段第二段")))
         XCTAssertEqual(tail(parts), [], "归档把几段拼成一条，不重复显示")
         XCTAssertEqual(attached(parts), [1: ["Bash"]])
+        let twice = merge([user("问题"), user("继续"), user("继续")], saved((.user, "问题"), (.user, "继续")))
+        XCTAssertEqual(tail(twice), ["继续"], "连着发两次同一句话，第二句还没保存")
         let early = merge([tool("Lost"), ai("没有保存的旧消息"), tool("Read"), user("问题")], saved((.user, "更早"), (.user, "问题")))
         XCTAssertEqual(attached(early), [0: ["Read"]], "找不到归属的旧调用不乱挂")
 
@@ -88,6 +90,8 @@ final class LiveActivityTests: XCTestCase {
         XCTAssertEqual(items.map(\.entry.text), ["问题", "A", "B", "写完了", "C", "E", "F"], "只重叠一条也接得上")
         let repeated = TranscriptEntry(id: "other", role: .tool, title: "F", text: "F")
         XCTAssertEqual(LiveActivity.extend(items, with: [repeated, tool("G")]).map(\.entry.text), ["F", "G"], "摘要相同但不是同一次调用")
+        let renumbered = TranscriptEntry(id: "E#1", role: .tool, title: "E", text: "E")
+        XCTAssertEqual(LiveActivity.extend(items, with: [renumbered, tool("F"), tool("E")]).count, 8, "恢复会话后旧调用换了编号也接得上")
         items = LiveActivity.extend(items, with: [user("全新"), tool("D")])
         XCTAssertEqual(items.map(\.entry.text), ["全新", "D"], "接不上时不拼在一起")
         XCTAssertEqual(items.first?.id, 7)

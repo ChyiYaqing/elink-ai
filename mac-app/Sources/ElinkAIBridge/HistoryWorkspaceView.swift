@@ -73,7 +73,8 @@ extension SessionsWorkspaceView {
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding(.horizontal, 12).padding(.bottom, 4)
             }
-            if history.detailFailed {
+            // 正在续聊时不能连回答一起收起来
+            if history.detailFailed, turn == nil {
                 placeholder("exclamationmark.circle", tr("无法读取消息", "Could not load messages"))
             } else {
                 ScrollViewReader { proxy in
@@ -136,7 +137,7 @@ extension SessionsWorkspaceView {
                     }
                 }
                 .overlay {
-                    if history.detail == nil {
+                    if history.detail == nil, !history.detailFailed {
                         ProgressView().controlSize(.small)
                             .accessibilityLabel(tr("正在读取消息", "Loading messages"))
                     }
