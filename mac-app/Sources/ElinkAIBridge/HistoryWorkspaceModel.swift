@@ -74,9 +74,10 @@ final class HistoryWorkspaceModel: ObservableObject {
         init(archive: HistoryArchive) {
             self.init(list: { keyword, filter in
                 try await Task.detached(priority: .utility) {
-                    let sessions = try archive.sessions()
+                    let sessions: [HistorySession]
                     let rows: [Row]
                     if keyword.isEmpty {
+                        sessions = try archive.sessions()
                         rows = sessions.filter(filter.includes).map { Row(session: $0) }
                     } else {
                         rows = try archive.sessionHits(keyword, nodeID: filter.nodeID, provider: filter.provider,
@@ -87,6 +88,8 @@ final class HistoryWorkspaceModel: ObservableObject {
                                 } ?? hit.snippet
                                 return Row(session: hit.session, hits: hit.count, snippet: snippet)
                             }
+                        // 后读全部会话：两次读取之间新归档的会话不会只出现在结果里
+                        sessions = try archive.sessions()
                     }
                     let openings = try archive.openings()
                     let titles = sessions.map { ($0.key, HistoryTitle.display($0.title, opening: openings[$0.key])) }
@@ -170,16 +173,23 @@ final class HistoryWorkspaceModel: ObservableObject {
         return allSessions.isEmpty ? .noSessions : .noResults
     }
 
-    /// 列表底部的总数。搜索或筛选时同时给出找到的条数。
-    var countText: String? {
-        guard loaded, !listFailed, !allSessions.isEmpty else { return nil }
-        let total = allSessions.count
-        return keyword.isEmpty && listedFilter.count == 0
-            ? tr("共 \(total) 条会话", "\(total) conversations")
-            : tr("找到 \(rows.count) 条，共 \(total) 条会话", "\(rows.count) of \(total) conversations")
+    /// 与 `rows` 用同一组搜索和筛选条件，近期会话和历史同时更新。
+    func library(recent: [AgentSession], localID: String) -> SessionLibrary {
+        SessionLibrary(recent: recent, localID: localID, sessions: allSessions, rows: rows,
+                       filter: listedFilter, keyword: keyword)
     }
 
-    var selectedSession: HistorySession? { rows.first { $0.id == selected }?.session }
+    /// 列表底部的总数。搜索或筛选时同时给出找到的条数。
+    func countText(_ library: SessionLibrary) -> String? {
+        guard loaded, !listFailed, library.total > 0 else { return nil }
+        let total = library.total
+        let found = library.recent.count + library.history.count
+        return keyword.isEmpty && listedFilter.count == 0
+            ? tr("共 \(total) 条会话", "\(total) conversations")
+            : tr("找到 \(found) 条，共 \(total) 条会话", "\(found) of \(total) conversations")
+    }
+
+    var selectedSession: HistorySession? { allSessions.first { $0.key == selected } }
     func title(for session: HistorySession) -> String { titles[session.key] ?? session.title }
     var hitIndex: Int? {
         guard let currentHit else { return nil }
@@ -191,7 +201,8 @@ final class HistoryWorkspaceModel: ObservableObject {
     }
 
     func navigate(to key: HistoryKey) {
-        if rows.contains(where: { $0.id == key }) { select(key) }
+        // 搜索和筛选只影响左侧列表，打开的对话不必在结果里
+        if allSessions.contains(where: { $0.key == key }) { select(key) }
         else {
             requestedSelection = key
             requestList()
@@ -199,6 +210,7 @@ final class HistoryWorkspaceModel: ObservableObject {
     }
 
     func select(_ key: HistoryKey) {
+        requestedSelection = nil
         if selected != key {
             selected = key
             detail = nil
@@ -221,6 +233,7 @@ final class HistoryWorkspaceModel: ObservableObject {
         var updated = rows.filter { $0.id != session.key }
         updated.append(Row(session: session))
         rows = updated.sorted { $0.session.updatedAt > $1.session.updatedAt }
+        allSessions = [session] + allSessions.filter { $0.key != session.key }
         selected = session.key
         self.detail = detail
         currentHit = nil
@@ -256,10 +269,10 @@ final class HistoryWorkspaceModel: ObservableObject {
                 self.rows = listing.rows
                 self.loaded = true
                 self.listFailed = false
-                if let requested = self.requestedSelection, listing.rows.contains(where: { $0.id == requested }) {
+                if let requested = self.requestedSelection, listing.allSessions.contains(where: { $0.key == requested }) {
                     self.requestedSelection = nil
                     self.select(requested)
-                } else if let key = self.selected, listing.rows.contains(where: { $0.id == key }) {
+                } else if let key = self.selected, listing.allSessions.contains(where: { $0.key == key }) {
                     self.requestDetail(key, jumpToFirst: changedQuery)
                 } else {
                     self.selected = nil
@@ -269,8 +282,16 @@ final class HistoryWorkspaceModel: ObservableObject {
                     self.shouldJumpToFirst = false
                 }
             } catch {
-                guard !Task.isCancelled else { return }
-                self?.listFailed = true
+                guard let self, !Task.isCancelled else { return }
+                // 历史读不出来时，近期会话仍按新条件过滤；旧条件的历史结果不再适用
+                if self.keyword != query || self.listedFilter != filter {
+                    self.keyword = query
+                    self.listedFilter = filter
+                    self.rows = []
+                    // 打开的对话也换成新词的命中，不留旧词的计数和跳转
+                    if let key = self.selected { self.requestDetail(key, jumpToFirst: true) }
+                }
+                self.listFailed = true
             }
         }
     }

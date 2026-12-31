@@ -21,6 +21,8 @@ struct SyncedSession: Codable {
     let turn: String?
     /// 旧版本遇到不认识的 `kind` 会让整次同步失败，所以 Grok 另用这个字段标明，`kind` 仍填旧版本认识的值
     let isGrok: Bool?
+    /// 对话归档里的会话编号。旧版本没有这个字段，接收端再从路径推
+    let sessionID: String?
     var transcript: [TranscriptEntry] = []
 
     init(_ session: AgentSession, parentID: String?) {
@@ -28,6 +30,8 @@ struct SyncedSession: Codable {
         self.parentID = parentID.map(Self.identifier)
         kind = session.kind == .grok ? .gemini : session.kind
         isGrok = session.kind == .grok ? true : nil
+        // 编号来自日志，过长的不传，免得挤占正文
+        sessionID = session.historyKey(localID: "").map(\.sessionID).flatMap { $0.utf8.count <= 256 ? $0 : nil }
         isAntigravity = session.isAntigravity
         title = String(session.title.unicodeScalars.prefix(128))
         snippet = String(session.snippet.unicodeScalars.prefix(256))
@@ -174,6 +178,7 @@ struct ClusterSessionSnapshot: Codable {
                 lastActivity: value.lastActivity, tokensPerSecond: value.tokensPerSecond, metrics: value.metrics,
                 projectDirectory: value.projectDirectory, isAntigravity: value.isAntigravity,
                 remoteDevice: QuotaIdentity.nodeLabel(snapshot.nodeID, name: snapshot.nodeName))
+            session.threadID = value.sessionID ?? ""
             session.turn = value.turn.flatMap(SessionTurn.init)
             sessions[id] = session
         }

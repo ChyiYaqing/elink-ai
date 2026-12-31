@@ -594,7 +594,7 @@ extension SessionScanner {
         file.lastPathComponent == "transcript.jsonl" && file.path.contains("/.system_generated/logs/")
     }
 
-    private static func antigravitySessionID(for file: URL) -> String {
+    static func antigravitySessionID(for file: URL) -> String {
         file.deletingLastPathComponent().deletingLastPathComponent()
             .deletingLastPathComponent().lastPathComponent
     }

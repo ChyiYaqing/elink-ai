@@ -45,24 +45,29 @@ final class HistoryWorkspaceTests: XCTestCase {
         AppLanguage.current = .chinese
         let archive = try archive()
         let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
-        XCTAssertNil(model.countText, "没读完之前不显示")
+        let recent = AgentSession(id: "/demo/a.jsonl", kind: .claude, title: "", snippet: "", model: "", lastModified: Date())
+        func count(_ recent: [AgentSession] = []) -> String? {
+            model.countText(model.library(recent: recent, localID: "local"))
+        }
+        XCTAssertNil(count(), "没读完之前不显示")
         model.refresh()
         await model.listTask?.value
-        XCTAssertNil(model.countText)
+        XCTAssertNil(count())
 
         _ = try archive.save(.init(session: session("a"), messages: messages(["同步"])))
         _ = try archive.save(.init(session: session("b", provider: .codex), messages: messages(["其他"])))
         model.refresh()
         await model.listTask?.value
-        XCTAssertEqual(model.countText, "共 2 条会话")
+        XCTAssertEqual(count(), "共 2 条会话")
+        XCTAssertEqual(count([recent]), "共 2 条会话", "已保存的近期会话不重复计数")
         model.filter.provider = .codex
-        XCTAssertEqual(model.countText, "共 2 条会话", "新结果到之前，数字和条件要对得上")
+        XCTAssertEqual(count(), "共 2 条会话", "新结果到之前，数字和条件要对得上")
         await model.listTask?.value
-        XCTAssertEqual(model.countText, "找到 1 条，共 2 条会话")
+        XCTAssertEqual(count(), "找到 1 条，共 2 条会话")
         model.filter = .init()
         model.searchText = "没有这句话"
         await model.listTask?.value
-        XCTAssertEqual(model.countText, "找到 0 条，共 2 条会话")
+        XCTAssertEqual(count(), "找到 0 条，共 2 条会话")
     }
 
     @MainActor
@@ -271,7 +276,7 @@ final class HistoryWorkspaceTests: XCTestCase {
                               backing: .buffered, defer: false)
         window.contentView = view
         defer { window.contentView = nil }
-        model.select(item.key)
+        open(item.key, in: model)
         await model.detailTask?.value
         func transcriptScroll() -> NSScrollView? {
             view.descendants.compactMap { $0 as? NSScrollView }.max { $0.frame.width < $1.frame.width }
@@ -318,7 +323,7 @@ final class HistoryWorkspaceTests: XCTestCase {
             (scroll.documentView?.bounds.maxY ?? 0) - scroll.documentVisibleRect.maxY
         }
         for key in [item.key, other.key, item.key] {
-            model.select(key)
+            open(key, in: model)
             await model.detailTask?.value
             for _ in 0..<40 {
                 view.layoutSubtreeIfNeeded()
@@ -645,7 +650,7 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     func testDeviceSymbolFollowsTheModelInTheName() {
-        let symbol = { HistoryWorkspaceView.deviceSymbol(name: $0, local: $1) }
+        let symbol = { SessionsWorkspaceView.deviceSymbol(name: $0, local: $1) }
         XCTAssertEqual(symbol("示例的 MacBook Pro", false), "laptopcomputer")
         XCTAssertEqual(symbol("Demo’s Mac mini", true), "desktopcomputer")
         XCTAssertEqual(symbol("Demo’s iMac", false), "desktopcomputer")
@@ -845,12 +850,23 @@ final class HistoryWorkspaceTests: XCTestCase {
         return model
     }
 
+    private var page = MainWindowModel()
+
+    /// 与点击列表里的一行相同
+    @MainActor
+    private func open(_ key: HistoryKey, in model: HistoryWorkspaceModel) {
+        page.navigate(to: .init(section: .sessions, historyKey: key))
+        model.select(key)
+    }
+
     @MainActor
     private func host(_ model: HistoryWorkspaceModel, size: NSSize, scheme: ColorScheme,
                       chat: Bool = false, turn: HistoryChatCoordinator.Turn? = nil)
         -> NSHostingView<some View> {
         let theme = PanelTheme(scheme, .graphite)
-        let view = HistoryWorkspaceView(model: model, theme: theme, localID: "local", localName: "MacBook",
+        page = MainWindowModel(destination: .init(section: .sessions, historyKey: model.selected))
+        let view = SessionsWorkspaceView(model: PanelModel(), windowModel: page, history: model, theme: theme,
+                                        localID: "local", localName: "MacBook",
                                         nodes: [.init(nodeID: "mini", name: String(repeating: "Long Mac mini device name ", count: 8))],
                                         showChatPreview: chat, previewTurn: turn)
             .environment(\.colorScheme, scheme)
