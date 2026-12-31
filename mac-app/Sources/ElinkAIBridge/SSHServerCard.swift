@@ -10,6 +10,8 @@ struct SSHServerCard: View {
     let reading: SSHReading?
     let failure: SSHFailure?
     let theme: PanelTheme
+    /// 同一台服务器存了几条时显示的登录方式
+    var loginLabel: String?
     /// 终端开着，按钮会回到它
     var terminalOpen = false
     var onOpenTerminal: () -> Void = {}
@@ -79,13 +81,21 @@ struct SSHServerCard: View {
                 .fixedSize()
                 .accessibilityLabel(tr("\(server.name) 的操作", "Actions for \(server.name)"))
             }
-            Text(server.address)
-                .font(.system(size: 11, design: .monospaced))
-                .foregroundStyle(theme.textSecondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .textSelection(.enabled)
-                .help(server.address)
+            HStack(spacing: 8) {
+                Text(server.address)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(theme.textSecondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .help(server.address)
+                if let loginLabel {
+                    Text(loginLabel)
+                        .font(.system(size: 11))
+                        .foregroundStyle(theme.textTertiary)
+                        .fixedSize()
+                }
+            }
             if let os = reading?.os, !os.isEmpty {
                 Text(os)
                     .font(.system(size: 11))

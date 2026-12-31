@@ -26,6 +26,12 @@ struct SSHServer: Codable, Equatable, Identifiable {
     var hostKeys: String?
 
     var address: String { port == 22 ? "\(user)@\(host)" : "\(user)@\(host):\(port)" }
+
+    /// 同一地址和用户存了几条时，用登录方式区分；只有一条时是 nil。
+    func loginLabel(among servers: [SSHServer]) -> String? {
+        guard servers.contains(where: { $0.id != id && ($0.host, $0.port, $0.user) == (host, port, user) }) else { return nil }
+        return SSHServerEditor.title(auth)
+    }
 }
 
 /// 读取失败的原因。每一种都要能分开告诉用户该去改哪里。
