@@ -64,6 +64,11 @@ final class LiveActivityTests: XCTestCase {
         let parts = merge([user("问题"), ai("第一段"), ai("第二段"), tool("Bash")], saved((.user, "问题"), (.assistant, "第一段第二段")))
         XCTAssertEqual(tail(parts), [], "归档把几段拼成一条，不重复显示")
         XCTAssertEqual(attached(parts), [1: ["Bash"]])
+        let first = String(repeating: "长段落", count: 300)
+        let cut = merge([user("问题"), ai(String(first.prefix(600)) + "…"), ai("第二段"), tool("Bash")],
+                        saved((.user, "问题"), (.assistant, first + "第二段")))
+        XCTAssertEqual(tail(cut), [], "第一段被截短时也一样")
+        XCTAssertEqual(attached(cut), [1: ["Bash"]])
         let twice = merge([user("问题"), user("继续"), user("继续")], saved((.user, "问题"), (.user, "继续")))
         XCTAssertEqual(tail(twice), ["继续"], "连着发两次同一句话，第二句还没保存")
         let early = merge([tool("Lost"), ai("没有保存的旧消息"), tool("Read"), user("问题")], saved((.user, "更早"), (.user, "问题")))
