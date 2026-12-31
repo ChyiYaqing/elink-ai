@@ -27,7 +27,8 @@ final class DesignScreenshotTests: XCTestCase {
         // 历史归档要用文件数据库，内存库无法另开只读连接。
         let file = FileManager.default.temporaryDirectory.appendingPathComponent("\(suite).db")
         defer { try? FileManager.default.removeItem(at: file) }
-        let scanner = HistoryScanner(archive: history(UsageStore(path: file.path)), home: file, nodeID: "local")
+        let archive = history(UsageStore(path: file.path))
+        let scanner = HistoryScanner(archive: archive, home: file, nodeID: "local")
         let mesh = mesh()
         let kiwi = kiwi()
         defer { CloudAPIStub.handler = nil }
@@ -74,6 +75,12 @@ final class DesignScreenshotTests: XCTestCase {
             try shoot(workspace(.init(section: .sessions, historyKey: key("local", .claude, "h0"))), size, "sessions-conversation")
             try shoot(workspace(.init(section: .sessions, historyKey: key("studio-mini", .codex, "h1"))),
                       NSSize(width: 1180, height: 1300), "sessions-saved")
+            let saved = HistoryWorkspaceModel(reader: .init(archive: archive))
+            saved.refresh()
+            try shoot(SessionsWorkspaceView(model: runtime.model, windowModel: MainWindowModel(destination: .init(section: .sessions)),
+                                            history: saved, theme: PanelTheme(scheme), localID: "local", localName: "", nodes: [],
+                                            showChatPreview: true).padding(20).background(PanelTheme(scheme).backgroundGradient),
+                      NSSize(width: 980, height: 760), "sessions-input")
             try shoot(workspace(.init(section: .overview)), NSSize(width: 1280, height: 900), "overview-wide")
             let popover = CompactPopoverView(model: runtime.model, operations: runtime.operations, cluster: runtime.cluster,
                                              mesh: mesh, kiwi: kiwi)
@@ -129,6 +136,19 @@ final class DesignScreenshotTests: XCTestCase {
                 TranscriptEntry(id: "2", role: .tool, title: "Read", text: "Sources/Sync.swift"),
                 TranscriptEntry(id: "3", role: .assistant, title: "", text: "已覆盖超时与断线两种情况，还缺一条重复提交的测试。")
             ]
+            if index == 0 {
+                session.turn = .working
+                session.transcript = [
+                    TranscriptEntry(id: "1", role: .user, title: "", text: "请检查审阅意见和草稿是否还能逐条对应。"),
+                    TranscriptEntry(id: "2", role: .tool, title: "Read", text: "Sources/Sync.swift", detail: "Sources/Sync.swift"),
+                    TranscriptEntry(id: "3", role: .tool, title: "Bash", text: "swift test --filter SyncTests", detail: "42 tests, 0 failures"),
+                    TranscriptEntry(id: "4", role: .assistant, title: "", text: "可以。**归档完成后**会刷新列表，当前会话保持选中。"),
+                    TranscriptEntry(id: "5", role: .user, title: "", text: "再补一条重复提交的测试。"),
+                    TranscriptEntry(id: "6", role: .assistant, title: "", text: "好，我先看现有的测试，再补上重复提交这一条。"),
+                    TranscriptEntry(id: "7", role: .tool, title: "Read", text: "SyncTests.swift", detail: "SyncTests.swift"),
+                    TranscriptEntry(id: "8", role: .tool, title: "Edit", text: "SyncTests.swift", detail: "SyncTests.swift")
+                ]
+            }
             sessions.append(session)
         }
         model.agentSessions = sessions

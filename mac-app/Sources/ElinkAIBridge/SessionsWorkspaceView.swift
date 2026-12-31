@@ -32,7 +32,7 @@ struct SessionsWorkspacePage: View {
     }
 }
 
-/// 左侧是正在进行、刚结束和已保存的全部会话，右侧是选中会话的实时过程或对话。
+/// 左侧是正在进行、刚结束和已保存的全部会话，右侧是选中会话的对话，近期会话还有状态、指标和工具调用。
 struct SessionsWorkspaceView: View {
     @ObservedObject var model: PanelModel
     @ObservedObject var windowModel: MainWindowModel
@@ -57,6 +57,7 @@ struct SessionsWorkspaceView: View {
     @State var chatModels: [HistoryChatModel] = []
     @State var chatModel: String?
     @State var scrollPosition = HistoryChatScrollPosition()
+    @State var activity = LiveActivity()
     @State var followFromOffset: CGFloat?
     static let pendingAnchor = "history-chat-pending"
     static let endAnchor = "history-end"
@@ -77,13 +78,11 @@ struct SessionsWorkspaceView: View {
         var session: AgentSession?
         /// 选中会话的已保存对话
         var key: HistoryKey?
-        /// 右侧显示对话，而不是实时过程
-        var showsConversation = false
     }
 
     var windowVisible: Bool { windowModel.isVisible }
     var turn: HistoryChatCoordinator.Turn? { showChatPreview ? previewTurn : observedTurn }
-    var shownKey: HistoryKey? { current.showsConversation ? history.selected : nil }
+    var shownKey: HistoryKey? { current.key == nil ? nil : history.selected }
 
     private var changes: AnyPublisher<[HistoryKey: HistoryChatCoordinator.Turn], Never> {
         chat?.updates ?? Empty(completeImmediately: false).eraseToAnyPublisher()
@@ -158,7 +157,7 @@ struct SessionsWorkspaceView: View {
         return current(roots: roots, library: history.library(recent: roots, localID: localID))
     }
 
-    /// 选中项全部由路由决定：有 `sessionID` 看实时过程，只有 `historyKey` 看对话，都没有就选第一个近期会话。
+    /// 选中项全部由路由决定：`sessionID` 是近期会话，只有 `historyKey` 时是已保存的对话，都没有就选第一个近期会话。
     /// 近期会话过期后 `sessionID` 找不到了，同一路由里的 `historyKey` 接着显示它的对话。
     private func current(roots: [AgentSession], library: @autoclosure () -> SessionLibrary) -> Current {
         let destination = windowModel.destination
@@ -168,20 +167,19 @@ struct SessionsWorkspaceView: View {
             else { selected = selectedSession(in: library().recent.map(\.session)) }
         }
         guard let selected else {
-            return Current(key: destination.historyKey, showsConversation: destination.historyKey != nil)
+            return Current(key: destination.historyKey)
         }
         let key = selected.historyKey(localID: localID).flatMap { key in
             history.allSessions.contains { $0.key == key } ? key : nil
         }
-        return Current(session: selected, key: key,
-                       showsConversation: key != nil && destination.sessionID == nil && destination.historyKey != nil)
+        return Current(session: selected, key: key)
     }
 
     var body: some View {
         let roots = roots(liveOnly: liveOnly)
         let library = history.library(recent: roots, localID: localID)
         let current = current(roots: roots, library: library)
-        let shown = current.showsConversation ? history.selected : nil
+        let shown = current.key == nil ? nil : history.selected
         // 长设备名、长路径不能把页面撑宽
         GeometryReader { bounds in
             HStack(spacing: 12) {
@@ -210,8 +208,7 @@ struct SessionsWorkspaceView: View {
             }
         }
         .onChange(of: missingKey(for: current.session), perform: fillKey)
-        .onChange(of: ConversationRequest(key: current.showsConversation ? current.key : nil,
-                                          listed: history.allSessions.contains { $0.key == current.key })) { _ in
+        .onChange(of: ConversationRequest(key: current.key, listed: history.allSessions.contains { $0.key == current.key })) { _ in
             showConversation(self.current)
         }
         .onReceive(changes) { turns in
@@ -223,7 +220,7 @@ struct SessionsWorkspaceView: View {
             followFromOffset = nil
             // 在这里接着聊别的设备的对话，会在本机生成一个新会话
             let current = self.current
-            if current.showsConversation, let key, key != current.key {
+            if let old = current.key, let key, key != old {
                 windowModel.navigate(to: WorkspaceDestination(section: .sessions, historyKey: key))
             }
         }
@@ -260,32 +257,28 @@ struct SessionsWorkspaceView: View {
     }
 
     private func showConversation(_ current: Current) {
-        guard current.showsConversation, let key = current.key, history.selected != key else { return }
+        guard let key = current.key, history.selected != key else { return }
         history.navigate(to: key)
     }
 
     // MARK: - 右侧
 
+    /// 近期会话已保存的完整对话。读不出来时仍显示日志里最近的一段。
+    private func savedConversation(_ current: Current) -> AnyView? {
+        guard let live = current.session, let saved = history.selectedSession, saved.key == current.key,
+              !history.detailFailed else { return nil }
+        return AnyView(conversationBody(saved, live: live).id(saved.key))
+    }
+
     @ViewBuilder
     private func detail(_ current: Current) -> some View {
         VStack(spacing: 0) {
-            if let session = current.session, let key = current.key {
-                Picker(tr("显示内容", "Show"), selection: Binding(
-                    get: { current.showsConversation },
-                    set: { if $0 { open(key) } else { select(session) } }
-                )) {
-                    Text(tr("实时过程", "Activity")).tag(false)
-                    Text(tr("对话", "Conversation")).tag(true)
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-                .frame(maxWidth: .infinity)
-                .padding(.vertical, 8)
-                .accessibilityIdentifier("session-content")
-                PanelDivider(theme: theme)
-            }
-            if current.showsConversation {
+            if let session = current.session {
+                SessionDetailView(session: session, theme: theme, loadInspection: { target, completion in
+                    model.onInspectSession?(target, windowModel.id, completion)
+                }, layout: .regular, isVisible: windowModel.isVisible, conversation: savedConversation(current), onBack: {})
+                .id(session.id)
+            } else if current.key != nil {
                 if let session = history.selectedSession {
                     conversation(session).id(session.key)
                 } else if let state = history.emptyState {
@@ -293,11 +286,6 @@ struct SessionsWorkspaceView: View {
                 } else {
                     placeholder("text.bubble", tr("选择一个会话", "Select a conversation"))
                 }
-            } else if let session = current.session {
-                SessionDetailView(session: session, theme: theme, loadInspection: { target, completion in
-                    model.onInspectSession?(target, windowModel.id, completion)
-                }, layout: .regular, isVisible: windowModel.isVisible, onBack: {})
-                .id(session.id)
             } else if !liveOnly, let state = history.emptyState {
                 emptyView(state)
             } else {

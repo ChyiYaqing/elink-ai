@@ -33,38 +33,70 @@ extension SessionsWorkspaceView {
                     }.map(history.title) ?? origin.sessionID
                     Text(tr("接续自 \(name)", "Continued from \(name)")).lineLimit(1).help(name)
                 }
-                if let index = history.hitIndex, let count = history.detail?.hitSequences.count {
-                    HStack(spacing: 14) {
-                        Text(tr("第 \(index + 1) 条，共 \(count) 条", "Match \(index + 1) of \(count)"))
-                            .monospacedDigit()
-                        jumpButton(-1, symbol: "chevron.up", label: tr("上一条命中", "Previous match"))
-                            .disabled(index == 0)
-                        jumpButton(1, symbol: "chevron.down", label: tr("下一条命中", "Next match"))
-                            .disabled(index + 1 == count)
-                    }
-                }
+                hitNavigation
             }
             .font(.system(size: 11))
             .foregroundStyle(theme.textSecondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             PanelDivider(theme: theme)
+            conversationBody(session)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var hitNavigation: some View {
+        if let index = history.hitIndex, let count = history.detail?.hitSequences.count {
+            HStack(spacing: 14) {
+                Text(tr("第 \(index + 1) 条，共 \(count) 条", "Match \(index + 1) of \(count)"))
+                    .monospacedDigit()
+                jumpButton(-1, symbol: "chevron.up", label: tr("上一条命中", "Previous match"))
+                    .disabled(index == 0)
+                jumpButton(1, symbol: "chevron.down", label: tr("下一条命中", "Next match"))
+                    .disabled(index + 1 == count)
+            }
+        }
+    }
+
+    /// 正文和输入框。`live` 是同一个会话的实时内容，会话还在近期列表里时才有。
+    func conversationBody(_ session: HistorySession, live: AgentSession? = nil) -> some View {
+        let messages = visibleMessages(for: session.key)
+        // 这一轮由 App 发出时，正在生成的内容由下面的流式视图显示
+        let merged = activity.update(turn?.running == true ? nil : live, messages: messages.map(\.message))
+        let version = activity.version
+        // 要赶在新内容排版之前记下是不是停在末尾
+        let _ = scrollPosition.willShow(version, in: live == nil || messages.isEmpty ? nil : session.key)
+        return VStack(spacing: 0) {
+            if live != nil, history.hitIndex != nil {
+                hitNavigation
+                    .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.bottom, 4)
+            }
             if history.detailFailed {
                 placeholder("exclamationmark.circle", tr("无法读取消息", "Could not load messages"))
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 12) {
-                            ForEach(visibleMessages(for: session.key)) { row in
-                                HistoryMessageRow(row: row, excerpt: history.detail?.excerpts[row.id],
-                                                  keyword: history.keyword, active: history.currentHit == row.id,
-                                                  provider: session.key.provider,
-                                                  providerLabel: providerName(session.key.provider), theme: theme,
-                                                  scrollPosition: scrollPosition)
+                            ForEach(messages) { row in
+                                VStack(spacing: 12) {
+                                    HistoryMessageRow(row: row, excerpt: history.detail?.excerpts[row.id],
+                                                      keyword: history.keyword, active: history.currentHit == row.id,
+                                                      provider: session.key.provider,
+                                                      providerLabel: providerName(session.key.provider), theme: theme,
+                                                      scrollPosition: scrollPosition)
+                                    if let tools = merged.attached[row.id] {
+                                        ToolGroupView(items: tools, theme: theme,
+                                                      running: live?.isBusy == true && merged.tail.isEmpty && row.id == messages.last?.id)
+                                    }
+                                }
                                     .id(row.id)
                                     .onAppear { scrollPosition.builtRows.insert(row.id) }
                                     .onDisappear { scrollPosition.builtRows.remove(row.id) }
                             }
+                            liveTail(merged, busy: live?.isBusy == true, provider: session.key.provider)
                             if let turn { pendingRows(turn, session: session).id(Self.pendingAnchor) }
                             Color.clear.frame(height: 1).id(Self.endAnchor)
                         }
@@ -74,7 +106,10 @@ extension SessionsWorkspaceView {
                     .accessibilityIdentifier("history-messages")
                     // 用户自己一滚动，正在进行的跳转就停手
                     .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) {
-                        if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
+                        if scrollPosition.owns($0) {
+                            scrollPosition.cancelReveal()
+                            scrollPosition.followsContent = false
+                        }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didLiveScrollNotification)) {
                         if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
@@ -92,6 +127,14 @@ extension SessionsWorkspaceView {
                         scroll(to: history.jump, with: proxy)
                     }
                     .onChange(of: turn?.revision) { _ in scrollToPending(with: proxy) }
+                    .onChange(of: version) { _ in
+                        guard scrollPosition.followsContent else { return }
+                        DispatchQueue.main.async {
+                            guard scrollPosition.followsContent else { return }
+                            scrollPosition.followsContent = false
+                            proxy.scrollTo(Self.endAnchor, anchor: .bottom)
+                        }
+                    }
                 }
                 .overlay {
                     if history.detail == nil {
@@ -115,6 +158,37 @@ extension SessionsWorkspaceView {
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    /// 还没保存的最新内容
+    @ViewBuilder
+    private func liveTail(_ merged: LiveActivity.Merged, busy: Bool, provider: HistoryProvider) -> some View {
+        // 刚在 App 里发出的一轮还没保存时，下面已经显示了这两条
+        let shown = turn.map { [$0.prompt, $0.answer] } ?? []
+        let tail = merged.tail.filter { chunk in
+            guard case let .message(item) = chunk else { return true }
+            return !shown.contains(item.entry.text)
+        }
+        if merged.separated, !tail.isEmpty {
+            HStack(spacing: 8) {
+                PanelDivider(theme: theme)
+                Text(tr("最近活动", "Recent activity")).font(.system(size: 11)).foregroundStyle(theme.textTertiary).fixedSize()
+                PanelDivider(theme: theme)
+            }
+        }
+        // 编号错开，避免和消息的滚动标识相同
+        ForEach(tail.map { (id: "live-\($0.id)", chunk: $0) }, id: \.id) { row in
+            switch row.chunk {
+            case let .message(item) where item.entry.role == .user:
+                ConversationMessageRow(label: tr("你", "You"), color: theme.textPrimary, isUser: true, theme: theme,
+                                       content: Text(item.entry.text))
+            case let .message(item):
+                HistoryMarkdownMessage(provider: provider, label: providerName(provider), sentAt: nil,
+                                       bodyText: item.entry.text, keyword: "", theme: theme)
+            case let .tools(items):
+                ToolGroupView(items: items, theme: theme, running: busy && row.chunk == tail.last)
+            }
+        }
     }
 
     func visibleMessages(for key: HistoryKey) -> ArraySlice<HistoryWorkspaceModel.Message> {
@@ -470,6 +544,19 @@ final class HistoryChatScrollPosition {
     var followOffset: CGFloat? {
         guard let metrics, Self.shouldFollow(distanceFromBottom: metrics.bottom) else { return nil }
         return metrics.top
+    }
+
+    /// 实时内容变化前停在末尾，排版后要跟到新的末尾
+    var followsContent = false
+    private var shown: (key: HistoryKey, version: Int)?
+
+    /// 新内容排版前调用。换会话或正文还没读到时传 nil，只记录，不跟随。
+    func willShow(_ version: Int, in key: HistoryKey?) {
+        guard let key else { shown = nil; followsContent = false; return }
+        defer { shown = (key, version) }
+        guard let shown, shown.key == key else { followsContent = false; return }
+        // 末尾留白和锚点一共二十几点，看全最后一条就算在末尾
+        if shown.version != version, let metrics, metrics.bottom <= 40 { followsContent = true }
     }
 
     static func shouldFollow(distanceFromBottom: CGFloat) -> Bool { distanceFromBottom <= 12 }
