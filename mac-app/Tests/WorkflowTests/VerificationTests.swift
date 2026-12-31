@@ -48,14 +48,17 @@ final class VerificationTests: XCTestCase {
             """.utf8).write(to: report)
             let line = "test_goal.py::Goal::test_value \(parent)"
             let output = Execution.Output(code: status, data: Data(line.utf8), diagnostic: "")
-            let manifest = HostVerifier.PythonManifest(sources: ["test_goal.py"], passedSubtests: 1,
-                candidateErrors: [name: errors], failedSubtests: [reported ?? name: failures])
+            let manifest = HostVerifier.PythonManifest(sources: ["test_goal.py"], candidateErrors: [name: errors],
+                subtests: [reported ?? name: .init(total: failures + 1, failed: failures)])
             return try HostVerifier.evidence(for: check, output: output, report: report, isBaseline: errors.isEmpty,
                                              collected: manifest)
         }
         let children = ["assert 0 == 1", "AssertionError: 1 != 2"]
         let failed = children + ["contains 2 failed subtests"]
-        XCTAssertEqual(try inspect(failed).failed, [name])
+        let baseline = try inspect(failed)
+        XCTAssertEqual(baseline.failed, [name])
+        XCTAssertNotEqual(try inspect(["assert 0 == 1", "contains 1 failed subtest"], failures: 1, total: 3), baseline)
+        XCTAssertFalse(try inspect([], failures: 0, total: 2, parent: "PASSED", status: 0).covers(baseline))
         XCTAssertEqual(try inspect(children, parent: "PASSED").failed, [name])
         XCTAssertEqual(try inspect(children + ["assert False"]).failed, [name])
         XCTAssertThrowsError(try inspect(children))
@@ -72,6 +75,44 @@ final class VerificationTests: XCTestCase {
         XCTAssertThrowsError(try inspect(arithmetic, errors: ["ZeroDivisionError", "ValueError"]))
         XCTAssertThrowsError(try inspect(["ValueError", "ValueError", "contains 2 failed subtests"],
                                          errors: ["ValueError", nil]))
+    }
+
+    func testSubtestCoverageIsPreservedPerParentAcrossRuns() throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let source = """
+        import task, unittest
+        class Goal(unittest.TestCase):
+            def test_value(self):
+                for i, price in enumerate(task.prices):
+                    with self.subTest(row=i):
+                        self.assertEqual(price, 1)
+            def test_other(self):
+                for i, price in enumerate(task.others):
+                    with self.subTest(row=i):
+                        self.assertEqual(price, 1)
+        """
+        try Data(source.utf8).write(to: f.repo.appendingPathComponent("test_goal.py"))
+        try Data("prices = [1, 0]\nothers = [1]\n".utf8).write(to: f.repo.appendingPathComponent("task.py"))
+        try f.git(["commit", "-qam", "two checks with independent rows"])
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(f.card), execution: f.execution)
+        let base = try git.target()
+        try git.prepare(base: base)
+        let verifier = HostVerifier(workspace: git)
+        let baseline = try verifier.verify(base, plan: Fixture.plan)
+        func check(_ prices: [Int], others: [Int] = [1]) throws -> Evidence {
+            let oid = try git.withTree(base) { tree in
+                let code = "prices = \(prices)\nothers = \(others)\n"
+                try Data(code.utf8).write(to: tree.appendingPathComponent("task.py"))
+                return try git.archive(tree, parent: base, id: UUID())
+            }
+            return try verifier.verify(oid, plan: Fixture.plan, changedFrom: base)
+        }
+        XCTAssertNotEqual(try check([0, 0]), baseline)
+        XCTAssertFalse(try check([]).covers(baseline))
+        XCTAssertFalse(try check([1], others: [1, 1]).covers(baseline))
+        XCTAssertTrue(try check([1, 1]).covers(baseline))
+        XCTAssertTrue(try check([1, 1, 1]).covers(baseline))
     }
 
     func testPytestUsesProjectImportsAndCountsPassingSubtests() throws {
@@ -411,12 +452,19 @@ final class VerificationTests: XCTestCase {
             try Data(invalid.utf8).write(to: report)
             XCTAssertThrowsError(try inspect(), invalid)
         }
-        let subtests = HostVerifier.PythonManifest(sources: ["test_goal.py"], passedSubtests: 2, candidateErrors: [:])
+        let key = "test_goal.Goal.test_value"
+        let subtests = HostVerifier.PythonManifest(sources: ["test_goal.py"], candidateErrors: [:],
+                                                subtests: [key: .init(total: 2, failed: 0)])
         let success = Execution.Output(code: 0, data: Data("test_goal.py::Goal::test_value PASSED".utf8), diagnostic: "")
         try Data(xml.replacingOccurrences(of: "tests=\"1\"", with: "tests=\"3\"").utf8).write(to: report)
         XCTAssertThrowsError(try inspect())
         XCTAssertEqual(try HostVerifier.evidence(for: check, output: success, report: report, collected: subtests).passed,
                        ["test_goal.Goal.test_value"])
+        for (parent, total, failed) in [(key, 0, 0), (key, 2, -1), (key, 2, 3), (key, Int.max, 0), ("other", 2, 0)] {
+            let invalid = HostVerifier.PythonManifest(sources: ["test_goal.py"], candidateErrors: [:],
+                                                     subtests: [parent: .init(total: total, failed: failed)])
+            XCTAssertThrowsError(try HostVerifier.evidence(for: check, output: success, report: report, collected: invalid))
+        }
         let failed = xml.replacingOccurrences(of: "failures=\"0\"", with: "failures=\"1\"")
             .replacingOccurrences(of: "</testcase>", with: "<failure message=\"assert 0 == 1\"/></testcase>")
         try Data(failed.utf8).write(to: report)
@@ -426,8 +474,8 @@ final class VerificationTests: XCTestCase {
         XCTAssertThrowsError(try inspect(1, line))
         let output = Execution.Output(code: 1, data: Data(line.utf8), diagnostic: "")
         func verifyFailure(_ name: String, baseline: Bool = false) throws -> Evidence {
-            let manifest = HostVerifier.PythonManifest(sources: ["test_goal.py"], passedSubtests: 0,
-                                                       candidateErrors: [name: ["ValueError"]])
+            let manifest = HostVerifier.PythonManifest(sources: ["test_goal.py"],
+                                                       candidateErrors: [name: ["ValueError"]], subtests: [:])
             return try HostVerifier.evidence(for: check, output: output, report: report, isBaseline: baseline,
                                              collected: manifest)
         }

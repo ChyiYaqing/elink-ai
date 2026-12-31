@@ -161,7 +161,13 @@ final class WorkflowWorkspaceTests: XCTestCase {
         run.verified = head
         run.base = "base"
         run.checkpoint = "head"
+        XCTAssertTrue(run.allows(.resume, now: run.card.deadline))
+        XCTAssertFalse(run.allows(action))
+        run.uncertainDelivery = true
+        XCTAssertFalse(run.allows(.resume))
+        run.uncertainDelivery = false
         run.deliveryOptions = [.pullRequest]
+        XCTAssertFalse(run.allows(.resume))
         XCTAssertTrue(run.allows(action))
         XCTAssertFalse(run.allows(.deliver(.mergePullRequest, head)))
         run.checkpoint = "other"

@@ -62,10 +62,17 @@ struct CheckPlan: Codable, Equatable {
 }
 
 struct Evidence: Codable, Equatable {
+    struct Subtests: Codable, Equatable {
+        let total: Int
+        let failed: Int
+    }
+
     var passed: [String] = []
     var failed: [String] = []
     // 冻结测试入口和实际定义测试的模块，覆盖自定义收集、转导入和继承。
     var pythonSources: [String]?
+    // 键与父用例一致，包含验收检查序号。两次基线即使同一父用例失败，也要核对失败数。
+    var subtests: [String: Subtests]?
     var description: String {
         let count = "\(passed.count)/\(failed.count + passed.count)"
         return failed.isEmpty ? count + " 通过" : count + " · " + failed.prefix(5).joined(separator: ", ")
@@ -74,6 +81,9 @@ struct Evidence: Codable, Equatable {
     func covers(_ baseline: Evidence) -> Bool {
         failed.isEmpty && !passed.isEmpty && Set(baseline.passed + baseline.failed).isSubset(of: Set(passed))
             && Set(baseline.pythonSources ?? []).isSubset(of: Set(pythonSources ?? []))
+            && (baseline.subtests ?? [:]).allSatisfy { name, counts in
+                (subtests?[name]?.total ?? 0) >= counts.total
+            }
     }
 }
 
@@ -147,15 +157,18 @@ struct HostVerifier {
             result.passed += evidence.passed.map { "\(index)/" + $0 }
             result.failed += evidence.failed.map { "\(index)/" + $0 }
             if let files = evidence.pythonSources { result.pythonSources = (result.pythonSources ?? []) + files }
+            if let subtests = evidence.subtests {
+                if result.subtests == nil { result.subtests = [:] }
+                for (name, counts) in subtests { result.subtests?["\(index)/" + name] = counts }
+            }
         }
         return result
     }
 
     struct PythonManifest: Decodable {
         let sources: [String]
-        let passedSubtests: Int
         let candidateErrors: [String: [String?]]
-        var failedSubtests: [String: Int] = [:]
+        let subtests: [String: Evidence.Subtests]
     }
 
     private static let pythonCollector = """
@@ -175,10 +188,16 @@ struct HostVerifier {
                 raise RuntimeError("unknown test source")
             sources.add(os.path.relpath(os.path.realpath(path), root))
 
-        def finish(status, passed_subtests=0, errors=None, failed_subtests=None):
+        subtests = {}
+        def record_subtest(name, failed):
+            counts = subtests.setdefault(name, dict(total=0, failed=0))
+            counts["total"] += 1
+            if failed:
+                counts["failed"] += 1
+
+        def finish(status, errors=None):
             with open(manifest, "x", encoding="utf-8") as file:
-                json.dump(dict(sources=sorted(sources), passedSubtests=passed_subtests, candidateErrors=errors or {},
-                               failedSubtests=failed_subtests or {}), file)
+                json.dump(dict(sources=sorted(sources), subtests=subtests, candidateErrors=errors or {}), file)
             sys.exit(status)
 
         """
@@ -218,6 +237,7 @@ struct HostVerifier {
                             super().addFailure(test, err)
 
                     def addSubTest(self, test, subtest, err):
+                        record_subtest(test.id(), err is not None)
                         if err is None:
                             return
                         if issubclass(err[0], test.failureException):
@@ -253,8 +273,6 @@ struct HostVerifier {
                     return path.removesuffix(".py").replace("/", ".") + "." + method.replace("::", ".") + bracket + params
 
                 class Sources:
-                    passed_subtests = 0
-                    failed_subtests = {}
                     candidate_errors = {}
 
                     @pytest.hookimpl(tryfirst=True)
@@ -275,11 +293,8 @@ struct HostVerifier {
                     def pytest_runtest_logreport(self, report):
                         if not isinstance(report, getattr(pytest, "SubtestReport", ())):
                             return
-                        if report.passed:
-                            self.passed_subtests += 1
-                        elif report.failed:
-                            name = case_name(report.nodeid)
-                            self.failed_subtests[name] = self.failed_subtests.get(name, 0) + 1
+                        if report.passed or report.failed:
+                            record_subtest(case_name(report.nodeid), report.failed)
 
                     @pytest.hookimpl(hookwrapper=True)
                     def pytest_runtest_makereport(self, item, call):
@@ -293,7 +308,7 @@ struct HostVerifier {
 
                 collector = Sources()
                 status = pytest.main(sys.argv[1:], plugins=[collector])
-                finish(status, collector.passed_subtests, collector.candidate_errors, collector.failed_subtests)
+                finish(status, collector.candidate_errors)
                 """, tree.physicalPath, manifest.path, "-p", "no:cacheprovider", "-o", "addopts=",
                     "-o", "console_output_style=classic",
                     "-v", "--color=no", "--junitxml", report.path, check.selector]
@@ -326,14 +341,16 @@ struct HostVerifier {
         if check.tool == .pytest, output.diagnostic.contains("No module named 'pytest'") {
             throw WorkflowError("宿主 Python 缺少 pytest，无法执行验收")
         }
+        let subtests = collected?.subtests ?? [:]
+        guard subtests.values.allSatisfy({ $0.total > 0 && $0.failed >= 0 && $0.failed <= $0.total }) else {
+            throw WorkflowError("子测试计数无效")
+        }
         var evidence: Evidence
         switch check.tool {
         case .unittest:
             evidence = try unittest(String(decoding: read(report), as: UTF8.self))
         case .pytest:
-            let failedSubtests = collected?.failedSubtests ?? [:]
-            evidence = try Report.parse(read(report), tool: .pytest, passedSubtests: collected?.passedSubtests ?? 0,
-                                        failedSubtests: failedSubtests,
+            evidence = try Report.parse(read(report), tool: .pytest, subtests: subtests,
                                         candidateErrors: isBaseline ? [:] : collected?.candidateErrors ?? [:])
             // pytest 控制台以执行目录为起点，JUnit classname 以项目 rootdir 为起点。
             var prefix = ""
@@ -353,10 +370,8 @@ struct HostVerifier {
             }
             let files = try confirm(evidence, in: output.text, tool: .pytest, prefix: prefix, subproject: subproject)
             // pytest 执行 unittest.subTest 时父用例可能显示 PASSED。先核对父用例原始状态，再归并子测试。
-            if !failedSubtests.isEmpty {
-                evidence.failed += evidence.passed.filter { failedSubtests[$0] != nil }
-                evidence.passed.removeAll { failedSubtests[$0] != nil }
-            }
+            evidence.failed += evidence.passed.filter { (subtests[$0]?.failed ?? 0) > 0 }
+            evidence.passed.removeAll { (subtests[$0]?.failed ?? 0) > 0 }
             evidence.pythonSources = files.map { check.directory == "." ? $0 : check.directory + "/" + $0 }
         case .swiftTest:
             evidence = try Report.parse(read(report), tool: .swiftTest)
@@ -367,6 +382,14 @@ struct HostVerifier {
             evidence.failed += other.failed
         }
         let cases = evidence.passed + evidence.failed
+        if !subtests.isEmpty {
+            let failures = Set(evidence.failed)
+            guard Set(subtests.keys).isSubset(of: Set(cases)),
+                  subtests.allSatisfy({ $0.value.failed == 0 || failures.contains($0.key) }) else {
+                throw WorkflowError("子测试与父用例不符")
+            }
+            evidence.subtests = subtests
+        }
         let expected = caseName(check.expected)
         func method(_ name: String) -> String { String(name.prefix(while: { $0 != "[" && $0 != "(" })) }
         let target = cases.filter { name in
@@ -481,8 +504,7 @@ private final class Report: NSObject, XMLParserDelegate {
     private var issues = 0
     private var multipleIssues = false
     private var candidateErrors: [String: [String?]] = [:]
-    private var failedSubtests: [String: Int] = [:]
-    private var subtestIssues = 0
+    private var subtests: [String: Evidence.Subtests] = [:]
     private var name: String?
     private var caseIssues = 0
     private let tool: CheckPlan.Check.Tool
@@ -490,22 +512,19 @@ private final class Report: NSObject, XMLParserDelegate {
     private init(_ tool: CheckPlan.Check.Tool) { self.tool = tool }
 
     static func parse(_ data: Data, tool: CheckPlan.Check.Tool, multipleIssues: Bool = false,
-                      passedSubtests: Int = 0, failedSubtests: [String: Int] = [:],
+                      subtests: [String: Evidence.Subtests] = [:],
                       candidateErrors: [String: [String?]] = [:]) throws -> Evidence {
         let report = Report(tool)
         report.multipleIssues = multipleIssues
         report.candidateErrors = candidateErrors
-        report.failedSubtests = failedSubtests
+        report.subtests = subtests
         let parser = XMLParser(data: data)
         parser.shouldResolveExternalEntities = false
         parser.delegate = report
         guard !data.contains(0), data.range(of: Data("<!DOCTYPE".utf8)) == nil,
-              failedSubtests.values.allSatisfy({ $0 > 0 }),
               parser.parse(), parser.parserError == nil, report.stack.isEmpty,
-              report.failures == report.issues, report.failedSubtests.isEmpty,
-              // pytest 9 把各个子测试计入总数，XML 只为父用例生成 testcase。
-              let total = report.tests, total >= passedSubtests, passedSubtests >= 0,
-              total - passedSubtests == report.result.passed.count + report.result.failed.count + report.subtestIssues else {
+              report.failures == report.issues, report.subtests.isEmpty,
+              report.tests == report.result.passed.count + report.result.failed.count else {
             throw WorkflowError("测试报告损坏、跳过用例或环境出错")
         }
         return report.result
@@ -545,7 +564,7 @@ private final class Report: NSObject, XMLParserDelegate {
             let errors = candidateErrors[name] ?? []
             let kind = errors.indices.contains(caseIssues) ? errors[caseIssues] : nil
             let regression = kind.map { message == $0 || message.hasPrefix($0 + ":") }
-            let count = failedSubtests[name] ?? 0
+            let count = subtests[name]?.failed ?? 0
             let summary = count > 0 && caseIssues == count
                 && message == "contains \(count) failed subtest" + (count == 1 ? "" : "s")
             guard caseIssues <= count || multipleIssues, assertion || regression == true || summary else {
@@ -562,9 +581,13 @@ private final class Report: NSObject, XMLParserDelegate {
                 qualifiedName qName: String?) {
         _ = stack.popLast()
         guard elementName == "testcase", let name else { return }
-        let count = failedSubtests.removeValue(forKey: name) ?? 0
-        guard caseIssues >= count else { parser.abortParsing(); return }
-        subtestIssues += count
+        // pytest 9 把子测试计入总数，XML 只为父用例生成 testcase。逐个扣除，避免跨父用例抵消。
+        let children = subtests.removeValue(forKey: name)
+        let count = children?.failed ?? 0
+        guard caseIssues >= count, let remaining = tests, remaining >= (children?.total ?? 0) else {
+            parser.abortParsing(); return
+        }
+        tests = remaining - (children?.total ?? 0)
         if caseIssues > count { result.failed.append(name) } else { result.passed.append(name) }
         self.name = nil
     }

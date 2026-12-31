@@ -497,7 +497,9 @@ extension WorkflowRun {
         switch action {
         case .cancel: return true
         case .pause: return phase.running || phase == .queued || phase == .waitingPermission
-        case .resume: return (phase == .paused || phase == .blocked) && (verified != nil || card.deadline > now) && permission == nil
+        case .resume:
+            return (phase == .paused || phase == .blocked || canRefreshDelivery)
+                && (verified != nil || card.deadline > now) && permission == nil
         case let .decidePermission(id, digest, _):
             guard phase == .waitingPermission, let permission else { return false }
             return permission.id == id && permission.digest == digest && permission.expiresAt > now && card.deadline > now
@@ -653,6 +655,8 @@ private struct WorkflowRunView: View {
                 .font(.system(.body, design: .monospaced)).textSelection(.enabled)
             if run.deliveryOptions.isEmpty {
                 Text(tr("当前没有可用的交付方式。", "No delivery method available."))
+                Button(tr("刷新交付方式", "Refresh delivery options")) { send(.resume, snapshot: run) }
+                    .disabled(!client.connected || client.busy || !run.allows(.resume))
             }
             let choices = ForEach(run.deliveryOptions, id: \.self) { kind in
                 Button(kind.title + "…") {

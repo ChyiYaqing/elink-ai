@@ -95,11 +95,12 @@ actor WorkflowEngine {
                 item.view.permission = nil
                 item.delivery = nil
             case .resume:
-                guard [.blocked, .paused].contains(phase), active[id] == nil,
+                guard [.blocked, .paused].contains(phase) || item.view.canRefreshDelivery, active[id] == nil,
                       item.view.verified != nil || item.view.card.deadline > Date() else {
                     throw WorkflowError("当前不能继续，授权请求须单独确认")
                 }
-                item.view.phase = item.view.verified == nil || item.pendingBest != nil ? .queued : .ready
+                let ready = item.view.verified != nil && item.pendingBest == nil && !item.view.deliveryOptions.isEmpty
+                item.view.phase = ready ? .ready : .queued
                 item.note("已恢复")
             case let .decidePermission(requestID, scope, answer):
                 guard let pending = item.view.permission, phase == .waitingPermission, pending.id == requestID,
@@ -236,8 +237,8 @@ actor WorkflowEngine {
                     return target.repository == bound.repository || (target.github != nil && target.github == bound.github)
                 }) { continue }
             }
-            // 已完整验收的版本可以次日恢复归档。这个时间窗只供引用对账，不延长模型授权。
-            let recovery = records[id]?.pendingBest != nil
+            // 次日仍可恢复归档或只读核对交付方式，不延长模型授权。
+            let recovery = run.verified != nil
             let job = Execution(deadline: delivery ? deadline : (recovery ? Date().addingTimeInterval(60) : run.card.deadline))
             active[id] = job
             Task { await drive(id, job: job, delivery: delivery) }
@@ -401,9 +402,12 @@ actor WorkflowEngine {
             schedule()
         }
         do {
-            let run = try current(id, job).view
+            let item = try current(id, job)
+            let run = item.view
             if delivery {
                 try await publish(run, job: job)
+            } else if run.verified != nil, item.pendingBest == nil {
+                try await refreshDelivery(item, job: job)
             } else {
                 try update(id) { $0.view.phase = $0.source == nil ? .preparing : .reintegrating }
                 try await execute(id, job: job)

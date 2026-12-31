@@ -74,6 +74,26 @@ struct DeliveryIntent: Codable {
 }
 
 extension WorkflowEngine {
+    func refreshDelivery(_ item: Record, job: Execution) async throws {
+        let run = item.view
+        guard let head = run.verified, let original = item.binding, run.deliveryOptions.isEmpty,
+              item.confirmedStep == nil, !item.uncertainDelivery else {
+            throw WorkflowError("已有交付回执或缺少原交付目标，无法刷新")
+        }
+        let git = GitWorkspace(root: store.root, run: run, execution: job)
+        let reviewer = harness as? IndependentPullReviewer
+        let binding = try await background {
+            try git.deliveryBinding(head, remote: git.github(reviewer: reviewer))
+        }
+        guard try current(run.id, job).view.revision == run.revision,
+              binding.sameLocalTarget(as: original) else { throw WorkflowError("仓库身份或交付状态已变化") }
+        try update(run.id) {
+            $0.bind(binding, branch: git.deliveryBranch)
+            $0.view.phase = .ready
+            $0.note(binding.options.isEmpty ? "仍无可用的交付方式，请检查仓库规则或远端配置" : "交付方式已刷新，请重新核对目标并确认")
+        }
+    }
+
     func publish(_ run: WorkflowRun, job: Execution) async throws {
         let git = GitWorkspace(root: store.root, run: run, execution: job)
         let reviewer = harness as? IndependentPullReviewer

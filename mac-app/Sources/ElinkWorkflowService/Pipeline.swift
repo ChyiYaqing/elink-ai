@@ -319,7 +319,10 @@ extension WorkflowEngine {
         let (diff, evidence) = try await background { () throws -> (String, Evidence) in
             let diff = try git.reviewDiff(base, oid, plan: plan, baseline: baseline)
             let evidence = try HostVerifier(workspace: git).verify(oid, plan: plan, changedFrom: base)
-            guard evidence.covers(baseline) else { throw NeedsRevision("宿主验证未通过 · \(evidence.description)") }
+            guard evidence.covers(baseline) else {
+                let reason = evidence.failed.isEmpty ? "未覆盖全部基线用例、子测试或测试源文件" : evidence.description
+                throw NeedsRevision("宿主验证未通过 · \(reason)")
+            }
             return (diff, evidence)
         }
         _ = try current(id, git.execution)

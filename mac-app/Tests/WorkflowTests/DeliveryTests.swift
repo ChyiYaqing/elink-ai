@@ -355,6 +355,53 @@ final class DeliveryTests: XCTestCase {
         XCTAssertEqual(try ready.fixture.git(["rev-parse", "HEAD"]), ready.head.candidate)
     }
 
+    func testRestoringRulesRefreshesAnEmptyDeliveryListOnResume() async throws {
+        var ready = try Ready(expired: true)
+        let f = ready.fixture
+        let engine = try ready.engine()
+        let rules = f.repo.appendingPathComponent("AGENTS.md")
+        try Data("Review before delivery".utf8).write(to: rules)
+        let blocked = try await ready.deliver(engine)
+        XCTAssertEqual(blocked.phase, .blocked)
+        XCTAssertTrue(blocked.deliveryOptions.isEmpty)
+        try FileManager.default.removeItem(at: rules)
+        _ = try await engine.accept(UUID(), .control(id: blocked.id, revision: blocked.revision, action: .resume))
+        let restored = try await ready.settled(engine)
+        XCTAssertEqual(restored.phase, .ready, restored.detail)
+        XCTAssertEqual(restored.deliveryOptions, [.fastForward])
+        XCTAssertEqual(restored.verified, ready.head)
+        XCTAssertEqual(restored.calls, blocked.calls)
+        XCTAssertEqual(try f.git(["rev-parse", "main"]), f.base)
+        let record = await engine.records[restored.id]
+        ready.record = try XCTUnwrap(record)
+        let final = try await ready.deliver(engine)
+        XCTAssertEqual(final.phase, .delivered, final.detail)
+        XCTAssertEqual(try f.git(["rev-parse", "main"]), ready.head.candidate)
+    }
+
+    func testEmptyDeliveryOptionsCanBeRecheckedWithoutChangingRepositoryIdentity() async throws {
+        var ready = try Ready()
+        let f = ready.fixture
+        let rules = f.repo.appendingPathComponent("AGENTS.md")
+        try Data("No delivery".utf8).write(to: rules)
+        ready.record.bind(try ready.git.deliveryBinding(ready.head, remote: nil), branch: ready.git.deliveryBranch)
+        let engine = try ready.engine()
+        let id = ready.head.runID
+        _ = try await engine.accept(UUID(), .control(id: id, revision: ready.record.view.revision, action: .resume))
+        let unchanged = try await ready.settled(engine)
+        XCTAssertTrue(unchanged.deliveryOptions.isEmpty)
+        try FileManager.default.removeItem(at: rules)
+        let old = f.root.appendingPathComponent("original")
+        try FileManager.default.moveItem(at: f.repo, to: old)
+        try FileManager.default.copyItem(at: old, to: f.repo)
+        _ = try await engine.accept(UUID(), .control(id: id, revision: unchanged.revision, action: .resume))
+        let replaced = try await ready.settled(engine)
+        XCTAssertEqual(replaced.phase, .blocked, replaced.detail)
+        XCTAssertTrue(replaced.deliveryOptions.isEmpty)
+        XCTAssertEqual(replaced.verified, ready.head)
+        XCTAssertEqual(try f.git(["rev-parse", "main"]), f.base)
+    }
+
     func testOnlyConfirmedFastForwardChangesTheCheckedOutBranch() async throws {
         let ready = try Ready()
         let f = ready.fixture

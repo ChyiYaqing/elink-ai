@@ -127,6 +127,10 @@ package struct WorkflowRun: Codable, Equatable, Identifiable, Sendable {
     package var uncertainDelivery = false
     package var deliveryOptions: [DeliveryKind] = []
 
+    package var canRefreshDelivery: Bool {
+        phase == .ready && verified != nil && deliveryOptions.isEmpty && !uncertainDelivery
+    }
+
     package init(_ card: WorkflowCard) {
         id = UUID()
         self.card = card
