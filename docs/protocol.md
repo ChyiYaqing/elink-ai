@@ -5,6 +5,11 @@ The host bridge listens on TCP 8765 and the Raspberry Pi agent listens on TCP
 
 ## Bridge
 
+The macOS bridge answers `/v1/status` only for loopback, the configured e-paper
+device and addresses in `elink_bridge_allowed_ips`, and `/v1/event` only for
+loopback. Other addresses get `403`. A device polling from an unknown address is
+paired only after it answers `GET /v1/device` as an `elink-agent`.
+
 `GET /v1/status` returns `schema_version`, epoch timestamps, `claude`, `codex`,
 and optional additive `gemini` objects. Unknown percentages and reset times are
 JSON `null`, never zero. Older bridges may omit `gemini` and clients must treat

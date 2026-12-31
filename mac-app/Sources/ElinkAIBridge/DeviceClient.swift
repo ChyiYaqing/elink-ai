@@ -45,6 +45,15 @@ final class DeviceClient {
         }
     }
 
+    /// 不认识的地址来读状态：可能是新设备，也可能是设备换了地址。这里只记下来，
+    /// `healPairingIfNeeded` 确认它是 elink-agent 后才会配对。设备还在正常读取时不理会。
+    static func recordUnknownPoll(ip: String) {
+        guard isEnabled else { return }
+        pairingLock.holding {
+            if Date().timeIntervalSince(lastDevicePoll) > 180 { lastSeenIP = ip }
+        }
+    }
+
     static func fetchInfo(completion: @escaping (Result<DeviceInfo, Error>) -> Void) {
         get(path: "v1/device") { result in
             completion(result.flatMap { data in
