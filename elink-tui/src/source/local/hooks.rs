@@ -215,7 +215,7 @@ fn handle(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request = read_request(&mut stream, Instant::now() + REQUEST_DEADLINE)?;
     let response: (u16, &str, Vec<u8>) = match request {
-        Some(request) if request.from_website() => (
+        Some(request) if request.is_from_website() => (
             403,
             "Forbidden",
             br#"{"ok":false,"error":"requests from websites are not allowed"}"#.to_vec(),
@@ -291,7 +291,7 @@ struct ParsedRequest {
 impl ParsedRequest {
     /// Peers may reach the signed cluster routes by any domain name, but only a
     /// browser sends `Origin`.
-    fn from_website(&self) -> bool {
+    fn is_from_website(&self) -> bool {
         let host = self.headers.get("host").map(String::as_str);
         crate::http_guard::from_website(
             host.filter(|_| !is_cluster_path(&self.path)),
@@ -343,7 +343,7 @@ fn read_request(
         headers: fields,
         body: Vec::new(),
     };
-    if request.from_website() {
+    if request.is_from_website() {
         // Refused either way, so do not wait for the body.
         return Ok(Some(request));
     }
