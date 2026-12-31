@@ -379,6 +379,48 @@ final class DeliveryTests: XCTestCase {
         XCTAssertEqual(try f.git(["rev-parse", "main"]), ready.head.candidate)
     }
 
+    func testCommittedRuleRemovalStartsReintegrationWithoutDeliveringOrCallingModels() async throws {
+        let ready = try Ready(rules: true)
+        let f = ready.fixture
+        let engine = try ready.engine()
+        let view = ready.record.view
+        XCTAssertTrue(view.deliveryOptions.isEmpty)
+        try FileManager.default.removeItem(at: f.repo.appendingPathComponent("AGENTS.md"))
+        try f.git(["commit", "-qam", "remove old delivery rules"])
+        let upstream = try f.git(["rev-parse", "main"])
+        _ = try await engine.accept(UUID(), .control(id: view.id, revision: view.revision, action: .resume))
+        let pending = try await ready.settled(engine)
+        XCTAssertEqual(pending.phase, .waitingPermission, pending.detail)
+        XCTAssertEqual(pending.base, upstream)
+        XCTAssertEqual(pending.epoch, 1)
+        XCTAssertEqual(pending.calls, view.calls)
+        XCTAssertNil(pending.verified)
+        XCTAssertTrue(pending.deliveryOptions.isEmpty)
+        let record = await engine.records[view.id]
+        XCTAssertEqual(record?.source, ready.head)
+        XCTAssertEqual(try ready.git.resolve(ready.git.prefix + "best"), ready.head.candidate)
+        XCTAssertEqual(try f.git(["rev-parse", "main"]), upstream)
+        XCTAssertEqual(try f.git(["status", "--porcelain"]), "")
+        await engine.terminate()
+    }
+
+    func testRefreshingAfterBranchAdvanceRequiresTheApprovedArchive() async throws {
+        let ready = try Ready(rules: true)
+        let view = ready.record.view
+        let attempt = try XCTUnwrap(ready.record.acceptance?.attempt)
+        try ready.git.git(["update-ref", "-d", ready.git.prefix + "attempts/" + attempt.uuidString, ready.head.candidate])
+        try ready.fixture.git(["commit", "--allow-empty", "-qm", "upstream"])
+        let engine = try ready.engine()
+        _ = try await engine.accept(UUID(), .control(id: view.id, revision: view.revision, action: .resume))
+        let blocked = try await ready.settled(engine)
+        XCTAssertEqual(blocked.phase, .blocked)
+        XCTAssertTrue(blocked.detail.contains("归档"), blocked.detail)
+        XCTAssertEqual(blocked.verified, ready.head)
+        XCTAssertEqual(blocked.calls, view.calls)
+        XCTAssertEqual(blocked.epoch, 0)
+        await engine.terminate()
+    }
+
     func testEmptyDeliveryOptionsCanBeRecheckedWithoutChangingRepositoryIdentity() async throws {
         var ready = try Ready()
         let f = ready.fixture

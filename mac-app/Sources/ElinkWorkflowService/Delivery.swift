@@ -73,6 +73,21 @@ struct DeliveryIntent: Codable {
     }
 }
 
+private extension Record {
+    // 刷新也可能触发重新集成，必须和实际交付核对同一份验收证据与归档。
+    func checkedBinding(_ head: VerifiedHead, git: GitWorkspace, remote: DeliveryRemote?) throws -> DeliveryBinding {
+        guard view.epoch == head.epoch, view.base == head.base, view.checkpoint == head.candidate,
+              archived[head.epoch] == head.base, pendingBest == nil, let plan, let acceptance,
+              head == (try acceptance.head(for: view, plan: plan)) else {
+            throw WorkflowError("本次交付授权或验收证据已失效")
+        }
+        guard try git.resolve(git.prefix + "attempts/" + acceptance.attempt.uuidString) == head.candidate else {
+            throw WorkflowError("候选归档已变化")
+        }
+        return try git.deliveryBinding(head, remote: remote)
+    }
+}
+
 extension WorkflowEngine {
     func refreshDelivery(_ item: Record, job: Execution) async throws {
         let run = item.view
@@ -82,11 +97,17 @@ extension WorkflowEngine {
         }
         let git = GitWorkspace(root: store.root, run: run, execution: job)
         let reviewer = harness as? IndependentPullReviewer
-        let binding = try await background {
-            try git.deliveryBinding(head, remote: git.github(reviewer: reviewer))
+        let (binding, target) = try await background {
+            let binding = try item.checkedBinding(head, git: git, remote: git.github(reviewer: reviewer))
+            return (binding, binding.options.isEmpty ? try git.target() : head.base)
         }
         guard try current(run.id, job).view.revision == run.revision,
               binding.sameLocalTarget(as: original) else { throw WorkflowError("仓库身份或交付状态已变化") }
+        // 旧基线的规则可能禁止所有交付。只能把候选带到本地目标的后继重新验收，不能沿用旧授权。
+        if target != head.base {
+            try await changeBase(target, binding: binding, revision: run.revision, git: git, remote: nil)
+            return
+        }
         try update(run.id) {
             $0.bind(binding, branch: git.deliveryBranch)
             $0.view.phase = .ready
@@ -108,19 +129,10 @@ extension WorkflowEngine {
         let id = run.id
         let item = try current(id, job)
         guard run.phase == .delivering, item.view == run, !item.uncertainDelivery,
-              let kind = item.delivery, run.deliveryOptions.contains(kind), let head = run.verified,
-              run.epoch == head.epoch, run.base == head.base, run.checkpoint == head.candidate,
-              item.archived[head.epoch] == head.base, item.pendingBest == nil, let plan = item.plan,
-              let acceptance = item.acceptance, head == (try acceptance.head(for: run, plan: plan))
+              let kind = item.delivery, run.deliveryOptions.contains(kind), let head = run.verified
         else { throw WorkflowError("本次交付授权或验收证据已失效") }
         let git = GitWorkspace(root: store.root, run: run, execution: job)
-        let binding = try await background {
-            let value = try git.deliveryBinding(head, remote: remote)
-            guard try git.resolve(git.prefix + "attempts/" + acceptance.attempt.uuidString) == head.candidate else {
-                throw WorkflowError("候选归档已变化")
-            }
-            return value
-        }
+        let binding = try await background { try item.checkedBinding(head, git: git, remote: remote) }
         guard binding == item.binding, binding.options.contains(kind) else {
             _ = try current(id, job)
             guard let original = item.binding, binding.sameLocalTarget(as: original), item.confirmedStep == nil else {

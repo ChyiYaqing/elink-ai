@@ -115,6 +115,52 @@ final class VerificationTests: XCTestCase {
         XCTAssertTrue(try check([1, 1, 1]).covers(baseline))
     }
 
+    func testNestedSubtestsCannotReplaceMissingAssertionsWithOuterSuccesses() throws {
+        try checkNestedSubtests(tool: .unittest, selector: "test_goal")
+    }
+
+    func testPytestPreservesNestedUnittestAssertions() throws {
+        try checkNestedSubtests(tool: .pytest, selector: "test_goal.py")
+    }
+
+    private func checkNestedSubtests(tool: CheckPlan.Check.Tool, selector: String) throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let source = """
+        import task, unittest
+        class Goal(unittest.TestCase):
+            def test_value(self):
+                for batch, rows in enumerate(task.rows):
+                    with self.subTest(batch=batch):
+                        for value in rows:
+                            with self.subTest(value=value):
+                                self.assertEqual(value, 1)
+        """
+        try Data(source.utf8).write(to: f.repo.appendingPathComponent("test_goal.py"))
+        try Data("rows = [[0]]\n".utf8).write(to: f.repo.appendingPathComponent("task.py"))
+        try f.git(["commit", "-qam", "nested assertions"])
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(f.card), execution: f.execution)
+        let base = try git.target()
+        try git.prepare(base: base)
+        let verifier = HostVerifier(workspace: git)
+        let plan = CheckPlan(criteria: "check each row", checks: [
+            .init(tool: tool, directory: ".", selector: selector, expected: "test_value")
+        ], regression: nil)
+        let red: Evidence
+        do { red = try verifier.verify(base, plan: plan) }
+        catch let error as WorkflowError where error.message.contains("缺少 pytest") { throw XCTSkip(error.message) }
+        XCTAssertEqual(red.failed, ["0/test_goal.Goal.test_value"])
+        XCTAssertEqual(try verifier.verify(base, plan: plan), red)
+        for (rows, covered) in [("[[]]", false), ("[[], []]", false), ("[[1]]", true), ("[[1, 1]]", true)] {
+            let oid = try git.withTree(base) { tree in
+                try Data("rows = \(rows)\n".utf8).write(to: tree.appendingPathComponent("task.py"))
+                return try git.archive(tree, parent: base, id: UUID())
+            }
+            let result = try verifier.verify(oid, plan: plan, changedFrom: base)
+            XCTAssertEqual(result.covers(red), covered, rows)
+        }
+    }
+
     func testPytestUsesProjectImportsAndCountsPassingSubtests() throws {
         let f = try Fixture()
         try f.requireSandbox()
@@ -335,6 +381,42 @@ final class VerificationTests: XCTestCase {
         XCTAssertEqual(evidence.failed, ["Cases.Goal.testRange(_:)"])
     }
 
+    func testSwiftParameterCoverageCannotShrinkOrMoveBetweenMethods() throws {
+        let dir = try FileManager.default.temporaryDirectory.directory(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let report = dir.appendingPathComponent("cases.xml")
+        let testing = dir.appendingPathComponent("cases-swift-testing.xml")
+        try Data(#"<testsuites><testsuite errors="0" failures="0" tests="0"/></testsuites>"#.utf8).write(to: report)
+        let check = CheckPlan.Check(tool: .swiftTest, directory: ".", selector: "Goal", expected: "Goal.testPrice")
+        func inspect(_ prices: String?, _ others: Int = 2, failed: Bool = false, other: String = "testOther") throws -> Evidence {
+            let issue = failed ? #"<failure message="Expectation failed: price"/>"# : ""
+            let xml = """
+            <testsuites><testsuite errors="0" failures="\(failed ? 1 : 0)" tests="2">
+            <testcase classname="Shop.Goal" name="testPrice(_:)">\(issue)</testcase>
+            <testcase classname="Shop.OtherGoal" name="\(other)(_:)"/>
+            </testsuite></testsuites>
+            """
+            try Data(xml.utf8).write(to: testing)
+            let outcome = failed ? "failed after 0.001 seconds with 1 issue." : "passed after 0.001 seconds."
+            let count = prices.map { " with " + $0 } ?? ""
+            let log = """
+            \(failed ? "✘" : "✔") Test "one" (aka 'testPrice(_:)')\(count) \(outcome)
+            ✔ Test \(other)(_:) with \(others) test cases passed after 0.001 seconds.
+            """
+            let output = Execution.Output(code: failed ? 1 : 0, data: Data(log.utf8), diagnostic: "")
+            return try HostVerifier.evidence(for: check, output: output, report: report)
+        }
+        let red = try inspect("2 test cases", failed: true)
+        XCTAssertNotEqual(try inspect("3 test cases", failed: true), red)
+        XCTAssertFalse(try inspect("1 test case", 3).covers(red))
+        XCTAssertTrue(try inspect("2 test cases").covers(red))
+        XCTAssertTrue(try inspect("3 test cases").covers(red))
+        XCTAssertThrowsError(try inspect(nil))
+        XCTAssertThrowsError(try inspect("2 test cases", other: "testPrice"))
+        XCTAssertThrowsError(try inspect("0 test cases"))
+        XCTAssertThrowsError(try inspect("999999999999999999999 test cases"))
+    }
+
     func testSwiftPMProtectsTestTargetSourcesInCustomDirectory() throws {
         let f = try Fixture()
         try f.requireSandbox()
@@ -465,6 +547,11 @@ final class VerificationTests: XCTestCase {
                                                      subtests: [parent: .init(total: total, failed: failed)])
             XCTAssertThrowsError(try HostVerifier.evidence(for: check, output: success, report: report, collected: invalid))
         }
+        for sites in [["": 1], ["site": 0], ["site": -1]] {
+            let invalid = HostVerifier.PythonManifest(sources: ["test_goal.py"], candidateErrors: [:],
+                                                     subtests: [key: .init(total: 2, failed: 0, sites: sites)])
+            XCTAssertThrowsError(try HostVerifier.evidence(for: check, output: success, report: report, collected: invalid))
+        }
         let failed = xml.replacingOccurrences(of: "failures=\"0\"", with: "failures=\"1\"")
             .replacingOccurrences(of: "</testcase>", with: "<failure message=\"assert 0 == 1\"/></testcase>")
         try Data(failed.utf8).write(to: report)
@@ -572,6 +659,7 @@ final class VerificationTests: XCTestCase {
         }
         struct SwiftGoal {
             @Test func testGuard() { #expect(sampleValue >= 0) }
+            @Test(arguments: [1, 2]) func testLimit(_ limit: Int) { #expect(sampleValue <= limit) }
         }
         """.utf8).write(to: f.repo.directory("Tests/GoalLogicTests").appendingPathComponent("Goal.swift"))
         try f.git(["add", "."])
@@ -589,7 +677,8 @@ final class VerificationTests: XCTestCase {
         let verifier = HostVerifier(workspace: git)
         let red = try verifier.verify(base, plan: plan)
         XCTAssertEqual(red.failed, ["0/GoalLogicTests.Goal.testValue"])
-        XCTAssertEqual(red.passed, ["0/GoalLogicTests.SwiftGoal.testGuard()"])
+        XCTAssertEqual(red.passed, ["0/GoalLogicTests.SwiftGoal.testGuard()", "0/GoalLogicTests.SwiftGoal.testLimit(_:)"])
+        XCTAssertEqual(red.swiftCases, ["0/GoalLogicTests.SwiftGoal.testLimit(_:)": 2])
         let oid = try git.withTree(base) { tree in
             try Data("let sampleValue = 1\n".utf8).write(to: tree.appendingPathComponent(source))
             return try git.archive(tree, parent: base, id: UUID())

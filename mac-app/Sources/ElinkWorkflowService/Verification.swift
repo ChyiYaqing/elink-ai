@@ -65,6 +65,7 @@ struct Evidence: Codable, Equatable {
     struct Subtests: Codable, Equatable {
         let total: Int
         let failed: Int
+        var sites: [String: Int]?
     }
 
     var passed: [String] = []
@@ -73,6 +74,8 @@ struct Evidence: Codable, Equatable {
     var pythonSources: [String]?
     // 键与父用例一致，包含验收检查序号。两次基线即使同一父用例失败，也要核对失败数。
     var subtests: [String: Subtests]?
+    // Swift Testing 的 XML 只列方法，参数用例数来自该方法的控制台结束记录。
+    var swiftCases: [String: Int]?
     var description: String {
         let count = "\(passed.count)/\(failed.count + passed.count)"
         return failed.isEmpty ? count + " 通过" : count + " · " + failed.prefix(5).joined(separator: ", ")
@@ -81,8 +84,10 @@ struct Evidence: Codable, Equatable {
     func covers(_ baseline: Evidence) -> Bool {
         failed.isEmpty && !passed.isEmpty && Set(baseline.passed + baseline.failed).isSubset(of: Set(passed))
             && Set(baseline.pythonSources ?? []).isSubset(of: Set(pythonSources ?? []))
+            && (baseline.swiftCases ?? [:]).allSatisfy { (swiftCases?[$0.key] ?? 0) >= $0.value }
             && (baseline.subtests ?? [:]).allSatisfy { name, counts in
-                (subtests?[name]?.total ?? 0) >= counts.total
+                guard let current = subtests?[name], current.total >= counts.total else { return false }
+                return (counts.sites ?? [:]).allSatisfy { (current.sites?[$0.key] ?? 0) >= $0.value }
             }
     }
 }
@@ -161,6 +166,10 @@ struct HostVerifier {
                 if result.subtests == nil { result.subtests = [:] }
                 for (name, counts) in subtests { result.subtests?["\(index)/" + name] = counts }
             }
+            if let cases = evidence.swiftCases {
+                if result.swiftCases == nil { result.swiftCases = [:] }
+                for (name, count) in cases { result.swiftCases?["\(index)/" + name] = count }
+            }
         }
         return result
     }
@@ -172,7 +181,7 @@ struct HostVerifier {
     }
 
     private static let pythonCollector = """
-        import inspect, json, os, sys
+        import contextlib, functools, inspect, json, os, sys, unittest
         root, manifest = sys.argv.pop(1), sys.argv.pop(1)
         changed = {os.path.realpath(path) for path in json.load(sys.stdin)}
         def candidate_error(kind, frame):
@@ -189,6 +198,31 @@ struct HostVerifier {
             sources.add(os.path.relpath(os.path.realpath(path), root))
 
         subtests = {}
+        # 内层失败会使 unittest 省略外层成功回调。另按嵌套位置统计实际进入次数，不冻结业务参数值。
+        active = []
+        @contextlib.contextmanager
+        def entered(manager, site):
+            with manager as value:
+                active.append(site)
+                try:
+                    counts = subtests.setdefault(parent, dict(total=0, failed=0))
+                    sites = counts.setdefault("sites", {})
+                    key = json.dumps(active)
+                    sites[key] = sites.get(key, 0) + 1
+                    yield value
+                finally:
+                    active.pop()
+
+        def tracked(method):
+            @functools.wraps(method)
+            def invoke(*args, **kwargs):
+                caller = sys._getframe(1)
+                path = os.path.relpath(os.path.realpath(caller.f_code.co_filename), root)
+                return entered(method(*args, **kwargs), (path, caller.f_lineno))
+            return invoke
+
+        unittest.TestCase.subTest = tracked(unittest.TestCase.subTest)
+
         def record_subtest(name, failed):
             counts = subtests.setdefault(name, dict(total=0, failed=0))
             counts["total"] += 1
@@ -196,6 +230,10 @@ struct HostVerifier {
                 counts["failed"] += 1
 
         def finish(status, errors=None):
+            for counts in subtests.values():
+                entries = sum(counts.get("sites", {}).values())
+                if counts["total"] > entries or (not counts["failed"] and counts["total"] != entries):
+                    raise RuntimeError("subtest results do not match entered scopes")
             with open(manifest, "x", encoding="utf-8") as file:
                 json.dump(dict(sources=sorted(sources), subtests=subtests, candidateErrors=errors or {}), file)
             sys.exit(status)
@@ -225,9 +263,11 @@ struct HostVerifier {
             binary = try developerTool("python3")
             // 按父用例统计 subTest。仅将明确起源于本次改动的计算异常视作候选失败。
             args = ["-I", "-B", "-c", Self.pythonCollector + """
-                import importlib.util, unittest
+                import importlib.util
                 class Result(unittest.TextTestResult):
                     def startTest(self, test):
+                        global parent
+                        parent = test.id()
                         record(type(test))
                         record(getattr(test, test._testMethodName))
                         super().startTest(test)
@@ -267,6 +307,9 @@ struct HostVerifier {
                 ? "/opt/homebrew/bin/python3" : try developerTool("python3")
             args = ["-I", "-B", "-c", Self.pythonCollector + """
                 import pytest
+                if hasattr(pytest, "Subtests"):
+                    pytest.Subtests.test = tracked(pytest.Subtests.test)
+
                 def case_name(nodeid):
                     path, case = nodeid.split("::", 1)
                     method, bracket, params = case.partition("[")
@@ -289,6 +332,11 @@ struct HostVerifier {
                             record(item.obj)
                             if item.cls is not None:
                                 record(item.cls)
+
+                    @pytest.hookimpl(tryfirst=True)
+                    def pytest_runtest_setup(self, item):
+                        global parent
+                        parent = case_name(item.nodeid)
 
                     def pytest_runtest_logreport(self, report):
                         if not isinstance(report, getattr(pytest, "SubtestReport", ())):
@@ -342,7 +390,10 @@ struct HostVerifier {
             throw WorkflowError("宿主 Python 缺少 pytest，无法执行验收")
         }
         let subtests = collected?.subtests ?? [:]
-        guard subtests.values.allSatisfy({ $0.total > 0 && $0.failed >= 0 && $0.failed <= $0.total }) else {
+        guard subtests.values.allSatisfy({ counts in
+            counts.total > 0 && counts.failed >= 0 && counts.failed <= counts.total
+                && (counts.sites ?? [:]).allSatisfy { !$0.key.isEmpty && $0.value > 0 }
+        }) else {
             throw WorkflowError("子测试计数无效")
         }
         var evidence: Evidence
@@ -368,7 +419,7 @@ struct HostVerifier {
                     subproject = String(root.dropFirst(cwd.count + 1)) + "/"
                 } else if cwd != root { throw WorkflowError("pytest 测试根目录不符") }
             }
-            let files = try confirm(evidence, in: output.text, tool: .pytest, prefix: prefix, subproject: subproject)
+            let files = try confirm(evidence, in: output.text, tool: .pytest, prefix: prefix, subproject: subproject).files
             // pytest 执行 unittest.subTest 时父用例可能显示 PASSED。先核对父用例原始状态，再归并子测试。
             evidence.failed += evidence.passed.filter { (subtests[$0]?.failed ?? 0) > 0 }
             evidence.passed.removeAll { (subtests[$0]?.failed ?? 0) > 0 }
@@ -377,7 +428,8 @@ struct HostVerifier {
             evidence = try Report.parse(read(report), tool: .swiftTest)
             let testing = report.deletingLastPathComponent().appendingPathComponent("cases-swift-testing.xml")
             let other = try Report.parse(read(testing), tool: .swiftTest, multipleIssues: true)
-            _ = try confirm(evidence, in: output.text, tool: .swiftTest, testing: other)
+            let counts = try confirm(evidence, in: output.text, tool: .swiftTest, testing: other).swiftCases
+            if !counts.isEmpty { evidence.swiftCases = counts }
             evidence.passed += other.passed
             evidence.failed += other.failed
         }
@@ -428,10 +480,14 @@ struct HostVerifier {
 
     // SwiftPM 的 XCTest XML 会把 XCTSkip 标作通过，抛出的环境异常也只记为 failure。
     private static func confirm(_ report: Evidence, in output: String, tool: CheckPlan.Check.Tool,
-                                testing: Evidence = Evidence(), prefix: String = "", subproject: String = "") throws -> [String] {
+                                testing: Evidence = Evidence(), prefix: String = "", subproject: String = "")
+        throws -> (files: [String], swiftCases: [String: Int]) {
         var seen = Evidence()
         var swift = Evidence()
         var files: Set<String> = []
+        var counts: [String: Int] = [:]
+        func shortName(_ name: String) -> String { String(name.split(separator: ".").last ?? "") }
+        let qualified = Dictionary(grouping: testing.passed + testing.failed, by: shortName)
         for line in output.split(separator: "\n") {
             if tool == .pytest {
                 guard let test = line.wholeMatch(of: #/(.+?)\.py::(.+) (PASSED|FAILED)/#) else { continue }
@@ -448,21 +504,28 @@ struct HostVerifier {
                     || (line.contains(" unexpected)") && !line.contains("(0 unexpected)")) {
                     throw WorkflowError("XCTest 跳过用例或执行出现意外错误")
                 }
-                if let test = line.wholeMatch(of: #/[✔✘] Test (?:".*" \(aka '([^']+\))'\)|(\S+\)))(?: with \d+ test cases?)? (passed|failed) after .+/#),
+                if let test = line.wholeMatch(of: #/[✔✘] Test (?:".*" \(aka '([^']+\))'\)|(\S+\)))(?: with (\d+) test cases?)? (passed|failed) after .+/#),
                    let method = test.1 ?? test.2 {
-                    if test.3 == "passed" { swift.passed.append(String(method)) } else { swift.failed.append(String(method)) }
+                    let name = String(method)
+                    if test.3 != nil || !name.hasSuffix("()") {
+                        guard let raw = test.3, let count = Int(raw), count > 0,
+                              let matches = qualified[name], matches.count == 1 else {
+                            throw WorkflowError("无法核对 Swift Testing 参数用例数或所属方法")
+                        }
+                        counts[matches[0]] = count
+                    }
+                    if test.4 == "passed" { swift.passed.append(name) } else { swift.failed.append(name) }
                 }
                 guard let test = line.wholeMatch(of: #/Test Case '-\[([^ ]+) ([^\]]+)\]' (passed|failed) \(.+\)\./#) else { continue }
                 let name = "\(test.1).\(test.2)"
                 if test.3 == "passed" { seen.passed.append(name) } else { seen.failed.append(name) }
             }
         }
-        func methods(_ names: [String]) -> [String] {
-            names.compactMap { $0.split(separator: ".").last.map(String.init) }.sorted()
+        guard seen == report, swift.passed.sorted() == testing.passed.map(shortName).sorted(),
+              swift.failed.sorted() == testing.failed.map(shortName).sorted() else {
+            throw WorkflowError("实际执行用例与测试报告不符")
         }
-        guard seen == report, swift.passed.sorted() == methods(testing.passed),
-              swift.failed.sorted() == methods(testing.failed) else { throw WorkflowError("实际执行用例与测试报告不符") }
-        return files.sorted()
+        return (files.sorted(), counts)
     }
 
     // /usr/bin 的工具包装器需要读写 xcrun 的用户缓存，隔离前先解析实际的系统工具。
