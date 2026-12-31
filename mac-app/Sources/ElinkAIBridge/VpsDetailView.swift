@@ -131,6 +131,7 @@ struct VpsDetailView: View {
                         ForEach(ssh.servers) { server in
                             SSHServerCard(server: server, reading: ssh.readings[server.id],
                                           failure: ssh.failures[server.id], theme: theme,
+                                          loginLabel: server.loginLabel(among: ssh.servers),
                                           terminalOpen: terminals.states[server.id] != nil,
                                           onOpenTerminal: {
                                               // 在后台断开的先给看最后的画面，由用户决定要不要重连
@@ -175,8 +176,9 @@ struct VpsDetailView: View {
             Button(tr("取消", "Cancel"), role: .cancel) {}
             Button(tr("删除", "Delete"), role: .destructive) { remove(server) }
         } message: { server in
-            Text(tr("\(server.name)（\(server.address)）\n只会删除保存的登录信息，服务器本身不受影响。开启服务器同步时，其他设备上的也会一起删除。",
-                    "\(server.name) (\(server.address))\nOnly the saved login details are deleted. The server itself is untouched. With server sync on, it is removed from your other devices too."))
+            let address = [server.address, server.loginLabel(among: ssh.servers)].compactMap { $0 }.joined(separator: " · ")
+            Text(tr("\(server.name)（\(address)）\n只会删除保存的登录信息，服务器本身不受影响。开启服务器同步时，其他设备上的也会一起删除。",
+                    "\(server.name) (\(address))\nOnly the saved login details are deleted. The server itself is untouched. With server sync on, it is removed from your other devices too."))
         }
         .alert(tr("没有删除成功", "Could not delete"),
                isPresented: Binding(get: { removalError != nil }, set: { if !$0 { removalError = nil } })) {

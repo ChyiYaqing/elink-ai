@@ -205,6 +205,21 @@ final class SSHServerViewTests: XCTestCase {
         XCTAssertNil(model.saveError)
     }
 
+    func testLoginLabelOnlyTellsApartEntriesForTheSameServer() {
+        var key = server
+        (key.id, key.auth) = ("key", .key)
+        var password = server
+        (password.id, password.auth) = ("password", .password)
+        XCTAssertNil(key.loginLabel(among: [key]))
+        XCTAssertEqual(key.loginLabel(among: [key, password]), "私钥")
+        XCTAssertEqual(password.loginLabel(among: [key, password]), "密码")
+        for change in [{ $0.host = "203.0.113.8" }, { $0.port = 2222 }, { $0.user = "root" }] as [(inout SSHServer) -> Void] {
+            var other = password
+            change(&other)
+            XCTAssertNil(key.loginLabel(among: [key, other]))
+        }
+    }
+
     // MARK: - 渲染
 
     @MainActor
@@ -220,7 +235,8 @@ final class SSHServerViewTests: XCTestCase {
             for server in [server, long] {
                 for (reading, failure) in [(nil, nil), (reading(), nil), (sparse, nil)]
                     + allFailures.flatMap({ [(nil, $0), (reading(), $0)] }) as [(SSHReading?, SSHFailure?)] {
-                    let card = SSHServerCard(server: server, reading: reading, failure: failure, theme: PanelTheme(.light))
+                    let card = SSHServerCard(server: server, reading: reading, failure: failure, theme: PanelTheme(.light),
+                                             loginLabel: tr("私钥", "Private key"))
                     let size = NSHostingController(rootView: card).sizeThatFits(in: NSSize(width: 280, height: 2_000))
                     XCTAssertLessThanOrEqual(size.width, 280.5)
                     XCTAssertGreaterThan(size.height, 60)
