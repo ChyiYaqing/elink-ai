@@ -124,6 +124,11 @@ No endpoint accepts or returns OAuth tokens or raw session logs.
 
 ## Host peer sync protocol v2
 
+Only `elink-tui` hosts use this protocol. The macOS app no longer has pairing,
+discovery or the `/v2/cluster/*` and `/v3/cluster/*` routes; Macs sync through
+the [cloud account](#cloud-account-sync-v1). The snapshot format at the end of
+this section is shared by both.
+
 Host bridges advertise `_elink-ai._tcp` over Bonjour. TXT records contain only
 protocol version, node ID, cluster ID, and whether a two-minute pairing window
 is open. VPN deployments may configure a peer address manually.

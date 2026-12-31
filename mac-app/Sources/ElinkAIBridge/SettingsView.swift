@@ -51,7 +51,6 @@ struct SettingsView: View {
     @State private var lighthouseDraft: String
     @State private var claudeTokenInput = ""
     @State private var showRemoveClaudeTokenConfirmation = false
-    @State private var expandedNodeID: String?
     @State private var vpsVeidInput = ""
     @State private var vpsLabelInput = ""
     @State private var vpsKeyInput = ""
@@ -61,8 +60,7 @@ struct SettingsView: View {
     @State private var vpsEditKey = ""
 
     init(model: PanelModel, operations: AsyncOperationStore, windowModel: SettingsWindowModel, updater: UpdateChecker,
-         cluster: ClusterManager, mesh: MeshMonitor, initialExpandedNodeID: String? = nil,
-         initialVPSEditingVeid: String? = nil) {
+         cluster: ClusterManager, mesh: MeshMonitor, initialVPSEditingVeid: String? = nil) {
         self.windowModel = windowModel
         self.model = model
         self.operations = operations
@@ -70,7 +68,6 @@ struct SettingsView: View {
         self.cluster = cluster
         self.cloud = cluster.cloud
         self.mesh = mesh
-        _expandedNodeID = State(initialValue: initialExpandedNodeID)
         _lighthouseDraft = State(initialValue: model.lighthouseURL)
         _vpsEditingVeid = State(initialValue: initialVPSEditingVeid)
         _vpsEditLabel = State(initialValue: model.vpsServers.first { $0.veid == initialVPSEditingVeid }?.label ?? "")
@@ -510,141 +507,13 @@ struct SettingsView: View {
             }
             if cluster.enabled && cloud.email == nil {
                 Divider()
-                Text(tr("登录后停止直连，当前集群的用量历史会同步到该账号。",
-                        "Signing in ends direct sync and adds this cluster’s usage history to your account."))
+                Text(tr("局域网同步已移除。登录后改用云同步，当前集群的用量历史会同步到该账号。",
+                        "LAN sync has been removed. Sign in to sync through the cloud; this cluster’s usage history is added to your account."))
                     .font(.system(size: 11, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
-                ForEach(cluster.nodes) { node in
-                    clusterNodeRow(node, theme: theme)
-                }
             }
             AsyncStatusBanner(operations: operations, scope: .cloudSync, theme: theme)
         }
-    }
-
-    private func clusterNodeRow(_ node: ClusterNodeRecord, theme: PanelTheme) -> some View {
-        let local = node.nodeID == cluster.nodeID
-        let online = node.isOnline()
-        let expanded = expandedNodeID == node.nodeID
-        return VStack(alignment: .leading, spacing: 8) {
-            Button {
-                Log.user(expanded ? "collapse cluster node detail" : "expand cluster node detail")
-                withAnimation(.easeOut(duration: 0.16)) {
-                    expandedNodeID = expanded ? nil : node.nodeID
-                }
-            } label: {
-                clusterNodeSummary(node, local: local, online: online,
-                                   expanded: expanded, theme: theme)
-            }
-            .buttonStyle(.plain)
-            .accessibilityValue(expanded ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
-
-            if expanded {
-                VStack(alignment: .leading, spacing: 4) {
-                    ForEach(Self.clusterNodeDetails(node, isLocal: local,
-                                                    localEndpoint: cluster.localEndpoint,
-                                                    peers: cluster.discoveredPeers,
-                                                    stun: local ? model.natObservation : nil,
-                                                    stunUnavailable: local && model.natUnavailable),
-                            id: \.label) { row in
-                        HStack(alignment: .top, spacing: 8) {
-                            Text(row.label)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(theme.textTertiary)
-                                .frame(width: 54, alignment: .leading)
-                            Text(row.value)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(theme.textSecondary)
-                                .textSelection(.enabled)
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                            Spacer(minLength: 0)
-                        }
-                    }
-                }
-                .padding(.leading, 34)
-            }
-        }
-        .padding(.vertical, 4)
-    }
-
-    private func clusterNodeSummary(_ node: ClusterNodeRecord, local: Bool, online: Bool,
-                                    expanded: Bool, theme: PanelTheme) -> some View {
-        HStack(spacing: 8) {
-            Image(systemName: local ? "laptopcomputer" : "desktopcomputer")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(online ? theme.statusInfo : theme.textTertiary)
-                .frame(width: 26, height: 26)
-            VStack(alignment: .leading, spacing: 1) {
-                HStack(spacing: 4) {
-                    Text(node.name)
-                        .font(.system(size: 11, weight: .semibold))
-                        .foregroundStyle(theme.textPrimary)
-                        .lineLimit(1)
-                    if local {
-                        Text(tr("本机", "This Host"))
-                            .font(.system(size: 11, weight: .bold))
-                            .foregroundStyle(theme.textSecondary)
-                    }
-                }
-                Text(local
-                     ? tr("本机节点", "This node")
-                     : node.lastSyncAt.map { tr("同步于 \($0.formatted(date: .omitted, time: .shortened))",
-                                               "Synced at \($0.formatted(date: .omitted, time: .shortened))") }
-                        ?? (online ? tr("已连接，等待首次同步", "Connected, awaiting first sync")
-                                   : tr("尚未同步", "Not synced yet")))
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(theme.textTertiary)
-            }
-            Spacer(minLength: 6)
-            Text(online ? tr("在线", "Online") : tr("离线", "Offline"))
-                .font(.system(size: 11))
-                .foregroundStyle(online ? theme.statusHealthy : theme.textTertiary)
-            Image(systemName: "chevron.down")
-                .font(.system(size: 11, weight: .bold))
-                .foregroundStyle(theme.textTertiary)
-                .rotationEffect(.degrees(expanded ? 0 : -90))
-        }
-        .contentShape(Rectangle())
-    }
-
-    struct ClusterNodeDetailRow: Equatable {
-        let label: String
-        let value: String
-    }
-
-    /// 节点详情：连接地址优先用已记录的 endpoint，其次用 Bonjour 发现结果，本机则用局域网地址
-    static func clusterNodeDetails(_ node: ClusterNodeRecord, isLocal: Bool,
-                                   localEndpoint: String?,
-                                   peers: [DiscoveredClusterPeer],
-                                   stun: StunObservation? = nil,
-                                   stunUnavailable: Bool = false) -> [ClusterNodeDetailRow] {
-        let address = isLocal
-            ? localEndpoint
-            : (node.endpoint ?? peers.first { $0.nodeID == node.nodeID }?.endpoint)
-        var rows = [
-            ClusterNodeDetailRow(label: tr("连接地址", "Address"),
-                                 value: address ?? tr("未知", "Unknown")),
-            ClusterNodeDetailRow(label: tr("节点 ID", "Node ID"), value: node.nodeID)
-        ]
-        // 出口 NAT 是本机自己的属性，只挂在本机这一行上
-        if isLocal, let nat = UsagePanelView.clusterNatDetail(stun, unavailable: stunUnavailable) {
-            rows.append(ClusterNodeDetailRow(label: tr("出口 NAT", "Egress NAT"), value: nat))
-        }
-        guard !isLocal else { return rows }
-        rows.append(ClusterNodeDetailRow(
-            label: tr("最后在线", "Last seen"),
-            value: node.lastSeenAt.map(Self.clusterTimestamp) ?? tr("未知", "Unknown")
-        ))
-        rows.append(ClusterNodeDetailRow(
-            label: tr("最后同步", "Last sync"),
-            value: node.lastSyncAt.map(Self.clusterTimestamp) ?? tr("尚未同步", "Not synced yet")
-        ))
-        return rows
-    }
-
-    private static func clusterTimestamp(_ date: Date) -> String {
-        date.formatted(date: .abbreviated, time: .shortened)
     }
 
     private func accountSettings(_ theme: PanelTheme) -> some View {

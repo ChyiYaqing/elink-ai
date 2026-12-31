@@ -29,7 +29,7 @@ let usageMaintenanceQueue = DispatchQueue(label: "ai.elink.usage-maintenance", q
 cluster.onAggregationTimeZoneChange = {
     usageMaintenanceQueue.async { status.runUsageMaintenance() }
 }
-var routes = cluster.routes()
+var routes: [HTTPRouteKey: HTTPServer.Route] = [:]
 routes[HTTPRouteKey("GET", "/")] = { _ in .json(status.snapshot().jsonData()) }
 routes[HTTPRouteKey("GET", "/v1/status")] = { _ in .json(status.snapshot().jsonData()) }
 routes[HTTPRouteKey("GET", "/v1/health")] = { _ in
@@ -76,7 +76,7 @@ Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
 }
 do {
     try server.start()
-    cluster.start(port: port)
+    cluster.start()
     Log.info("bridge v\(AppInfo.version) started on port \(port)")
 } catch {
     Log.error("server start failed: \(error.localizedDescription)", category: "server")

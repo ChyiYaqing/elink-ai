@@ -1858,22 +1858,6 @@ final class UsageStore {
         }
     }
 
-    /// 凭据与远端数据同库：切换集群时必须一个事务同时“换凭据 + 清旧数据”，
-    /// 否则进程在两步之间退出，重启后会用新集群密钥广播旧集群快照
-    func saveClusterCredentialsData(_ data: Data,
-                                    resettingRemoteDataExceptNodeID localNodeID: String) -> Bool {
-        let saved = queue.sync { () -> Bool in
-            guard db != nil, !data.isEmpty,
-                  sqlite3_exec(db, "BEGIN IMMEDIATE", nil, nil, nil) == SQLITE_OK else { return false }
-            clusterDataEpochValue += 1
-            let succeeded = upsertCredentialsLocked(data)
-                && resetRemoteRowsLocked(localNodeID: localNodeID)
-            return finishTransactionLocked(succeeded)
-        }
-        if saved { Self.protectDatabaseFiles(at: databasePath) }
-        return saved
-    }
-
     private func resetRemoteRowsLocked(localNodeID: String) -> Bool {
         var succeeded = clearRemoteSessionsLocked() && keepHistoryDeviceNamesLocked(localNodeID: localNodeID)
         for table in ["cluster_model_usage", "cluster_hourly_usage", "cluster_model_category_usage",
@@ -2545,14 +2529,6 @@ final class UsageStore {
     @discardableResult
     func upsertClusterNode(_ node: ClusterNodeRecord) -> Bool {
         queue.sync { upsertNodeLocked(node) }
-    }
-
-    @discardableResult
-    func upsertRemoteClusterNode(_ node: ClusterNodeRecord, ifEpoch epoch: Int) -> Bool {
-        queue.sync {
-            guard epoch == clusterDataEpochValue, currentGenerationLocked() else { return false }
-            return upsertNodeLocked(node)
-        }
     }
 
     /// “无变化”和“写入失败”必须区分：失败时调用方要回滚整个事务

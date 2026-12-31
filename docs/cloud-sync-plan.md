@@ -188,15 +188,16 @@ P1 和 P4 合在第一个 PR 里。PR 审查和合并遵循 [AGENTS.md](../AGENT
 
 ### P7 删除旧同步
 
-- 依赖：P5、P6
+- 依赖：Mac 端只依赖 P5，已先行删除；Linux TUI 端依赖 P6
 - 文件：两端的配对、直连、自动发现代码，`main.swift` 路由、`README.md`、`docs/protocol.md`
-- [ ] 删除配对码、`/v2/cluster/*`、`/v3/cluster/*`、Bonjour 发现和手动地址
+- [x] Mac 端：删除配对码、`/v2/cluster/*`、`/v3/cluster/*`、Bonjour 发现和手动地址
+- [ ] Linux TUI 端：删除同样的内容
 - [ ] 保留 `/v1/status` 的 `cluster` 字段，电子纸屏幕和 MCP 不受影响
 - [ ] 单元：现有的合并和汇总测试不改断言仍然通过
 - [ ] 实测：两端和电子纸用真实数据各看一遍；从 v0.1.31 升级后历史合计不变
 - [ ] 性能：与 P5 相同的空闲 CPU 测量，不高于 P5 的结果
 
-v0.2.1-rc26 仅在 macOS 提供云账户同步。Linux TUI 保留直连同步，P7 待 P6 完成后再推进。
+v0.2.1-rc26 仅在 macOS 提供云账户同步。Linux TUI 保留直连同步，只能在 TUI 之间使用，不再能与 Mac 同步。TUI 端的删除待 P6 完成后再推进。
 
 ## 部署前确认
 

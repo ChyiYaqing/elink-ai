@@ -198,15 +198,6 @@ enum UsagePanelView {
             : tr("\(value.externalEndpoint) · 端口被改写，不参与争抢",
                  "\(value.externalEndpoint) · port rewritten, not in contention")
     }
-
-    static func clusterNodeDetails(_ node: ClusterNodeRecord, isLocal: Bool,
-                                   localEndpoint: String?,
-                                   peers: [DiscoveredClusterPeer],
-                                   stun: StunObservation? = nil,
-                                   stunUnavailable: Bool = false) -> [SettingsView.ClusterNodeDetailRow] {
-        SettingsView.clusterNodeDetails(node, isLocal: isLocal, localEndpoint: localEndpoint,
-                                        peers: peers, stun: stun, stunUnavailable: stunUnavailable)
-    }
 }
 
 struct CircleIconButton: View {
