@@ -624,6 +624,14 @@ final class MainWorkspaceTests: XCTestCase {
         }
     }
 
+    func testSidebarToggleHidesAndRestoresTheSidebar() {
+        let window = MainWindowModel()
+        window.toggleSidebar()
+        XCTAssertEqual(window.columnVisibility, .detailOnly)
+        window.toggleSidebar()
+        XCTAssertEqual(window.columnVisibility, .all)
+    }
+
     @MainActor
     func testSettingsSidebarEntryAppearsAboveBottomCloudStatus() throws {
         let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
@@ -703,6 +711,7 @@ final class MainWorkspaceTests: XCTestCase {
         let overview = try XCTUnwrap(buttonFrames["总览"], "Missing sidebar button 总览: \(buttonFrames)")
         let vps = try XCTUnwrap(buttonFrames["服务器"], "Missing sidebar button 服务器: \(buttonFrames)")
         let account = try XCTUnwrap(buttonFrames["未登录"], "Missing footer account button 未登录: \(buttonFrames)")
+        XCTAssertNotNil(buttonFrames["收起侧栏"])
         XCTAssertNil(buttonFrames["设置"], "设置 lives in the account menu")
 
         // AppKit accessibilityFrame uses bottom-left screen coordinates: higher on screen = larger minY.

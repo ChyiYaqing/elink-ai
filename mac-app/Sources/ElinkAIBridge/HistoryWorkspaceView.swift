@@ -200,13 +200,18 @@ struct HistoryWorkspaceView: View {
                     .padding(8)
                 }
             }
-            if model.unimported > 0 {
+            if model.countText != nil || model.unimported > 0 {
                 PanelDivider(theme: theme)
-                Text(tr("\(model.unimported) 个 Codex 会话仅有 .zst，尚未导入",
-                        "\(model.unimported) Codex conversations have only .zst logs and were not imported"))
-                    .font(.system(size: 11))
-                    .foregroundStyle(theme.textSecondary)
-                    .padding(.horizontal, 12).padding(.vertical, 8)
+                VStack(alignment: .leading, spacing: 4) {
+                    if let count = model.countText { Text(count).monospacedDigit() }
+                    if model.unimported > 0 {
+                        Text(tr("\(model.unimported) 个 Codex 会话仅有 .zst，尚未导入",
+                                "\(model.unimported) Codex conversations have only .zst logs and were not imported"))
+                    }
+                }
+                .font(.system(size: 11))
+                .foregroundStyle(theme.textSecondary)
+                .padding(.horizontal, 12).padding(.vertical, 8)
             }
         }
         .frame(maxHeight: .infinity)

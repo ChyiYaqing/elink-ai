@@ -168,6 +168,15 @@ final class HistoryWorkspaceModel: ObservableObject {
         return allSessions.isEmpty ? .noSessions : .noResults
     }
 
+    /// 列表底部的总数。搜索或筛选时同时给出找到的条数。
+    var countText: String? {
+        guard loaded, !allSessions.isEmpty else { return nil }
+        let total = allSessions.count
+        return keyword.isEmpty && filter.count == 0
+            ? tr("共 \(total) 条会话", "\(total) conversations")
+            : tr("找到 \(rows.count) 条，共 \(total) 条会话", "\(rows.count) of \(total) conversations")
+    }
+
     var selectedSession: HistorySession? { rows.first { $0.id == selected }?.session }
     func title(for session: HistorySession) -> String { titles[session.key] ?? session.title }
     var hitIndex: Int? {

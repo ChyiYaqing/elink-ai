@@ -16,6 +16,7 @@ struct MainWorkspaceView: View {
     private let historyScanner: HistoryScanner?
     private let historyChat: HistoryChatCoordinator?
     @Environment(\.colorScheme) private var scheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @AppStorage(AppTheme.Appearance.defaultsKey) private var appearance = AppTheme.Appearance.auto
 
     init(model: PanelModel, operations: AsyncOperationStore, windowModel: MainWindowModel, cluster: ClusterManager,
@@ -152,7 +153,14 @@ struct MainWorkspaceView: View {
     }
 
     private func bar(_ theme: PanelTheme) -> some View {
-        HStack(spacing: 12) {
+        let sidebarHidden = windowModel.columnVisibility == .detailOnly
+        let sidebarLabel = sidebarHidden ? tr("展开侧栏", "Show Sidebar") : tr("收起侧栏", "Hide Sidebar")
+        return HStack(spacing: 12) {
+            CircleIconButton(icon: "sidebar.leading", theme: theme) {
+                withAnimation(reduceMotion ? nil : .default) { windowModel.toggleSidebar() }
+            }
+            .accessibilityLabel(sidebarLabel)
+            .help(sidebarLabel + " (⌃⌘S)")
             HStack(spacing: 8) {
                 if let parent = windowModel.destination.section.parent {
                     Button { windowModel.selectSection(parent) } label: {

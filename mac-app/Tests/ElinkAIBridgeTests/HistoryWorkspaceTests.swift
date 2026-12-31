@@ -39,6 +39,32 @@ final class HistoryWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testListShowsTotalAndHowManyMatch() async throws {
+        let previous = UserDefaults.standard.object(forKey: AppLanguage.defaultsKey)
+        defer { UserDefaults.standard.set(previous, forKey: AppLanguage.defaultsKey) }
+        AppLanguage.current = .chinese
+        let archive = try archive()
+        let model = HistoryWorkspaceModel(reader: .init(archive: archive), debounceNanoseconds: 0)
+        XCTAssertNil(model.countText, "没读完之前不显示")
+        model.refresh()
+        await model.listTask?.value
+        XCTAssertNil(model.countText)
+
+        _ = try archive.save(.init(session: session("a"), messages: messages(["同步"])))
+        _ = try archive.save(.init(session: session("b", provider: .codex), messages: messages(["其他"])))
+        model.refresh()
+        await model.listTask?.value
+        XCTAssertEqual(model.countText, "共 2 条会话")
+        model.filter.provider = .codex
+        await model.listTask?.value
+        XCTAssertEqual(model.countText, "找到 1 条，共 2 条会话")
+        model.filter = .init()
+        model.searchText = "没有这句话"
+        await model.listTask?.value
+        XCTAssertEqual(model.countText, "找到 0 条，共 2 条会话")
+    }
+
+    @MainActor
     func testFiltersGroupedCountsAndNavigationPastSearchLimit() async throws {
         let archive = try archive()
         let local = session("local")
