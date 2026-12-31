@@ -181,7 +181,7 @@ struct MainWorkspaceView: View {
                 }
             }
             if cluster.enabled {
-                let online = cluster.nodes.filter { $0.isOnline() }.count
+                let online = cluster.nodes.filter { $0.nodeID == cluster.nodeID || $0.isOnline() }.count
                 statusLine(tr("\(online)/\(cluster.nodes.count) 台在线", "\(online)/\(cluster.nodes.count) online"),
                            online == cluster.nodes.count ? theme.statusHealthy : theme.statusWarning, theme)
                     .fixedSize()
