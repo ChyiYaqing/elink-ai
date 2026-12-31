@@ -7,6 +7,7 @@ final class DeviceClient {
     private static let enabledKey = "elink_device_connection_enabled"
     private static let pairingLock = NSLock()
     private static var lastDevicePoll = Date.distantPast
+    private static var lastUnknownPoll = Date.distantPast
     private static var healing = false
     private static var lastHealAttempt = Date.distantPast
 
@@ -50,8 +51,28 @@ final class DeviceClient {
     static func recordUnknownPoll(ip: String) {
         guard isEnabled else { return }
         pairingLock.holding {
-            if Date().timeIntervalSince(lastDevicePoll) > 180 { lastSeenIP = ip }
+            guard Date().timeIntervalSince(lastDevicePoll) > 180 else { return }
+            lastUnknownPoll = Date()
+            lastSeenIP = ip
         }
+    }
+
+    /// 设备换了地址，但仍按原来的桥接地址读到了这台 Mac：只需更新设备地址，不能改设备上的桥接地址。
+    static var deviceStillReachesBridge: Bool {
+        pairingLock.holding { Date().timeIntervalSince(lastUnknownPoll) < 180 }
+            && BridgeAccess.isDevice(lastSeenIP, host: host)
+    }
+
+    /// 自动配对先试最近读取状态的地址，端口沿用已配置的管理端口。
+    static func pairingCandidates(lastSeenIP: String, host: String) -> [String] {
+        let configured = normalizedHost(host)
+        var result = [String]()
+        if !lastSeenIP.isEmpty {
+            let port = URLComponents(string: "http://" + configured)?.port ?? 8766
+            result.append((lastSeenIP.contains(":") ? "[\(lastSeenIP)]" : lastSeenIP) + ":\(port)")
+        }
+        if !configured.isEmpty, !result.contains(configured) { result.append(configured) }
+        return result
     }
 
     static func fetchInfo(completion: @escaping (Result<DeviceInfo, Error>) -> Void) {
@@ -127,20 +148,20 @@ final class DeviceClient {
                          progress: @escaping (String) -> Void,
                          completion: @escaping (String?) -> Void) -> CancellableOperation {
         let op = CancellableOperation()
-        let initialHost = host
+        let initialHost = host, initialPoll = pairingLock.holding { lastDevicePoll }
         func finish(_ found: String?) {
             guard !op.isCancelled else { return }
             guard isEnabled else { completion(nil); return }
             if writeHostOnSuccess, let found {
-                guard host == initialHost else { completion(nil); return }
+                // 探测期间设备恢复读取，说明原地址仍然有效
+                guard host == initialHost, pairingLock.holding({ lastDevicePoll }) == initialPoll else {
+                    completion(nil); return
+                }
                 host = found
             }
             completion(found)
         }
-        var candidates = [String]()
-        if !lastSeenIP.isEmpty { candidates.append("\(lastSeenIP):8766") }
-        let configured = normalizedHost(host)
-        if !configured.isEmpty, !candidates.contains(configured) { candidates.append(configured) }
+        var candidates = pairingCandidates(lastSeenIP: lastSeenIP, host: host)
         func next() {
             guard !op.isCancelled else { return }
             guard isEnabled else { completion(nil); return }
@@ -218,7 +239,7 @@ final class DeviceClient {
         guard shouldHeal else { return }
 
         autoPair(writeHostOnSuccess: true, progress: { _ in }) { found in
-            guard found != nil else { finishHealing(); return }
+            guard found != nil, !deviceStillReachesBridge else { finishHealing(); return }
             fetchInfo { result in
                 guard case let .success(info) = result,
                       let local = localIPv4() else { finishHealing(); return }

@@ -53,10 +53,10 @@ routes[HTTPRouteKey("POST", "/v1/event")] = BridgeAccess.limit(BridgeAccess.isLo
 let server = HTTPServer(port: port, routes: routes)
 server.onRequest = { path, ip in
     guard DeviceClient.isEnabled,
-          path == "/v1/status", !BridgeAccess.isLocal(ip), !BridgeAccess.allowedIPs.contains(ip) else { return }
+          path == "/v1/status", !BridgeAccess.isLocal(ip) else { return }
     if BridgeAccess.isDevice(ip, host: DeviceClient.host) {
         DeviceClient.recordDevicePoll(ip: ip)
-    } else {
+    } else if !BridgeAccess.allowedIPs.contains(ip) {
         DeviceClient.recordUnknownPoll(ip: ip)
     }
 }

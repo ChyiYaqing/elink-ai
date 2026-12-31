@@ -38,8 +38,22 @@ final class BridgeAccessTests: XCTestCase {
         DeviceClient.recordUnknownPoll(ip: "192.0.2.9")
         XCTAssertEqual(DeviceClient.lastSeenIP, "192.0.2.9")
         XCTAssertEqual(DeviceClient.host, "", "确认是 elink-agent 之前不配对")
+        XCTAssertFalse(DeviceClient.deviceStillReachesBridge)
+        DeviceClient.host = "192.0.2.9:8766"
+        XCTAssertTrue(DeviceClient.deviceStillReachesBridge, "设备能读到这台 Mac 时不改它的桥接地址")
         DeviceClient.recordDevicePoll(ip: "192.0.2.5")
         DeviceClient.recordUnknownPoll(ip: "192.0.2.9")
         XCTAssertEqual(DeviceClient.lastSeenIP, "192.0.2.5", "设备正常时不理会别的地址")
+    }
+
+    func testPairingKeepsTheConfiguredPort() {
+        func candidates(_ ip: String, _ host: String) -> [String] {
+            DeviceClient.pairingCandidates(lastSeenIP: ip, host: host)
+        }
+        XCTAssertEqual(candidates("192.0.2.9", "epaper.local:9000"), ["192.0.2.9:9000", "epaper.local:9000"])
+        XCTAssertEqual(candidates("192.0.2.9", ""), ["192.0.2.9:8766"])
+        XCTAssertEqual(candidates("192.0.2.9", "http://192.0.2.9:8766/"), ["192.0.2.9:8766"])
+        XCTAssertEqual(candidates("2001:db8::9", ""), ["[2001:db8::9]:8766"])
+        XCTAssertEqual(candidates("", ""), [])
     }
 }
