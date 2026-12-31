@@ -3,6 +3,77 @@ import WorkflowProtocol
 @testable import ElinkWorkflowService
 
 final class VerificationTests: XCTestCase {
+    func testPytestParamIDsAndReportMetadataDoNotChangeTheCaseIdentity() throws {
+        let f = try Fixture()
+        let report = f.root.appendingPathComponent("cases.xml")
+        func inspect(_ id: String, metadata: String = "", body: String = "", console: String? = nil,
+                     failed: Bool = false) throws -> Evidence {
+            let name = "test_value[\(id)]"
+            let check = CheckPlan.Check(tool: .pytest, directory: ".", selector: "test_goal.py", expected: "Goal::" + name)
+            let xml = """
+            <testsuites><testsuite errors="0" tests="1" failures="\(failed ? 1 : 0)">\(metadata)
+            <testcase classname="test_goal.Goal" name="\(name)">\(body)</testcase></testsuite></testsuites>
+            """
+            try Data(xml.utf8).write(to: report)
+            let line = "test_goal.py::Goal::test_value[\(console ?? id)] \(failed ? "FAILED" : "PASSED")"
+            let output = Execution.Output(code: failed ? 1 : 0, data: Data(line.utf8), diagnostic: "")
+            return try HostVerifier.evidence(for: check, output: output, report: report)
+        }
+        let properties = #"<properties><property name="part" value="cart"/></properties>"#
+        let logs = "<system-out>ok</system-out><system-err>details</system-err>"
+        XCTAssertEqual(try inspect("v4", metadata: properties, body: properties + logs).passed, ["test_goal.Goal.test_value[v4]"])
+        for id in ["::1", "a::b", "dir/foo.py::case"] {
+            let key = "test_goal.Goal.test_value[\(id)]"
+            XCTAssertEqual(try inspect(id).passed, [key])
+            XCTAssertEqual(try inspect(id, body: #"<failure message="assert 0 == 1"/>"# + logs, failed: true).failed, [key])
+        }
+        XCTAssertThrowsError(try inspect("a::b", console: "a.b"))
+        for invalid in ["<properties><skipped/></properties>", "<system-out><error/></system-out>",
+                        "<system-err><failure/></system-err>", "<property/>", "<other/>"] {
+            XCTAssertThrowsError(try inspect("v4", body: invalid), invalid)
+        }
+    }
+
+    func testPytestFailedSubtestsRequireMatchingParentCountsAndOutcomes() throws {
+        let f = try Fixture()
+        let report = f.root.appendingPathComponent("cases.xml")
+        let name = "test_goal.Goal.test_value"
+        let check = CheckPlan.Check(tool: .pytest, directory: ".", selector: "test_goal.py", expected: "test_value")
+        func inspect(_ messages: [String], failures: Int = 2, total: Int = 4, parent: String = "FAILED",
+                     reported: String? = nil, status: Int32 = 1, errors: [String?] = []) throws -> Evidence {
+            let body = messages.map { "<failure message=\"\($0)\"/>" }.joined()
+            try Data("""
+            <testsuites><testsuite errors="0" tests="\(total)" failures="\(messages.count)">
+            <testcase classname="test_goal.Goal" name="test_value">\(body)</testcase></testsuite></testsuites>
+            """.utf8).write(to: report)
+            let line = "test_goal.py::Goal::test_value \(parent)"
+            let output = Execution.Output(code: status, data: Data(line.utf8), diagnostic: "")
+            let manifest = HostVerifier.PythonManifest(sources: ["test_goal.py"], passedSubtests: 1,
+                candidateErrors: [name: errors], failedSubtests: [reported ?? name: failures])
+            return try HostVerifier.evidence(for: check, output: output, report: report, isBaseline: errors.isEmpty,
+                                             collected: manifest)
+        }
+        let children = ["assert 0 == 1", "AssertionError: 1 != 2"]
+        let failed = children + ["contains 2 failed subtests"]
+        XCTAssertEqual(try inspect(failed).failed, [name])
+        XCTAssertEqual(try inspect(children, parent: "PASSED").failed, [name])
+        XCTAssertEqual(try inspect(children + ["assert False"]).failed, [name])
+        XCTAssertThrowsError(try inspect(children))
+        XCTAssertThrowsError(try inspect(failed, parent: "PASSED"))
+        XCTAssertThrowsError(try inspect(failed, status: 0))
+        XCTAssertThrowsError(try inspect(failed, reported: "test_goal.Other.test_value"))
+        XCTAssertThrowsError(try inspect(failed, total: 3))
+        XCTAssertThrowsError(try inspect(failed, failures: 1))
+        XCTAssertThrowsError(try inspect([], failures: 0, total: 2, parent: "PASSED"))
+        XCTAssertThrowsError(try inspect(children + ["contains 1 failed subtest"]))
+        XCTAssertThrowsError(try inspect(["FileNotFoundError", "assert False", "contains 2 failed subtests"]))
+        let arithmetic = ["ValueError: empty", "ZeroDivisionError", "contains 2 failed subtests"]
+        XCTAssertEqual(try inspect(arithmetic, errors: ["ValueError", "ZeroDivisionError"]).failed, [name])
+        XCTAssertThrowsError(try inspect(arithmetic, errors: ["ZeroDivisionError", "ValueError"]))
+        XCTAssertThrowsError(try inspect(["ValueError", "ValueError", "contains 2 failed subtests"],
+                                         errors: ["ValueError", nil]))
+    }
+
     func testPytestUsesProjectImportsAndCountsPassingSubtests() throws {
         let f = try Fixture()
         try f.requireSandbox()
@@ -356,7 +427,7 @@ final class VerificationTests: XCTestCase {
         let output = Execution.Output(code: 1, data: Data(line.utf8), diagnostic: "")
         func verifyFailure(_ name: String, baseline: Bool = false) throws -> Evidence {
             let manifest = HostVerifier.PythonManifest(sources: ["test_goal.py"], passedSubtests: 0,
-                                                       candidateErrors: [name: "ValueError"])
+                                                       candidateErrors: [name: ["ValueError"]])
             return try HostVerifier.evidence(for: check, output: output, report: report, isBaseline: baseline,
                                              collected: manifest)
         }

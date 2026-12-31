@@ -2,6 +2,25 @@ import XCTest
 import HarnessKit
 
 final class HarnessTests: XCTestCase {
+    func testAgyProgressRequiresACompletedToolStep() {
+        var transcript = Transcript(.agy)
+        func step(_ type: String, _ state: String, _ index: Int) {
+            let row = #"{"event":"step_update","step_update":{"step_type":"\#(type)","state":"\#(state)","step_index":\#(index)}}"#
+            transcript.consume(Data(row.utf8))
+        }
+        step("user_input", "DONE", 0)
+        step("agent_response", "DONE", 1)
+        step("tool", "ACTIVE", 2)
+        step("tool", "ERROR", 2)
+        XCTAssertEqual(transcript.tools, 0)
+        step("tool", "DONE", 3)
+        step("tool", "DONE", 3)
+        step("agent_response", "DONE", 4)
+        XCTAssertEqual(transcript.tools, 1)
+        step("tool", "DONE", 5)
+        XCTAssertEqual(transcript.tools, 2)
+    }
+
     func testClaudeProgressRequiresMatchingCompletedToolCalls() {
         var transcript = Transcript(.claude)
         let result = #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"OK"}]}}"#

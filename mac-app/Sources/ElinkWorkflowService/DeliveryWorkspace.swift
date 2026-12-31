@@ -146,15 +146,18 @@ extension GitWorkspace {
         try perform(dir)
     }
 
-    func importSuccessor(_ oid: String, of head: VerifiedHead, remote: DeliveryRemote?) throws {
-        guard Self.isOID(oid) else { throw WorkflowError("目标分支不存在") }
+    func importSuccessor(_ oid: String, of base: String, remote: DeliveryRemote?) throws {
+        guard Self.isOID(oid), Self.isOID(base) else { throw WorkflowError("目标分支不存在") }
         if let remote {
             try remote.fetch(oid)
         } else {
             try git(["fetch", "-q", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", source.path, oid])
+            if oid != base, try contains(oid, in: base, imported: true) {
+                throw WorkflowError("本地分支落后于基线 \(base.prefix(12))，请先同步到该版本，再继续并确认快进")
+            }
         }
         guard try resolve(oid + "^{commit}") == oid,
-              (try? git(["merge-base", "--is-ancestor", head.base, oid])) != nil else {
+              try contains(base, in: oid, imported: true) else {
             throw WorkflowError("目标历史已改写或无法确认，已保留原基线")
         }
     }

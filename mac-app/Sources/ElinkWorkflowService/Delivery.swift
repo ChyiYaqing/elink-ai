@@ -36,10 +36,12 @@ struct DeliveryIntent: Codable {
         case .create:
             guard status.source == binding.head.candidate, status.pull == nil else { return nil }
         case .merge:
-            guard let current = status.pull, current.number == pull, current.head == binding.head.candidate,
+            guard status.target == binding.head.base, let current = status.pull,
+                  current.number == pull, current.head == binding.head.candidate,
                   !current.merged else { return nil }
         }
-        guard let rejection, status.target == binding.head.base else { return nil }
+        // 目标前进不改变推送或建 PR 的拒绝回执。下次交付仍须重查基线。
+        guard let rejection else { return nil }
         return "\(rejection.reason)，已核对「\(step.title)」未生效"
     }
 
@@ -257,14 +259,14 @@ extension WorkflowEngine {
                             remote: DeliveryRemote?) async throws {
         let id = git.runID
         guard git.card.deadline > Date() else { throw WorkflowError("已到截止时间，不能重新集成") }
-        try await background { try git.importSuccessor(oid, of: binding.head, remote: remote) }
+        try await background { try git.importSuccessor(oid, of: binding.head.base, remote: remote) }
         let old = try current(id, git.execution)
         guard old.view.revision == revision, old.view.verified == binding.head, !old.uncertainDelivery,
               old.archived[old.view.epoch + 1] == nil else { throw WorkflowError("基线已切换或交付结果未查明") }
         try update(id) {
             $0.source = binding.head
+            $0.sourceRemote = remote?.repository.lowercased()
             $0.view.epoch += 1
-            $0.archived[$0.view.epoch] = oid
             $0.view.base = oid
             $0.view.checkpoint = oid
             $0.view.verified = nil

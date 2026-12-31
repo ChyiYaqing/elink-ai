@@ -46,6 +46,7 @@ struct SeatWork: Codable {
 struct Record: Codable {
     var view: WorkflowRun
     var source: VerifiedHead?
+    var sourceRemote: String?
     var plan: CheckPlan?
     var delivery: DeliveryKind?
     var log: [String] = []

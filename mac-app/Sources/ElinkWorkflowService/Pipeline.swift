@@ -37,20 +37,40 @@ extension WorkflowEngine {
         let dependencies = card.dependsOn.compactMap { records[$0]?.view }.filter { $0.phase == .delivered }
         let base = try await background {
             let base = start.view.base.isEmpty ? try git.target() : start.view.base
-            for dependency in dependencies {
-                let archive = GitWorkspace(root: root, run: dependency, execution: job)
-                guard let head = dependency.verified, head.runID == dependency.id, head.epoch == dependency.epoch,
-                      try git.includesChange(head.candidate, from: archive, in: base, imported: previous != nil) else {
-                    throw WorkflowError("前置变更还未进入目标分支")
+            func satisfied(at oid: String) throws -> Bool {
+                try dependencies.allSatisfy { dependency in
+                    let archive = GitWorkspace(root: root, run: dependency, execution: job)
+                    guard let head = dependency.verified, head.runID == dependency.id,
+                          head.epoch == dependency.epoch else { return false }
+                    return try git.includesChange(head.candidate, from: archive, in: oid, imported: previous != nil)
                 }
             }
-            return base
+            if try satisfied(at: base) { return base }
+            // 重集成可能在冻结基线前就被依赖阻塞。只接受同一目标的后继，不能移动已有归档。
+            let blocked = WorkflowError("前置变更还未进入目标分支")
+            guard previous != nil, start.view.checkpoint == base, start.plan == nil,
+                  !start.view.attempts.contains(where: { $0.epoch == git.epoch }),
+                  try git.resolve(git.prefix + "base") == nil else { throw blocked }
+            let remote: DeliveryRemote?
+            if let expected = start.sourceRemote {
+                guard let current = try git.github(), current.repository.lowercased() == expected else {
+                    throw WorkflowError("重集成的远端仓库已变化，请先恢复原 origin")
+                }
+                remote = current
+            } else {
+                remote = nil
+            }
+            let latest = try remote?.status().target ?? git.target()
+            guard latest != base else { throw blocked }
+            try git.importSuccessor(latest, of: base, remote: remote)
+            guard try satisfied(at: latest) else { throw blocked }
+            return latest
         }
         _ = try current(id, job)
         try update(id) {
             $0.view.base = base
             $0.archived[git.epoch] = base
-            if $0.view.checkpoint.isEmpty { $0.view.checkpoint = base }
+            if $0.view.checkpoint.isEmpty || base != start.view.base { $0.view.checkpoint = base }
             $0.note("基线 \(base) · 准备隔离工作树")
         }
         try await background { try git.prepare(base: base, previous: previous?.base) }
@@ -373,6 +393,7 @@ extension WorkflowEngine {
         try update(id) { item in
             item.pendingBest = nil
             item.source = nil
+            item.sourceRemote = nil
             item.view.phase = .ready
             item.bind(binding, branch: git.deliveryBranch)
             item.note("待交付 · \(head.candidate.prefix(12)) · \(acceptance.result.description)")

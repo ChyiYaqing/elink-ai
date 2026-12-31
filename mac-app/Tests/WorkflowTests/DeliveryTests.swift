@@ -18,7 +18,7 @@ private struct Ready {
     var record: Record
 
     init(rules: Bool = false, remote: TestRemote? = nil, subdirectory: String? = nil, fixture: Fixture? = nil,
-         expired: Bool = false) throws {
+         expired: Bool = false, dependency: UUID? = nil) throws {
         let f = try fixture ?? Fixture()
         if rules || subdirectory != nil {
             let target = try subdirectory.map { try f.repo.directory($0) } ?? f.repo
@@ -33,6 +33,7 @@ private struct Ready {
                                 agents: card.agents, planner: card.planner, reviewer: card.reviewer)
         }
         card.authorizeModels = true
+        if let dependency { card.dependsOn = [dependency] }
         if expired { card.deadline = Date().addingTimeInterval(-3600) }
         if remote != nil { card.issue = 7 }
         var run = WorkflowRun(card)
@@ -41,7 +42,8 @@ private struct Ready {
         try git.prepare(base: base)
         var attempt = AttemptView(id: UUID(), epoch: 0, round: 1, producer: "fixture")
         let oid = try git.withTree(base) { tree in
-            try Data("value = 1\n".utf8).write(to: tree.appendingPathComponent("task.py"))
+            let file = dependency == nil ? "task.py" : "new.py"
+            try Data("value = 1\n".utf8).write(to: tree.appendingPathComponent(file))
             if subdirectory != nil {
                 try Data("x\n".utf8).write(to: tree.directory("src").appendingPathComponent("new.py"))
             }
@@ -80,8 +82,12 @@ private struct Ready {
     func deliver(_ engine: WorkflowEngine, kind: DeliveryKind = .fastForward) async throws -> WorkflowRun {
         let id = head.runID
         _ = try await engine.accept(UUID(), .control(id: id, revision: record.view.revision, action: .deliver(kind, head)))
+        return try await settled(engine)
+    }
+
+    func settled(_ engine: WorkflowEngine) async throws -> WorkflowRun {
         for _ in 0..<2_000 {
-            if let view = await engine.records[id]?.view, !view.phase.running, view.phase != .queued { return view }
+            if let view = await engine.records[head.runID]?.view, !view.phase.running, view.phase != .queued { return view }
             try await Task.sleep(nanoseconds: 20_000_000)
         }
         throw WorkflowError("交付超时")
@@ -178,6 +184,77 @@ final class DeliveryTests: XCTestCase {
         let run = await engine.records[id]?.view
         XCTAssertEqual(run?.phase, .waitingPermission, run?.detail ?? "")
         XCTAssertEqual(run?.base, try f.git(["rev-parse", "HEAD"]))
+        await engine.terminate()
+    }
+
+    private func advancedDependency(remote: TestRemote? = nil) throws -> (Ready, Ready, String) {
+        var parent = try Ready()
+        parent.record.view.phase = .delivered
+        parent.record.view.published = "https://github.com/fixture/demo/pull/17"
+        try WorkflowStore(root: parent.root).save(parent.record)
+        let f = parent.fixture
+        try Data("value = 1\n".utf8).write(to: f.repo.appendingPathComponent("task.py"))
+        try f.git(["commit", "-qam", "squash parent"])
+        let child = try Ready(remote: remote, fixture: f, dependency: parent.head.runID)
+        try Data("unrelated\n".utf8).write(to: f.repo.appendingPathComponent("readme.txt"))
+        try f.git(["add", "readme.txt"])
+        try f.git(["commit", "-qm", "advance before delivery"])
+        return (parent, child, try f.git(["rev-parse", "HEAD"]))
+    }
+
+    func testReintegrationRechecksRestoredDependencyWithoutLosingTheCandidate() async throws {
+        for restoreTree in [true, false] {
+            let (parent, child, drift) = try advancedDependency()
+            let f = child.fixture
+            let engine = try child.engine()
+            let blocked = try await child.deliver(engine)
+            XCTAssertEqual(blocked.phase, .blocked)
+            XCTAssertEqual(blocked.base, drift)
+            XCTAssertTrue(blocked.detail.contains("前置变更"), blocked.detail)
+            if restoreTree {
+                try f.git(["revert", "--no-edit", drift])
+            } else {
+                try f.git(["fetch", "-q", "--no-tags", parent.git.store.path, parent.head.candidate])
+                try f.git(["merge", "-qm", "include original parent", parent.head.candidate])
+            }
+            let latest = try f.git(["rev-parse", "HEAD"])
+            _ = try await engine.accept(UUID(), .control(id: blocked.id, revision: blocked.revision, action: .resume))
+            let resumed = try await child.settled(engine)
+            XCTAssertEqual(resumed.phase, .waitingPermission, resumed.detail)
+            XCTAssertEqual(resumed.base, latest)
+            XCTAssertEqual(resumed.checkpoint, latest)
+            XCTAssertTrue(resumed.permission?.scope.contains(String(latest.prefix(12))) == true)
+            XCTAssertEqual(resumed.calls, blocked.calls)
+            XCTAssertEqual(try child.git.resolve(child.git.prefix + "best"), child.head.candidate)
+            let record = await engine.records[blocked.id]
+            XCTAssertEqual(record?.source, child.head)
+            XCTAssertEqual(record?.archived[resumed.epoch], latest)
+            await engine.terminate()
+        }
+    }
+
+    func testRemoteDependencyCannotSwitchToLocalHeadAfterRestart() async throws {
+        let remote = TestRemote()
+        let (_, child, drift) = try advancedDependency(remote: remote)
+        let f = child.fixture
+        remote.state.target = drift
+        remote.fetchObject = { oid in
+            try child.git.git(["fetch", "-q", "--no-tags", "--no-write-fetch-head", f.repo.path, oid])
+        }
+        func enqueueIntegration() async throws {
+            let engine = try child.engine(capacity: 0)
+            try await engine.dispatch(child.head, kind: .pullRequest, remote: remote)
+        }
+        try await enqueueIntegration()
+        try f.git(["revert", "--no-edit", drift])
+        let engine = try WorkflowEngine(root: child.root, harness: RefuseHarness())
+        await engine.tick()
+        let blocked = try await child.settled(engine)
+        XCTAssertEqual(blocked.phase, .blocked)
+        XCTAssertTrue(blocked.detail.contains("origin"), blocked.detail)
+        XCTAssertEqual(blocked.base, drift)
+        XCTAssertEqual(blocked.calls, child.record.view.calls)
+        XCTAssertTrue(remote.requests.isEmpty)
         await engine.terminate()
     }
 
@@ -370,6 +447,32 @@ final class DeliveryTests: XCTestCase {
         guard case .stopped = await engine.handle(.prepareStop(UUID(), upgrade: false)) else { return XCTFail() }
         XCTAssertEqual(try f.git(["rev-parse", "HEAD"]), upstream)
     }
+
+    func testLocalBranchBehindApprovedBaseRequiresSyncBeforeFastForward() async throws {
+        let f = try Fixture()
+        try f.git(["commit", "--allow-empty", "-qm", "approved base"])
+        let ready = try Ready(fixture: f)
+        try f.git(["switch", "-qc", "ahead"])
+        try f.git(["branch", "-f", "main", f.base])
+        try f.git(["switch", "-q", "main"])
+        let engine = try ready.engine()
+        let blocked = try await ready.deliver(engine)
+        XCTAssertEqual(blocked.phase, .blocked)
+        XCTAssertTrue(blocked.detail.contains("落后"), blocked.detail)
+        XCTAssertTrue(blocked.detail.contains(String(ready.head.base.prefix(12))), blocked.detail)
+        XCTAssertEqual(blocked.verified, ready.head)
+        XCTAssertEqual(try f.git(["rev-parse", "main"]), f.base)
+        try f.git(["merge", "--ff-only", "ahead"])
+        _ = try await engine.accept(UUID(), .control(id: blocked.id, revision: blocked.revision, action: .resume))
+        let resumed = await engine.records[blocked.id]?.view
+        XCTAssertEqual(resumed?.phase, .ready)
+        XCTAssertEqual(try f.git(["rev-parse", "main"]), ready.head.base)
+        _ = try await engine.accept(UUID(), .control(id: blocked.id, revision: try XCTUnwrap(resumed?.revision),
+                                                      action: .deliver(.fastForward, ready.head)))
+        let delivered = try await ready.settled(engine)
+        XCTAssertEqual(delivered.phase, .delivered, delivered.detail)
+        XCTAssertEqual(try f.git(["rev-parse", "main"]), ready.head.candidate)
+    }
 }
 
 private final class TestRemote: DeliveryRemote {
@@ -383,7 +486,11 @@ private final class TestRemote: DeliveryRemote {
     var removeAfterPush = false
     var beforeApply: ((DeliveryStep, VerifiedHead, Int?) throws -> Void)?
 
-    func fetch(_ oid: String) throws { throw WorkflowError("未提供远端对象") }
+    var fetchObject: ((String) throws -> Void)?
+    func fetch(_ oid: String) throws {
+        guard let fetchObject else { throw WorkflowError("未提供远端对象") }
+        try fetchObject(oid)
+    }
     func status() throws -> DeliveryStatus {
         if hideReceipt && !requests.isEmpty && requests.last == lostResponse { throw WorkflowError("连接中断") }
         defer { if removeAfterPush && requests.last == .push { state.source = nil } }
@@ -447,8 +554,11 @@ extension DeliveryTests {
         XCTAssertFalse(refused("connection lost", branch: target, diagnostic: "remote: HTTP 403"))
         XCTAssertTrue(refused("denied", branch: target,
                               diagnostic: "fatal: unable to access '\(url).git/': The requested URL returned error: 403"))
-        remote.beforeApply = { step, _, _ in
-            if step == .push { throw DeliveryRejection(reason: "拒绝推送") }
+        remote.beforeApply = { [weak remote] step, _, _ in
+            if step == .push {
+                remote?.state.target = String(repeating: "a", count: 40)
+                throw DeliveryRejection(reason: "拒绝推送")
+            }
         }
         do {
             let engine = try ready.engine(capacity: 0)
@@ -463,6 +573,7 @@ extension DeliveryTests {
         _ = try await engine.accept(UUID(), .control(id: id, revision: try XCTUnwrap(blocked?.view.revision), action: .resume))
         XCTAssertEqual(remote.requests, [.push])
         remote.beforeApply = nil
+        remote.state.target = ready.head.base
         try await engine.dispatch(ready.head, kind: .pullRequest, remote: remote)
         XCTAssertEqual(remote.requests, [.push, .push, .create])
         let delivered = await engine.records[id]?.view
@@ -470,8 +581,10 @@ extension DeliveryTests {
     }
 
     func testRejectedPRCanBeSettledEvenAfterRestartButUnknownResponsesStayLocked() async throws {
-        for (response, rejected) in [("HTTP/2.0 403 Forbidden", true), ("HTTP/1.1 422 Unprocessable Entity", true),
-                                     ("HTTP/2.0 503 Unavailable", false), ("timeout after POST", false)] {
+        for (response, rejected, advanced) in [("HTTP/2.0 403 Forbidden", true, true),
+                                               ("HTTP/1.1 422 Unprocessable Entity", true, false),
+                                               ("HTTP/2.0 503 Unavailable", false, true),
+                                               ("timeout after POST", false, false)] {
             let remote = TestRemote()
             let ready = try Ready(remote: remote)
             let cli = ready.git.root.appendingPathComponent("gh-refusal")
@@ -493,6 +606,10 @@ extension DeliveryTests {
             let id = ready.head.runID
             let pending = await engine.records[id]
             XCTAssertEqual(pending?.uncertainDelivery, true)
+            if advanced {
+                try ready.fixture.git(["commit", "--allow-empty", "-qm", "advance after failed POST"])
+                remote.state.target = try ready.fixture.git(["rev-parse", "HEAD"])
+            }
             remote.hideReceipt = false
             do {
                 try await engine.reconcileDelivery(id, remote: remote)
@@ -507,6 +624,24 @@ extension DeliveryTests {
             } else { XCTAssertFalse(rejected) }
             XCTAssertEqual(remote.requests, [.push, .create])
         }
+    }
+
+    func testRefusalCannotClearConflictingRemoteEvidence() throws {
+        let ready = try Ready(remote: TestRemote())
+        let binding = try XCTUnwrap(ready.record.binding)
+        let rejection = DeliveryRejection(reason: "拒绝")
+        let advanced = String(repeating: "b", count: 40)
+        let push = DeliveryIntent(binding: binding, kind: .pullRequest, step: .push, pull: nil, rejection: rejection)
+        let create = DeliveryIntent(binding: binding, kind: .pullRequest, step: .create, pull: nil, rejection: rejection)
+        var status = DeliveryStatus(target: advanced, source: advanced)
+        XCTAssertNil(push.confirmedNotApplied(status))
+        XCTAssertNil(create.confirmedNotApplied(status))
+        status.pull = DeliveryPull(number: 17, url: "https://github.com/fixture/demo/pull/17",
+                                   head: ready.head.candidate, merged: false)
+        status.source = nil
+        XCTAssertNil(push.confirmedNotApplied(status))
+        status.source = ready.head.candidate
+        XCTAssertNil(create.confirmedNotApplied(status))
     }
 
     func testConfirmedPushCannotBeReplayedAfterRestartEvenWhenRemoteBranchDisappears() async throws {

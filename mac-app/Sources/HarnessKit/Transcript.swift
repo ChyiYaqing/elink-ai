@@ -38,6 +38,7 @@ package struct Transcript {
     private var ended = false
     private var failure: HarnessFailure?
     private var pendingTools: Set<String> = []
+    private var completedSteps: Set<Int> = []
     package private(set) var session: String?
     package private(set) var model: String?
     package private(set) var tools = 0
@@ -112,8 +113,12 @@ package struct Transcript {
                 }
             }
         }
+        if kind == "step_update", let step = row["step_update"] as? [String: Any],
+           step["step_type"] as? String == "tool", step["state"] as? String == "DONE",
+           let index = step["step_index"] as? Int, completedSteps.insert(index).inserted {
+            tools += 1
+        }
         if (kind == "item.completed" && (row["item"] as? [String: Any])?["type"] as? String == "command_execution")
-            || (kind == "step_update" && (row["step_update"] as? [String: Any])?["state"] as? String == "DONE")
             || kind == "tool_use_summary" { tools += 1 }
         for event in cli.parse(row) {
             switch event {

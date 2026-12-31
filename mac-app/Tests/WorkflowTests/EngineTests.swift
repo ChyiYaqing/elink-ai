@@ -58,13 +58,30 @@ final class EngineTests: XCTestCase {
     }
 
     func testCandidateThatRegressesAPassingCaseCanRetry() async throws {
+        try await assertRegressionRetries(plan: Fixture.plan, guardBody: """
+                self.assertFalse(getattr(task, "regression", False))
+        """)
+    }
+
+    func testPytestSubtestRegressionCanRetry() async throws {
+        let plan = CheckPlan(criteria: "value is one", checks: [
+            .init(tool: .pytest, directory: ".", selector: "test_goal.py", expected: "test_value")
+        ], regression: nil)
+        try await assertRegressionRetries(plan: plan, guardBody: """
+                for n in (1, 2):
+                    with self.subTest(n=n):
+                        self.assertFalse(getattr(task, "regression", False))
+        """)
+    }
+
+    private func assertRegressionRetries(plan: CheckPlan, guardBody: String) async throws {
         let f = try Fixture()
         try f.requireSandbox()
         let test = Fixture.test + """
 
             def test_guard(self):
                 import task
-                self.assertFalse(getattr(task, "regression", False))
+        \(guardBody)
         """
         try Data(test.utf8).write(to: f.repo.appendingPathComponent("test_goal.py"))
         try f.git(["commit", "-qam", "preserve existing behavior"])
@@ -73,10 +90,12 @@ final class EngineTests: XCTestCase {
         card.rounds = 2
         card.authorizeModels = true
         let harness = FakeHarness()
+        harness.plan = plan
         harness.firstSource = "value = 1\nregression = True\n"
         let engine = try WorkflowEngine(root: f.root.appendingPathComponent("service"), harness: harness)
         let id = try await engine.accept(UUID(), .enqueue(card))
         let run = try await waitFor(id, engine, until: [.blocked, .ready, .exhausted])
+        if run.detail.contains("缺少 pytest") { throw XCTSkip(run.detail) }
         XCTAssertEqual(run.phase, .ready, run.detail)
         XCTAssertEqual(harness.events.filter { $0 == .implement }.count, 2)
         XCTAssertEqual(run.attempts.map(\.passed), [false, true])
@@ -695,6 +714,7 @@ private final class FakeHarness: HarnessRunner {
     enum Scenario { case race, unavailable, earlyStop, secondChoice, badEntry, twoCandidates, wrongFirstPlan, holdPlanning }
     var beforeReview: ((Int, Execution) throws -> Void)?
     var firstSource: String?
+    var plan = Fixture.plan
     var scenario = Scenario.race
     private let lock = NSLock()
     private(set) var events: [HarnessRole] = []
@@ -717,7 +737,7 @@ private final class FakeHarness: HarnessRunner {
                 ], regression: nil)
                 return AgentResponse(text: String(decoding: try encoded(plan), as: UTF8.self))
             }
-            return AgentResponse(text: String(decoding: try encoded(Fixture.plan), as: UTF8.self))
+            return AgentResponse(text: String(decoding: try encoded(plan), as: UTF8.self))
         case .implement:
             if scenario == .unavailable { throw WorkflowError("模拟未登录") }
             if let firstSource, prompt.contains("Round 1.") {
