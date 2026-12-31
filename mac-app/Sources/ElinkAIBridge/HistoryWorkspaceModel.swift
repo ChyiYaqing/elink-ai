@@ -172,7 +172,7 @@ final class HistoryWorkspaceModel: ObservableObject {
 
     /// 列表底部的总数。搜索或筛选时同时给出找到的条数。
     var countText: String? {
-        guard loaded, !allSessions.isEmpty else { return nil }
+        guard loaded, !listFailed, !allSessions.isEmpty else { return nil }
         let total = allSessions.count
         return keyword.isEmpty && listedFilter.count == 0
             ? tr("共 \(total) 条会话", "\(total) conversations")
