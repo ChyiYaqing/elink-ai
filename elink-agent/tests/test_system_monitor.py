@@ -3,9 +3,11 @@ from dataclasses import replace
 import fcntl
 import socket
 import subprocess
+from types import SimpleNamespace
 
 import pytest
 
+from elink_agent import system_monitor
 from elink_agent.system_monitor import SystemMonitor
 
 LOADAVG = "1.25 0.80 0.55 2/531 12345\n"
@@ -68,7 +70,10 @@ def test_poll_on_this_host_never_raises():
     assert mon.load_1m >= 0 and mon.load_5m >= 0 and mon.load_15m >= 0
 
 
-def test_second_poll_produces_cpu_percent_and_net_rates(proc):
+def test_second_poll_produces_cpu_percent_and_net_rates(proc, monkeypatch):
+    # 固定时钟，速率才不依赖测试的真实耗时
+    now = 1_000.0
+    monkeypatch.setattr(system_monitor, "time", SimpleNamespace(time=lambda: now))
     monitor = SystemMonitor(net_sample_interval_s=0.1)
     first = monitor.poll()
     # 第一次 poll 只建立基线
@@ -77,12 +82,11 @@ def test_second_poll_produces_cpu_percent_and_net_rates(proc):
 
     proc["STAT"].write_text(STAT_LATER)
     proc["NETDEV"].write_text(NETDEV_LATER)
-    # 假装上一次采样发生在 10 秒前，速率才不依赖测试的真实耗时
-    monitor._prev_net_ts -= 10.0
+    now += 10.0
     second = monitor.poll()
     assert second.cpu_percent == pytest.approx(50.0)
-    assert second.net_rx_bps == pytest.approx(2000.0, rel=0.01)
-    assert second.net_tx_bps == pytest.approx(1000.0, rel=0.01)
+    assert second.net_rx_bps == pytest.approx(2000.0)
+    assert second.net_tx_bps == pytest.approx(1000.0)
 
 
 def test_counter_resets_do_not_produce_negative_rates(proc):

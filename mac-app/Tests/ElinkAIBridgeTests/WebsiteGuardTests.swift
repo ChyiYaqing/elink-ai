@@ -36,9 +36,15 @@ final class WebsiteGuardTests: XCTestCase {
     }
 
     func testServerRejectsWebsitesBeforeTheRoute() async throws {
-        let port = UInt16.random(in: 49_152...65_000)
-        let server = HTTPServer(port: port, routes: [HTTPRouteKey("POST", "/v1/event"): { _ in .json(Data("{}".utf8)) }])
+        // 由系统分配空闲端口，随机挑的可能正被别的连接占用
+        let server = HTTPServer(port: 0, routes: [HTTPRouteKey("POST", "/v1/event"): { _ in .json(Data("{}".utf8)) }])
         try server.start()
+        var port: UInt16 = 0
+        for _ in 0..<200 where port == 0 {
+            port = server.listener?.port?.rawValue ?? 0
+            if port == 0 { try await Task.sleep(nanoseconds: 50_000_000) }
+        }
+        guard port != 0 else { return XCTFail("服务没有开始监听") }
         func status(_ headers: [String: String]) async throws -> Int? {
             var request = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/event")!)
             request.httpMethod = "POST"
