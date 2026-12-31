@@ -215,6 +215,27 @@ final class DeliveryTests: XCTestCase {
         XCTAssertEqual(try ready.fixture.git(["rev-parse", "main"]), ready.head.base)
     }
 
+    func testCleanCheckoutCanFastForwardWithStaleIndexTimestamp() async throws {
+        let ready = try Ready()
+        let f = ready.fixture
+        try FileManager.default.setAttributes([.modificationDate: Date().addingTimeInterval(-500)],
+                                               ofItemAtPath: f.repo.appendingPathComponent("task.py").path)
+        let engine = try ready.engine()
+        let view = try await ready.deliver(engine)
+        XCTAssertEqual(view.phase, .delivered, view.detail)
+        XCTAssertEqual(try f.git(["rev-parse", "HEAD"]), ready.head.candidate)
+        XCTAssertEqual(try String(contentsOf: f.repo.appendingPathComponent("task.py")), "value = 1\n")
+    }
+
+    func testRepositoryCaseDoesNotChangeDeliveryBinding() throws {
+        let remote = TestRemote()
+        let ready = try Ready(remote: remote)
+        remote.repository = "Fixture/Demo"
+        XCTAssertEqual(try ready.git.deliveryBinding(ready.head, remote: remote), ready.record.binding)
+        remote.repository = "other/demo"
+        XCTAssertNotEqual(try ready.git.deliveryBinding(ready.head, remote: remote), ready.record.binding)
+    }
+
     func testOnlyConfirmedFastForwardChangesTheCheckedOutBranch() async throws {
         let ready = try Ready()
         let f = ready.fixture
@@ -537,7 +558,7 @@ extension DeliveryTests {
         struct Reviewer: IndependentPullReviewer {
             var oid: String
             func latestReview(repository: String, pull: Int) throws -> PullReviewReceipt {
-                PullReviewReceipt(repository: repository, number: pull, sha: oid, model: "gpt-6.3-astra",
+                PullReviewReceipt(repository: repository.uppercased(), number: pull, sha: oid, model: "gpt-6.3-astra",
                                   effort: "xhigh", round: 3, approved: true)
             }
         }

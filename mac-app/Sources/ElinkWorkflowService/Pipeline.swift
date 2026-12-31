@@ -7,8 +7,12 @@ private struct NeedsRevision: LocalizedError {
     init(_ reason: String) { errorDescription = reason }
 }
 
+private struct ReviewUnavailable: LocalizedError {
+    let errorDescription: String?
+}
+
 private enum AttemptResult {
-    case passed(Candidate), retry, stopped(Int)
+    case passed(Candidate), retry, stopped(Int), awaitingReview(ReviewUnavailable)
 }
 
 private struct Candidate {
@@ -149,6 +153,8 @@ extension WorkflowEngine {
                 return results
             }
             _ = try current(id, job)
+            // 独审没有形成结论。保留本轮的已归档实现和评分，等待用户恢复后再比较。
+            for case let .awaitingReview(error) in outcomes { throw error }
             let candidates = outcomes.compactMap { outcome -> Candidate? in
                 if case .passed(let candidate) = outcome { return candidate }
                 return nil
@@ -227,6 +233,9 @@ extension WorkflowEngine {
             let summary = "独审通过 · 风险 \(review.risk) · 复杂度 \(review.complexity) · \(review.reason)"
             try saveAttempt(attempt.id, in: git, oid: oid, summary: summary, step: .judged(review, lines))
             return .passed(Candidate(attempt: result, review: review, lines: lines, order: index))
+        } catch let error as ReviewUnavailable {
+            try? saveAttempt(attempt.id, in: git, oid: result.oid, summary: error.localizedDescription)
+            return .awaitingReview(error)
         } catch {
             try? saveAttempt(attempt.id, in: git, oid: result.oid, summary: error.localizedDescription,
                              step: error is NeedsRevision ? .retry : .stopped)
@@ -273,16 +282,21 @@ extension WorkflowEngine {
         let base = try current(id, git.execution).view.base
         let (diff, evidence) = try await background { () throws -> (String, Evidence) in
             let diff = try git.reviewDiff(base, oid, plan: plan)
-            let evidence = try HostVerifier(workspace: git).verify(oid, plan: plan)
+            let evidence = try HostVerifier(workspace: git).verify(oid, plan: plan, changedFrom: base)
             guard evidence.covers(baseline) else { throw NeedsRevision("宿主验证未通过 · \(evidence.description)") }
             return (diff, evidence)
         }
         _ = try current(id, git.execution)
         try update(id) { $0.note("宿主复验 · \(oid.prefix(12)) · \(evidence.description)") }
-        let response = try await readOnly(git.card.reviewer, role: .review,
-            prompt: Prompt.review(git.card, plan, evidence: evidence, diff: diff), oid: oid, git: git)
-        let review = try Prompt.decode(Review.self, from: response)
-        guard review.isValid else { throw WorkflowError("独审未提供有效评分和理由") }
+        let review: Review
+        do {
+            let response = try await readOnly(git.card.reviewer, role: .review,
+                prompt: Prompt.review(git.card, plan, evidence: evidence, diff: diff), oid: oid, git: git)
+            review = try Prompt.decode(Review.self, from: response)
+            guard review.isValid else { throw WorkflowError("独审未提供有效评分和理由") }
+        } catch {
+            throw ReviewUnavailable(errorDescription: "独审未完成 · " + error.localizedDescription)
+        }
         guard review.passes else { throw NeedsRevision("独审阻断 · " + (review.blockers + [review.reason]).joined(separator: " ")) }
         return (evidence, review, diff.split(separator: "\n").count)
     }
@@ -299,9 +313,8 @@ extension WorkflowEngine {
         let review: Review
         do {
             (proof, review, _) = try await judge(git, oid: oid, plan: plan, baseline: baseline)
-        } catch {
-            try saveAttempt(attempt, in: git, oid: oid, summary: "最终复验未通过 · \(error.localizedDescription)",
-                            step: error is NeedsRevision ? .retry : .stopped)
+        } catch let error as NeedsRevision {
+            try saveAttempt(attempt, in: git, oid: oid, summary: "最终复验未通过 · \(error.localizedDescription)", step: .retry)
             throw error
         }
         _ = try current(id, git.execution)

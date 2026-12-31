@@ -4,6 +4,52 @@ import WorkflowProtocol
 @testable import ElinkWorkflowService
 
 final class EngineTests: XCTestCase {
+    func testInvalidatedDependencyCannotBeQueuedOrWaitForever() async throws {
+        for phase in [WorkflowPhase.cancelled, .exhausted] {
+            let f = try Fixture()
+            let engine = try WorkflowEngine(root: f.root.appendingPathComponent("service"), capacity: 0)
+            let first = try await engine.accept(UUID(), .enqueue(f.card))
+            var card = f.card
+            card.dependsOn = [first]
+            let child = try await engine.accept(UUID(), .enqueue(card))
+            try await engine.update(first) { $0.view.phase = phase }
+            await engine.tick()
+            let state = await engine.records[child]?.view
+            XCTAssertEqual(state?.phase, .blocked)
+            XCTAssertEqual(state?.calls, 0)
+            var next = f.card
+            next.dependsOn = [first]
+            guard case let .failed(message) = await engine.handle(.send(UUID(), .enqueue(next))) else {
+                return XCTFail("不应接受失效依赖")
+            }
+            XCTAssertTrue(message.contains("前置任务"))
+        }
+    }
+
+    func testOnlyBusinessErrorsInChangedCandidateCodeConsumeAnotherRound() async throws {
+        for operation in ["return max([])", "raise FileNotFoundError()", "raise ImportError()"] {
+            let f = try Fixture()
+            try f.requireSandbox()
+            var card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["task.py"],
+                                    agents: [Seat(.codex)], planner: f.card.planner, reviewer: f.card.reviewer)
+            card.authorizeModels = true
+            let harness = FakeHarness()
+            harness.firstSource = """
+            class Value:
+                def __eq__(self, other):
+                    \(operation)
+
+            value = Value()
+            """
+            let engine = try WorkflowEngine(root: f.root.appendingPathComponent("service"), harness: harness)
+            let id = try await engine.accept(UUID(), .enqueue(card))
+            let run = try await waitFor(id, engine, until: [.blocked, .ready, .exhausted])
+            let retry = operation == "return max([])"
+            XCTAssertEqual(run.phase, retry ? .ready : .blocked, run.detail)
+            XCTAssertEqual(harness.events.filter { $0 == .implement }.count, retry ? 2 : 1)
+        }
+    }
+
     func testStoreOneWriterReceiptReplayAndStalePermission() async throws {
         let f = try Fixture()
         let root = try f.root.directory("workflow")
@@ -149,6 +195,72 @@ final class EngineTests: XCTestCase {
         XCTAssertEqual(run.calls, 3)
         XCTAssertEqual(run.attempts.count, 2)
         XCTAssertNil(run.verified)
+    }
+
+    func testTerminationDuringReviewResumesArchivedImplementationAndKeepsRank() async throws {
+        for review in [1, 3] {
+            let f = try Fixture()
+            try f.requireSandbox()
+            let root = try f.root.directory("service")
+            var card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["task.py"],
+                                    agents: review == 1 ? [Seat(.codex)] : f.card.agents,
+                                    planner: f.card.planner, reviewer: f.card.reviewer)
+            card.authorizeModels = true
+            card.rounds = 1
+            let harness = FakeHarness()
+            harness.scenario = .twoCandidates
+            let reviewing = expectation(description: "独审已开始")
+            harness.beforeReview = { number, execution in
+                guard number == review else { return }
+                reviewing.fulfill()
+                while true {
+                    try execution.check()
+                    usleep(20_000)
+                }
+            }
+            func interrupt() async throws -> UUID {
+                let engine = try WorkflowEngine(root: root, harness: harness)
+                let id = try await engine.accept(UUID(), .enqueue(card))
+                await fulfillment(of: [reviewing], timeout: 40)
+                await engine.terminate()
+                return id
+            }
+            let id = try await interrupt()
+            let engine = try WorkflowEngine(root: root, harness: harness)
+            let blocked = try await waitFor(id, engine, until: [.blocked])
+            let winner = try XCTUnwrap(blocked.attempts.first { $0.producer == "codex" }?.oid)
+            _ = try await engine.accept(UUID(), .control(id: id, revision: blocked.revision, action: .resume))
+            let run = try await waitFor(id, engine, until: [.ready, .blocked, .exhausted])
+            XCTAssertEqual(run.phase, .ready, run.detail)
+            XCTAssertEqual(run.verified?.candidate, winner)
+            XCTAssertEqual(harness.events.filter { $0 == .implement }.count, card.agents.count)
+            XCTAssertEqual(harness.events.filter { $0 == .review }.count, card.agents.count + 2)
+        }
+    }
+
+    func testReviewerLoginRecoveryReusesBothCandidatesInTheSameRound() async throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        var card = f.card
+        card.authorizeModels = true
+        let harness = FakeHarness()
+        harness.scenario = .twoCandidates
+        harness.beforeReview = { number, _ in
+            if number <= 2 { throw WorkflowError("独审未登录") }
+        }
+        let engine = try WorkflowEngine(root: f.root.appendingPathComponent("service"), harness: harness)
+        let id = try await engine.accept(UUID(), .enqueue(card))
+        let blocked = try await waitFor(id, engine, until: [.blocked, .ready, .exhausted])
+        XCTAssertEqual(blocked.phase, .blocked)
+        XCTAssertTrue(blocked.detail.contains("独审未登录"))
+        XCTAssertEqual(blocked.attempts.compactMap(\.oid).count, 2)
+        _ = try await engine.accept(UUID(), .control(id: id, revision: blocked.revision, action: .resume))
+        let run = try await waitFor(id, engine, until: [.ready, .blocked, .exhausted])
+        XCTAssertEqual(run.phase, .ready, run.detail)
+        XCTAssertEqual(run.round, 1)
+        XCTAssertEqual(run.attempts.map(\.id), blocked.attempts.map(\.id))
+        XCTAssertEqual(run.attempts.map(\.oid), blocked.attempts.map(\.oid))
+        XCTAssertEqual(harness.events.filter { $0 == .implement }.count, 2)
     }
 
     func testPauseBeforeImplementationPermissionDoesNotConsumeTheOnlyRound() async throws {
@@ -475,7 +587,9 @@ private final class SyntheticCLIs: HarnessRunner {
 }
 
 private final class FakeHarness: HarnessRunner {
-    enum Scenario { case race, unavailable, earlyStop, secondChoice, badEntry }
+    enum Scenario { case race, unavailable, earlyStop, secondChoice, badEntry, twoCandidates }
+    var beforeReview: ((Int, Execution) throws -> Void)?
+    var firstSource: String?
     var scenario = Scenario.race
     private let lock = NSLock()
     private(set) var events: [HarnessRole] = []
@@ -491,6 +605,10 @@ private final class FakeHarness: HarnessRunner {
         case .plan: return AgentResponse(text: String(decoding: try encoded(Fixture.plan), as: UTF8.self))
         case .implement:
             if scenario == .unavailable { throw WorkflowError("模拟未登录") }
+            if let firstSource, prompt.contains("Round 1.") {
+                try Data(firstSource.utf8).write(to: tree.appendingPathComponent("task.py"))
+                return AgentResponse(text: "done")
+            }
             if scenario == .earlyStop, prompt.contains("Round 1.") { return AgentResponse(text: "done") }
             let source = seat.cli == .codex ? "value = 1\n" : (scenario == .race ? "value = 2\n" : "value = 1\nextra = 2\n")
             try Data(source.utf8).write(to: tree.appendingPathComponent("task.py"))
@@ -503,6 +621,7 @@ private final class FakeHarness: HarnessRunner {
             }
             return AgentResponse(text: "done")
         case .review:
+            try beforeReview?(reviews, workspace.execution)
             XCTAssertTrue(prompt.contains("+value = 1"))
             XCTAssertFalse(prompt.contains("Earlier verification"))
             if scenario == .secondChoice, reviews == 3 {

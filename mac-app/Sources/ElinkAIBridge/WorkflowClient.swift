@@ -110,7 +110,9 @@ final class WorkflowClient: ObservableObject {
         }
     }
 
-    func submit(_ card: WorkflowCard) { send(.enqueue(card)) }
+    func submit(_ card: WorkflowCard, accepted: @escaping (UUID) -> Void) {
+        send(.enqueue(card), accepted: accepted)
+    }
 
     func control(_ run: WorkflowRun, _ action: WorkflowAction) {
         send(.control(id: run.id, revision: run.revision, action: action))
@@ -123,7 +125,7 @@ final class WorkflowClient: ObservableObject {
         }
     }
 
-    private func send(_ command: WorkflowCommand) {
+    private func send(_ command: WorkflowCommand, accepted: ((UUID) -> Void)? = nil) {
         perform {
             let encoder = JSONEncoder()
             encoder.outputFormatting = .sortedKeys
@@ -132,18 +134,21 @@ final class WorkflowClient: ObservableObject {
             let defaults = UserDefaults.standard
             let id = defaults.string(forKey: key).flatMap(UUID.init(uuidString:)) ?? UUID()
             defaults.set(id.uuidString, forKey: key)
-            try Self.confirm(command, id: id, digest: hash) { try WorkflowLink().request($0) }
+            let run = try Self.confirm(command, id: id, digest: hash) { try WorkflowLink().request($0) }
             defaults.removeObject(forKey: key)
+            if let accepted { DispatchQueue.main.async { accepted(run) } }
         }
     }
 
+    @discardableResult
     static func confirm(_ command: WorkflowCommand, id: UUID, digest: String,
-                        request: (WorkflowRequest) throws -> WorkflowReply) throws {
+                        request: (WorkflowRequest) throws -> WorkflowReply) throws -> UUID {
         let result: WorkflowReply
         do { result = try request(.send(id, command)) }
         catch is WorkflowLink.Interrupted { result = try request(.receipt(id, digest: digest)) }
         guard case let .receipt(run?) = result else { throw WorkflowLink.invalid }
         if case let .control(expected, _, _) = command, run != expected { throw WorkflowLink.invalid }
+        return run
     }
 
     func read(_ run: WorkflowRun, _ artifact: Artifact, completion: @escaping (Result<String, Error>) -> Void) {

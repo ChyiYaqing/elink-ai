@@ -2,6 +2,19 @@ import XCTest
 import HarnessKit
 
 final class HarnessTests: XCTestCase {
+    func testClaudeProgressRequiresMatchingCompletedToolCalls() {
+        var transcript = Transcript(.claude)
+        let result = #"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"a","content":"OK"}]}}"#
+        transcript.consume(Data(result.utf8))
+        transcript.consume(Data(#"{"type":"assistant","message":{"content":[{"type":"tool_use","id":"a"},{"type":"tool_use","id":"b"}]}}"#.utf8))
+        XCTAssertEqual(transcript.tools, 0)
+        transcript.consume(Data(result.utf8))
+        transcript.consume(Data(result.utf8))
+        XCTAssertEqual(transcript.tools, 1)
+        transcript.consume(Data(#"{"type":"user","message":{"content":[{"type":"tool_result","tool_use_id":"b","content":"value"}]}}"#.utf8))
+        XCTAssertEqual(transcript.tools, 2)
+    }
+
     func testFinalReportMustAgreeWithLastMessageAndCannotContainFailures() throws {
         let cases: [(HarnessID, String, String)] = [
             (.claude, #"{"type":"assistant","message":{"content":"approve"}}"#,

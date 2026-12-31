@@ -5,6 +5,41 @@ import XCTest
 @testable import ElinkAIBridge
 
 final class WorkflowWorkspaceTests: XCTestCase {
+    func testSubmissionReceiptCannotClearANewerEditOrReuseItsID() {
+        let sent = draft()
+        var edited = sent
+        edited.goal = "B"
+        XCTAssertFalse(edited.acknowledge(sent))
+        XCTAssertEqual(edited.goal, "B")
+        XCTAssertNotEqual(edited.id, sent.id)
+        let next = edited
+        XCTAssertFalse(edited.acknowledge(sent))
+        XCTAssertEqual(edited, next)
+        XCTAssertTrue(edited.acknowledge(next))
+        XCTAssertTrue(edited.goal.isEmpty)
+        XCTAssertNotEqual(edited.id, next.id)
+        var configuration = sent
+        configuration.executor.models[.grok] = "new"
+        XCTAssertFalse(configuration.acknowledge(sent))
+        XCTAssertEqual(configuration.executor.models[.grok], "new")
+    }
+
+    func testUnavailableDependenciesStayRemovableAndCannotBeSubmitted() throws {
+        var input = draft()
+        var first = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        input.dependencies = [first.id]
+        XCTAssertEqual(try input.card(installed: HarnessID.allCases, runs: [first]).dependsOn, [first.id])
+        for phase in [WorkflowPhase.cancelled, .exhausted] {
+            first.phase = phase
+            XCTAssertEqual(input.dependencyChoices([first]).map(\.id), [first.id])
+            XCTAssertThrowsError(try input.card(installed: HarnessID.allCases, runs: [first]))
+        }
+        XCTAssertThrowsError(try input.card(installed: HarnessID.allCases, runs: []))
+        input.dependencies.remove(first.id)
+        XCTAssertTrue(input.dependencyChoices([first]).isEmpty)
+        XCTAssertTrue(try input.card(installed: HarnessID.allCases, runs: [first]).dependsOn.isEmpty)
+    }
+
     private func draft() -> WorkflowDraft {
         var draft = WorkflowDraft()
         draft.repository = "/tmp/fixture"
@@ -24,9 +59,10 @@ final class WorkflowWorkspaceTests: XCTestCase {
         input.issue = "24"
         input.priority = 4
         input.rounds = 3
-        let dependency = UUID()
+        let previous = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        let dependency = previous.id
         input.dependencies = [dependency]
-        let card = try input.card(installed: [.codex, .agy, .claude])
+        let card = try input.card(installed: [.codex, .agy, .claude], runs: [previous])
         XCTAssertEqual(card.id, input.id)
         XCTAssertEqual(card.goal, "Fix refresh counting.")
         XCTAssertEqual(card.paths, ["Sources/Device", "Tests"])

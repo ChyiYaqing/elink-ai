@@ -37,6 +37,7 @@ package struct Transcript {
     private var deltaID: String?
     private var ended = false
     private var failure: HarnessFailure?
+    private var pendingTools: Set<String> = []
     package private(set) var session: String?
     package private(set) var model: String?
     package private(set) var tools = 0
@@ -99,6 +100,18 @@ package struct Transcript {
         }
         if cli == .codex, kind == "item.completed", let item = row["item"] as? [String: Any],
            item["phase"] as? String == "commentary" { return }
+        // Claude Code 可直接返回工具结果。只计已发起且尚未消费的调用，重复结果不延长空闲限时。
+        if cli == .claude, let blocks = (row["message"] as? [String: Any])?["content"] as? [[String: Any]] {
+            for block in blocks {
+                if kind == "assistant", block["type"] as? String == "tool_use",
+                   let id = block["id"] as? String, !id.isEmpty {
+                    pendingTools.insert(id)
+                } else if kind == "user", block["type"] as? String == "tool_result",
+                          let id = block["tool_use_id"] as? String, pendingTools.remove(id) != nil {
+                    tools += 1
+                }
+            }
+        }
         if (kind == "item.completed" && (row["item"] as? [String: Any])?["type"] as? String == "command_execution")
             || (kind == "step_update" && (row["step_update"] as? [String: Any])?["state"] as? String == "DONE")
             || kind == "tool_use_summary" { tools += 1 }

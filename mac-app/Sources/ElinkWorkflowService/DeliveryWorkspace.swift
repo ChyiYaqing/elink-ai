@@ -55,7 +55,7 @@ extension GitWorkspace {
         }
         return DeliveryBinding(head: head, repository: source.path, device: device.uint64Value,
                                directoryID: inode.uint64Value, branch: card.branch, issue: card.issue,
-                               github: remote?.repository, options: options)
+                               github: remote?.repository.lowercased(), options: options)
     }
 
     func requireCleanCheckout(_ expected: String) throws {
@@ -113,6 +113,8 @@ extension GitWorkspace {
         [ -f "$(/usr/bin/git rev-parse --git-path HEAD.lock)" ]
         status=$(/usr/bin/git status --porcelain --untracked-files=all --ignore-submodules=none)
         [ -z "$status" ]
+        # GIT_OPTIONAL_LOCKS=0 时 status 不会刷新干净文件的索引时间戳。
+        /usr/bin/git update-index --refresh
         exec /usr/bin/git read-tree --no-recurse-submodules -m -u "$old" "$new"
         """
         try withDeliveryHook("reference-transaction", script: hook) { hooks in

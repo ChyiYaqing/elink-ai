@@ -1,4 +1,5 @@
 import Foundation
+import os
 import WorkflowProtocol
 
 struct GitWorkspace {
@@ -9,6 +10,8 @@ struct GitWorkspace {
     var execution: Execution
     // Git 枚举 worktrees 时会读取同库其他工作树的 commondir。只串行登记和移除，执行与验收仍可并行。
     private let worktreeLock = NSLock()
+    // 同次执行的所有候选与最终复验共用一份基线清单。不同检查目录和提交分别核对。
+    private let swiftSources = OSAllocatedUnfairLock(initialState: [String: Set<String>]())
     var source: URL { URL(fileURLWithPath: card.repository, isDirectory: true).resolvingSymlinksInPath() }
     var store: URL { root.appendingPathComponent("objects.git") }
     var prefix: String { "refs/elink/runs/\(runID.uuidString)/bases/\(epoch)/" }
@@ -168,17 +171,24 @@ struct GitWorkspace {
             }
         }
         try git(["add", "--all", "--", "."], at: tree)
-        let names = try git(["diff", "--cached", "--no-renames", "--name-only", "-z", parent], at: tree)
-            .split(separator: "\0").map(String.init)
-        guard names.count <= 200, names.allSatisfy({ Self.allowed($0, under: card.paths) }) else {
+        // --raw -z 配合 --no-renames 每项只含一组模式与一个路径，不随整个索引的大小增长。
+        let changes = try git(["diff", "--cached", "--no-renames", "--raw", "-z", parent], at: tree)
+            .split(separator: "\0")
+        guard changes.count.isMultiple(of: 2), changes.count <= 400 else {
             throw WorkflowError("候选超出允许路径或文件数限制，已隔离现场")
         }
-        let index = try git(["ls-files", "--stage", "-z"], at: tree)
-        guard !index.split(separator: "\0").contains(where: {
-            ($0.hasPrefix("120000 ") || $0.hasPrefix("160000 ")) && names.contains(String($0.split(separator: "\t").last ?? ""))
-        }) else { throw WorkflowError("不允许提交符号链接或子模块") }
+        for i in stride(from: 0, to: changes.count, by: 2) {
+            let fields = changes[i].split(separator: " ")
+            guard fields.count == 5, ["000000", "100644", "100755"].contains(fields[1]) else {
+                throw WorkflowError("不允许提交符号链接或子模块")
+            }
+            let path = String(changes[i + 1])
+            guard Self.allowed(path, under: card.paths), !path.contains("\u{FFFD}") else {
+                throw WorkflowError("候选超出允许路径，已隔离现场")
+            }
+        }
         var oid = parent
-        if !names.isEmpty {
+        if !changes.isEmpty {
             let object = try git(["write-tree"], at: tree)
             oid = try git(["commit-tree", object, "-p", parent, "-m", "Elink candidate \(id.uuidString)"])
         }
@@ -194,12 +204,14 @@ struct GitWorkspace {
         let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-z"]
         let stats = try git(args + ["--numstat", base, head])
         let added = try git(args + ["--name-only", "--diff-filter=A", base, head]).split(separator: "\0")
+        var modified: Set<String> = []
         for row in stats.split(separator: "\0") {
             let fields = row.split(separator: "\t", maxSplits: 2)
             guard fields.count == 3, Int(fields[0]) != nil, Int(fields[1]) != nil else {
                 throw WorkflowError("二进制改动无法完整审查")
             }
             let path = fields[2]
+            if !added.contains(path) { modified.insert(String(path)) }
             let parts = path.lowercased().split(separator: "/")
             let name = parts.last ?? ""
             let test = parts.contains("tests") || parts.contains("test") || name.hasPrefix("test_")
@@ -211,6 +223,18 @@ struct GitWorkspace {
                 || parts.contains(where: { [".github", ".codex", ".claude", ".grok", ".agents"].contains($0) })
                 || (test && !added.contains(path)) {
                 throw WorkflowError("候选修改了已有测试或验收入口 · \(path)")
+            }
+        }
+        for check in plan.checks where check.tool == .swiftTest && !modified.isEmpty {
+            let sources = try swiftSources.withLock { cache in
+                let key = base + "/" + check.directory
+                if let files = cache[key] { return files }
+                let files = try HostVerifier(workspace: self).swiftTestSources(base: base, directory: check.directory)
+                cache[key] = files
+                return files
+            }
+            if let path = modified.intersection(sources).sorted().first {
+                throw WorkflowError("候选修改了已有测试 · \(path)")
             }
         }
         let output = try diff(base, head)

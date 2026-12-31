@@ -50,6 +50,7 @@ package enum WorkflowPhase: String, Codable, Sendable {
     package var running: Bool {
         [.preparing, .racing, .finalCheck, .reintegrating, .delivering].contains(self)
     }
+    package var dependencyUnavailable: Bool { self == .cancelled || self == .exhausted }
 }
 
 package struct PermissionRequest: Codable, Equatable, Sendable {

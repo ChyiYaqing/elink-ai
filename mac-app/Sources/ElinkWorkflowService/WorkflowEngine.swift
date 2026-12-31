@@ -148,6 +148,7 @@ actor WorkflowEngine {
         for dependency in card.dependsOn {
             guard let run = records[dependency]?.view, run.card.repository == card.repository,
                   run.card.branch == card.branch else { throw WorkflowError("依赖必须指向同仓库同分支的已有运行") }
+            guard !run.phase.dependencyUnavailable else { throw WorkflowError("前置任务已取消或已达上限，请移除后再提交") }
         }
     }
 
@@ -199,6 +200,14 @@ actor WorkflowEngine {
 
     private func schedule() {
         guard draining == nil else { return }
+        for (id, item) in records where item.view.phase == .queued && active[id] == nil {
+            if item.view.card.dependsOn.contains(where: { records[$0]?.view.phase.dependencyUnavailable ?? true }) {
+                try? update(id) {
+                    $0.view.phase = .blocked
+                    $0.note("前置任务已失效，请取消此卡并重新选择前置任务")
+                }
+            }
+        }
         // 等待人工授权时让出执行槽。授权通过后重新取得一个槽才继续原调用。
         for id in Array(grants.keys) where active.count - grants.count < capacity {
             if records[id]?.view.phase.running == true { grants.removeValue(forKey: id)?.1.resume() }
@@ -243,7 +252,17 @@ actor WorkflowEngine {
         draining = UUID()
         stopExpiry = nil
         // 尽量让已发起的交付先取回回执。超时后由下次启动根据已保存的意图只读核对。
-        for id in active.keys where records[id]?.view.phase != .delivering { interrupt(id) }
+        for id in active.keys where records[id]?.view.phase != .delivering {
+            // 先落盘再取消。迟到的调用结果不能把已完成的席位改成失败。
+            if let phase = records[id]?.view.phase, phase.running || phase == .waitingPermission {
+                try? update(id) {
+                    $0.view.phase = .blocked
+                    $0.view.permission = nil
+                    $0.note("服务停止，已保留检查点，请确认后继续")
+                }
+            }
+            interrupt(id)
+        }
         for _ in 0..<80 where !active.isEmpty { try? await Task.sleep(nanoseconds: 100_000_000) }
         for id in active.keys { interrupt(id) }
     }

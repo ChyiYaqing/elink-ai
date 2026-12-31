@@ -46,7 +46,7 @@ extension GitWorkspace {
         guard try git(["remote"], at: source).split(separator: "\n").contains("origin") else { return nil }
         let fetch = try git(["remote", "get-url", "--all", "origin"], at: source)
         let push = try git(["remote", "get-url", "--push", "--all", "origin"], at: source)
-        guard let name = GitHubDelivery.project(fetch), GitHubDelivery.project(push) == name,
+        guard let name = GitHubDelivery.project(fetch), GitHubDelivery.project(push)?.lowercased() == name.lowercased(),
               let cli = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"].first(where: {
                   FileManager.default.isExecutableFile(atPath: $0)
               }) else { return nil }
@@ -86,6 +86,13 @@ struct GitHubDelivery: DeliveryRemote {
 
     private var branch: String { git.deliveryBranch }
     private var url: String { "https://github.com/" + repository }
+
+    private func matches(_ address: String, path: String) -> Bool {
+        let prefix = "https://github.com/"
+        return address.hasPrefix(prefix) && address.hasSuffix(path)
+            && address.dropFirst(prefix.count).dropLast(path.count).lowercased() == repository.lowercased()
+    }
+
     private var environment: [String: String] {
         var env = Sandbox.environment(home: git.root)
         env["GH_HOST"] = "github.com"
@@ -149,7 +156,7 @@ struct GitHubDelivery: DeliveryRemote {
             throw WorkflowError("缺少独立 PR 审查或最新提交已变化")
         }
         let proof = try reviewer.latestReview(repository: repository, pull: pull.number)
-        guard proof.repository == repository, proof.number == pull.number, proof.sha == head.candidate,
+        guard proof.repository.lowercased() == repository.lowercased(), proof.number == pull.number, proof.sha == head.candidate,
               proof.approved, proof.model == "gpt-6.3-astra", proof.effort == "xhigh", (1...3).contains(proof.round)
         else { throw WorkflowError("独立 PR 审查未通过、已过期或超过三轮") }
         guard let name = git.card.branch.addingPercentEncoding(withAllowedCharacters: .alphanumerics) else {
@@ -182,8 +189,9 @@ struct GitHubDelivery: DeliveryRemote {
         let pulls = try JSONDecoder().decode([Pull].self, from: api("/pulls", fields: fields))
         guard pulls.count <= 1 else { throw WorkflowError("来源分支对应多个 PR，请先核对") }
         if let pull = pulls.first {
-            guard pull.number > 0, pull.html_url == url + "/pull/\(pull.number)",
-                  pull.base.repo.full_name == repository, pull.head.repo.full_name == repository,
+            guard pull.number > 0, matches(pull.html_url, path: "/pull/\(pull.number)"),
+                  pull.base.repo.full_name.lowercased() == repository.lowercased(),
+                  pull.head.repo.full_name.lowercased() == repository.lowercased(),
                   pull.base.ref == git.card.branch, pull.head.ref == branch,
                   git.card.issue.map({ pull.body?.components(separatedBy: .newlines).contains("Closes #\($0)") == true }) ?? true,
                   pull.state == "open" || pull.merged_at != nil else {
@@ -194,7 +202,7 @@ struct GitHubDelivery: DeliveryRemote {
         }
         if let issue = git.card.issue {
             let result = try JSONDecoder().decode(Issue.self, from: api("/issues/\(issue)"))
-            guard result.html_url == url + "/issues/\(issue)", ["open", "closed"].contains(result.state) else {
+            guard matches(result.html_url, path: "/issues/\(issue)"), ["open", "closed"].contains(result.state) else {
                 throw WorkflowError("未找到指定仓库的关联 Issue")
             }
             state.issueClosed = result.state == "closed"

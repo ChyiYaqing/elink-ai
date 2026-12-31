@@ -3,8 +3,8 @@ import HarnessKit
 import SwiftUI
 import WorkflowProtocol
 
-struct WorkflowDraft {
-    struct Role {
+struct WorkflowDraft: Equatable {
+    struct Role: Equatable {
         var cli = HarnessID.codex
         var models: [HarnessID: String] = [:]
 
@@ -14,7 +14,7 @@ struct WorkflowDraft {
         }
     }
 
-    let id = UUID()
+    private(set) var id = UUID()
     var repository = ""
     var branch = "main"
     var goal = ""
@@ -31,7 +31,24 @@ struct WorkflowDraft {
     var issue = ""
     var authorizeModels = false
 
-    func card(installed: [HarnessID], now: Date = Date()) throws -> WorkflowCard {
+    // 仅由这次提交的回执消费原草稿。看板同步可能更晚到达。
+    mutating func acknowledge(_ sent: WorkflowDraft) -> Bool {
+        guard id == sent.id else { return false }
+        guard self == sent else { id = UUID(); return false }
+        self = WorkflowDraft()
+        return true
+    }
+
+    private func eligible(_ run: WorkflowRun) -> Bool {
+        run.card.repository == repository && run.card.branch == branch.trimmingCharacters(in: .whitespacesAndNewlines)
+            && !run.phase.dependencyUnavailable
+    }
+
+    func dependencyChoices(_ runs: [WorkflowRun]) -> [WorkflowRun] {
+        runs.filter { dependencies.contains($0.id) || eligible($0) }
+    }
+
+    func card(installed: [HarnessID], runs: [WorkflowRun] = [], now: Date = Date()) throws -> WorkflowCard {
         guard repository.hasPrefix("/"), repository != "/" else {
             throw WorkflowError(tr("请选择本机 Git 仓库。", "Choose a local Git repository."))
         }
@@ -71,6 +88,9 @@ struct WorkflowDraft {
         }
         guard issue.isEmpty || (Int(issue) ?? 0) > 0 else {
             throw WorkflowError(tr("Issue 编号必须是正整数。", "Enter a positive issue number."))
+        }
+        guard dependencies.isSubset(of: Set(runs.filter(eligible).map(\.id))) else {
+            throw WorkflowError(tr("请在「排队与 Issue」中移除已失效的前置任务。", "Remove unavailable tasks under Queue and issue."))
         }
         var card = WorkflowCard(id: id, repository: repository, branch: branch, goal: goal, paths: paths,
                                 agents: agents, planner: planner, reviewer: reviewer)
@@ -130,6 +150,7 @@ struct WorkflowWorkspaceView: View {
     let theme: PanelTheme
     @State private var draft = WorkflowDraft()
     @State private var selectedID: UUID?
+    @State private var pendingSelection: (id: UUID, draft: WorkflowDraft)?
     @State private var confirmStop = false
 
     var body: some View {
@@ -144,7 +165,7 @@ struct WorkflowWorkspaceView: View {
                         if let run = client.runs.first(where: { $0.id == selectedID }) {
                             WorkflowRunView(client: client, run: run, theme: theme).id(run.id)
                         } else {
-                            WorkflowComposer(client: client, draft: $draft, theme: theme)
+                            WorkflowComposer(client: client, draft: $draft, theme: theme) { pendingSelection = ($0, draft) }
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
@@ -155,10 +176,10 @@ struct WorkflowWorkspaceView: View {
         }
         .accessibilityIdentifier("workflow-workspace")
         .onAppear { selectedID = selectedID ?? client.runs.first?.id }
-        .onChange(of: client.runs.first { $0.card.id == draft.id }?.id) { id in
+        .onChange(of: client.runs.first { $0.id == pendingSelection?.id }?.id) { id in
             guard let id else { return }
-            selectedID = id
-            draft = WorkflowDraft()
+            if selectedID == nil, draft == pendingSelection?.draft { selectedID = id }
+            pendingSelection = nil
         }
         .task(id: active) {
             while active && !Task.isCancelled {
@@ -261,7 +282,21 @@ private struct WorkflowComposer: View {
     @ObservedObject var client: WorkflowClient
     @Binding var draft: WorkflowDraft
     let theme: PanelTheme
+    let select: (UUID) -> Void
     @State private var validation: String?
+
+    private func submit() {
+        do {
+            let sent = draft
+            let card = try sent.card(installed: client.installed, runs: client.runs)
+            validation = nil
+            client.submit(card) { id in
+                if draft.acknowledge(sent) { select(id) }
+            }
+        } catch {
+            validation = error.localizedDescription
+        }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -310,13 +345,7 @@ private struct WorkflowComposer: View {
                         .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
                     Button(draft.authorizeModels ? tr("授权并提交", "Approve and submit") : tr("提交任务", "Submit task")) {
-                        do {
-                            let card = try draft.card(installed: client.installed)
-                            validation = nil
-                            client.submit(card)
-                        } catch {
-                            validation = error.localizedDescription
-                        }
+                        submit()
                     }
                     .buttonStyle(.borderedProminent)
                     .disabled(!client.connected)
@@ -425,16 +454,19 @@ private struct WorkflowComposer: View {
             VStack(alignment: .leading, spacing: 8) {
                 Stepper(tr("优先级 \(draft.priority)", "Priority \(draft.priority)"), value: $draft.priority, in: 0...9)
                 TextField(tr("Issue 编号（可选）", "Issue number (optional)"), text: $draft.issue)
-                let runs = client.runs.filter {
-                    $0.card.repository == draft.repository && $0.card.branch == draft.branch
-                        && ![.cancelled, .exhausted].contains($0.phase)
-                }
-                if !runs.isEmpty {
+                let runs = draft.dependencyChoices(client.runs)
+                let missing = draft.dependencies.subtracting(runs.map(\.id)).sorted { $0.uuidString < $1.uuidString }
+                if !runs.isEmpty || !missing.isEmpty {
                     Text(tr("等待以下任务完成", "Wait for these tasks")).fontWeight(.medium)
                     ForEach(runs) { run in
-                        Toggle(run.card.goal, isOn: membership(run.id, in: $draft.dependencies))
+                        let label = run.phase.dependencyUnavailable ? "\(run.phase.label) · \(run.card.goal)" : run.card.goal
+                        Toggle(label, isOn: membership(run.id, in: $draft.dependencies))
                             .lineLimit(2)
                             .disabled(draft.dependencies.count >= 20 && !draft.dependencies.contains(run.id))
+                    }
+                    ForEach(missing, id: \.self) { id in
+                        Toggle(tr("前置任务已失效", "Unavailable task") + " · " + id.uuidString.prefix(8),
+                               isOn: membership(id, in: $draft.dependencies))
                     }
                 }
             }
