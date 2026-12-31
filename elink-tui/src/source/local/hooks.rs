@@ -614,7 +614,7 @@ mod tests {
             address,
             "GET /v2/cluster/manifest HTTP/1.1\r\nHost: node.example\r\n\r\n",
         );
-        assert!(!response.starts_with("HTTP/1.1 403"), "{response}");
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
     }
 
     #[test]

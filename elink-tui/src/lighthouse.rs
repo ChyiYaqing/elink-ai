@@ -837,7 +837,6 @@ fn request_from_website(request: &str) -> bool {
         request
             .lines()
             .skip(1)
-            .take_while(|line| !line.is_empty())
             .filter_map(|line| line.split_once(':'))
             .filter(move |(name, _)| name.trim().eq_ignore_ascii_case(wanted))
             .map(|(_, value)| value.trim())
@@ -898,6 +897,9 @@ mod tests {
         assert!(!request_from_website(&request("192.0.2.200:8767")));
         assert!(!request_from_website(""));
         assert!(request_from_website(&request("x\r\nHost: y")));
+        assert!(request_from_website(
+            "GET / HTTP/1.1\r\n\nHost: evil.example\r\n\r\n"
+        ));
         assert_eq!(
             request_target(&request("x")).as_deref(),
             Some("/history?window=60")

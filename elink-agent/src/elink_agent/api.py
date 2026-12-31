@@ -32,14 +32,11 @@ def _is_local_name(host: str) -> bool:
     match = re.fullmatch(r"(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9._-]+))(?::[0-9]*)?", host.strip())
     if not match:
         return False
-    address, name = match[1], (match[2] or "").lower().removesuffix(".")
-    if address is None:
-        if not name:
-            return False
-        if "." not in name or name.endswith(LOCAL_SUFFIXES):
-            return True
+    name = (match[2] or "").lower().removesuffix(".")
+    if name and ("." not in name or name.endswith(LOCAL_SUFFIXES)):
+        return True
     try:
-        ipaddress.ip_address(address or name)
+        ipaddress.IPv6Address(match[1]) if match[1] else ipaddress.IPv4Address(name)
     except ValueError:
         return False
     return True
@@ -108,7 +105,9 @@ class AgentHTTPServer:
                 if not super().parse_request():
                     return False
                 hosts = self.headers.get_all("Host", [])
-                if len(hosts) > 1 or from_website(self.headers.get("Host"), self.headers.get("Origin")):
+                # 有 defects 说明头部没解析完，后面的 Host 或 Origin 可能被漏掉。
+                if (self.headers.defects or len(hosts) > 1
+                        or from_website(self.headers.get("Host"), self.headers.get("Origin"))):
                     self._json(403, {"error": "requests from websites are not allowed"})
                     return False
                 return True
