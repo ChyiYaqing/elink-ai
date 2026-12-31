@@ -186,7 +186,7 @@ final class HistoryWorkspaceModel: ObservableObject {
             : tr("找到 \(found) 条，共 \(total) 条会话", "\(found) of \(total) conversations")
     }
 
-    var selectedSession: HistorySession? { rows.first { $0.id == selected }?.session }
+    var selectedSession: HistorySession? { allSessions.first { $0.key == selected } }
     func title(for session: HistorySession) -> String { titles[session.key] ?? session.title }
     var hitIndex: Int? {
         guard let currentHit else { return nil }
@@ -198,7 +198,8 @@ final class HistoryWorkspaceModel: ObservableObject {
     }
 
     func navigate(to key: HistoryKey) {
-        if rows.contains(where: { $0.id == key }) { select(key) }
+        // 搜索和筛选只影响左侧列表，打开的对话不必在结果里
+        if allSessions.contains(where: { $0.key == key }) { select(key) }
         else {
             requestedSelection = key
             requestList()
@@ -229,6 +230,7 @@ final class HistoryWorkspaceModel: ObservableObject {
         var updated = rows.filter { $0.id != session.key }
         updated.append(Row(session: session))
         rows = updated.sorted { $0.session.updatedAt > $1.session.updatedAt }
+        allSessions = [session] + allSessions.filter { $0.key != session.key }
         selected = session.key
         self.detail = detail
         currentHit = nil
@@ -264,10 +266,10 @@ final class HistoryWorkspaceModel: ObservableObject {
                 self.rows = listing.rows
                 self.loaded = true
                 self.listFailed = false
-                if let requested = self.requestedSelection, listing.rows.contains(where: { $0.id == requested }) {
+                if let requested = self.requestedSelection, listing.allSessions.contains(where: { $0.key == requested }) {
                     self.requestedSelection = nil
                     self.select(requested)
-                } else if let key = self.selected, listing.rows.contains(where: { $0.id == key }) {
+                } else if let key = self.selected, listing.allSessions.contains(where: { $0.key == key }) {
                     self.requestDetail(key, jumpToFirst: changedQuery)
                 } else {
                     self.selected = nil
@@ -277,8 +279,14 @@ final class HistoryWorkspaceModel: ObservableObject {
                     self.shouldJumpToFirst = false
                 }
             } catch {
-                guard !Task.isCancelled else { return }
-                self?.listFailed = true
+                guard let self, !Task.isCancelled else { return }
+                // 历史读不出来时，近期会话仍按新条件过滤；旧条件的历史结果不再适用
+                if self.keyword != query || self.listedFilter != filter {
+                    self.keyword = query
+                    self.listedFilter = filter
+                    self.rows = []
+                }
+                self.listFailed = true
             }
         }
     }

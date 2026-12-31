@@ -33,12 +33,14 @@ extension AgentSession {
     }
 }
 
-/// 近期会话和已保存的对话合成的一个列表，同一个会话只出现一次。
+/// 近期会话和已保存的对话合成的一个列表，同一个会话只出现一次。子代理跟着所属会话，不单独计数。
 struct SessionLibrary {
     struct Recent: Identifiable {
         let session: AgentSession
-        /// 搜索时在已保存的对话里命中的内容
-        let hit: HistoryWorkspaceModel.Row?
+        /// 搜索时在已保存的对话里命中的内容，按会话标识存放，包括子代理
+        let hits: [String: HistoryWorkspaceModel.Row]
+        /// 因为子代理符合条件才列出来，需要展开
+        let childMatched: Bool
         var id: String { session.id }
     }
 
@@ -51,27 +53,38 @@ struct SessionLibrary {
 
     init(recent roots: [AgentSession], localID: String, sessions: [HistorySession],
          rows: [HistoryWorkspaceModel.Row], filter: HistoryWorkspaceModel.Filter, keyword: String) {
-        let members = Set(roots.flatMap { [$0] + $0.children }.compactMap { $0.historyKey(localID: localID) })
+        var keys: [String: HistoryKey] = [:]
+        for session in roots.flatMap({ [$0] + $0.children }) { keys[session.id] = session.historyKey(localID: localID) }
+        let members = Set(keys.values)
         var saved: [HistoryKey: HistorySession] = [:]
-        if !members.isEmpty { for session in sessions where members.contains(session.key) { saved[session.key] = session } }
+        var others: [HistorySession] = []
+        for session in sessions {
+            if members.contains(session.key) { saved[session.key] = session } else { others.append(session) }
+        }
         var hits: [HistoryKey: HistoryWorkspaceModel.Row] = [:]
         var history: [HistoryWorkspaceModel.Row] = []
         for row in rows {
             if members.contains(row.id) { hits[row.id] = row } else { history.append(row) }
         }
-        var unsaved: [HistorySession] = []
+        func archived(_ session: AgentSession) -> HistorySession {
+            keys[session.id].flatMap { saved[$0] } ?? session.asHistory(key: keys[session.id], localID: localID)
+        }
+        func hit(_ session: AgentSession) -> HistoryWorkspaceModel.Row? {
+            keyword.isEmpty ? nil : keys[session.id].flatMap { hits[$0] }
+        }
+        func matches(_ session: AgentSession) -> Bool {
+            filter.includes(archived(session)) && (keyword.isEmpty || hit(session) != nil || session.mentions(keyword))
+        }
         recent = roots.compactMap { root in
-            let key = root.historyKey(localID: localID)
-            let session = key.flatMap { saved[$0] } ?? root.asHistory(key: key, localID: localID)
-            if key.flatMap({ saved[$0] }) == nil { unsaved.append(session) }
-            guard filter.includes(session) else { return nil }
-            let hit = keyword.isEmpty ? nil : key.flatMap { hits[$0] }
-            let childHit = root.children.contains { $0.historyKey(localID: localID).flatMap { hits[$0] } != nil }
-            guard keyword.isEmpty || hit != nil || childHit || root.mentions(keyword) else { return nil }
-            return Recent(session: root, hit: hit)
+            let rootMatched = matches(root)
+            let childMatched = (!keyword.isEmpty || !rootMatched) && root.children.contains(where: matches)
+            guard rootMatched || childMatched else { return nil }
+            var found: [String: HistoryWorkspaceModel.Row] = [:]
+            for session in [root] + root.children { found[session.id] = hit(session) }
+            return Recent(session: root, hits: found, childMatched: childMatched)
         }
         self.history = history
-        all = sessions + unsaved
+        all = roots.map(archived) + others
     }
 }
 

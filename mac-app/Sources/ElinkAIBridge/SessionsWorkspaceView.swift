@@ -66,7 +66,7 @@ struct SessionsWorkspaceView: View {
         let visible: Bool
     }
 
-    /// 要打开的对话。`listed` 变化时重试：搜索或筛选可能让它暂时不在列表里。
+    /// 要打开的对话。`listed` 变化时重试：它可能还没读进来。
     private struct ConversationRequest: Equatable {
         let key: HistoryKey?
         let listed: Bool
@@ -160,12 +160,12 @@ struct SessionsWorkspaceView: View {
 
     /// 选中项全部由路由决定：有 `sessionID` 看实时过程，只有 `historyKey` 看对话，都没有就选第一个近期会话。
     /// 近期会话过期后 `sessionID` 找不到了，同一路由里的 `historyKey` 接着显示它的对话。
-    private func current(roots: [AgentSession], library: SessionLibrary) -> Current {
+    private func current(roots: [AgentSession], library: @autoclosure () -> SessionLibrary) -> Current {
         let destination = windowModel.destination
         var selected = destination.sessionID.flatMap { session($0, in: roots) }
         if selected == nil {
             if let key = destination.historyKey { selected = recent(for: key, in: roots) }
-            else { selected = selectedSession(in: library.recent.map(\.session)) }
+            else { selected = selectedSession(in: library().recent.map(\.session)) }
         }
         guard let selected else {
             return Current(key: destination.historyKey, showsConversation: destination.historyKey != nil)
@@ -199,6 +199,7 @@ struct SessionsWorkspaceView: View {
         .accessibilityIdentifier("history-workspace")
         .onAppear {
             syncFilter(for: windowModel.destination)
+            fillKey(missingKey(for: current.session))
             showConversation(current)
         }
         .onChange(of: windowModel.destination) { syncFilter(for: $0) }
@@ -208,12 +209,9 @@ struct SessionsWorkspaceView: View {
                 windowModel.navigate(to: WorkspaceDestination(section: .sessions))
             }
         }
-        .onChange(of: savedKey(of: current.session)) { key in
-            // 从总览或弹窗进来的路由只有会话 ID，补上对话标识，会话过期后才能接着显示
-            if let key, windowModel.destination.sessionID != nil { windowModel.destination.historyKey = key }
-        }
+        .onChange(of: missingKey(for: current.session), perform: fillKey)
         .onChange(of: ConversationRequest(key: current.showsConversation ? current.key : nil,
-                                          listed: history.rows.contains { $0.id == current.key })) { _ in
+                                          listed: history.allSessions.contains { $0.key == current.key })) { _ in
             showConversation(self.current)
         }
         .onReceive(changes) { turns in
@@ -250,8 +248,15 @@ struct SessionsWorkspaceView: View {
         .task(id: AvailabilityCheck(key: shown, visible: windowVisible)) { await loadModels() }
     }
 
-    private func savedKey(of session: AgentSession?) -> HistoryKey? {
-        session.flatMap { $0.id == windowModel.destination.sessionID ? $0.historyKey(localID: localID) : nil }
+    /// 从总览或弹窗进来的路由只有会话 ID，补上对话标识，会话过期后才能接着显示
+    private func missingKey(for session: AgentSession?) -> HistoryKey? {
+        guard let session, session.id == windowModel.destination.sessionID,
+              let key = session.historyKey(localID: localID), key != windowModel.destination.historyKey else { return nil }
+        return key
+    }
+
+    private func fillKey(_ key: HistoryKey?) {
+        if let key { windowModel.destination.historyKey = key }
     }
 
     private func showConversation(_ current: Current) {
@@ -549,9 +554,9 @@ struct SessionsWorkspaceView: View {
 
     private func group(_ recent: SessionLibrary.Recent, selectedID: String?) -> some View {
         let root = recent.session
-        let open = expanded.contains(root.id) || root.children.contains { $0.id == selectedID }
+        let open = recent.childMatched || expanded.contains(root.id) || root.children.contains { $0.id == selectedID }
         return VStack(alignment: .leading, spacing: 4) {
-            row(root, hit: recent.hit, selectedID: selectedID)
+            row(root, hit: recent.hits[root.id], selectedID: selectedID)
             // 单独占一行：放在卡片旁边会让有子代理的卡片比别的窄
             if !root.children.isEmpty {
                 Button {
@@ -578,7 +583,7 @@ struct SessionsWorkspaceView: View {
             }
             if open {
                 ForEach(root.children) { child in
-                    row(child, selectedID: selectedID).padding(.leading, 16)
+                    row(child, hit: recent.hits[child.id], selectedID: selectedID).padding(.leading, 16)
                 }
             }
         }

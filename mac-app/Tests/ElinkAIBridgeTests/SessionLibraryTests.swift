@@ -96,7 +96,7 @@ final class SessionLibraryTests: XCTestCase {
         let result = library([root, live("/p/new.jsonl")], [saved("a"), saved("child"), saved("old"), saved("a", device: "mini")])
         XCTAssertEqual(result.recent.map(\.id), ["/p/a.jsonl", "/p/new.jsonl"])
         XCTAssertEqual(result.history.map(\.id), [saved("old").key, saved("a", device: "mini").key], "别的设备上同编号的会话不合并")
-        XCTAssertEqual(result.all.count, 5, "还没保存的会话也计入总数")
+        XCTAssertEqual(result.all.count, 4, "还没保存的会话也计入总数，子代理跟着所属会话")
     }
 
     func testSearchAndFiltersCoverBothParts() {
@@ -106,7 +106,7 @@ final class SessionLibraryTests: XCTestCase {
         let hit = HistoryWorkspaceModel.Row(session: sessions[0], hits: 2, snippet: "sync")
         let found = library(recent, sessions, rows: [hit, .init(session: sessions[2], hits: 1)], keyword: "sync")
         XCTAssertEqual(found.recent.map(\.id), ["/p/a.jsonl", "/p/new.jsonl"], "命中已保存的内容，或还没保存但提问里有")
-        XCTAssertEqual(found.recent.map { $0.hit?.hits }, [2, nil])
+        XCTAssertEqual(found.recent.map { $0.hits[$0.id]?.hits }, [2, nil])
         XCTAssertEqual(found.history.map(\.id), [sessions[2].key])
 
         func ids(_ filter: HistoryWorkspaceModel.Filter) -> [String] {
@@ -116,6 +116,46 @@ final class SessionLibraryTests: XCTestCase {
         XCTAssertEqual(ids(.init(nodeID: "mini")), ["r"])
         XCTAssertEqual(ids(.init(project: "/demo/new")), ["new"])
         XCTAssertEqual(ids(.init(project: "/demo/atlas")), ["a", "b"])
+    }
+
+    func testMatchingSubagentKeepsItsGroup() {
+        let sessions = [saved("child")]
+        var root = live("/p/root.jsonl", project: "/demo/root")
+        root.children = [live("/p/child.jsonl"), live("/p/fresh.jsonl", prompt: "重试 upload")]
+        let hit = HistoryWorkspaceModel.Row(session: sessions[0], hits: 3, snippet: "sync")
+        let archived = library([root], sessions, rows: [hit], keyword: "sync")
+        XCTAssertEqual(archived.recent.first?.hits["/p/child.jsonl"]?.hits, 3, "子代理的命中可以直接打开")
+        XCTAssertEqual(archived.recent.map(\.childMatched), [true])
+        XCTAssertEqual(library([root], sessions, rows: [], keyword: "UPLOAD").recent.map(\.childMatched), [true], "还没保存的子代理也能搜到")
+        XCTAssertEqual(library([root], sessions, filter: .init(project: "/demo/atlas")).recent.map(\.childMatched), [true])
+        XCTAssertEqual(library([root], sessions).recent.map(\.childMatched), [false], "没有搜索和筛选时保持折叠")
+        XCTAssertEqual(archived.all.count, 1)
+    }
+
+    @MainActor
+    func testConversationStaysOpenWhenSearchMissesOrHistoryFails() async {
+        struct Failure: Error {}
+        let sessions = [saved("a"), saved("b")]
+        let history = HistoryWorkspaceModel(reader: .init(list: { keyword, _ in
+            if keyword == "fail" { throw Failure() }
+            return .init(allSessions: sessions, rows: keyword.isEmpty ? sessions.map { .init(session: $0) } : [])
+        }, detail: { _, _ in .init(messages: [], excerpts: [:]) }), debounceNanoseconds: 0)
+        history.refresh()
+        await history.listTask?.value
+        history.navigate(to: sessions[0].key)
+        history.searchText = "live only"
+        await history.listTask?.value
+        XCTAssertEqual(history.selectedSession?.key, sessions[0].key)
+        history.navigate(to: sessions[1].key)
+        XCTAssertEqual(history.selectedSession?.key, sessions[1].key, "不在搜索结果里也能打开")
+
+        history.searchText = "fail"
+        await history.listTask?.value
+        let recent = [live("/p/x.jsonl", prompt: "fail here"), live("/p/y.jsonl")]
+        let result = history.library(recent: recent, localID: "local")
+        XCTAssertEqual(result.recent.map(\.id), ["/p/x.jsonl"], "历史读不出来时近期会话仍按新搜索词过滤")
+        XCTAssertTrue(result.history.isEmpty)
+        XCTAssertEqual(history.emptyState, .unavailable)
     }
 
     @MainActor
@@ -179,10 +219,22 @@ final class SessionLibraryTests: XCTestCase {
         XCTAssertEqual(window.destination.historyKey, sessions[1].key, "续聊生成新会话后路由跟过去")
         XCTAssertEqual(history.selected, sessions[1].key)
 
-        window.navigate(to: .init(section: .sessions, sessionID: "/p/new.jsonl"))
-        await settle()
-        XCTAssertEqual(window.destination.historyKey?.sessionID, "new", "从总览进来的路由补上对话标识")
+        for _ in 0..<2 {
+            window.navigate(to: .init(section: .sessions, sessionID: "/p/new.jsonl"))
+            await settle()
+            XCTAssertEqual(window.destination.historyKey?.sessionID, "new", "从总览进来的路由补上对话标识，重复打开也一样")
+        }
         XCTAssertEqual(window.destination.sessionID, "/p/new.jsonl")
+
+        let direct = MainWindowModel(destination: .init(section: .sessions, sessionID: "/p/new.jsonl"))
+        let opened = NSHostingView(rootView: SessionsWorkspaceView(
+            model: panel, windowModel: direct, history: history, theme: PanelTheme(.light), localID: "local", localName: "", nodes: []))
+        opened.frame = host.frame
+        for _ in 0..<5 {
+            opened.layoutSubtreeIfNeeded()
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        XCTAssertEqual(direct.destination.historyKey?.sessionID, "new", "页面直接打开这个会话时也补上")
     }
 }
 
