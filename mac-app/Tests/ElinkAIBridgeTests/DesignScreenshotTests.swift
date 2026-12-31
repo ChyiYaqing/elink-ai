@@ -70,6 +70,10 @@ final class DesignScreenshotTests: XCTestCase {
             try shoot(workspace(.init(section: .overview)), MainWindowController.minimumSize, "overview-min")
             try shoot(workspace(.init(section: .usage, provider: "claude")), MainWindowController.minimumSize, "usage-min")
             try shoot(workspace(.init(section: .sessions)), MainWindowController.minimumSize, "sessions-min")
+            let key = { HistoryKey(nodeID: $0, provider: $1, sessionID: $2) }
+            try shoot(workspace(.init(section: .sessions, historyKey: key("local", .claude, "h0"))), size, "sessions-conversation")
+            try shoot(workspace(.init(section: .sessions, historyKey: key("studio-mini", .codex, "h1"))),
+                      NSSize(width: 1180, height: 1300), "sessions-saved")
             try shoot(workspace(.init(section: .overview)), NSSize(width: 1280, height: 900), "overview-wide")
             let popover = CompactPopoverView(model: runtime.model, operations: runtime.operations, cluster: runtime.cluster,
                                              mesh: mesh, kiwi: kiwi)
@@ -115,7 +119,7 @@ final class DesignScreenshotTests: XCTestCase {
         for (index, item) in [("修复同步重试", AgentKind.claude, true, "atlas"), ("整理导出任务的重试规则与验收步骤，补齐测试", .codex, true, "dispatch"),
                               ("列出文档索引", .gemini, false, "library"), ("重构设置页", .claude, false, "atlas"),
                               ("排查首屏加载慢", .codex, false, "paper")].enumerated() {
-            var session = AgentSession(id: "s\(index)", kind: item.1, title: item.0, snippet: "已完成检查，等待确认下一步。",
+            var session = AgentSession(id: "/demo/h\(index * 3).jsonl", kind: item.1, title: item.0, snippet: "已完成检查，等待确认下一步。",
                                        model: ["claude-opus-5-6", "gpt-6.2-sol", "gemini-4-pro"][index % 3],
                                        lastModified: Date().addingTimeInterval(Double(-index * 1_500 - 40)), isLive: item.2)
             session.projectDirectory = "/demo/\(item.3)"

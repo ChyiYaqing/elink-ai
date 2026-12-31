@@ -1,0 +1,99 @@
+import Foundation
+
+extension AgentSession {
+    /// 同一个会话在对话归档里的标识。推不出来时返回 nil，宁可显示两次也不误合并。
+    func historyKey(localID: String) -> HistoryKey? {
+        var node = localID
+        var path = id
+        if isRemote {
+            let parts = id.split(separator: "\0", maxSplits: 1).map(String.init)
+            guard parts.count == 2, parts[0].hasPrefix("cloud:") else { return nil }
+            node = String(parts[0].dropFirst("cloud:".count))
+            path = parts[1]
+        }
+        // 旧版本的设备没有传编号，只能从路径推；过长的路径只有哈希，推不出来
+        let known = isRemote && !threadID.isEmpty ? threadID : nil
+        guard known != nil || path.hasPrefix("/") else { return nil }
+        let file = URL(fileURLWithPath: path)
+        let name = file.deletingPathExtension().lastPathComponent
+        let session: (provider: HistoryProvider, id: String?)
+        switch kind {
+        case .claude: session = (.claude, name)
+        case .grok: session = (.grok, name)
+        case .codex:
+            // 没有线程编号时从文件名结尾取
+            let suffix = String(name.suffix(36))
+            session = (.codex, !threadID.isEmpty && threadID != path ? threadID
+                : UUID(uuidString: suffix) == nil ? nil : suffix)
+        case .gemini where isAntigravity: session = (.antigravity, SessionScanner.antigravitySessionID(for: file))
+        // Gemini 的编号写在日志里，路径里没有
+        case .gemini: session = (.gemini, threadID.isEmpty ? nil : threadID)
+        }
+        return (known ?? session.id).map { HistoryKey(nodeID: node, provider: session.provider, sessionID: $0) }
+    }
+}
+
+/// 近期会话和已保存的对话合成的一个列表，同一个会话只出现一次。
+struct SessionLibrary {
+    struct Recent: Identifiable {
+        let session: AgentSession
+        /// 搜索时在已保存的对话里命中的内容
+        let hit: HistoryWorkspaceModel.Row?
+        var id: String { session.id }
+    }
+
+    /// 符合搜索和筛选条件的近期会话
+    let recent: [Recent]
+    /// 其余符合条件的对话
+    let history: [HistoryWorkspaceModel.Row]
+    /// 两部分的全部会话，供筛选面板列选项和计数
+    let all: [HistorySession]
+
+    init(recent roots: [AgentSession], localID: String, sessions: [HistorySession],
+         rows: [HistoryWorkspaceModel.Row], filter: HistoryWorkspaceModel.Filter, keyword: String) {
+        let members = Set(roots.flatMap { [$0] + $0.children }.compactMap { $0.historyKey(localID: localID) })
+        var saved: [HistoryKey: HistorySession] = [:]
+        if !members.isEmpty { for session in sessions where members.contains(session.key) { saved[session.key] = session } }
+        var hits: [HistoryKey: HistoryWorkspaceModel.Row] = [:]
+        var history: [HistoryWorkspaceModel.Row] = []
+        for row in rows {
+            if members.contains(row.id) { hits[row.id] = row } else { history.append(row) }
+        }
+        var unsaved: [HistorySession] = []
+        recent = roots.compactMap { root in
+            let key = root.historyKey(localID: localID)
+            let session = key.flatMap { saved[$0] } ?? root.asHistory(key: key, localID: localID)
+            if key.flatMap({ saved[$0] }) == nil { unsaved.append(session) }
+            guard filter.includes(session) else { return nil }
+            let hit = keyword.isEmpty ? nil : key.flatMap { hits[$0] }
+            let childHit = root.children.contains { $0.historyKey(localID: localID).flatMap { hits[$0] } != nil }
+            guard keyword.isEmpty || hit != nil || childHit || root.mentions(keyword) else { return nil }
+            return Recent(session: root, hit: hit)
+        }
+        self.history = history
+        all = sessions + unsaved
+    }
+}
+
+private extension AgentSession {
+    /// 还没保存的会话也要能筛选和计数
+    func asHistory(key: HistoryKey?, localID: String) -> HistorySession {
+        let provider: HistoryProvider
+        switch kind {
+        case .claude: provider = .claude
+        case .codex: provider = .codex
+        case .gemini: provider = isAntigravity ? .antigravity : .gemini
+        case .grok: provider = .grok
+        }
+        let node = isRemote ? id.prefix { $0 != "\0" }.dropFirst("cloud:".count).description : localID
+        return HistorySession(key: key ?? HistoryKey(nodeID: node, provider: provider, sessionID: id), title: title,
+                              projectDirectory: projectDirectory, model: model, startedAt: lastModified,
+                              updatedAt: effectiveActivity, continuedFrom: nil)
+    }
+
+    func mentions(_ keyword: String) -> Bool {
+        ([CompactPopoverView.sessionTitle(self), prompt, snippet]
+            + transcript.filter { $0.role != .tool }.map(\.text))
+            .contains { $0.range(of: keyword, options: .caseInsensitive) != nil }
+    }
+}

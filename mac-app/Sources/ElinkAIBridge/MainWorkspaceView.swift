@@ -52,7 +52,7 @@ struct MainWorkspaceView: View {
                     Text("Elink AI").font(.system(size: 13, weight: .semibold))
                 }
                 .padding(.horizontal, 8)
-                group(tr("工作区", "Workspace"), [.overview, .usage, .receipt, .sessions, .history], theme)
+                group(tr("工作区", "Workspace"), [.overview, .usage, .receipt, .sessions], theme)
                 group(tr("设备与网络", "Devices & Network"), [.screen, .mesh, .vps], theme)
                 Spacer(minLength: 0)
                 VStack(alignment: .leading, spacing: 8) {
@@ -216,12 +216,10 @@ struct MainWorkspaceView: View {
                 .id("\(activeProvider)|\(accountScopeKey)")
                 .glassCard(theme)
         case .sessions:
-            SessionsWorkspaceView(model: model, windowModel: windowModel, theme: theme)
-        case .history:
-            HistoryWorkspacePage(archive: historyScanner?.archive ?? HistoryArchive(store: cluster.store),
-                                 scanner: historyScanner, chat: historyChat, theme: theme, localID: cluster.nodeID,
-                                 localName: cluster.nodeName, nodes: cluster.nodes,
-                                 destination: windowModel.destination.historyKey, windowVisible: windowModel.isVisible)
+            SessionsWorkspacePage(model: model, windowModel: windowModel,
+                                  archive: historyScanner?.archive ?? HistoryArchive(store: cluster.store),
+                                  scanner: historyScanner, chat: historyChat, theme: theme, localID: cluster.nodeID,
+                                  localName: cluster.nodeName, nodes: cluster.nodes)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
                         language: model.language, sessionCounter: receiptSessionCounter)
@@ -250,7 +248,6 @@ extension WorkspaceSection {
         case .overview: return "square.grid.2x2"
         case .usage: return "chart.bar"
         case .sessions: return "terminal"
-        case .history: return "clock"
         case .receipt: return "doc.text"
         case .mesh: return "network"
         case .vps: return "server.rack"
@@ -259,11 +256,10 @@ extension WorkspaceSection {
         }
     }
 
-    /// 侧边栏里归在哪一项下面：对账单由用量算出，历史是结束后的会话。
+    /// 侧边栏里归在哪一项下面：对账单由用量算出。
     var parent: WorkspaceSection? {
         switch self {
         case .receipt: return .usage
-        case .history: return .sessions
         default: return nil
         }
     }
@@ -272,7 +268,7 @@ extension WorkspaceSection {
         switch self {
         case .overview, .mesh: return PanelTheme.geminiColor(dark: theme.dark)
         case .usage, .receipt: return theme.seriesColor
-        case .sessions, .history, .vps: return PanelTheme.codexColor(dark: theme.dark)
+        case .sessions, .vps: return PanelTheme.codexColor(dark: theme.dark)
         case .screen: return PanelTheme.claudeColor(dark: theme.dark)
         case .settings: return theme.textSecondary
         }

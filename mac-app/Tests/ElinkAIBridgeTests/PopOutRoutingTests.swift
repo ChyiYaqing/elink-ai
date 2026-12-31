@@ -168,7 +168,8 @@ final class PopOutRoutingTests: XCTestCase {
         root.children = [session("finished", 2), session("live", 3, live: true)]
         model.agentSessions = [root, session("old", 4)]
         let window = MainWindowModel(destination: .init(section: .sessions))
-        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: PanelTheme(.light))
+        let view = SessionsWorkspaceView(model: model, windowModel: window, history: .empty, theme: PanelTheme(.light),
+                                         localID: "local", localName: "", nodes: [])
         let host = NSHostingView(rootView: view)
         host.frame = NSRect(x: 0, y: 0, width: 800, height: 500)
         host.layoutSubtreeIfNeeded()

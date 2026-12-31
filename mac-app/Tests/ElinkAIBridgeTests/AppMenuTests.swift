@@ -93,7 +93,7 @@ final class AppMenuTests: XCTestCase {
             XCTAssertNil(item.target)
         }
         XCTAssertFalse(items.contains { $0.keyEquivalent == "n" && $0.keyEquivalentModifierMask == .command })
-        XCTAssertEqual(WorkspaceSection.workspaceCases, [.overview, .usage, .sessions, .receipt, .mesh, .vps, .screen, .history])
+        XCTAssertEqual(WorkspaceSection.workspaceCases, [.overview, .usage, .sessions, .receipt, .mesh, .vps, .screen])
         XCTAssertEqual(WorkspaceSection.allCases, WorkspaceSection.workspaceCases + [.settings])
         for (index, section) in WorkspaceSection.workspaceCases.enumerated() {
             let item = try binding(String(index + 1))

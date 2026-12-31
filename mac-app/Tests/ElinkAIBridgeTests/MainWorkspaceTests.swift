@@ -856,7 +856,8 @@ final class MainWorkspaceTests: XCTestCase {
         var root = session("root", live: false)
         root.children = [session("child"), session("finished", live: false)]
         model.agentSessions = [session("old", live: false), root]
-        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: theme)
+        let view = SessionsWorkspaceView(model: model, windowModel: window, history: .empty, theme: theme,
+                                         localID: "local", localName: "", nodes: [])
         let live = view.roots(liveOnly: true)
         XCTAssertEqual(live.map(\.id), ["root"])
         XCTAssertEqual(live.first?.children.map(\.id), ["child"])
@@ -884,7 +885,8 @@ final class MainWorkspaceTests: XCTestCase {
         model.agentSessions = [root]
         var inspected: String?
         model.onInspectSession = { session, _, _ in inspected = session.id }
-        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: theme)
+        let view = SessionsWorkspaceView(model: model, windowModel: window, history: .empty, theme: theme,
+                                         localID: "local", localName: "", nodes: [])
         let host = render(view, size: NSSize(width: 588, height: 500), "live filter")
         XCTAssertEqual(inspected, "root")
         let picker = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }.first)
@@ -1030,7 +1032,8 @@ final class MainWorkspaceTests: XCTestCase {
         model.onInspectSession = { _, _, _ in XCTFail("Remote inspection") }
         let window = MainWindowModel(destination: WorkspaceDestination(section: .sessions))
         window.isVisible = true
-        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: theme)
+        let view = SessionsWorkspaceView(model: model, windowModel: window, history: .empty, theme: theme,
+                                         localID: "local", localName: "", nodes: [])
         render(view, size: NSSize(width: 588, height: 500), "remote session")
     }
 
@@ -1047,7 +1050,8 @@ final class MainWorkspaceTests: XCTestCase {
             // 模拟窗口隐藏时清理缓存，首次请求没有回调。
             if requests > 1 { completion(SessionInspection(metrics: SessionMetrics(), steps: [])) }
         }
-        let view = SessionsWorkspaceView(model: model, windowModel: window, theme: theme)
+        let view = SessionsWorkspaceView(model: model, windowModel: window, history: .empty, theme: theme,
+                                         localID: "local", localName: "", nodes: [])
         let host = render(view, size: NSSize(width: 588, height: 500), "hidden sessions")
         func setVisible(_ visible: Bool) {
             window.isVisible = visible

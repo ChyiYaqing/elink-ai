@@ -170,13 +170,20 @@ final class HistoryWorkspaceModel: ObservableObject {
         return allSessions.isEmpty ? .noSessions : .noResults
     }
 
+    /// 与 `rows` 用同一组搜索和筛选条件，近期会话和历史同时更新。
+    func library(recent: [AgentSession], localID: String) -> SessionLibrary {
+        SessionLibrary(recent: recent, localID: localID, sessions: allSessions, rows: rows,
+                       filter: listedFilter, keyword: keyword)
+    }
+
     /// 列表底部的总数。搜索或筛选时同时给出找到的条数。
-    var countText: String? {
-        guard loaded, !listFailed, !allSessions.isEmpty else { return nil }
-        let total = allSessions.count
+    func countText(_ library: SessionLibrary) -> String? {
+        guard loaded, !listFailed, !library.all.isEmpty else { return nil }
+        let total = library.all.count
+        let found = library.recent.count + library.history.count
         return keyword.isEmpty && listedFilter.count == 0
             ? tr("共 \(total) 条会话", "\(total) conversations")
-            : tr("找到 \(rows.count) 条，共 \(total) 条会话", "\(rows.count) of \(total) conversations")
+            : tr("找到 \(found) 条，共 \(total) 条会话", "\(found) of \(total) conversations")
     }
 
     var selectedSession: HistorySession? { rows.first { $0.id == selected }?.session }
@@ -199,6 +206,7 @@ final class HistoryWorkspaceModel: ObservableObject {
     }
 
     func select(_ key: HistoryKey) {
+        requestedSelection = nil
         if selected != key {
             selected = key
             detail = nil
