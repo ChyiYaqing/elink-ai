@@ -6,6 +6,35 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc27
+
+### Added
+
+- The Agent history sidebar can be hidden and shown with a button in the title
+  bar, and it shows how many conversations are saved on this Mac.
+
+### Changed
+
+- Only this Mac and the configured e-paper device can read the status on port
+  8765, and only this Mac can post events. To let another machine read it, such
+  as a remote `elink-tui` or MCP server, allow its IP address once, as described
+  in the README. A new or moved e-paper device is accepted after a few minutes.
+
+### Fixed
+
+- Websites open in a browser can no longer send events to the Mac app or
+  `elink-tui`, change the e-paper page, or read the status. Use an IP address or
+  a local name such as `mac.local` to reach these services; other domain names
+  are refused.
+- When the same server is saved twice, the list shows how each one signs in.
+
+### Removed
+
+- LAN pairing and direct sync in the Mac app. Macs sync through the Elink
+  account; a Mac can no longer sync directly with an `elink-tui` host. Usage
+  history from an old LAN cluster is kept and added to your account when you
+  sign in.
+
 ## 0.2.1-rc26
 
 ### Changed
