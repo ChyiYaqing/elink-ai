@@ -56,6 +56,7 @@ final class HistoryWorkspaceTests: XCTestCase {
         await model.listTask?.value
         XCTAssertEqual(model.countText, "共 2 条会话")
         model.filter.provider = .codex
+        XCTAssertEqual(model.countText, "共 2 条会话", "新结果到之前，数字和条件要对得上")
         await model.listTask?.value
         XCTAssertEqual(model.countText, "找到 1 条，共 2 条会话")
         model.filter = .init()

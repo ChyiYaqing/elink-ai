@@ -118,6 +118,8 @@ final class HistoryWorkspaceModel: ObservableObject {
     }
     @Published private(set) var rows: [Row] = []
     @Published private(set) var allSessions: [HistorySession] = []
+    /// `rows` 是按哪个筛选条件得出的。换了条件、新结果还没到时与 `filter` 不同
+    private var listedFilter = Filter()
     private var titles: [HistoryKey: String] = [:]
     private(set) var deviceNames: [String: String] = [:]
     @Published private(set) var selected: HistoryKey?
@@ -172,7 +174,7 @@ final class HistoryWorkspaceModel: ObservableObject {
     var countText: String? {
         guard loaded, !allSessions.isEmpty else { return nil }
         let total = allSessions.count
-        return keyword.isEmpty && filter.count == 0
+        return keyword.isEmpty && listedFilter.count == 0
             ? tr("共 \(total) 条会话", "\(total) conversations")
             : tr("找到 \(rows.count) 条，共 \(total) 条会话", "\(rows.count) of \(total) conversations")
     }
@@ -247,6 +249,7 @@ final class HistoryWorkspaceModel: ObservableObject {
                 guard let self, !Task.isCancelled else { return }
                 let changedQuery = self.keyword != query
                 self.keyword = query
+                self.listedFilter = filter
                 self.titles = listing.titles
                 self.deviceNames = listing.deviceNames
                 self.allSessions = listing.allSessions
