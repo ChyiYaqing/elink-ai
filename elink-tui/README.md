@@ -77,6 +77,9 @@ ChatGPT 用量接口查询配额。凭据读取顺序如下：
 elink-tui --bridge http://mac:8765
 ```
 
+macOS bridge 默认只允许本机和已配置的电子纸读取，需要先在那台 Mac 上允许这台机器的 IP，
+见[根目录 README](../README.md#apis-and-security)。
+
 也可以在配置文件中设置 `mode = "remote"` 和 `bridge_url`。如果已配置
 `bridge_url`，可在 Dashboard 中按 `m` 随时切换本地和远程模式。
 

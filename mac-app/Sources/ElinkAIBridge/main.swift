@@ -30,12 +30,16 @@ cluster.onAggregationTimeZoneChange = {
     usageMaintenanceQueue.async { status.runUsageMaintenance() }
 }
 var routes = cluster.routes()
-routes[HTTPRouteKey("GET", "/")] = { _ in .json(status.snapshot().jsonData()) }
-routes[HTTPRouteKey("GET", "/v1/status")] = { _ in .json(status.snapshot().jsonData()) }
+let statusRoute = BridgeAccess.limit({ peer in
+    BridgeAccess.canReadStatus(peer, deviceHost: DeviceClient.isEnabled ? DeviceClient.host : "",
+                               allowed: BridgeAccess.allowedIPs)
+}) { _ in .json(status.snapshot().jsonData()) }
+routes[HTTPRouteKey("GET", "/")] = statusRoute
+routes[HTTPRouteKey("GET", "/v1/status")] = statusRoute
 routes[HTTPRouteKey("GET", "/v1/health")] = { _ in
     .json(Data("{\"ok\":true,\"schema_version\":1}".utf8))
 }
-routes[HTTPRouteKey("POST", "/v1/event")] = { request in
+routes[HTTPRouteKey("POST", "/v1/event")] = BridgeAccess.limit(BridgeAccess.isLocal) { request in
         guard let object = try? JSONSerialization.jsonObject(with: request.body) as? [String: Any],
               let agent = object["agent"] as? String, let event = object["event"] as? String else {
             return .json(Data("{\"ok\":false}".utf8), status: 400)
@@ -49,11 +53,11 @@ routes[HTTPRouteKey("POST", "/v1/event")] = { request in
 let server = HTTPServer(port: port, routes: routes)
 server.onRequest = { path, ip in
     guard DeviceClient.isEnabled,
-          path == "/v1/status", !["127.0.0.1", "::1", ""].contains(ip) else { return }
-    DeviceClient.recordDevicePoll(ip: ip)
-    if DeviceClient.host.isEmpty {
-        DeviceClient.host = "\(ip):8766"
-        Log.info("device discovered at \(ip):8766")
+          path == "/v1/status", !BridgeAccess.isLocal(ip) else { return }
+    if BridgeAccess.isDevice(ip, host: DeviceClient.host) {
+        DeviceClient.recordDevicePoll(ip: ip)
+    } else if !BridgeAccess.allowedIPs.contains(ip) {
+        DeviceClient.recordUnknownPoll(ip: ip)
     }
 }
 Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { _ in

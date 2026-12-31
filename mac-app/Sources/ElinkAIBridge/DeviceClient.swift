@@ -7,6 +7,7 @@ final class DeviceClient {
     private static let enabledKey = "elink_device_connection_enabled"
     private static let pairingLock = NSLock()
     private static var lastDevicePoll = Date.distantPast
+    private static var lastUnknownPoll = Date.distantPast
     private static var healing = false
     private static var lastHealAttempt = Date.distantPast
 
@@ -43,6 +44,35 @@ final class DeviceClient {
             lastDevicePoll = Date()
             lastSeenIP = ip
         }
+    }
+
+    /// 不认识的地址来读状态：可能是新设备，也可能是设备换了地址。这里只记下来，
+    /// `healPairingIfNeeded` 确认它是 elink-agent 后才会配对。设备还在正常读取时不理会。
+    static func recordUnknownPoll(ip: String) {
+        guard isEnabled else { return }
+        pairingLock.holding {
+            guard Date().timeIntervalSince(lastDevicePoll) > 180 else { return }
+            lastUnknownPoll = Date()
+            lastSeenIP = ip
+        }
+    }
+
+    /// 设备最近仍按原来的桥接地址读到了这台 Mac：即使它换了地址，也不能改设备上的桥接地址。
+    static var deviceStillReachesBridge: Bool {
+        pairingLock.holding { Date().timeIntervalSince(max(lastDevicePoll, lastUnknownPoll)) < 180 }
+            && BridgeAccess.isDevice(lastSeenIP, host: host)
+    }
+
+    /// 自动配对先试最近读取状态的地址，端口沿用已配置的管理端口。
+    static func pairingCandidates(lastSeenIP: String, host: String) -> [String] {
+        let configured = normalizedHost(host)
+        var result = [String]()
+        if !lastSeenIP.isEmpty {
+            let port = URLComponents(string: "http://" + configured)?.port ?? 8766
+            result.append((lastSeenIP.contains(":") ? "[\(lastSeenIP)]" : lastSeenIP) + ":\(port)")
+        }
+        if !configured.isEmpty, !result.contains(configured) { result.append(configured) }
+        return result
     }
 
     static func fetchInfo(completion: @escaping (Result<DeviceInfo, Error>) -> Void) {
@@ -118,20 +148,22 @@ final class DeviceClient {
                          progress: @escaping (String) -> Void,
                          completion: @escaping (String?) -> Void) -> CancellableOperation {
         let op = CancellableOperation()
-        let initialHost = host
+        let initialHost = host, initialPoll = pairingLock.holding { lastDevicePoll }
         func finish(_ found: String?) {
             guard !op.isCancelled else { return }
             guard isEnabled else { completion(nil); return }
             if writeHostOnSuccess, let found {
-                guard host == initialHost else { completion(nil); return }
-                host = found
+                // 探测期间设备恢复读取，说明原地址仍然有效。检查和写入同锁，避免中间又有新的读取
+                let saved = pairingLock.holding { () -> Bool in
+                    guard host == initialHost, lastDevicePoll == initialPoll else { return false }
+                    host = found
+                    return true
+                }
+                guard saved else { completion(nil); return }
             }
             completion(found)
         }
-        var candidates = [String]()
-        if !lastSeenIP.isEmpty { candidates.append("\(lastSeenIP):8766") }
-        let configured = normalizedHost(host)
-        if !configured.isEmpty, !candidates.contains(configured) { candidates.append(configured) }
+        var candidates = pairingCandidates(lastSeenIP: lastSeenIP, host: host)
         func next() {
             guard !op.isCancelled else { return }
             guard isEnabled else { completion(nil); return }
@@ -209,12 +241,12 @@ final class DeviceClient {
         guard shouldHeal else { return }
 
         autoPair(writeHostOnSuccess: true, progress: { _ in }) { found in
-            guard found != nil else { finishHealing(); return }
+            guard found != nil, !deviceStillReachesBridge else { finishHealing(); return }
             fetchInfo { result in
                 guard case let .success(info) = result,
                       let local = localIPv4() else { finishHealing(); return }
                 let desired = "http://\(local):\(port)"
-                guard info.bridgeURL != desired, info.stale || info.bridgeURL.isEmpty else {
+                guard !deviceStillReachesBridge, info.bridgeURL != desired, info.stale || info.bridgeURL.isEmpty else {
                     finishHealing(); return
                 }
                 setBridge(desired) { error in

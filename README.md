@@ -363,7 +363,8 @@ It reads `http://127.0.0.1:8765/v1/status`, so the mac-app (or `elink-tui` in
 local mode) must be running; otherwise the tool call reports the bridge as
 unreachable. Set `ELINK_BRIDGE_URL` to use a bridge on another host, e.g.
 `claude mcp add -s user elink-ai -e ELINK_BRIDGE_URL=http://mac:8765 -- ...`
-(the server name goes before `-e`).
+(the server name goes before `-e`), and allow this machine on that Mac as
+described in [APIs and security](#apis-and-security).
 Models call it when asked about remaining quota; to have an agent route work
 by quota, say so in your `CLAUDE.md` or `AGENTS.md`. Interactive sessions ask
 before the first call. Non-interactive runs deny it unless allowed in advance:
@@ -495,6 +496,12 @@ and partial-refresh cautions are in [docs/hardware.md](docs/hardware.md).
 
 The versioned protocol is documented in [docs/protocol.md](docs/protocol.md).
 Both services use unauthenticated HTTP and are intended only for a trusted LAN.
+On macOS, only the Mac itself and the configured e-paper device can read
+`/v1/status`, and only the Mac itself can post to `/v1/event`. To let another
+machine read the status, for example a remote `elink-tui` or MCP server, list its
+IP addresses, separated by commas:
+`defaults write local.elink-ai.bridge elink_bridge_allowed_ips 192.168.1.30`.
+This checks the source address only; it is not a login.
 Do not expose ports 8765 or 8766 to the public internet.
 
 ## License and provenance
