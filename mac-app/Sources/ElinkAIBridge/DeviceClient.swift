@@ -241,7 +241,7 @@ final class DeviceClient {
         guard shouldHeal else { return }
 
         autoPair(writeHostOnSuccess: true, progress: { _ in }) { found in
-            guard found != nil else { finishHealing(); return }
+            guard found != nil, !deviceStillReachesBridge else { finishHealing(); return }
             fetchInfo { result in
                 guard case let .success(info) = result,
                       let local = localIPv4() else { finishHealing(); return }
