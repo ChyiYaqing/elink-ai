@@ -69,7 +69,7 @@ percentages (collected locally from the day the feature is enabled).
 - menu-bar device discovery, DHCP/bridge self-healing, and detailed quota/reset status
 - exact last-frame preview with page switching and smart/full refresh controls
 - restart-safe quota caching with per-provider freshness and fallback status
-- encrypted peer-to-peer usage aggregation across paired hosts on the same LAN/VPN
+- end-to-end encrypted usage aggregation across Macs signed in to the same Elink account
 - manual and periodic GitHub Release checks with direct access to the newest DMG
 - live Claude Code / Codex terminal-session list in the panel with running,
   idle, and finished states plus collapsible subagents
@@ -142,16 +142,16 @@ automatic Claude credential discovery and does not sign Claude Code out.
 
 ### Compare subscription quotas across Macs
 
-When paired Macs are signed in to different accounts, their quota windows
+When Macs that sync through one Elink account use different AI accounts, their quota windows
 appear separately without configuring named profiles. Elink identifies an
 account only when it can link the identity to that host's actual quota
 source. The same account on multiple Macs shows its newest usable observation,
 not a sum. When Elink cannot identify the account (including older bridges),
 it keeps that Mac's quota separate and labels it as unrecognized.
 
-The cluster uses opaque account IDs derived with its own key. Raw credentials,
+Synced data uses opaque account IDs derived with the Elink account key. Raw credentials,
 tokens, provider account IDs, and profile paths never leave the Mac. Account
-emails travel only inside encrypted Elink-account and paired-cluster sync
+emails travel only inside encrypted Elink-account sync
 payloads so each device can show real account emails for synced accounts. The
 unauthenticated LAN `/v1/status` JSON continues to emit only opaque labels.
 Daily tokens and API-equivalent costs are still provider totals, not
@@ -159,7 +159,7 @@ account-level billing figures. Claude or Gemini sources that omit safe identity
 information still work as machine-specific quota rows.
 
 The menu-bar panel labels identified accounts with their email address across
-paired Macs and Elink-account devices, falling back to the opaque label when an
+Elink-account devices, falling back to the opaque label when an
 older bridge omits the email.
 
 When a quota has no confirmed owner, the panel can show this Mac's Claude
@@ -194,7 +194,7 @@ old cache data.
 #### Optional: more than one login on a single Mac
 
 Use named sources only if one Mac needs to poll several independent logins.
-They are not needed when paired Macs each use their usual account.
+They are not needed when synced Macs each use their usual account.
 
 In the menu-bar settings, choose **Cloud accounts → Open folder**, then create
 `~/Library/Application Support/ElinkAI/accounts.json` with the paths to your
@@ -243,7 +243,7 @@ is unavailable. Old observations are marked cached and expired windows are not
 presented as current.
 
 Use an opaque ID and a short display alias, not an email or account credential.
-For paired Macs, use the same provider + ID only for the *same* cloud account;
+For synced Macs, use the same provider + ID only for the *same* cloud account;
 the bridge compares freshness for that ID without summing percentages. Token
 counts and estimated API costs remain provider-wide. Never commit local account
 configuration or credentials.
@@ -272,8 +272,9 @@ address, request a six-digit email code, and choose a unique Elink password
 of at least 12 characters. Sign in with the same account on each additional Mac.
 
 On first sign-in, Elink encrypts and uploads the usage snapshots this Mac
-knows about, including history from the previous sync cluster. Direct sync
-stops on that Mac. Upgrade and sign in on each Mac to keep sharing updates.
+knows about, including history from a previous LAN sync cluster. The macOS app
+no longer syncs directly over the LAN, neither with other Macs nor with
+`elink-tui` hosts. Upgrade and sign in on each Mac to keep sharing updates.
 The Mac checks for changes every 30 seconds and schedules a sync two seconds
 after local usage changes. Offline changes stay on disk until a sync succeeds.
 

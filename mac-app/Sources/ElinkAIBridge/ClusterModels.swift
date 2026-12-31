@@ -103,58 +103,10 @@ struct ClusterLiveStatus: Codable, Equatable {
     }
 }
 
-struct ClusterManifest: Codable {
-    let protocolVersion: Int
-    let clusterID: String
-    let senderNodeID: String
-    let senderName: String
-    let liveStatuses: [ClusterLiveStatus]
-    let snapshots: [ClusterSnapshotDescriptor]
-}
-
-struct ClusterPullRequest: Codable {
-    let keys: [ClusterSnapshotKey]
-}
-
-struct ClusterPullResponse: Codable {
-    let snapshots: [ClusterUsageSnapshot]
-}
-
-struct ClusterAnnounce: Codable {
-    let descriptors: [ClusterSnapshotDescriptor]
-}
-
-struct ClusterAck: Codable {
-    let ok: Bool
-}
-
-struct ClusterSecurePayload: Codable {
-    let senderNodeID: String
-    let sealed: String
-}
-
-struct ClusterJoinRequest: Codable {
-    // 配对码不上网线：proof 是用配对码派生密钥对公钥+节点 ID 的 HMAC
-    let proof: String
-    let clientNodeID: String
-    let clientName: String
-    let clientPublicKey: String
-}
-
-struct ClusterJoinSecret: Codable {
-    let clusterID: String
-    let clusterSecret: String
-    let timezone: String
-}
-
-struct ClusterJoinResponse: Codable {
-    let serverPublicKey: String
-    let sealed: String
-}
-
 struct ClusterCredentials: Codable, Equatable {
     var nodeID: String
     var nodeName: String
+    // 旧版局域网集群留下的。不再用来同步，只用来认出登录前要保留并带到账户里的集群历史
     var clusterID: String?
     var clusterSecret: String?
     var timezone: String?
@@ -162,19 +114,4 @@ struct ClusterCredentials: Codable, Equatable {
     var cloud: CloudIdentity? = nil
 
     var isClustered: Bool { cloud?.session != nil || (clusterID != nil && clusterSecret != nil) }
-}
-
-struct DiscoveredClusterPeer: Identifiable, Equatable {
-    /// 当前配对协议版本：v3 起配对码不上网线，与 v2 的 6 位明文配对码互不兼容
-    static let currentPairingProtocol = 3
-
-    var id: String { nodeID.isEmpty ? endpoint : nodeID }
-    let nodeID: String
-    let name: String
-    let endpoint: String
-    let clusterID: String?
-    let pairable: Bool
-    var pairingProtocol: Int = 2
-
-    var pairingCompatible: Bool { pairingProtocol == Self.currentPairingProtocol }
 }

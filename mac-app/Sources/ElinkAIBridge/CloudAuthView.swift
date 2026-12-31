@@ -172,8 +172,8 @@ struct CloudAuthView: View {
             Text(tr("换账号会清除其他设备的用量缓存，保留本机用量和已下载的对话历史。",
                     "Switching accounts clears other devices’ cached usage. This Mac’s usage and all downloaded conversations stay."))
         } else if cloud.manager?.enabled == true && cloud.email == nil {
-            Text(tr("登录后停止直连，当前集群的用量历史会同步到该账号。",
-                    "Signing in ends direct sync and adds this cluster’s usage history to your account."))
+            Text(tr("局域网同步已移除。登录后改用云同步，当前集群的用量历史会同步到该账号。",
+                    "LAN sync has been removed. Sign in to sync through the cloud; this cluster’s usage history is added to your account."))
         } else if registering {
             Text(codeSent ? tr("请查收 Gmail 中的验证码。", "Check your Gmail inbox for the code.")
                  : tr("仅限 @gmail.com 注册，请使用独立密码。", "Use a Gmail address and a unique password."))

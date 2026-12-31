@@ -29,7 +29,7 @@ let usageMaintenanceQueue = DispatchQueue(label: "ai.elink.usage-maintenance", q
 cluster.onAggregationTimeZoneChange = {
     usageMaintenanceQueue.async { status.runUsageMaintenance() }
 }
-var routes = cluster.routes()
+var routes: [HTTPRouteKey: HTTPServer.Route] = [:]
 let statusRoute = BridgeAccess.limit({ peer in
     BridgeAccess.canReadStatus(peer, deviceHost: DeviceClient.isEnabled ? DeviceClient.host : "",
                                allowed: BridgeAccess.allowedIPs)
@@ -80,7 +80,7 @@ Timer.scheduledTimer(withTimeInterval: 300, repeats: true) { _ in
 }
 do {
     try server.start()
-    cluster.start(port: port)
+    cluster.start()
     Log.info("bridge v\(AppInfo.version) started on port \(port)")
 } catch {
     Log.error("server start failed: \(error.localizedDescription)", category: "server")

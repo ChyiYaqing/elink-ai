@@ -13,7 +13,7 @@
 - 提供周、月、年历史用量统计
 - 接收 Claude hook 事件，提示权限请求等待状态
 - 可作为本地 bridge 向其他客户端提供 `/v1/status`
-- 与 mac-app/elink-tui 节点进行端到端加密的用量同步和聚合
+- 与其他 elink-tui 节点进行端到端加密的用量同步和聚合
 - 可选控制 elink-agent 墨水屏设备并预览实际画面
 - 提供 JSON 快照和 tmux/waybar 单行摘要
 
@@ -236,7 +236,8 @@ listen = "0.0.0.0:8765"
 
 ## 加密多节点同步
 
-elink-tui 兼容当前 mac-app 的 v3 安全配对和 v2 同步协议。节点交换按天、provider
+elink-tui 之间使用 v3 安全配对和 v2 同步协议。mac-app 已改用云账户同步，移除了局域网
+配对和同步，因此 TUI 不能再与 Mac 组成集群。节点交换按天、provider
 和来源节点划分的绝对快照；更高 revision 覆盖旧快照，重复同步不会重复计数。
 Dashboard 和历史页会聚合所有节点的 Token，活动状态只统计 90 秒内在线的节点，
 配额选择最新且优先无错误的观测结果。
@@ -274,7 +275,7 @@ elink-tui cluster add-peer --endpoint http://192.168.1.11:8765
 elink-tui cluster leave
 ```
 
-当 `[hooks].listen` 可被局域网访问时，TUI 会用与 mac-app 相同的
+当 `[hooks].listen` 可被局域网访问时，TUI 会用
 `_elink-ai._tcp` mDNS/Bonjour 服务自动发现同一集群节点；VPN、跨网段或 mDNS
 不可用时仍可用 `add-peer` 添加固定地址。节点每 15 秒对账一次，本地快照变化
 时还会发送 `announce` 触发对端同步。

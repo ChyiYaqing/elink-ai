@@ -76,27 +76,6 @@ final class LinkHealthTests: XCTestCase {
         XCTAssertEqual(Set(events.map(\.kind)), Set(kinds))
     }
 
-    /// 出口 NAT 是本机自身的属性，只该出现在本机那一行；对端行不能有它。
-    func testEgressNatRowIsLocalOnly() {
-        let node = ClusterNodeRecord(nodeID: "peer", name: "Chyi's iMac",
-                                     endpoint: "http://192.168.100.12:8765",
-                                     lastSeenAt: base, lastSyncAt: base)
-        let observation = StunObservation(localPort: 58682,
-                                          externalAddress: "223.95.78.14",
-                                          externalPort: 58682)
-
-        let localRows = UsagePanelView.clusterNodeDetails(
-            node, isLocal: true, localEndpoint: "http://host:8765",
-            peers: [], stun: observation, stunUnavailable: false
-        )
-        XCTAssertTrue(localRows.contains { $0.label == tr("出口 NAT", "Egress NAT") })
-
-        let peerRows = UsagePanelView.clusterNodeDetails(
-            node, isLocal: false, localEndpoint: nil, peers: []
-        )
-        XCTAssertFalse(peerRows.contains { $0.label == tr("出口 NAT", "Egress NAT") })
-    }
-
     /// 集群摘要只负责用量同步，不再声称任何链路质量。
     func testStatusJSONNoLongerCarriesLinkQuality() throws {
         var snapshot = BridgeSnapshot()
