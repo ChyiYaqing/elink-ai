@@ -215,6 +215,11 @@ fn handle(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request = read_request(&mut stream, Instant::now() + REQUEST_DEADLINE)?;
     let response: (u16, &str, Vec<u8>) = match request {
+        Some(request) if request.is_from_website() => (
+            403,
+            "Forbidden",
+            br#"{"ok":false,"error":"requests from websites are not allowed"}"#.to_vec(),
+        ),
         Some(request) if request.method == "POST" && request.path == "/v1/event" => {
             match serde_json::from_slice::<Value>(&request.body) {
                 Ok(event) => {
@@ -248,10 +253,7 @@ fn handle(
         Some(request) if request.method == "GET" && request.path == "/v1/health" => {
             (200, "OK", br#"{"ok":true,"schema_version":1}"#.to_vec())
         }
-        Some(request)
-            if request.path.starts_with("/v2/cluster/")
-                || request.path.starts_with("/v3/cluster/") =>
-        {
+        Some(request) if is_cluster_path(&request.path) => {
             let response = cluster.handle_http(ClusterHttpRequest {
                 method: request.method,
                 path: request.path,
@@ -275,11 +277,27 @@ fn handle(
     stream.write_all(&response.2)
 }
 
+fn is_cluster_path(path: &str) -> bool {
+    path.starts_with("/v2/cluster/") || path.starts_with("/v3/cluster/")
+}
+
 struct ParsedRequest {
     method: String,
     path: String,
     headers: HashMap<String, String>,
     body: Vec<u8>,
+}
+
+impl ParsedRequest {
+    /// Peers may reach the signed cluster routes by any domain name, but only a
+    /// browser sends `Origin`.
+    fn is_from_website(&self) -> bool {
+        let host = self.headers.get("host").map(String::as_str);
+        crate::http_guard::from_website(
+            host.filter(|_| !is_cluster_path(&self.path)),
+            self.headers.get("origin").map(String::as_str),
+        )
+    }
 }
 
 /// Minimal HTTP/1.1 parse: request line, Content-Length, body. Anything
@@ -310,11 +328,27 @@ fn read_request(
     let (Some(method), Some(path)) = (parts.next(), parts.next()) else {
         return Ok(None);
     };
-    let headers: HashMap<String, String> = lines
-        .filter_map(|line| line.split_once(':'))
-        .map(|(name, value)| (name.trim().to_ascii_lowercase(), value.trim().to_string()))
-        .collect();
-    let content_length = headers
+    let mut fields = HashMap::new();
+    for (name, value) in lines.filter_map(|line| line.split_once(':')) {
+        let name = name.trim().to_ascii_lowercase();
+        let repeated_host = name == "host" && fields.contains_key(&name);
+        if repeated_host {
+            return Ok(None);
+        }
+        fields.insert(name, value.trim().to_string());
+    }
+    let mut request = ParsedRequest {
+        method: method.to_string(),
+        path: path.to_string(),
+        headers: fields,
+        body: Vec::new(),
+    };
+    if request.is_from_website() {
+        // Refused either way, so do not wait for the body.
+        return Ok(Some(request));
+    }
+    let content_length = request
+        .headers
         .get("content-length")
         .and_then(|value| value.parse::<usize>().ok())
         .unwrap_or(0);
@@ -330,12 +364,8 @@ fn read_request(
         body.extend_from_slice(&chunk[..read]);
     }
     body.truncate(content_length);
-    Ok(Some(ParsedRequest {
-        method: method.to_string(),
-        path: path.to_string(),
-        headers,
-        body,
-    }))
+    request.body = body;
+    Ok(Some(request))
 }
 
 fn read_before_deadline(
@@ -565,6 +595,26 @@ mod tests {
         let response = send(address, "GET /v1/status HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.ends_with(r#"{"schema_version":1}"#), "{response}");
+
+        for request in [
+            "GET /v1/status HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            "POST /v1/event HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\n\r\n",
+            "POST /v1/event HTTP/1.1\r\nHost: x\r\nOrigin: null\r\nContent-Length: 9\r\n\r\n",
+            "POST /v3/cluster/pair/join HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\n\r\n",
+        ] {
+            let response = send(address, request);
+            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        }
+        let response = send(
+            address,
+            "GET /v1/status HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 400"), "{response}");
+        let response = send(
+            address,
+            "GET /v2/cluster/manifest HTTP/1.1\r\nHost: node.example\r\n\r\n",
+        );
+        assert!(response.starts_with("HTTP/1.1 401"), "{response}");
     }
 
     #[test]

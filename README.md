@@ -503,6 +503,8 @@ machine read the status, for example a remote `elink-tui` or MCP server, list it
 IP addresses, separated by commas:
 `defaults write local.elink-ai.bridge elink_bridge_allowed_ips 192.168.1.30`.
 This checks the source address only; it is not a login.
+The services reject requests from websites. Use an IP address or a local name
+such as `mac` or `mac.local` in their URLs; other domain names get `403`.
 Do not expose ports 8765 or 8766 to the public internet.
 
 ## License and provenance

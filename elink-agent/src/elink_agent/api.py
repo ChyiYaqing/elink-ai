@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit
@@ -10,6 +12,34 @@ from . import __version__
 from .service import AgentService
 
 logger = logging.getLogger(__name__)
+
+
+# 只在局域网内解析的名字。
+LOCAL_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa")
+
+
+def from_website(host: str | None, origin: str | None) -> bool:
+    """请求是否可能来自网页。
+
+    这些接口没有登录，浏览器里打开的任何网页都可能来调用。浏览器跨站 POST 一定带
+    `Origin`；DNS 重绑定读取时可以不带，但 `Host` 必须是攻击者的公网域名，而我们
+    自己的客户端只用 IP 或局域网名字。
+    """
+    return origin is not None or (host is not None and not _is_local_name(host))
+
+
+def _is_local_name(host: str) -> bool:
+    match = re.fullmatch(r"(?:\[([0-9A-Fa-f:.]+)\]|([A-Za-z0-9._-]+))(?::[0-9]*)?", host.strip())
+    if not match:
+        return False
+    name = (match[2] or "").lower().removesuffix(".")
+    if name and ("." not in name or name.endswith(LOCAL_SUFFIXES)):
+        return True
+    try:
+        ipaddress.IPv6Address(match[1]) if match[1] else ipaddress.IPv4Address(name)
+    except ValueError:
+        return False
+    return True
 
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -70,6 +100,17 @@ class AgentHTTPServer:
             # 宣称一个 body 长度然后不发（或者一秒一个字节），读会一直阻塞。给连接
             # 设死超时，慢速客户端最多占住一个 worker 十秒。
             timeout = 10
+
+            def parse_request(self) -> bool:
+                if not super().parse_request():
+                    return False
+                hosts = self.headers.get_all("Host", [])
+                # 有 defects 说明头部没解析完，后面的 Host 或 Origin 可能被漏掉。
+                if (self.headers.defects or len(hosts) > 1
+                        or from_website(self.headers.get("Host"), self.headers.get("Origin"))):
+                    self._json(403, {"error": "requests from websites are not allowed"})
+                    return False
+                return True
 
             def do_GET(self) -> None:
                 path = urlsplit(self.path).path

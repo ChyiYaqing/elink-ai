@@ -174,9 +174,11 @@ def health_url(host: str, port: int) -> str:
 
 def wait_for_version(url: str, expected: str, timeout_s: float = HEALTH_TIMEOUT_S) -> bool:
     deadline = time.monotonic() + timeout_s
+    # `listen_host` 可以是完整域名，而 agent 只接受 IP 或局域网名字作为 Host。
+    request = urllib.request.Request(url, headers={"Host": "localhost"})
     while time.monotonic() < deadline:
         try:
-            with urllib.request.urlopen(url, timeout=3) as response:
+            with urllib.request.urlopen(request, timeout=3) as response:
                 if json.load(response).get("version") == expected:
                     return True
         except (OSError, ValueError, http.client.HTTPException):
