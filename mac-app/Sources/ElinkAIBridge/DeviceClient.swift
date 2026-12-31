@@ -57,9 +57,9 @@ final class DeviceClient {
         }
     }
 
-    /// 设备换了地址，但仍按原来的桥接地址读到了这台 Mac：只需更新设备地址，不能改设备上的桥接地址。
+    /// 设备最近仍按原来的桥接地址读到了这台 Mac：即使它换了地址，也不能改设备上的桥接地址。
     static var deviceStillReachesBridge: Bool {
-        pairingLock.holding { Date().timeIntervalSince(lastUnknownPoll) < 180 }
+        pairingLock.holding { Date().timeIntervalSince(max(lastDevicePoll, lastUnknownPoll)) < 180 }
             && BridgeAccess.isDevice(lastSeenIP, host: host)
     }
 
@@ -153,11 +153,13 @@ final class DeviceClient {
             guard !op.isCancelled else { return }
             guard isEnabled else { completion(nil); return }
             if writeHostOnSuccess, let found {
-                // 探测期间设备恢复读取，说明原地址仍然有效
-                guard host == initialHost, pairingLock.holding({ lastDevicePoll }) == initialPoll else {
-                    completion(nil); return
+                // 探测期间设备恢复读取，说明原地址仍然有效。检查和写入同锁，避免中间又有新的读取
+                let saved = pairingLock.holding { () -> Bool in
+                    guard host == initialHost, lastDevicePoll == initialPoll else { return false }
+                    host = found
+                    return true
                 }
-                host = found
+                guard saved else { completion(nil); return }
             }
             completion(found)
         }
@@ -239,12 +241,12 @@ final class DeviceClient {
         guard shouldHeal else { return }
 
         autoPair(writeHostOnSuccess: true, progress: { _ in }) { found in
-            guard found != nil, !deviceStillReachesBridge else { finishHealing(); return }
+            guard found != nil else { finishHealing(); return }
             fetchInfo { result in
                 guard case let .success(info) = result,
                       let local = localIPv4() else { finishHealing(); return }
                 let desired = "http://\(local):\(port)"
-                guard info.bridgeURL != desired, info.stale || info.bridgeURL.isEmpty else {
+                guard !deviceStillReachesBridge, info.bridgeURL != desired, info.stale || info.bridgeURL.isEmpty else {
                     finishHealing(); return
                 }
                 setBridge(desired) { error in
