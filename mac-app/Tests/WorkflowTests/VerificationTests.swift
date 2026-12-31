@@ -3,6 +3,23 @@ import WorkflowProtocol
 @testable import ElinkWorkflowService
 
 final class VerificationTests: XCTestCase {
+    func testGeneratedRegressionCannotBeShadowedByPackage() throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let package = try f.repo.directory("test_elink_goal")
+        try Data(Fixture.test.replacingOccurrences(of: "value, 1", with: "value, 0").utf8)
+            .write(to: package.appendingPathComponent("__init__.py"))
+        try f.git(["add", "."])
+        try f.git(["commit", "-qm", "existing package"])
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(f.card), execution: f.execution)
+        let base = try git.target()
+        try git.prepare(base: base)
+        let plan = CheckPlan(criteria: f.card.goal, checks: [
+            .init(tool: .unittest, directory: ".", selector: "test_elink_goal", expected: "test_value")
+        ], regression: Fixture.test)
+        XCTAssertThrowsError(try HostVerifier(workspace: git).verify(base, plan: plan))
+    }
+
     func testSubTestAssertionsCountOnceButSkipsAndMissingFilesStillBlock() throws {
         let f = try Fixture()
         try f.requireSandbox()
@@ -35,17 +52,20 @@ final class VerificationTests: XCTestCase {
         let dir = try FileManager.default.temporaryDirectory.directory(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let report = dir.appendingPathComponent("cases.xml")
-        let check = CheckPlan.Check(tool: .pytest, directory: "lib", selector: "test_sub.py", expected: "test_value")
+        let check = CheckPlan.Check(tool: .pytest, directory: "lib", selector: "qa/", expected: "test_value")
         let xml = """
         <testsuites><testsuite errors="0" failures="1" tests="1">
-        <testcase classname="lib.test_sub.Goal" name="test_value"><failure message="assert 0 == 1"/></testcase>
+        <testcase classname="lib.qa.test_sub.Goal" name="test_value"><failure message="assert 0 == 1"/></testcase>
         </testsuite></testsuites>
         """
-        let line = "rootdir: /fixture/repo\ntest_sub.py::Goal::test_value FAILED"
+        let line = "rootdir: /fixture/repo\nqa/test_sub.py::Goal::test_value FAILED"
         let output = Execution.Output(code: 1, data: Data(line.utf8), diagnostic: "")
         try Data(xml.utf8).write(to: report)
-        XCTAssertEqual(try HostVerifier.evidence(for: check, output: output, report: report).failed,
-                       ["lib.test_sub.Goal.test_value"])
+        let evidence = try HostVerifier.evidence(for: check, output: output, report: report)
+        XCTAssertEqual(evidence.failed, ["lib.qa.test_sub.Goal.test_value"])
+        XCTAssertEqual(evidence.pytestSources, ["lib/qa/test_sub.py"])
+        let moved = Evidence(passed: evidence.failed, pytestSources: ["lib/qa.test_sub.py"])
+        XCTAssertFalse(moved.covers(evidence))
         try Data(xml.replacingOccurrences(of: "lib.", with: "other.").utf8).write(to: report)
         XCTAssertThrowsError(try HostVerifier.evidence(for: check, output: output, report: report))
     }
@@ -109,7 +129,7 @@ final class VerificationTests: XCTestCase {
                 try Data("let price = 1\n".utf8).write(to: tree.appendingPathComponent("lib/" + path))
                 return try git.archive(tree, parent: base, id: UUID())
             }
-            return try git.reviewDiff(base, oid, plan: plan)
+            return try git.reviewDiff(base, oid, plan: plan, baseline: Evidence())
         }
         XCTAssertThrowsError(try diff(changing: "Quality/CartSpec.swift")) { error in
             XCTAssertTrue(error.localizedDescription.contains("Quality/CartSpec.swift"), error.localizedDescription)

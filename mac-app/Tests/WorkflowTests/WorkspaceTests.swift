@@ -66,6 +66,42 @@ final class Fixture {
 }
 
 final class WorkspaceTests: XCTestCase {
+    func testPytestRootDiscoveryProtectsSelectedTestButAllowsImplementation() throws {
+        let f = try Fixture()
+        try Data("[pytest]\npython_files = *_spec.py\n".utf8).write(to: f.repo.appendingPathComponent("pytest.ini"))
+        try Data("from task import value\ndef test_value(): assert value == 1\n".utf8)
+            .write(to: f.repo.appendingPathComponent("cart_spec.py"))
+        try f.git(["add", "."])
+        try f.git(["commit", "-qm", "custom discovery"])
+        let card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["."],
+                                agents: f.card.agents, planner: f.card.planner, reviewer: f.card.reviewer)
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(card), execution: f.execution)
+        let base = try git.target()
+        try git.prepare(base: base)
+        let check = CheckPlan.Check(tool: .pytest, directory: ".", selector: ".", expected: "test_value")
+        let plan = CheckPlan(criteria: f.card.goal, checks: [check], regression: nil)
+        try plan.validate()
+        let report = f.root.appendingPathComponent("report.xml")
+        let xml = """
+        <testsuites><testsuite errors="0" failures="1" tests="1">
+        <testcase classname="cart_spec" name="test_value"><failure message="assert 0 == 1"/></testcase>
+        </testsuite></testsuites>
+        """
+        try Data(xml.utf8).write(to: report)
+        let output = Execution.Output(code: 1, data: Data("cart_spec.py::test_value FAILED".utf8), diagnostic: "")
+        let baseline = try HostVerifier.evidence(for: check, output: output, report: report)
+        XCTAssertEqual(baseline.failed, ["cart_spec.test_value"])
+        func candidate(_ path: String, _ text: String) throws -> String {
+            let oid = try git.withTree(base) { tree in
+                try Data(text.utf8).write(to: tree.appendingPathComponent(path))
+                return try git.archive(tree, parent: base, id: UUID())
+            }
+            return try git.reviewDiff(base, oid, plan: plan, baseline: baseline)
+        }
+        XCTAssertThrowsError(try candidate("cart_spec.py", "from task import value\ndef test_value(): assert value == 0\n"))
+        XCTAssertNoThrow(try candidate("task.py", "value = 1\n"))
+    }
+
     func testSmallChangeInLargeIndexOnlyChecksChangedModes() throws {
         let f = try Fixture()
         let job = Execution(deadline: Date().addingTimeInterval(300))
@@ -73,7 +109,7 @@ final class WorkspaceTests: XCTestCase {
         let blob = try f.git(["rev-parse", "HEAD:task.py"])
         // 索引输出超过 4 MB，候选只有一个短路径。
         let directory = String(repeating: String(repeating: "a", count: 178) + "/", count: 4)
-        let rows = (0..<5_400).map { "100644 \(blob)\t\(directory)file-\($0).txt\n" }.joined()
+        let rows = (0..<5_600).map { "100644 \(blob)\t\(directory)file-\($0).txt\n" }.joined()
         try git.git(["update-index", "--add", "--index-info"], at: f.repo, input: Data(rows.utf8))
         try f.git(["commit", "-qm", "large index"])
         let base = try git.target()
@@ -83,6 +119,19 @@ final class WorkspaceTests: XCTestCase {
             return try git.archive(tree, parent: base, id: UUID())
         }
         XCTAssertEqual(try git.git(["diff", "--name-only", base, oid]), "task.py")
+        try git.setBest(oid, from: base)
+        let head = VerifiedHead(runID: git.runID, epoch: git.epoch, base: base, candidate: oid,
+                                planID: "fixture", evidenceDigest: "fixture", reviewID: UUID())
+        XCTAssertEqual(try git.deliveryBinding(head, remote: nil).options, [.fastForward])
+        try f.git(["restore", "--worktree", "--", directory])
+        XCTAssertNoThrow(try git.requireCleanCheckout(base))
+        for flag in ["assume-unchanged", "skip-worktree"] {
+            try f.git(["update-index", "--" + flag, "task.py"])
+            XCTAssertThrowsError(try git.requireCleanCheckout(base))
+            try f.git(["update-index", "--no-" + flag, "task.py"])
+        }
+        try git.fastForward(head)
+        XCTAssertEqual(try f.git(["rev-parse", "HEAD"]), oid)
     }
 
     func testFrozenModuleCannotBeReplacedByPackageWithTheSameName() throws {
@@ -96,7 +145,7 @@ final class WorkspaceTests: XCTestCase {
             try Data(Fixture.test.replacingOccurrences(of: "value, 1", with: "value, 0").utf8).write(to: module)
             return try git.archive(tree, parent: f.base, id: UUID())
         }
-        XCTAssertThrowsError(try git.reviewDiff(f.base, oid, plan: Fixture.plan))
+        XCTAssertThrowsError(try git.reviewDiff(f.base, oid, plan: Fixture.plan, baseline: Evidence()))
         XCTAssertFalse(Fixture.plan.protects("test_goal_helper/__init__.py"))
     }
 
@@ -146,7 +195,7 @@ final class WorkspaceTests: XCTestCase {
                 try Data(altered.utf8).write(to: tree.appendingPathComponent(file))
                 return try git.archive(tree, parent: base, id: UUID())
             }
-            XCTAssertThrowsError(try git.reviewDiff(base, oid, plan: plan))
+            XCTAssertThrowsError(try git.reviewDiff(base, oid, plan: plan, baseline: Evidence()))
         }
     }
 

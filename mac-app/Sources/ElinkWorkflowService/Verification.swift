@@ -63,6 +63,8 @@ struct CheckPlan: Codable, Equatable {
 struct Evidence: Codable, Equatable {
     var passed: [String] = []
     var failed: [String] = []
+    // pytest 的目录选择器可以通过项目配置发现任意命名的测试。冻结实际运行的相对路径。
+    var pytestSources: [String]?
     var description: String {
         let count = "\(passed.count)/\(failed.count + passed.count)"
         return failed.isEmpty ? count + " 通过" : count + " · " + failed.prefix(5).joined(separator: ", ")
@@ -70,6 +72,7 @@ struct Evidence: Codable, Equatable {
 
     func covers(_ baseline: Evidence) -> Bool {
         failed.isEmpty && !passed.isEmpty && Set(baseline.passed + baseline.failed).isSubset(of: Set(passed))
+            && Set(baseline.pytestSources ?? []).isSubset(of: Set(pytestSources ?? []))
     }
 }
 
@@ -142,6 +145,7 @@ struct HostVerifier {
             }
             result.passed += evidence.passed.map { "\(index)/" + $0 }
             result.failed += evidence.failed.map { "\(index)/" + $0 }
+            if let files = evidence.pytestSources { result.pytestSources = (result.pytestSources ?? []) + files }
         }
         return result
     }
@@ -159,15 +163,16 @@ struct HostVerifier {
         var input = Data()
         switch check.tool {
         case .unittest:
-            if check.selector == "test_elink_goal", let regression {
-                try Data(regression.utf8).write(to: directory.appendingPathComponent("test_elink_goal.py"),
-                                                options: .withoutOverwriting)
+            let generated = check.selector == "test_elink_goal" ? regression : nil
+            if let generated {
+                try Data(generated.utf8).write(to: directory.appendingPathComponent("test_elink_goal.py"),
+                                               options: .withoutOverwriting)
             }
             binary = try developerTool("python3")
             input = try encoded(changed.map { tree.appendingPathComponent($0).path })
             // 按父用例统计 subTest。仅将明确起源于本次改动的计算异常视作候选失败。
             args = ["-I", "-B", "-c", """
-                import json, os, sys, unittest
+                import importlib.util, json, os, sys, unittest
                 changed = {os.path.realpath(path) for path in json.load(sys.stdin)}
                 class Result(unittest.TextTestResult):
                     def addSubTest(self, test, subtest, err):
@@ -190,10 +195,14 @@ struct HostVerifier {
                             super().addError(test, err)
 
                 sys.path.insert(0, ".")
+                if sys.argv.pop(1) == "generated":
+                    spec = importlib.util.find_spec("test_elink_goal")
+                    if not spec or not spec.origin or not os.path.samefile(spec.origin, "test_elink_goal.py"):
+                        raise ImportError("generated unittest is shadowed")
                 with open(sys.argv.pop(1), "x", encoding="utf-8") as report:
                     runner = unittest.TextTestRunner(stream=report, verbosity=2, descriptions=False, resultclass=Result)
                     unittest.main(module=None, testRunner=runner)
-                """, report.path, check.selector]
+                """, generated == nil ? "module" : "generated", report.path, check.selector]
         case .pytest:
             binary = FileManager.default.isExecutableFile(atPath: "/opt/homebrew/bin/python3")
                 ? "/opt/homebrew/bin/python3" : try developerTool("python3")
@@ -233,12 +242,13 @@ struct HostVerifier {
                 guard cwd == root || cwd.hasPrefix(root + "/") else { throw WorkflowError("pytest 测试根目录不符") }
                 if cwd != root { prefix = cwd.dropFirst(root.count + 1).replacingOccurrences(of: "/", with: ".") + "." }
             }
-            try confirm(evidence, in: output.text, tool: .pytest, prefix: prefix)
+            let files = try confirm(evidence, in: output.text, tool: .pytest, prefix: prefix)
+            evidence.pytestSources = files.map { check.directory == "." ? $0 : check.directory + "/" + $0 }
         case .swiftTest:
             evidence = try Report.parse(read(report), tool: .swiftTest)
             let testing = report.deletingLastPathComponent().appendingPathComponent("cases-swift-testing.xml")
             let other = try Report.parse(read(testing), tool: .swiftTest, multipleIssues: true)
-            try confirm(evidence, in: output.text, tool: .swiftTest, testing: other)
+            _ = try confirm(evidence, in: output.text, tool: .swiftTest, testing: other)
             evidence.passed += other.passed
             evidence.failed += other.failed
         }
@@ -255,7 +265,9 @@ struct HostVerifier {
               output.code == (evidence.failed.isEmpty ? 0 : 1) else {
             throw WorkflowError("没有命中预期用例，或报告与退出状态不符")
         }
-        return Evidence(passed: evidence.passed.sorted(), failed: evidence.failed.sorted())
+        evidence.passed.sort()
+        evidence.failed.sort()
+        return evidence
     }
 
     private static func read(_ report: URL) throws -> Data {
@@ -273,12 +285,16 @@ struct HostVerifier {
 
     // SwiftPM 的 XCTest XML 会把 XCTSkip 标作通过，抛出的环境异常也只记为 failure。
     private static func confirm(_ report: Evidence, in output: String, tool: CheckPlan.Check.Tool,
-                                testing: Evidence = Evidence(), prefix: String = "") throws {
+                                testing: Evidence = Evidence(), prefix: String = "") throws -> [String] {
         var seen = Evidence()
         var swift = Evidence()
+        var files: Set<String> = []
         for line in output.split(separator: "\n") {
             if tool == .pytest {
                 guard let test = line.wholeMatch(of: #/(.+)\.py::(.+) (PASSED|FAILED)/#) else { continue }
+                let file = String(test.1) + ".py"
+                guard GitWorkspace.allowedPath(file) else { throw WorkflowError("pytest 测试路径无效") }
+                files.insert(file)
                 let name = prefix + test.1.replacingOccurrences(of: "/", with: ".") + "." +
                     test.2.replacingOccurrences(of: "::", with: ".")
                 if test.3 == "PASSED" { seen.passed.append(name) } else { seen.failed.append(name) }
@@ -301,6 +317,7 @@ struct HostVerifier {
         }
         guard seen == report, swift.passed.sorted() == methods(testing.passed),
               swift.failed.sorted() == methods(testing.failed) else { throw WorkflowError("实际执行用例与测试报告不符") }
+        return files.sorted()
     }
 
     // /usr/bin 的工具包装器需要读写 xcrun 的用户缓存，隔离前先解析实际的系统工具。

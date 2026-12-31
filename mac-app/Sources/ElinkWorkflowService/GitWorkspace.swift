@@ -43,7 +43,8 @@ struct GitWorkspace {
         (text.count == 40 || text.count == 64) && text.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
-    private func invoke(_ args: [String], at cwd: URL? = nil, input: Data = Data()) throws -> Execution.Output {
+    private func invoke(_ args: [String], at cwd: URL? = nil, input: Data = Data(),
+                        onChunk: ((Data) -> Void)? = nil) throws -> Execution.Output {
         var env = Sandbox.environment(home: root)
         env["GIT_OPTIONAL_LOCKS"] = "0"
         env["GIT_NO_REPLACE_OBJECTS"] = "1"
@@ -54,7 +55,25 @@ struct GitWorkspace {
         return try execution.run("/usr/bin/git", ["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
                                                    "-c", "protocol.allow=never", "-c", "protocol.file.allow=always",
                                                    "-c", "gc.auto=0", "-c", "commit.gpgSign=false"] + args,
-                                 in: cwd ?? store, environment: env, input: input, timeout: 90, limit: 4_000_000)
+                                 in: cwd ?? store, environment: env, input: input, timeout: 90,
+                                 limit: onChunk == nil ? 4_000_000 : Int.max, onChunk: onChunk)
+    }
+
+    // 交付前须检查整棵树和索引。-z 的记录可能跨读取边界，只保留还没读完的尾部。
+    func containsRecord(_ args: [String], at cwd: URL? = nil,
+                        matching: @escaping (Substring) -> Bool) throws -> Bool {
+        var pending = Data()
+        var found = false
+        let output = try invoke(args, at: cwd) { chunk in
+            guard !found, pending.count <= 4_000_000 else { return }
+            pending.append(chunk)
+            guard let end = pending.lastIndex(of: 0) else { return }
+            let records = String(decoding: pending[..<end], as: UTF8.self)
+            found = records.split(separator: "\0").contains(where: matching)
+            pending.removeSubrange(...end)
+        }
+        guard output.code == 0, found || pending.isEmpty else { throw WorkflowError("无法完整核对 Git 文件清单") }
+        return found
     }
 
     @discardableResult
@@ -200,10 +219,11 @@ struct GitWorkspace {
         try git(["diff", "--no-ext-diff", "--no-textconv", "--no-color", base, head])
     }
 
-    func reviewDiff(_ base: String, _ head: String, plan: CheckPlan) throws -> String {
+    func reviewDiff(_ base: String, _ head: String, plan: CheckPlan, baseline: Evidence) throws -> String {
         let args = ["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "-z"]
         let stats = try git(args + ["--numstat", base, head])
         let added = try git(args + ["--name-only", "--diff-filter=A", base, head]).split(separator: "\0")
+        let pytestSources = Set((baseline.pytestSources ?? []).map { $0.lowercased() })
         var modified: Set<String> = []
         for row in stats.split(separator: "\0") {
             let fields = row.split(separator: "\t", maxSplits: 2)
@@ -219,7 +239,8 @@ struct GitWorkspace {
             let entry = ["package.swift", "package.resolved", "pyproject.toml", "pytest.ini", "conftest.py",
                          "setup.cfg", "tox.ini", "sitecustomize.py", "usercustomize.py", "agents.md",
                          ".gitattributes", ".gitignore", "claude.md", "gemini.md"]
-            if plan.protects(String(path)) || entry.contains(String(name)) || (name.hasPrefix("package@") && name.hasSuffix(".swift"))
+            if plan.protects(String(path)) || pytestSources.contains(path.lowercased()) || entry.contains(String(name))
+                || (name.hasPrefix("package@") && name.hasSuffix(".swift"))
                 || parts.contains(where: { [".github", ".codex", ".claude", ".grok", ".agents"].contains($0) })
                 || (test && !added.contains(path)) {
                 throw WorkflowError("候选修改了已有测试或验收入口 · \(path)")

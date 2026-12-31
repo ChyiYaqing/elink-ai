@@ -34,7 +34,7 @@ extension GitWorkspace {
         let rules = try git(["ls-tree", head.base, "--", "AGENTS.md"])
         let changed = try git(["diff", "--name-only", "--no-renames", "-z", head.base, head.candidate])
             .lowercased().split(separator: "\0")
-        let additionalRules = try git(["ls-tree", "-r", "--name-only", "-z", head.base]).split(separator: "\0").contains { path in
+        let additionalRules = try containsRecord(["ls-tree", "-r", "--name-only", "-z", head.base]) { path in
             guard path != "AGENTS.md", path.split(separator: "/").last?.lowercased() == "agents.md" else { return false }
             let directory = path.lowercased().dropLast("agents.md".count)
             return changed.contains { $0.hasPrefix(directory) }
@@ -61,8 +61,8 @@ extension GitWorkspace {
     func requireCleanCheckout(_ expected: String) throws {
         try checkSourceConfig()
         let status = try git(["status", "--porcelain", "--untracked-files=all", "--ignore-submodules=none"], at: source)
-        let files = try git(["ls-files", "-v", "-z"], at: source)
-        guard status.isEmpty, files.split(separator: "\0").allSatisfy({ $0.hasPrefix("H ") }),
+        let hidden = try containsRecord(["ls-files", "-v", "-z"], at: source) { !$0.hasPrefix("H ") }
+        guard status.isEmpty, !hidden,
               try git(["symbolic-ref", "-q", "HEAD"], at: source) == branchRef,
               try git(["rev-parse", "--verify", "HEAD"], at: source) == expected else {
             throw WorkflowError("请先切换到目标分支并清理工作树、暂存区和未跟踪文件")

@@ -107,8 +107,14 @@ final class CodexTurnTests: XCTestCase {
             let failed = end.replacingOccurrences(of: #""status":"completed""#, with: #""status":"failed""#)
             let other = answer.replacingOccurrences(of: #""turnId":"r""#, with: #""turnId":"other""#)
             let mismatch = end.replacingOccurrences(of: #""error":null"#, with:
-                #""items":[{"type":"agentMessage","phase":"final_answer","text":"different"}]"#)
+                #""items":[{"id":"m","type":"agentMessage","phase":"final_answer","text":"different"}]"#)
+            let implicit = answer.replacingOccurrences(of: #","phase":"final_answer""#, with: "")
+            let unphased = answer.replacingOccurrences(of: #""final_answer""#, with: "null")
+            let otherText = mismatch.replacingOccurrences(of: #""phase":"final_answer""#, with: #""phase":null"#)
+            XCTAssertEqual(try run([implicit, otherText.replacingOccurrences(of: "different", with: "OK")]).text, "OK")
             for rows in [[answer], [progress, end], [answer, answer, end], [answer, mismatch],
+                         [implicit, otherText], [unphased, otherText], [answer, otherText],
+                         [implicit, otherText.replacingOccurrences(of: #""phase":null,"#, with: "")],
                          [answer, end, end], [other, end], [answer, failed],
                          [answer, end, "{"], [answer, #"{"id":99,"method":"permission","params":{}}"#, end],
                          [answer, end.replacingOccurrences(of: #""threadId":"t""#, with: #""threadId":"other""#)]] {

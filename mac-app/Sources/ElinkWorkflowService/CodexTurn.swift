@@ -17,10 +17,25 @@ final class CodexTurn {
     private var thread: String?
     private var turn: String?
     private var model: String?
-    private var answer: String?
-    private var explicitAnswer = false
+    private var answer = Answer()
     private var ended = false
     private var failure: Error?
+
+    // 部分模型没有 phase。增量完成事件和结束快照必须采用相同的取值规则。
+    private struct Answer {
+        var text: String?
+        private var explicit = false
+
+        mutating func record(_ item: Object) throws {
+            guard item["type"] as? String == "agentMessage" else { return }
+            if let phase = item["phase"] as? String, ["commentary", "partial_answer"].contains(phase) { return }
+            guard !explicit, let value = item["text"] as? String,
+                  item["phase"] == nil || item["phase"] is NSNull || item["phase"] as? String == "final_answer"
+            else { throw HarnessFailure.malformed }
+            explicit = item["phase"] as? String == "final_answer"
+            text = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+    }
 
     init(seat: Seat, role: HarnessRole, prompt: String, tree: URL, progress: @escaping () -> Void) throws {
         self.role = role
@@ -118,21 +133,15 @@ final class CodexTurn {
             guard let turn, params["turnId"] as? String == turn, let item = params["item"] as? Object,
                   let type = item["type"] as? String else { throw HarnessFailure.malformed }
             if type == "commandExecution" || type == "fileChange" { progress() }
-            if type == "agentMessage" {
-                if let phase = item["phase"] as? String, ["commentary", "partial_answer"].contains(phase) { return }
-                guard !explicitAnswer, let text = item["text"] as? String,
-                      item["phase"] == nil || item["phase"] is NSNull || item["phase"] as? String == "final_answer"
-                else { throw HarnessFailure.malformed }
-                explicitAnswer = item["phase"] as? String == "final_answer"
-                answer = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            }
+            try answer.record(item)
         default:
             guard awaiting == 4, turn != nil else { throw HarnessFailure.missingEnd }
             try identify(params, status: "completed")
-            if let items = (params["turn"] as? Object)?["items"] as? [Object],
-               let final = items.last(where: { $0["type"] as? String == "agentMessage" && $0["phase"] as? String == "final_answer" }),
-               (final["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) != answer {
-                throw HarnessFailure.rejected
+            if let raw = (params["turn"] as? Object)?["items"] {
+                guard let items = raw as? [Object] else { throw HarnessFailure.malformed }
+                var summary = Answer()
+                for item in items { try summary.record(item) }
+                if let text = summary.text, text != answer.text { throw HarnessFailure.rejected }
             }
             ended = true
             try pipe.fileHandleForWriting.close()
@@ -143,7 +152,7 @@ final class CodexTurn {
         guard exit == 0 else { throw HarnessFailure.failed }
         if let failure { throw failure }
         guard ended else { throw HarnessFailure.missingEnd }
-        guard let answer, !answer.isEmpty else { throw HarnessFailure.empty }
-        return AgentResponse(text: answer, model: model)
+        guard let text = answer.text, !text.isEmpty else { throw HarnessFailure.empty }
+        return AgentResponse(text: text, model: model)
     }
 }

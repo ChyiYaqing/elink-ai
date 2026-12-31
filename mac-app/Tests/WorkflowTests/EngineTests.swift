@@ -473,7 +473,8 @@ final class EngineTests: XCTestCase {
         var card = f.card
         card.authorizeModels = true
         let root = f.root.appendingPathComponent("service")
-        let engine = try WorkflowEngine(root: root, harness: FakeHarness())
+        let harness = FakeHarness()
+        let engine = try WorkflowEngine(root: root, harness: harness)
         let id = try await engine.accept(UUID(), .enqueue(card))
         var run = try await waitFor(id, engine, until: [.ready, .blocked])
         let deadline = card.deadline
@@ -487,16 +488,31 @@ final class EngineTests: XCTestCase {
             let upstream = try f.git(["rev-parse", "main"])
             let oldAction = WorkflowAction.deliver(.fastForward, previous)
             _ = try await engine.accept(UUID(), .control(id: id, revision: run.revision, action: oldAction))
-            for role in ["plan", "review"] {
+            func allow(_ role: String) async throws -> WorkflowRun {
                 let pending = try await waitFor(id, engine, until: [.waitingPermission, .blocked, .ready])
                 XCTAssertEqual(pending.phase, .waitingPermission, pending.detail)
                 XCTAssertNil(pending.verified)
                 let request = try XCTUnwrap(pending.permission)
                 XCTAssertTrue(request.scope.contains(role))
                 guard case .failed = await engine.handle(.send(UUID(), .control(id: id, revision: pending.revision,
-                                                                               action: oldAction))) else { return XCTFail() }
+                                                                               action: oldAction))) else {
+                    throw WorkflowError("换基线后仍允许旧交付请求")
+                }
                 let approve = WorkflowAction.decidePermission(id: request.id, digest: request.digest, decision: .allowOnce)
                 _ = try await engine.accept(UUID(), .control(id: id, revision: pending.revision, action: approve))
+                return pending
+            }
+            _ = try await allow("plan")
+            if version == 1 { harness.beforeReview = { _, _ in throw WorkflowError("模拟独审未登录") } }
+            let review = try await allow("review")
+            if version == 1 {
+                let blocked = try await waitFor(id, engine, until: [.blocked, .ready])
+                XCTAssertTrue(blocked.detail.contains("模拟独审未登录"), blocked.detail)
+                harness.beforeReview = nil
+                _ = try await engine.accept(UUID(), .control(id: id, revision: blocked.revision, action: .resume))
+                let retry = try await allow("review")
+                XCTAssertEqual(retry.attempts.map(\.id), review.attempts.map(\.id))
+                XCTAssertEqual(retry.attempts.map(\.oid), review.attempts.map(\.oid))
             }
             run = try await waitFor(id, engine, until: [.ready, .blocked])
             let next = try XCTUnwrap(run.verified, run.detail)

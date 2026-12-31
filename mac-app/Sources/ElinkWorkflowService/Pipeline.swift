@@ -89,6 +89,17 @@ extension WorkflowEngine {
         }
 
         if let previous {
+            // 换基线后的独审也可能中断。只重验同一归档，不能再次应用补丁或替换已展示的提交。
+            if let saved = start.view.attempts.last(where: { $0.epoch == git.epoch && $0.producer == "Git" }) {
+                let archived = try await background { try git.resolve(git.prefix + "attempts/" + saved.id.uuidString) }
+                _ = try current(id, job)
+                guard saved.oid == nil || saved.oid == archived else { throw WorkflowError("集成候选归档已变化") }
+                if let oid = archived {
+                    if saved.oid == nil { try saveAttempt(saved.id, in: git, oid: oid, summary: "重新集成") }
+                    try await finalize(git, attempt: saved.id, oid: oid, plan: plan, baseline: baseline)
+                    return
+                }
+            }
             let attempt = AttemptView(id: UUID(), epoch: git.epoch, round: start.view.round, producer: "Git")
             try update(id) { $0.view.attempts.append(attempt) }
             let oid = try await background { () throws -> String in
@@ -281,7 +292,7 @@ extension WorkflowEngine {
         let id = git.runID
         let base = try current(id, git.execution).view.base
         let (diff, evidence) = try await background { () throws -> (String, Evidence) in
-            let diff = try git.reviewDiff(base, oid, plan: plan)
+            let diff = try git.reviewDiff(base, oid, plan: plan, baseline: baseline)
             let evidence = try HostVerifier(workspace: git).verify(oid, plan: plan, changedFrom: base)
             guard evidence.covers(baseline) else { throw NeedsRevision("宿主验证未通过 · \(evidence.description)") }
             return (diff, evidence)
