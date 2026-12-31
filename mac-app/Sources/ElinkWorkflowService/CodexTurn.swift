@@ -1,0 +1,149 @@
+import Foundation
+import HarnessKit
+import WorkflowProtocol
+
+/// 每次调用独占一个 stdio 会话。宿主已给整个进程组施加角色沙箱，不能再嵌套 Seatbelt。
+final class CodexTurn {
+    static let policy = ["type": "externalSandbox", "networkAccess": "restricted"]
+    private typealias Object = [String: Any]
+    private let pipe = Pipe()
+    var input: FileHandle { pipe.fileHandleForReading }
+    private let role: HarnessRole
+    private let prompt: String
+    private let cwd: String
+    private let requestedModel: String?
+    private let progress: () -> Void
+    private var awaiting = 1
+    private var thread: String?
+    private var turn: String?
+    private var model: String?
+    private var answer: String?
+    private var explicitAnswer = false
+    private var ended = false
+    private var failure: Error?
+
+    init(seat: Seat, role: HarnessRole, prompt: String, tree: URL, progress: @escaping () -> Void) throws {
+        self.role = role
+        self.prompt = prompt
+        self.cwd = tree.physicalPath
+        self.requestedModel = seat.model
+        self.progress = progress
+        // 只影响本条管道。CLI 在读取下一条请求前退出时，写入报错而不会终止后台服务。
+        guard fcntl(pipe.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else {
+            throw WorkflowError("无法准备 Codex 输入管道")
+        }
+        try send("initialize", id: 1, ["clientInfo": ["name": "elink_workflow", "version": "1"]])
+    }
+
+    private func send(_ method: String, id: Int? = nil, _ params: Object) throws {
+        var request: Object = ["method": method, "params": params]
+        request["id"] = id
+        var data = try JSONSerialization.data(withJSONObject: request, options: .withoutEscapingSlashes)
+        data.append(10)
+        try pipe.fileHandleForWriting.write(contentsOf: data)
+    }
+
+    func consume(_ data: Data) {
+        guard failure == nil else { return }
+        do {
+            guard let row = try JSONSerialization.jsonObject(with: data) as? Object else { throw HarnessFailure.malformed }
+            if let id = row["id"] {
+                // 不应答服务端发起的权限、工具或交互请求。
+                guard let id = id as? NSNumber, CFGetTypeID(id) != CFBooleanGetTypeID(), id == NSNumber(value: awaiting),
+                      row["method"] == nil, row["error"] == nil,
+                      let result = row["result"] as? Object else { throw HarnessFailure.rejected }
+                try receive(result)
+                awaiting += 1
+            } else {
+                guard let method = row["method"] as? String, let params = row["params"] as? Object else {
+                    throw HarnessFailure.malformed
+                }
+                try notify(method, params)
+            }
+        } catch {
+            failure = error
+            try? pipe.fileHandleForWriting.close()
+        }
+    }
+
+    private func isTrue(_ value: Any?) -> Bool {
+        guard let flag = value as? NSNumber else { return false }
+        return CFGetTypeID(flag) == CFBooleanGetTypeID() && flag.boolValue
+    }
+
+    private func receive(_ result: Object) throws {
+        switch awaiting {
+        case 1:
+            try send("initialized", [:])
+            var params: Object = ["cwd": cwd, "ephemeral": true, "approvalPolicy": "never",
+                                  "sandbox": role == .implement ? "workspace-write" : "read-only"]
+            params["model"] = requestedModel
+            try send("thread/start", id: 2, params)
+        case 2:
+            guard let value = result["thread"] as? Object, let id = value["id"] as? String,
+                  HarnessID.validID(id), isTrue(value["ephemeral"]), result["approvalPolicy"] as? String == "never",
+                  let model = result["model"] as? String, !model.isEmpty,
+                  requestedModel == nil || requestedModel == model else { throw HarnessFailure.rejected }
+            thread = id
+            self.model = model
+            try send("turn/start", id: 3, ["threadId": id, "cwd": cwd, "approvalPolicy": "never",
+                "sandboxPolicy": Self.policy, "input": [["type": "text", "text": prompt]]])
+        case 3:
+            try identify(result, status: "inProgress")
+        default:
+            throw HarnessFailure.malformed
+        }
+    }
+
+    private func identify(_ params: Object, status: String) throws {
+        guard let value = params["turn"] as? Object, let id = value["id"] as? String, HarnessID.validID(id),
+              turn == nil || turn == id, value["status"] as? String == status,
+              value["error"] == nil || value["error"] is NSNull else { throw HarnessFailure.rejected }
+        turn = id
+    }
+
+    private func notify(_ method: String, _ params: Object) throws {
+        if method == "error" {
+            guard !ended, isTrue(params["willRetry"]) else { throw HarnessFailure.rejected }
+            return
+        }
+        // 启动通知、文本增量和用量信息不能作为完成凭据。
+        if method == "turn/failed" || method == "turn/interrupted" { throw HarnessFailure.rejected }
+        guard ["turn/started", "item/completed", "turn/completed"].contains(method) else { return }
+        guard !ended, let thread, params["threadId"] as? String == thread else { throw HarnessFailure.malformed }
+        switch method {
+        case "turn/started":
+            try identify(params, status: "inProgress")
+        case "item/completed":
+            guard let turn, params["turnId"] as? String == turn, let item = params["item"] as? Object,
+                  let type = item["type"] as? String else { throw HarnessFailure.malformed }
+            if type == "commandExecution" || type == "fileChange" { progress() }
+            if type == "agentMessage" {
+                if let phase = item["phase"] as? String, ["commentary", "partial_answer"].contains(phase) { return }
+                guard !explicitAnswer, let text = item["text"] as? String,
+                      item["phase"] == nil || item["phase"] is NSNull || item["phase"] as? String == "final_answer"
+                else { throw HarnessFailure.malformed }
+                explicitAnswer = item["phase"] as? String == "final_answer"
+                answer = text.trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        default:
+            guard awaiting == 4, turn != nil else { throw HarnessFailure.missingEnd }
+            try identify(params, status: "completed")
+            if let items = (params["turn"] as? Object)?["items"] as? [Object],
+               let final = items.last(where: { $0["type"] as? String == "agentMessage" && $0["phase"] as? String == "final_answer" }),
+               (final["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) != answer {
+                throw HarnessFailure.rejected
+            }
+            ended = true
+            try pipe.fileHandleForWriting.close()
+        }
+    }
+
+    func finish(exit: Int32) throws -> AgentResponse {
+        guard exit == 0 else { throw HarnessFailure.failed }
+        if let failure { throw failure }
+        guard ended else { throw HarnessFailure.missingEnd }
+        guard let answer, !answer.isEmpty else { throw HarnessFailure.empty }
+        return AgentResponse(text: answer, model: model)
+    }
+}

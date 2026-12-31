@@ -83,20 +83,24 @@ struct LocalHarness: HarnessRunner {
         let args = Sandbox.arguments(worktree: tree, home: home, binary: binary, role: role, login: login,
                                      paths: workspace.card.paths)
             + cli.arguments(resume: nil, promptFile: Execution.promptMarker, model: seat.model, role: role)
-        let input = cli == .grok ? Data(prompt.utf8) : try cli.stdin(prompt)
-        var transcript = Transcript(cli)
         let progress = ProgressWatch(tree)
+        let codex = cli == .codex
+            ? try CodexTurn(seat: seat, role: role, prompt: prompt, tree: tree, progress: progress.advance) : nil
+        let input = cli == .codex ? Data() : cli == .grok ? Data(prompt.utf8) : try cli.stdin(prompt)
+        var transcript = Transcript(cli)
         let lines = OutputLines { line in
+            if let codex { codex.consume(line); return }
             let before = transcript.tools
             transcript.consume(line)
             if transcript.tools != before { progress.advance() }
         }
         let output = try workspace.execution.run(Sandbox.path, args, in: tree, environment: environment,
-                                                  input: input, timeout: 1200, limit: 8_000_000,
+                                                  input: input, inputStream: codex?.input, timeout: 1200, limit: 8_000_000,
                                                   promptDirectory: cli == .grok ? home : nil,
                                                   onChunk: lines.append, watchdog: progress.active)
         lines.finish()
         do {
+            if let codex { return try codex.finish(exit: output.code) }
             let text = try transcript.finish(exit: output.code, cancelled: false, drained: true)
             return AgentResponse(text: text, model: transcript.model)
         } catch {

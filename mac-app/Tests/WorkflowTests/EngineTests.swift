@@ -572,8 +572,9 @@ private final class SyntheticCLIs: HarnessRunner {
         let rows: [String]
         switch seat.cli {
         case .claude: rows = [#"{"type":"result","is_error":false,"result":\#(body)}"#]
-        case .codex: rows = [#"{"type":"item.completed","item":{"type":"agent_message","text":\#(body)}}"#,
-                             #"{"type":"turn.completed"}"#]
+        case .codex:
+            script += CodexFixture.handshake + "\n"
+            rows = [CodexFixture.answer.replacingOccurrences(of: #""OK""#, with: body), CodexFixture.end]
         case .agy: rows = [#"{"event":"result","result":{"status":"SUCCESS","response":\#(body)}}"#]
         case .grok: rows = [#"{"type":"result","subtype":"success","is_error":false,"result":\#(body)}"#]
         }

@@ -32,7 +32,7 @@ final class Execution {
     }
 
     func run(_ binary: String, _ args: [String], in directory: URL, environment: [String: String],
-             input: Data = Data(), timeout: TimeInterval = 60, limit: Int = 2_000_000,
+             input: Data = Data(), inputStream: FileHandle? = nil, timeout: TimeInterval = 60, limit: Int = 2_000_000,
              promptDirectory: URL? = nil, onChunk: ((Data) -> Void)? = nil,
              watchdog: (() -> Bool)? = nil) throws -> Output {
         try check()
@@ -55,6 +55,7 @@ final class Execution {
         var bytes = Data()
         var length = 0
         let outcome = try process.run(binary: binary, directory: directory, environment: environment, inputData: input,
+                                      inputStream: inputStream,
                                       promptFileRequired: promptDirectory != nil,
                                       temporaryDirectory: promptDirectory ?? FileManager.default.temporaryDirectory,
                                       arguments: { file in

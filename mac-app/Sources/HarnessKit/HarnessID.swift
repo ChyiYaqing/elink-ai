@@ -28,9 +28,12 @@ package enum HarnessID: String, CaseIterable, Codable, Sendable {
                 "--tools", role == nil ? "Read,Grep,Glob,WebSearch,WebFetch" : tools, "--strict-mcp-config",
                 "--settings", #"{"disableAllHooks":true}"#]
         case .codex:
-            let options = role == nil ? [] : ["--ephemeral", "--ignore-user-config", "--no-read-memories",
-                                               "--no-subagents", "--skip-git-repo-check"]
-            return ["exec", "-s", edit ? "workspace-write" : "read-only", "-c", "approval_policy=\"never\"", "-c", "features.hooks=false"] + options + model
+            if role != nil {
+                return ["app-server", "--stdio", "--disable", "hooks", "--disable", "multi_agent",
+                        "--disable", "apps", "--disable", "memories", "--disable", "shell_snapshot",
+                        "-c", "web_search=\"disabled\""]
+            }
+            return ["exec", "-s", "read-only", "-c", "approval_policy=\"never\"", "-c", "features.hooks=false"] + model
                 + (resume.map { ["resume", "--json", $0] } ?? ["--json"]) + ["-"]
         case .agy:
             let options = role == nil ? [] : ["--no-server", "--disable-slash-commands"]

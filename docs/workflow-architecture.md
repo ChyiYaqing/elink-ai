@@ -7,7 +7,7 @@
 1. **启用。** 在 `mac-app` 目录执行 `sh build-app.sh`。把生成的 `.build/ElinkAIBridge.app` 放在固定位置并打开。在主窗口进入「工作流」或按 ⌘8，点击「启用服务」。如 macOS 要求批准，在系统设置中允许后台运行。裸 SwiftPM 可执行文件不支持注册。停用服务会暂停运行和排队的任务，保留归档。
 2. **派任务。** 选择本机 Git 仓库根目录和已存在的本地目标分支。工作流只导入已提交版本，未提交、暂存和未跟踪的文件不参与。写下验收目标，例如「购物车为空时总价应为 0，已有折扣用例仍应通过」，再按行填写允许修改的相对路径。用 `.` 会扩大到整个工作树。选择「看板」的一名执行者或「Legion」的两到四名执行者，分别指定规划者、独审者和可选模型 ID。需要关联 Issue 时填入已有编号。
 3. **确认范围。** 规划和独审使用新的只读会话，实现者各自写入私有工作树。允许修改的路径仅限制写入，模型可能读到整棵已提交的工作树并将内容发送给所选服务，调用可能收费。仅处理受信任、获准对外提供的仓库。默认每次调用前确认，有效期最长 15 分钟。「自动调用所选模型」只对本轮基线授权，允许 Legion 并发试验。换基线后须重新逐次确认。单次授权模式按席位依次确认和执行。
-4. **查看进度。** 优先级、前置任务、尝试轮数和截止时间控制调度。服务最多同时运行两张卡，等待确认的卡让出位置。选中卡片可暂停、继续、取消、查看「运行日志」和每个已归档候选的 Diff。未授权、未登录、缺少可验证条件或超时都会在卡片上显示。继续执行不会代替授权。
+4. **查看进度。** 优先级、前置任务、尝试轮数和截止时间控制调度。服务最多同时运行两张卡，等待确认的卡让出位置。选中卡片可暂停、继续、取消、查看「运行日志」和每个已归档候选的 Diff。已选的前置任务失效时，取消勾选后才能提交。前置任务在排队后失效会阻塞卡片。独审账号恢复后，点击继续会重新送审已归档的实现，保留本轮席位和排名。继续执行仍须满足授权条件。
 5. **交付。** 在「待交付」核对目标分支、提交、Diff 与独审意见，另行确认「本地快进」或「推送并创建 PR」。只有目标分支仍在批准版本、已检出且工作区干净时才允许快进。目标前进会重新规划、集成、验收并复审。结果不明时先选「只读核对交付结果」，服务不会盲目重复已发出的操作。
 
 ### 账号与隔离
@@ -20,7 +20,7 @@ macOS 进程沙箱限制目录、写入权限和网络。模型调用允许访�
 
 ### 已实现范围与限制
 
-- [验收器](../mac-app/Sources/ElinkWorkflowService/Verification.swift)接受一到四项受限的 Python unittest、pytest 或 SwiftPM 测试，支持规划者补充独立 Python unittest。用户无需输入命令。依赖须在宿主允许的路径中离线可用，服务不安装依赖、不使用仓库虚拟环境。零命中、跳过、编译失败、报告不匹配和不可复现的失败都会阻塞。基线已通过时结束为「目标已满足」。
+- [验收器](../mac-app/Sources/ElinkWorkflowService/Verification.swift)接受一到四项受限的 Python unittest、pytest 或 SwiftPM 测试，支持规划者补充独立 Python unittest。用户无需输入命令。宿主按冻结基线的 SwiftPM 测试源清单、Python 模块和 pytest 选择器保护验收入口。依赖须在宿主允许的路径中离线可用，服务不安装依赖、不使用仓库虚拟环境。零命中、跳过、编译失败、报告不匹配和不可复现的失败都会阻塞。基线已通过时结束为「目标已满足」。
 - [执行流程](../mac-app/Sources/ElinkWorkflowService/Pipeline.swift)目前按单阶段工作。基线无论通过或失败都须两次一致。每个候选都从归档提交另建干净副本验证，通过后才读累计 Diff 独审。按风险、复杂度、差异行数和固定席位顺序择优。最终复验或复审明确否决时改验下一名，整轮落选后在轮数和时间内从原检查点重试。协议、登录、权限异常不会直接触发该席位重试。中断后按席位核对本轮进度，已归档且有正常结束记录的实现可直接送验。结果不明的实现只供回看。每次调用最多 20 分钟，连续约 4 分钟无工具或文件进展时停止。当前限制轮数与时长，未实现按金额封顶。
 - [任务库](../mac-app/Sources/ElinkWorkflowService/WorkflowStore.swift)位于 `~/Library/Application Support/ElinkAI/Workflow/workflow.sqlite`。私有裸库在同目录的 `<RunID>/objects.git`，引用前缀为 `refs/elink/runs/<RunID>/bases/<epoch>/`，包括 `base`、`attempts/<AttemptID>` 和 `best`。验证与独审证据随检查点保存，交付前重新核对。已验收但归档尚未完成的任务可在截止后恢复归档，不再请求模型。安全范围内的失败候选可回看。越界或特殊文件只隔离现场。主仓库只在显式确认本地快进时写入。
 - [交付](../mac-app/Sources/ElinkWorkflowService/Delivery.swift)支持策略允许的本地快进和 GitHub PR。同目标分支的交付依次处理，每次确认有效 180 秒，包含排队时间。PR 正文包含变更统计、宿主通过用例数、验收提交和摘要，有 Issue 时附加关闭关联。须有可识别的 GitHub `origin` 和已登录的 `gh` 才能创建 PR。不认识的相关 `AGENTS.md` 会禁用自动交付。本仓库当前规则要求 `main` 和已有 Issue，必须经 PR。真实独立 PR 审查凭据尚未接入，合并 PR 按钮保持关闭。候选独审不能代替 PR 审批。
@@ -237,11 +237,11 @@ HarnessEvent  = started | session | textDelta | message | progress | needsInput
 | 执行端 | 新建调用和输入 | 恢复与结果识别 | 写入工作树的待测模式 |
 |---|---|---|---|
 | Claude Code · `claude` | `-p`，文本标准输入，`--output-format stream-json --verbose` | `--resume <id>`，取 `session_id`，合并增量和完整消息，检查 `result.is_error` | `--permission-mode acceptEdits` 加工具限制 |
-| Codex · `codex` | `exec --json -`，文本标准输入 | `exec resume --json <id> -`，取 `thread.started.thread_id`，区分 `turn.completed` 和 `turn.failed` | `exec -s workspace-write` |
+| Codex · `codex` | `app-server --stdio`，通过 `thread/start` 创建临时会话，`turn/start` 发送目标 | 按 `threadId` 和回合 ID 核对 `item/completed`、`turn/completed`。恢复时复用已归档实现 | 由宿主限制允许写入的路径，回合使用 `externalSandbox` |
 | Antigravity CLI · `agy` | `--input-format stream-json --output-format stream-json`，每行一个用户 JSON 事件 | `--conversation <id>`，取 `conversation_id`，读取 `step_update` 和 `result.status` | `--mode accept-edits --sandbox`，验证 `--no-server` 下的会话隔离 |
 | Grok · `grok` | `--prompt-file <path> --output-format stream-json`，每次新建权限为 `0600` 的私有文件 | `--resume <id>`，取 `session_id`，解析 `assistant`、`result` 和错误 | `--permission-mode acceptEdits`，沙箱配置须单独实测 |
 
-表中参数是适配差异，完整参数由服务按角色和权限生成。四家均支持显式 `--model`，模型 ID 仅在对应 CLI 内有效。沿用 [HistoryChatModels.swift](../mac-app/Sources/ElinkAIBridge/HistoryChatModels.swift) 的发现方式作为起点，Claude 提供别名，Codex 读取本机模型缓存，agy 和 Grok 读取各自的模型列表。可发现不代表账号有权调用。未指定时允许 CLI 默认模型，已指定而不可用时阻塞，不静默换模型或改走远程 API。
+服务按角色和权限生成参数。Codex 在 `thread/start` 中指定 `model`，其余三家用 `--model`，模型 ID 仅在对应 CLI 内有效。沿用 [HistoryChatModels.swift](../mac-app/Sources/ElinkAIBridge/HistoryChatModels.swift) 的发现方式作为起点，Claude 提供别名，Codex 读取本机模型缓存，agy 和 Grok 读取各自的模型列表。可发现不代表账号有权调用。未指定时允许 CLI 默认模型，已指定而不可用时阻塞，不静默换模型或改走远程 API。
 
 ### 谁负责哪一层
 
@@ -252,12 +252,12 @@ HarnessEvent  = started | session | textDelta | message | progress | needsInput
 
 ### 如何认定一次调用完成
 
-首版每次调用只发送一个用户回合，写完即关闭标准输入。服务按 `InvocationID` 分别读取标准输出和错误流，排空两条管道并取得进程退出状态后才做最终判定。`turnEnded` 仅表示收到回合终态。子任务结束、进度、会话 ID、回答文本和退出码 0 都不能单独证明成功。
+首版每次调用只发送一个用户回合。Codex 需要先完成初始化和会话握手，在回合结束时关闭标准输入。其余三家在发送提示后关闭标准输入。服务按 `InvocationID` 分别读取标准输出和错误流，排空两条管道并取得进程退出状态后才做最终判定。`turnEnded` 仅表示收到回合终态。子任务结束、进度、会话 ID、回答文本和退出码 0 都不能单独证明成功。
 
 | 执行端 | 工作流接受的成功信号 | 必须拒绝的示例 |
 |---|---|---|
 | [Claude Code](https://code.claude.com/docs/en/headless) | 顶层 `result` 明确给出 `is_error=false`，其他终态字段一致 | 只有子任务的 `result`，或即使 `subtype=success` 仍有 `is_error=true` |
-| [Codex](https://developers.openai.com/codex/noninteractive/) | 当前轮收到 `turn.completed` | 只有 `item.completed`、收到 `turn.failed` 或输出被截断 |
+| [Codex App Server](https://developers.openai.com/codex/app-server/) | 匹配的 `agentMessage` 与唯一的 `turn/completed`，回合状态为 `completed` 且没有错误 | 只有进度、回合不符、终态失败或中断、请求额外授权、输出被截断 |
 | [agy](https://antigravity.google/docs/cli/headless/) | `event=result` 且嵌套的 `result.status=SUCCESS` | 缺少 `status`、状态未知或终态带有失败信息 |
 | [Grok](https://docs.grok.com/build/cli/headless-scripting) | 本机 `stream-json` 顶层 `type=result`、`subtype=success` 且 `is_error=false` | 只有 `assistant`、缺少明确成功字段、带错误信息或终态与最后答复矛盾 |
 
@@ -370,6 +370,10 @@ refs/elink/runs/<run>/bases/<epoch>/best
 以上结果来自改造前的历史只读续聊测试。旧版 `testLiveCLIWhenRequested` 没有逐轮断言成功终态，也未核对第三轮答复。文件未出现只能说明本次请求未产生该文件。
 
 在改造前，用模拟 Codex 返回缺失 `turn.completed` 的结果及残缺 JSON，旧测试仍通过。对 agy 的损坏行和不完整终态做回放也曾发现误判。现在[工作流解析器](../mac-app/Sources/HarnessKit/Transcript.swift)和历史真机测试都要求每轮完整终态、成功退出并排空双管道。旧反例已加入[调用层回归测试](../mac-app/Tests/WorkflowTests/HarnessTests.swift)。
+
+[Codex 工作流调用](../mac-app/Sources/ElinkWorkflowService/CodexTurn.swift)使用独立的临时会话。macOS 上外层已按角色隔离进程组，再启动 Seatbelt 会被系统拒绝。工作流按 [App Server 协议](https://developers.openai.com/codex/app-server/) 将回合隔离交给宿主，历史聊天继续使用只读的 `codex exec` 和 `exec resume`。
+
+本机 Codex 0.180.0 的[离线权限测试](../mac-app/Tests/WorkflowTests/CodexTurnTests.swift)使用空账户目录和合成文件。规划与独审能读、不能写，实现只能改授权文件。三种角色均不能修改 Git 元数据和未授权文件。另用仅允许本机回环连接的合成模型响应验证了三个完整回合。上述测试没有使用真实账号调用模型，不能证明后台登录和续期可用。
 
 ### 本地设计验证
 

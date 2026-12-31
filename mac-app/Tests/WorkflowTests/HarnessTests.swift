@@ -80,9 +80,14 @@ final class HarnessTests: XCTestCase {
         for cli in HarnessID.allCases {
             for role in [HarnessRole.plan, .review, .implement] {
                 let args = cli.arguments(resume: nil, promptFile: "private", model: "chosen", role: role)
+                if cli == .codex {
+                    XCTAssertEqual(args.prefix(2), ["app-server", "--stdio"])
+                    XCTAssertFalse(args.contains("danger-full-access"))
+                    continue // 模型和角色由 thread/start 传递。
+                }
                 XCTAssertTrue(args.contains("chosen"))
                 XCTAssertFalse(args.contains("--dangerously-skip-permissions"))
-                XCTAssertEqual(!Set(args).isDisjoint(with: ["workspace-write", "acceptEdits", "accept-edits"]), role == .implement)
+                XCTAssertEqual(!Set(args).isDisjoint(with: ["acceptEdits", "accept-edits"]), role == .implement)
             }
         }
     }

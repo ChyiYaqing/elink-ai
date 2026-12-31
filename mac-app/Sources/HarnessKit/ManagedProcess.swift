@@ -22,28 +22,30 @@ package final class ManagedProcess {
     private var promptFile: URL?
 
     package func run(binary: String, directory: URL, environment: [String: String], inputData: Data = Data(),
+                     inputStream: FileHandle? = nil,
                      promptFileRequired: Bool = false, temporaryDirectory: URL = FileManager.default.temporaryDirectory,
                      arguments: (String?) -> [String], outputChunk: @escaping (Data) -> Void) throws -> Outcome {
         let input: FileHandle
-        let temporary = try Self.temporaryFile(in: temporaryDirectory)
-        defer {
-            try? temporary.handle.close()
-            lock.withLock { deletePromptFile() }
-        }
-        if promptFileRequired {
-            try lock.withLock {
-                promptFile = temporary.url
-                guard !cancelled else { throw CancellationError() }
-                try temporary.handle.write(contentsOf: inputData)
-                try temporary.handle.close()
-            }
-            input = try FileHandle(forReadingFrom: URL(fileURLWithPath: "/dev/null"))
+        defer { lock.withLock { deletePromptFile() } }
+        if let inputStream {
+            input = inputStream
         } else {
-            // 匿名文件避免 CLI 提前退出时写入管道产生 SIGPIPE。
-            try FileManager.default.removeItem(at: temporary.url)
-            input = temporary.handle
-            try input.write(contentsOf: inputData)
-            try input.seek(toOffset: 0)
+            let temporary = try Self.temporaryFile(in: temporaryDirectory)
+            if promptFileRequired {
+                try lock.withLock {
+                    promptFile = temporary.url
+                    guard !cancelled else { throw CancellationError() }
+                    try temporary.handle.write(contentsOf: inputData)
+                    try temporary.handle.close()
+                }
+                input = try FileHandle(forReadingFrom: URL(fileURLWithPath: "/dev/null"))
+            } else {
+                // 匿名文件避免 CLI 提前退出时写入管道产生 SIGPIPE。
+                try FileManager.default.removeItem(at: temporary.url)
+                input = temporary.handle
+                try input.write(contentsOf: inputData)
+                try input.seek(toOffset: 0)
+            }
         }
         defer { try? input.close() }
 
@@ -61,6 +63,8 @@ package final class ManagedProcess {
             pid = child
             return child
         }
+        // 子进程拥有独立的 stdin。父进程持有读端会让已退出对端的管道写入永久等待。
+        try? input.close()
         try? output.fileHandleForWriting.close()
         try? errors.fileHandleForWriting.close()
 

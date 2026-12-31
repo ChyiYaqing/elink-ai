@@ -14,7 +14,7 @@ final class InvocationTests: XCTestCase {
             let binary = try XCTUnwrap(LocalHarness.executable(cli), cli.rawValue)
             let work = try f.root.directory("empty-" + cli.rawValue)
             let home = try f.root.directory("home-" + cli.rawValue)
-            let help = cli == .codex ? ["exec", "--help"] : ["--help"]
+            let help = cli == .codex ? ["app-server", "--help"] : ["--help"]
             let invocation = Sandbox.arguments(worktree: work, home: home, binary: binary, role: nil)
             let result = try f.execution.run(Sandbox.path, invocation + help, in: work,
                                              environment: Sandbox.environment(home: home), timeout: 15)
@@ -57,7 +57,7 @@ final class InvocationTests: XCTestCase {
         try git.prepare(base: f.base)
         let programs: [(HarnessID, String, String)] = [
             (.claude, #"{"type":"assistant","message":{"content":"OK"}}"#, #"{"type":"result","is_error":false}"#),
-            (.codex, #"{"type":"item.completed","item":{"type":"agent_message","text":"OK"}}"#, #"{"type":"turn.completed"}"#),
+            (.codex, CodexFixture.answer, CodexFixture.end),
             (.agy, #"{"event":"step_update","step_update":{"step_type":"agent_response","text_delta":"OK"}}"#,
              #"{"event":"result","result":{"status":"SUCCESS"}}"#),
             (.grok, #"{"type":"assistant","content":"OK"}"#, #"{"type":"result","subtype":"success","is_error":false}"#),
@@ -71,12 +71,19 @@ final class InvocationTests: XCTestCase {
         }
         for (cli, message, end) in programs {
             let file = f.root.appendingPathComponent("fake-" + cli.rawValue)
+            let read = cli == .codex ? CodexFixture.handshake + """
+
+            case "$thread" in *'"model":"demo"'*) ;; *) exit 39;; esac
+            set -- "$thread"
+            """ : """
+            case "$*" in *--model\\ demo*) ;; *) exit 9;; esac
+            text=$(cat)
+            """
             let script = """
             #!/bin/sh
             set -eu
             case "$*" in *ELINK_SYNTHETIC*) exit 8;; esac
-            case "$*" in *--model\\ demo*) ;; *) exit 9;; esac
-            text=$(cat)
+            \(read)
             if [ "\(cli.rawValue)" = grok ]; then
                 [ -z "$text" ] || exit 10
                 for arg in "$@"; do
