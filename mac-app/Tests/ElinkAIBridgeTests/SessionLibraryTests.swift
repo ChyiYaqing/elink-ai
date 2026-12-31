@@ -96,7 +96,7 @@ final class SessionLibraryTests: XCTestCase {
         let result = library([root, live("/p/new.jsonl")], [saved("a"), saved("child"), saved("old"), saved("a", device: "mini")])
         XCTAssertEqual(result.recent.map(\.id), ["/p/a.jsonl", "/p/new.jsonl"])
         XCTAssertEqual(result.history.map(\.id), [saved("old").key, saved("a", device: "mini").key], "别的设备上同编号的会话不合并")
-        XCTAssertEqual(result.all.count, 4, "还没保存的会话也计入总数，子代理跟着所属会话")
+        XCTAssertEqual(result.total, 4, "还没保存的会话也计入总数，子代理跟着所属会话")
     }
 
     func testSearchAndFiltersCoverBothParts() {
@@ -129,17 +129,22 @@ final class SessionLibraryTests: XCTestCase {
         XCTAssertEqual(library([root], sessions, rows: [], keyword: "UPLOAD").recent.map(\.childMatched), [true], "还没保存的子代理也能搜到")
         XCTAssertEqual(library([root], sessions, filter: .init(project: "/demo/atlas")).recent.map(\.childMatched), [true])
         XCTAssertEqual(library([root], sessions).recent.map(\.childMatched), [false], "没有搜索和筛选时保持折叠")
-        XCTAssertEqual(archived.all.count, 1)
+        XCTAssertEqual(archived.total, 1)
+        XCTAssertEqual(archived.all.compactMap(\.projectDirectory), ["/demo/root", "/demo/atlas"], "筛选面板也列出子代理的项目")
     }
 
     @MainActor
     func testConversationStaysOpenWhenSearchMissesOrHistoryFails() async {
         struct Failure: Error {}
+        var queries: [String] = []
         let sessions = [saved("a"), saved("b")]
         let history = HistoryWorkspaceModel(reader: .init(list: { keyword, _ in
             if keyword == "fail" { throw Failure() }
             return .init(allSessions: sessions, rows: keyword.isEmpty ? sessions.map { .init(session: $0) } : [])
-        }, detail: { _, _ in .init(messages: [], excerpts: [:]) }), debounceNanoseconds: 0)
+        }, detail: { _, keyword in
+            queries.append(keyword)
+            return .init(messages: [], excerpts: [:])
+        }), debounceNanoseconds: 0)
         history.refresh()
         await history.listTask?.value
         history.navigate(to: sessions[0].key)
@@ -156,6 +161,8 @@ final class SessionLibraryTests: XCTestCase {
         XCTAssertEqual(result.recent.map(\.id), ["/p/x.jsonl"], "历史读不出来时近期会话仍按新搜索词过滤")
         XCTAssertTrue(result.history.isEmpty)
         XCTAssertEqual(history.emptyState, .unavailable)
+        await history.detailTask?.value
+        XCTAssertEqual(queries.last, "fail", "右侧的命中也换成新搜索词")
     }
 
     @MainActor

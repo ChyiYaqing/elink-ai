@@ -74,9 +74,10 @@ final class HistoryWorkspaceModel: ObservableObject {
         init(archive: HistoryArchive) {
             self.init(list: { keyword, filter in
                 try await Task.detached(priority: .utility) {
-                    let sessions = try archive.sessions()
+                    let sessions: [HistorySession]
                     let rows: [Row]
                     if keyword.isEmpty {
+                        sessions = try archive.sessions()
                         rows = sessions.filter(filter.includes).map { Row(session: $0) }
                     } else {
                         rows = try archive.sessionHits(keyword, nodeID: filter.nodeID, provider: filter.provider,
@@ -87,6 +88,8 @@ final class HistoryWorkspaceModel: ObservableObject {
                                 } ?? hit.snippet
                                 return Row(session: hit.session, hits: hit.count, snippet: snippet)
                             }
+                        // 后读全部会话：两次读取之间新归档的会话不会只出现在结果里
+                        sessions = try archive.sessions()
                     }
                     let openings = try archive.openings()
                     let titles = sessions.map { ($0.key, HistoryTitle.display($0.title, opening: openings[$0.key])) }
@@ -178,8 +181,8 @@ final class HistoryWorkspaceModel: ObservableObject {
 
     /// 列表底部的总数。搜索或筛选时同时给出找到的条数。
     func countText(_ library: SessionLibrary) -> String? {
-        guard loaded, !listFailed, !library.all.isEmpty else { return nil }
-        let total = library.all.count
+        guard loaded, !listFailed, library.total > 0 else { return nil }
+        let total = library.total
         let found = library.recent.count + library.history.count
         return keyword.isEmpty && listedFilter.count == 0
             ? tr("共 \(total) 条会话", "\(total) conversations")
@@ -285,6 +288,8 @@ final class HistoryWorkspaceModel: ObservableObject {
                     self.keyword = query
                     self.listedFilter = filter
                     self.rows = []
+                    // 打开的对话也换成新词的命中，不留旧词的计数和跳转
+                    if let key = self.selected { self.requestDetail(key, jumpToFirst: true) }
                 }
                 self.listFailed = true
             }

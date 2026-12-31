@@ -579,6 +579,7 @@ struct SessionsWorkspaceView: View {
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
+                .disabled(recent.childMatched)
                 .accessibilityValue(open ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
             }
             if open {

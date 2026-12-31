@@ -48,8 +48,9 @@ struct SessionLibrary {
     let recent: [Recent]
     /// 其余符合条件的对话
     let history: [HistoryWorkspaceModel.Row]
-    /// 两部分的全部会话，供筛选面板列选项和计数
+    /// 供筛选面板列选项和计数。子代理的项目与所属会话不同时，每个项目另列一条
     let all: [HistorySession]
+    let total: Int
 
     init(recent roots: [AgentSession], localID: String, sessions: [HistorySession],
          rows: [HistoryWorkspaceModel.Row], filter: HistoryWorkspaceModel.Filter, keyword: String) {
@@ -84,7 +85,12 @@ struct SessionLibrary {
             return Recent(session: root, hits: found, childMatched: childMatched)
         }
         self.history = history
-        all = roots.map(archived) + others
+        all = roots.flatMap { root in
+            let main = archived(root)
+            var projects: Set = [main.projectDirectory]
+            return [main] + root.children.map(archived).filter { projects.insert($0.projectDirectory).inserted }
+        } + others
+        total = roots.count + others.count
     }
 }
 
