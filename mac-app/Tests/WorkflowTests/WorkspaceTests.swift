@@ -66,11 +66,13 @@ final class Fixture {
 }
 
 final class WorkspaceTests: XCTestCase {
-    func testPytestRootDiscoveryProtectsSelectedTestButAllowsImplementation() throws {
+    func testPytestDirectoryDiscoveryProtectsSelectedTestButAllowsImplementation() throws {
         let f = try Fixture()
+        let cart = try f.repo.directory("cart")
         try Data("[pytest]\npython_files = *_spec.py\n".utf8).write(to: f.repo.appendingPathComponent("pytest.ini"))
-        try Data("from task import value\ndef test_value(): assert value == 1\n".utf8)
-            .write(to: f.repo.appendingPathComponent("cart_spec.py"))
+        try Data("value = 0\n".utf8).write(to: cart.appendingPathComponent("task.py"))
+        try Data("from cart.task import value\ndef test_value(): assert value == 1\n".utf8)
+            .write(to: cart.appendingPathComponent("cart_spec.py"))
         try f.git(["add", "."])
         try f.git(["commit", "-qm", "custom discovery"])
         let card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["."],
@@ -78,28 +80,31 @@ final class WorkspaceTests: XCTestCase {
         let git = GitWorkspace(root: f.root, run: WorkflowRun(card), execution: f.execution)
         let base = try git.target()
         try git.prepare(base: base)
-        let check = CheckPlan.Check(tool: .pytest, directory: ".", selector: ".", expected: "test_value")
-        let plan = CheckPlan(criteria: f.card.goal, checks: [check], regression: nil)
-        try plan.validate()
         let report = f.root.appendingPathComponent("report.xml")
         let xml = """
         <testsuites><testsuite errors="0" failures="1" tests="1">
-        <testcase classname="cart_spec" name="test_value"><failure message="assert 0 == 1"/></testcase>
+        <testcase classname="cart.cart_spec" name="test_value"><failure message="assert 0 == 1"/></testcase>
         </testsuite></testsuites>
         """
         try Data(xml.utf8).write(to: report)
-        let output = Execution.Output(code: 1, data: Data("cart_spec.py::test_value FAILED".utf8), diagnostic: "")
-        let baseline = try HostVerifier.evidence(for: check, output: output, report: report)
-        XCTAssertEqual(baseline.failed, ["cart_spec.test_value"])
+        let output = Execution.Output(code: 1, data: Data("cart/cart_spec.py::test_value FAILED".utf8), diagnostic: "")
         func candidate(_ path: String, _ text: String) throws -> String {
-            let oid = try git.withTree(base) { tree in
+            try git.withTree(base) { tree in
                 try Data(text.utf8).write(to: tree.appendingPathComponent(path))
                 return try git.archive(tree, parent: base, id: UUID())
             }
-            return try git.reviewDiff(base, oid, plan: plan, baseline: baseline)
         }
-        XCTAssertThrowsError(try candidate("cart_spec.py", "from task import value\ndef test_value(): assert value == 0\n"))
-        XCTAssertNoThrow(try candidate("task.py", "value = 1\n"))
+        let altered = try candidate("cart/cart_spec.py", "from cart.task import value\ndef test_value(): assert value == 0\n")
+        let fixed = try candidate("cart/task.py", "value = 1\n")
+        for entry in [".", "./", "cart", "./cart", "cart/", "cart/./cart_spec.py::test_value"] {
+            let check = CheckPlan.Check(tool: .pytest, directory: ".", selector: entry, expected: "test_value")
+            let plan = CheckPlan(criteria: f.card.goal, checks: [check], regression: nil)
+            try plan.validate()
+            let baseline = try HostVerifier.evidence(for: check, output: output, report: report)
+            XCTAssertEqual(baseline.failed, ["cart.cart_spec.test_value"])
+            XCTAssertThrowsError(try git.reviewDiff(base, altered, plan: plan, baseline: baseline), entry)
+            XCTAssertNoThrow(try git.reviewDiff(base, fixed, plan: plan, baseline: baseline), entry)
+        }
     }
 
     func testSmallChangeInLargeIndexOnlyChecksChangedModes() throws {

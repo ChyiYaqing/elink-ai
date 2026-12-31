@@ -29,9 +29,10 @@ struct CheckPlan: Codable, Equatable {
                 if stem.hasSuffix("/__init__") { stem = stem.dropLast("/__init__".count) }
                 return module == stem || module.hasPrefix(stem + "/")
             case .pytest:
+                // 目录可以同时包含业务源码。所收集的测试文件由基线的 pythonSources 精确保护。
                 let selected = selector.components(separatedBy: "::")[0]
-                let entry = selected.hasPrefix("./") ? String(selected.dropFirst(2)) : selected
-                return relative == entry || relative.hasPrefix(entry + "/")
+                let entry = selected.split(separator: "/").filter { $0 != "." }.joined(separator: "/")
+                return relative == entry
             case .swiftTest:
                 return relative.hasSuffix(".xctestplan")
             }

@@ -23,26 +23,47 @@ final class CodexTurn {
 
     // 部分模型没有 phase。增量完成事件和结束快照必须采用相同的取值规则。
     private struct Answer {
-        private var messages: [String: String] = [:]
+        private struct Message: Equatable {
+            let text: String
+            let interim: Bool
+        }
+        private var messages: [String: Message] = [:]
         private var lastID: String?
         private var explicit = false
-        var text: String? { lastID.flatMap { messages[$0] } }
+        var text: String? { lastID.flatMap { messages[$0]?.text } }
 
         mutating func record(_ item: Object) throws {
             guard item["type"] as? String == "agentMessage" else { return }
-            if let phase = item["phase"] as? String, ["commentary", "partial_answer"].contains(phase) { return }
-            guard !explicit, let id = item["id"] as? String, !id.isEmpty, messages[id] == nil,
-                  let value = item["text"] as? String,
-                  item["phase"] == nil || item["phase"] is NSNull || item["phase"] as? String == "final_answer"
-            else { throw HarnessFailure.malformed }
-            explicit = item["phase"] as? String == "final_answer"
+            guard let id = item["id"] as? String, !id.isEmpty, messages[id] == nil,
+                  let value = item["text"] as? String else { throw HarnessFailure.malformed }
+            let phase = item["phase"] as? String
+            let interim = phase == "commentary" || phase == "partial_answer"
+            messages[id] = Message(text: value.trimmingCharacters(in: .whitespacesAndNewlines), interim: interim)
+            if interim { return }
+            guard !explicit, item["phase"] == nil || item["phase"] is NSNull || phase == "final_answer" else {
+                throw HarnessFailure.malformed
+            }
+            explicit = phase == "final_answer"
             lastID = id
-            messages[id] = value.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
-        func agrees(with summary: Answer) -> Bool {
-            (summary.lastID == nil || summary.lastID == lastID)
-                && summary.messages.allSatisfy { messages[$0.key] == $0.value }
+        func confirm(_ turn: Object) throws {
+            // 旧版只发完成状态。新版只有 notLoaded 表示未提供内容，空摘要不能替代最终答复。
+            guard turn["items"] != nil || turn["itemsView"] != nil else { return }
+            guard let items = turn["items"] as? [Object] else { throw HarnessFailure.malformed }
+            if let view = turn["itemsView"] {
+                switch view as? String {
+                case "notLoaded" where items.isEmpty: return
+                case "full", "summary": break
+                default: throw HarnessFailure.malformed
+                }
+            }
+            var summary = Answer()
+            for item in items { try summary.record(item) }
+            guard let lastID, summary.lastID == lastID,
+                  summary.messages.allSatisfy({ messages[$0.key] == $0.value }) else {
+                throw HarnessFailure.rejected
+            }
         }
     }
 
@@ -146,12 +167,8 @@ final class CodexTurn {
         default:
             guard awaiting == 4, turn != nil else { throw HarnessFailure.missingEnd }
             try identify(params, status: "completed")
-            if let raw = (params["turn"] as? Object)?["items"] {
-                guard let items = raw as? [Object] else { throw HarnessFailure.malformed }
-                var summary = Answer()
-                for item in items { try summary.record(item) }
-                guard answer.agrees(with: summary) else { throw HarnessFailure.rejected }
-            }
+            guard let snapshot = params["turn"] as? Object else { throw HarnessFailure.malformed }
+            try answer.confirm(snapshot)
             ended = true
             try pipe.fileHandleForWriting.close()
         }

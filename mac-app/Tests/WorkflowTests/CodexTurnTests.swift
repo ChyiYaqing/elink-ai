@@ -101,6 +101,7 @@ final class CodexTurnTests: XCTestCase {
             let answer = CodexFixture.answer
             let end = CodexFixture.end
             let progress = answer.replacingOccurrences(of: "final_answer", with: "commentary")
+                .replacingOccurrences(of: #""id":"m""#, with: #""id":"progress""#)
             let result = try run([progress, answer, end])
             XCTAssertEqual(result.text, "OK")
             XCTAssertEqual(result.model, "demo")
@@ -116,7 +117,27 @@ final class CodexTurnTests: XCTestCase {
             let otherText = mismatch.replacingOccurrences(of: #""phase":"final_answer""#, with: #""phase":null"#)
             let matching = otherText.replacingOccurrences(of: "different", with: "OK")
             XCTAssertEqual(try run([implicit, matching]).text, "OK")
+            func snapshot(_ view: String, _ items: String) -> String {
+                end.replacingOccurrences(of: #""error":null"#, with: #""itemsView":"\#(view)","items":[\#(items)]"#)
+            }
+            let final = #"{"type":"agentMessage","id":"m","phase":"final_answer","text":"OK"}"#
+            let excluded = final.replacingOccurrences(of: "final_answer", with: "commentary")
+            let partial = excluded.replacingOccurrences(of: "commentary", with: "partial_answer")
+            let hidden = snapshot("notLoaded", "")
+            XCTAssertEqual(try run([implicit, hidden]).text, "OK")
+            XCTAssertEqual(try run([progress, implicit, snapshot("summary", final)]).text, "OK")
+            let note = excluded.replacingOccurrences(of: #""id":"m""#, with: #""id":"progress""#)
+            XCTAssertEqual(try run([progress, answer, snapshot("full", note + "," + final)]).text, "OK")
+            for view in ["summary", "full"] {
+                for items in ["", excluded, partial, excluded + "," + final,
+                              excluded.replacingOccurrences(of: "OK", with: "REJECT")] {
+                    XCTAssertThrowsError(try run([implicit, snapshot(view, items)]), "\(view) · \(items)")
+                }
+            }
             for rows in [[answer], [progress, end], [answer, answer, end], [answer, mismatch],
+                         [progress.replacingOccurrences(of: "progress", with: "m"), answer, end],
+                         [implicit, matching.replacingOccurrences(of: "null", with: #""commentary""#)],
+                         [implicit, snapshot("notLoaded", final)], [implicit, snapshot("unknown", final)],
                          [conflicting, unphased, end], [conflicting, implicit, end], [conflicting, answer, end],
                          [implicit, matching.replacingOccurrences(of: #""id":"m""#, with: #""id":"other""#)],
                          [implicit, otherText], [unphased, otherText], [answer, otherText],
