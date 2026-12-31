@@ -208,12 +208,9 @@ actor WorkflowEngine {
                 }
             }
         }
-        // 等待人工授权时让出执行槽。授权通过后重新取得一个槽才继续原调用。
-        for id in Array(grants.keys) where active.count - grants.count < capacity {
-            if records[id]?.view.phase.running == true { grants.removeValue(forKey: id)?.1.resume() }
-        }
+        // 授权等待期间让出槽位。获准后与其他可执行的卡片按相同规则排队。
         let queue = records.values.map(\.view).filter { run in
-            guard active[run.id] == nil else { return false }
+            if active[run.id] != nil { return grants[run.id] != nil && run.phase.running }
             if run.phase == .delivering { return true }
             return run.phase == .queued && run.card.dependsOn.allSatisfy {
                 guard let previous = records[$0]?.view else { return false }
@@ -225,6 +222,10 @@ actor WorkflowEngine {
         }
         for run in queue where active.count - grants.count < capacity {
             let id = run.id
+            if let grant = grants.removeValue(forKey: id) {
+                grant.1.resume()
+                continue
+            }
             let delivery = run.phase == .delivering
             let deadline = records[id]?.deliveryDeadline ?? .distantPast
             if delivery {

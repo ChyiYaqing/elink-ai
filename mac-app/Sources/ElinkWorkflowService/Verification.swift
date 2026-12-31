@@ -135,7 +135,7 @@ struct HostVerifier {
     func verify(_ oid: String, plan: CheckPlan, changedFrom base: String? = nil) throws -> Evidence {
         try plan.validate()
         var changed: [String] = []
-        if let base, plan.checks.contains(where: { $0.tool == .unittest }) {
+        if let base, plan.checks.contains(where: { $0.tool != .swiftTest }) {
             changed = try workspace.git(["diff", "--name-only", "--no-renames", "--diff-filter=AM", "-z", base, oid])
                 .split(separator: "\0").map(String.init)
         }
@@ -151,9 +151,22 @@ struct HostVerifier {
         return result
     }
 
+    struct PythonManifest: Decodable {
+        let sources: [String]
+        let passedSubtests: Int
+        let candidateErrors: [String: String]
+    }
+
     private static let pythonCollector = """
         import inspect, json, os, sys
         root, manifest = sys.argv.pop(1), sys.argv.pop(1)
+        changed = {os.path.realpath(path) for path in json.load(sys.stdin)}
+        def candidate_error(kind, frame):
+            while frame and frame.tb_next:
+                frame = frame.tb_next
+            return (frame and kind in (ValueError, TypeError, IndexError, KeyError, ZeroDivisionError)
+                    and os.path.realpath(frame.tb_frame.f_code.co_filename) in changed)
+
         sources = set()
         def record(obj):
             path = inspect.getsourcefile(inspect.unwrap(obj))
@@ -161,9 +174,9 @@ struct HostVerifier {
                 raise RuntimeError("unknown test source")
             sources.add(os.path.relpath(os.path.realpath(path), root))
 
-        def finish(status):
+        def finish(status, passed_subtests=0, errors=None):
             with open(manifest, "x", encoding="utf-8") as file:
-                json.dump(sorted(sources), file)
+                json.dump(dict(sources=sorted(sources), passedSubtests=passed_subtests, candidateErrors=errors or {}), file)
             sys.exit(status)
 
         """
@@ -180,7 +193,7 @@ struct HostVerifier {
         let binary: String
         let args: [String]
         var env = Sandbox.environment(home: home)
-        var input = Data()
+        let input = check.tool == .swiftTest ? Data() : try encoded(changed.map { tree.appendingPathComponent($0).path })
         switch check.tool {
         case .unittest:
             let generated = check.selector == "test_elink_goal" ? regression : nil
@@ -189,11 +202,9 @@ struct HostVerifier {
                                                options: .withoutOverwriting)
             }
             binary = try developerTool("python3")
-            input = try encoded(changed.map { tree.appendingPathComponent($0).path })
             // 按父用例统计 subTest。仅将明确起源于本次改动的计算异常视作候选失败。
             args = ["-I", "-B", "-c", Self.pythonCollector + """
                 import importlib.util, unittest
-                changed = {os.path.realpath(path) for path in json.load(sys.stdin)}
                 class Result(unittest.TextTestResult):
                     def startTest(self, test):
                         record(type(test))
@@ -214,10 +225,7 @@ struct HostVerifier {
 
                     def addError(self, test, err):
                         kind, _, frame = err
-                        while frame and frame.tb_next:
-                            frame = frame.tb_next
-                        if (frame and kind in (ValueError, TypeError, IndexError, KeyError, ZeroDivisionError)
-                                and os.path.realpath(frame.tb_frame.f_code.co_filename) in changed):
+                        if candidate_error(kind, frame):
                             self.addFailure(test, err)
                         else:
                             super().addError(test, err)
@@ -238,14 +246,43 @@ struct HostVerifier {
             args = ["-I", "-B", "-c", Self.pythonCollector + """
                 import pytest
                 class Sources:
+                    passed_subtests = 0
+                    candidate_errors = {}
+
+                    @pytest.hookimpl(tryfirst=True)
+                    def pytest_load_initial_conftests(self, early_config):
+                        paths = early_config.getini("pythonpath")
+                        if not paths:
+                            paths = [early_config.rootpath / p for p in (".", "src", "elink-agent/src")]
+                            sys.path[:0] = [str(p) for p in paths if p.is_dir()]
+                        if any(os.path.commonpath([root, os.path.realpath(p)]) != root for p in paths):
+                            raise pytest.UsageError("pythonpath outside worktree")
+
                     def pytest_collection_finish(self, session):
                         for item in session.items:
                             record(item.obj)
                             if item.cls is not None:
                                 record(item.cls)
-                finish(pytest.main(sys.argv[1:], plugins=[Sources()]))
+
+                    def pytest_runtest_logreport(self, report):
+                        if report.passed and isinstance(report, getattr(pytest, "SubtestReport", ())):
+                            self.passed_subtests += 1
+
+                    @pytest.hookimpl(hookwrapper=True)
+                    def pytest_runtest_makereport(self, item, call):
+                        report = (yield).get_result()
+                        error = call.excinfo
+                        if (call.when == "call" and report.failed and error is not None
+                                and candidate_error(error.type, error.value.__traceback__)):
+                            path, case = report.nodeid.split("::", 1)
+                            name = path.removesuffix(".py").replace("/", ".") + "." + case.replace("::", ".")
+                            self.candidate_errors[name] = error.type.__name__
+
+                collector = Sources()
+                status = pytest.main(sys.argv[1:], plugins=[collector])
+                finish(status, collector.passed_subtests, collector.candidate_errors)
                 """, tree.physicalPath, manifest.path, "-p", "no:cacheprovider", "-o", "addopts=",
-                    "-o", "pythonpath=. src elink-agent/src", "-o", "console_output_style=classic",
+                    "-o", "console_output_style=classic",
                     "-v", "--color=no", "--junitxml", report.path, check.selector]
         case .swiftTest:
             binary = try developerTool("swift")
@@ -258,10 +295,12 @@ struct HostVerifier {
         let prefix = Sandbox.arguments(worktree: tree, home: home, binary: binary, role: nil)
         let output = try workspace.execution.run(Sandbox.path, prefix + args, in: directory,
                                                  environment: env, input: input, timeout: 600)
-        var evidence = try Self.evidence(for: check, output: output, report: report, directory: directory, isBaseline: isBaseline)
+        let collected = check.tool == .swiftTest ? nil
+            : try? JSONDecoder().decode(PythonManifest.self, from: Self.read(manifest))
+        var evidence = try Self.evidence(for: check, output: output, report: report, directory: directory,
+                                         isBaseline: isBaseline, collected: collected)
         if check.tool != .swiftTest {
-            guard let files = try? JSONDecoder().decode([String].self, from: Self.read(manifest)),
-                  !files.isEmpty, files.allSatisfy(GitWorkspace.allowedPath) else {
+            guard let files = collected?.sources, !files.isEmpty, files.allSatisfy(GitWorkspace.allowedPath) else {
                 throw WorkflowError("无法核对工作树中的 Python 测试源文件")
             }
             evidence.pythonSources = Set(files + (evidence.pythonSources ?? [])).sorted()
@@ -270,7 +309,7 @@ struct HostVerifier {
     }
 
     static func evidence(for check: CheckPlan.Check, output: Execution.Output, report: URL,
-                         directory: URL? = nil, isBaseline: Bool = true) throws -> Evidence {
+                         directory: URL? = nil, isBaseline: Bool = true, collected: PythonManifest? = nil) throws -> Evidence {
         if check.tool == .pytest, output.diagnostic.contains("No module named 'pytest'") {
             throw WorkflowError("宿主 Python 缺少 pytest，无法执行验收")
         }
@@ -279,16 +318,25 @@ struct HostVerifier {
         case .unittest:
             evidence = try unittest(String(decoding: read(report), as: UTF8.self))
         case .pytest:
-            evidence = try Report.parse(read(report), tool: .pytest)
+            evidence = try Report.parse(read(report), tool: .pytest, passedSubtests: collected?.passedSubtests ?? 0,
+                                        candidateErrors: isBaseline ? [:] : collected?.candidateErrors ?? [:])
             // pytest 控制台以执行目录为起点，JUnit classname 以项目 rootdir 为起点。
             var prefix = ""
+            var subproject = ""
             if let header = output.text.split(separator: "\n").first(where: { $0.hasPrefix("rootdir: /") }) {
                 let root = URL(fileURLWithPath: String(header.dropFirst("rootdir: ".count))).physicalPath
                 let cwd = directory?.physicalPath ?? URL(fileURLWithPath: root).appendingPathComponent(check.directory).standardizedFileURL.path
-                guard cwd == root || cwd.hasPrefix(root + "/") else { throw WorkflowError("pytest 测试根目录不符") }
-                if cwd != root { prefix = cwd.dropFirst(root.count + 1).replacingOccurrences(of: "/", with: ".") + "." }
+                if cwd.hasPrefix(root + "/") {
+                    let nested = String(cwd.dropFirst(root.count + 1))
+                    guard check.directory == nested || check.directory.hasSuffix("/" + nested) else {
+                        throw WorkflowError("pytest 测试根目录超出工作树")
+                    }
+                    prefix = nested.replacingOccurrences(of: "/", with: ".") + "."
+                } else if root.hasPrefix(cwd + "/") {
+                    subproject = String(root.dropFirst(cwd.count + 1)) + "/"
+                } else if cwd != root { throw WorkflowError("pytest 测试根目录不符") }
             }
-            let files = try confirm(evidence, in: output.text, tool: .pytest, prefix: prefix)
+            let files = try confirm(evidence, in: output.text, tool: .pytest, prefix: prefix, subproject: subproject)
             evidence.pythonSources = files.map { check.directory == "." ? $0 : check.directory + "/" + $0 }
         case .swiftTest:
             evidence = try Report.parse(read(report), tool: .swiftTest)
@@ -331,7 +379,7 @@ struct HostVerifier {
 
     // SwiftPM 的 XCTest XML 会把 XCTSkip 标作通过，抛出的环境异常也只记为 failure。
     private static func confirm(_ report: Evidence, in output: String, tool: CheckPlan.Check.Tool,
-                                testing: Evidence = Evidence(), prefix: String = "") throws -> [String] {
+                                testing: Evidence = Evidence(), prefix: String = "", subproject: String = "") throws -> [String] {
         var seen = Evidence()
         var swift = Evidence()
         var files: Set<String> = []
@@ -339,9 +387,11 @@ struct HostVerifier {
             if tool == .pytest {
                 guard let test = line.wholeMatch(of: #/(.+)\.py::(.+) (PASSED|FAILED)/#) else { continue }
                 let file = String(test.1) + ".py"
-                guard GitWorkspace.allowedPath(file) else { throw WorkflowError("pytest 测试路径无效") }
+                guard GitWorkspace.allowedPath(file), file.hasPrefix(subproject) else {
+                    throw WorkflowError("pytest 测试路径无效")
+                }
                 files.insert(file)
-                let name = prefix + test.1.replacingOccurrences(of: "/", with: ".") + "." +
+                let name = prefix + test.1.dropFirst(subproject.count).replacingOccurrences(of: "/", with: ".") + "." +
                     test.2.replacingOccurrences(of: "::", with: ".")
                 if test.3 == "PASSED" { seen.passed.append(name) } else { seen.failed.append(name) }
             } else {
@@ -404,22 +454,27 @@ private final class Report: NSObject, XMLParserDelegate {
     private var failures: Int?
     private var issues = 0
     private var multipleIssues = false
+    private var candidateErrors: [String: String] = [:]
     private var name: String?
     private var failure = false
     private let tool: CheckPlan.Check.Tool
 
     private init(_ tool: CheckPlan.Check.Tool) { self.tool = tool }
 
-    static func parse(_ data: Data, tool: CheckPlan.Check.Tool, multipleIssues: Bool = false) throws -> Evidence {
+    static func parse(_ data: Data, tool: CheckPlan.Check.Tool, multipleIssues: Bool = false,
+                      passedSubtests: Int = 0, candidateErrors: [String: String] = [:]) throws -> Evidence {
         let report = Report(tool)
         report.multipleIssues = multipleIssues
+        report.candidateErrors = candidateErrors
         let parser = XMLParser(data: data)
         parser.shouldResolveExternalEntities = false
         parser.delegate = report
         guard !data.contains(0), data.range(of: Data("<!DOCTYPE".utf8)) == nil,
               parser.parse(), parser.parserError == nil, report.stack.isEmpty,
               report.failures == report.issues,
-              report.tests == report.result.passed.count + report.result.failed.count else {
+              // pytest 9 将通过的子测试计入总数，但只为父用例生成 testcase。
+              let total = report.tests, total >= passedSubtests, passedSubtests >= 0,
+              total - passedSubtests == report.result.passed.count + report.result.failed.count else {
             throw WorkflowError("测试报告损坏、跳过用例或环境出错")
         }
         return report.result
@@ -450,7 +505,9 @@ private final class Report: NSObject, XMLParserDelegate {
                 ? message.hasPrefix("assert ") || message.contains("\nassert ")
                     || message.hasPrefix("AssertionError") || message.hasPrefix("Failed:")
                 : message == "failure" || message.hasPrefix("Expectation failed:")
-            guard (!failure || multipleIssues) && assertion else { parser.abortParsing(); return }
+            // 只把回溯落在改动文件中、用例和异常类型均与原始 XML 一致的计算错误归为候选回归。
+            let regression = name.flatMap { candidateErrors[$0] }.map { message == $0 || message.hasPrefix($0 + ":") }
+            guard (!failure || multipleIssues) && (assertion || regression == true) else { parser.abortParsing(); return }
             issues += 1
             failure = true
         default: parser.abortParsing(); return

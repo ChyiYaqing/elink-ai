@@ -39,6 +39,18 @@ struct WorkflowDraft: Equatable {
         return true
     }
 
+    mutating func startNew(runs: [WorkflowRun]) {
+        // 提交和回执查询可能都断线。已受理的原稿可以清空，后续编辑须保留。
+        if let accepted = runs.first(where: { $0.card.id == id }) {
+            if (try? card(installed: HarnessID.allCases, runs: runs)) == accepted.card {
+                self = WorkflowDraft()
+                return
+            }
+            authorizeModels = false
+        }
+        id = UUID()
+    }
+
     private func eligible(_ run: WorkflowRun) -> Bool {
         run.card.repository == repository && run.card.branch == branch.trimmingCharacters(in: .whitespacesAndNewlines)
             && !run.phase.dependencyUnavailable
@@ -230,7 +242,11 @@ struct WorkflowWorkspaceView: View {
                 Text(tr("任务", "Tasks")).font(.headline)
                 Text("\(client.runs.count)").monospacedDigit().foregroundStyle(theme.textSecondary)
                 Spacer(minLength: 0)
-                PillButton(title: tr("新建", "New"), icon: "plus", theme: theme) { selectedID = nil }
+                PillButton(title: tr("新建", "New"), icon: "plus", theme: theme) {
+                    draft.startNew(runs: client.runs)
+                    pendingSelection = nil
+                    selectedID = nil
+                }
             }
             .padding(.horizontal, 4)
             if client.runs.isEmpty {

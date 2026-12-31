@@ -26,6 +26,22 @@ struct DeliveryIntent: Codable {
     let kind: DeliveryKind
     let step: DeliveryStep
     let pull: Int?
+    var rejection: DeliveryRejection?
+
+    func confirmedNotApplied(_ status: DeliveryStatus) -> String? {
+        switch step {
+        case .fastForward: return status.includesCandidate ? nil : "本地快进未生效"
+        case .push:
+            guard status.source == nil, status.pull == nil else { return nil }
+        case .create:
+            guard status.source == binding.head.candidate, status.pull == nil else { return nil }
+        case .merge:
+            guard let current = status.pull, current.number == pull, current.head == binding.head.candidate,
+                  !current.merged else { return nil }
+        }
+        guard let rejection, status.target == binding.head.base else { return nil }
+        return "\(rejection.reason)，已核对「\(step.title)」未生效"
+    }
 
     func isFinal(_ status: DeliveryStatus) -> Bool {
         switch step {
@@ -78,11 +94,22 @@ extension WorkflowEngine {
         let git = GitWorkspace(root: store.root, run: run, execution: job)
         let binding = try await background {
             let value = try git.deliveryBinding(head, remote: remote)
-            guard value == item.binding, value.options.contains(kind),
-                  try git.resolve(git.prefix + "attempts/" + acceptance.attempt.uuidString) == head.candidate else {
-                throw WorkflowError("仓库规则或候选归档不允许此项操作")
+            guard try git.resolve(git.prefix + "attempts/" + acceptance.attempt.uuidString) == head.candidate else {
+                throw WorkflowError("候选归档已变化")
             }
             return value
+        }
+        guard binding == item.binding, binding.options.contains(kind) else {
+            _ = try current(id, job)
+            guard let original = item.binding, binding.sameLocalTarget(as: original), item.confirmedStep == nil else {
+                throw WorkflowError("仓库身份已变化或已有交付回执，请恢复原仓库配置")
+            }
+            // 旧授权只用于发现变化。刷新可选目标后终止本次操作，等待用户核对并重新确认。
+            try update(id) {
+                guard $0.view.revision == run.revision else { throw WorkflowError("交付状态已变化") }
+                $0.bind(binding, branch: git.deliveryBranch)
+            }
+            throw WorkflowError("仓库规则或 origin 已变化，已刷新交付选项，请继续后重新核对目标并确认")
         }
 
         let steps: [DeliveryStep]
@@ -99,7 +126,7 @@ extension WorkflowEngine {
                 try await changeBase(status.target, binding: binding, revision: revision, git: git, remote: destination)
                 return
             }
-            let intent = DeliveryIntent(binding: binding, kind: kind, step: step, pull: status.pull?.number)
+            var intent = DeliveryIntent(binding: binding, kind: kind, step: step, pull: status.pull?.number)
             switch step {
             case .fastForward:
                 try await background { try git.requireCleanCheckout(head.base) }
@@ -135,18 +162,35 @@ extension WorkflowEngine {
                 $0.note("待核对 · \(step.title) · \(head.candidate)")
             }
             revision += 1
-            // 即使写请求超时也只读回结果。没有正面回执时保留待核对标记，不能重放请求。
-            let receipt = try await background {
-                if let destination {
-                    try? destination.apply(step, head: head, pull: intent.pull)
-                    return try destination.status()
+            let receipt: DeliveryStatus
+            if let destination {
+                do {
+                    try await background { try destination.apply(step, head: head, pull: status.pull?.number) }
+                } catch let rejection as DeliveryRejection {
+                    // 先存拒绝回执。即使后续读取失败，重启后仍能只读核对。
+                    intent.rejection = rejection
+                    try update(id) {
+                        guard $0.view.revision == revision else { throw WorkflowError("交付状态已变化") }
+                        $0.intent = intent
+                        $0.note(rejection.reason + "，等待核对交付结果")
+                    }
+                    revision += 1
+                } catch {
+                    // 回执可能在写入后丢失。保留原意图，只能读取结果。
                 }
-                try? git.fastForward(head)
-                return try git.localReceipt(head)
+                receipt = try await background { try destination.status() }
+            } else {
+                receipt = try await background {
+                    try? git.fastForward(head)
+                    return try git.localReceipt(head)
+                }
             }
-            if step == .fastForward && !receipt.includesCandidate {
-                try update(id) { $0.intent = nil }
-                throw WorkflowError("目标分支未包含候选，请核对后重新确认")
+            if let reason = intent.confirmedNotApplied(receipt) {
+                try update(id) {
+                    guard $0.view.revision == revision else { throw WorkflowError("交付状态已变化") }
+                    $0.intent = nil
+                }
+                throw WorkflowError(reason + "，继续前须重新授权")
             }
             try intent.confirm(receipt)
             try finishDelivery(intent, status: receipt, revision: revision)
@@ -197,11 +241,11 @@ extension WorkflowEngine {
             guard let destination else { throw WorkflowError("无法连接已授权的远端仓库") }
             return try destination.status()
         }
-        if intent.step == .fastForward, !status.includesCandidate {
+        if let reason = intent.confirmedNotApplied(status) {
             try update(id) {
                 guard $0.view.revision == item.view.revision else { throw WorkflowError("运行已变化") }
                 $0.intent = nil
-                $0.note("已核对本地快进未生效，继续前须重新授权")
+                $0.note(reason + "，继续前须重新授权")
             }
             return
         }

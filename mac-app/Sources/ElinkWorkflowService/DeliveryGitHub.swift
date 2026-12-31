@@ -16,6 +16,11 @@ struct DeliveryStatus {
     var includesCandidate = false
 }
 
+/// 仅由已解析的远端拒绝回执构造。超时、进程故障和普通非零退出都不能排除写入已生效。
+struct DeliveryRejection: Error, Codable {
+    let reason: String
+}
+
 protocol DeliveryRemote {
     var repository: String { get }
     var supportsMerge: Bool { get }
@@ -108,13 +113,34 @@ struct GitHubDelivery: DeliveryRemote {
                     "-c", "protocol.https.allow=always", "-c", "http.followRedirects=false",
                     "-c", "credential.helper=", "-c", "credential.https://github.com.helper=!" + cli + " auth git-credential"] + arguments
         let out = try git.execution.run("/usr/bin/git", args, in: git.store, environment: environment)
+        if arguments.contains("--porcelain"), Self.rejectedPush(out, branch: branch, url: url) {
+            throw DeliveryRejection(reason: "远端拒绝推送分支")
+        }
         guard out.code == 0 else { throw WorkflowError("GitHub 分支访问失败，请检查账号与网络") }
         return out.text
     }
 
+    static func rejectedPush(_ out: Execution.Output, branch: String, url: String) -> Bool {
+        guard out.code != 0 else { return false }
+        // git push --porcelain 的 ! 也可能表示未收到回执，只采信明确拒绝本次目标引用的记录。
+        for line in out.text.split(whereSeparator: \.isNewline) {
+            let fields = line.split(separator: "\t")
+            if fields.count == 3, fields[0] == "!", fields[1].hasSuffix(":refs/heads/" + branch),
+               fields[2].hasPrefix("[remote rejected]") || fields[2].hasPrefix("[rejected]") { return true }
+        }
+        let prefix = "fatal: unable to access '\(url).git/': The requested URL returned error: "
+        return out.diagnostic.split(whereSeparator: \.isNewline).contains { $0 == prefix + "403" || $0 == prefix + "401" }
+    }
+
     private func api(_ endpoint: String, method: String = "GET", fields: [String] = []) throws -> Data {
-        let args = ["api", "--hostname", "github.com", "--method", method, "repos/" + repository + endpoint] + fields
+        var args = ["api", "--hostname", "github.com", "--method", method, "repos/" + repository + endpoint] + fields
+        if method != "GET" { args.append("--include") }
         let out = try git.execution.run(cli, args, in: git.root, environment: environment)
+        if out.code != 0, method != "GET",
+           let status = (out.text.isEmpty ? out.diagnostic : out.text).split(whereSeparator: \.isNewline).first,
+           let response = status.wholeMatch(of: #/HTTP(?:/[0-9]+(?:\.[0-9]+)?)? (400|401|403|404|405|409|422)(?: .*)?/#) {
+            throw DeliveryRejection(reason: "GitHub 拒绝请求（HTTP \(response.1)）")
+        }
         guard out.code == 0 else { throw WorkflowError("GitHub 请求失败，请确认仓库、Issue 及账号权限") }
         return out.data
     }
@@ -133,7 +159,7 @@ struct GitHubDelivery: DeliveryRemote {
             case "$remote_oid" in *[!0]*|'') exit 1 ;; esac
             """
             try git.withDeliveryHook("pre-push", script: hook) { hooks in
-                try transfer(["-c", "core.hooksPath=" + hooks.path, "push", "--no-follow-tags", "--no-recurse-submodules",
+                try transfer(["-c", "core.hooksPath=" + hooks.path, "push", "--porcelain", "--no-follow-tags", "--no-recurse-submodules",
                               url + ".git", head.candidate + ":refs/heads/" + branch])
             }
         case .create:

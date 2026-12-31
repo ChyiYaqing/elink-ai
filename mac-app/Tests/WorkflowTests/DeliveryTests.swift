@@ -158,6 +158,29 @@ final class DeliveryTests: XCTestCase {
         guard case .stopped = await engine.handle(.prepareStop(UUID(), upgrade: false)) else { return XCTFail() }
     }
 
+    func testSquashedDependencyRequiresTheExactArchivedTreeEvenWithoutTheOriginalCommit() async throws {
+        var ready = try Ready()
+        ready.record.view.phase = .delivered
+        ready.record.view.published = "https://github.com/fixture/demo/pull/17"
+        let f = ready.fixture
+        try Data("value = 1\n".utf8).write(to: f.repo.appendingPathComponent("task.py"))
+        try f.git(["commit", "-qam", "squashed change"])
+        XCTAssertThrowsError(try f.git(["cat-file", "-e", ready.head.candidate]))
+        let engine = try ready.engine()
+        var card = f.card
+        card.dependsOn = [ready.head.runID]
+        let id = try await engine.accept(UUID(), .enqueue(card))
+        for _ in 0..<500 {
+            let phase = await engine.records[id]?.view.phase
+            if phase == .waitingPermission || phase == .blocked { break }
+            try await Task.sleep(nanoseconds: 20_000_000)
+        }
+        let run = await engine.records[id]?.view
+        XCTAssertEqual(run?.phase, .waitingPermission, run?.detail ?? "")
+        XCTAssertEqual(run?.base, try f.git(["rev-parse", "HEAD"]))
+        await engine.terminate()
+    }
+
     func testInterruptedFastForwardRecognizesALaterDescendantWithoutWriting() async throws {
         var ready = try Ready()
         ready.record.intent = DeliveryIntent(binding: try XCTUnwrap(ready.record.binding), kind: .fastForward,
@@ -234,6 +257,25 @@ final class DeliveryTests: XCTestCase {
         XCTAssertEqual(try ready.git.deliveryBinding(ready.head, remote: remote), ready.record.binding)
         remote.repository = "other/demo"
         XCTAssertNotEqual(try ready.git.deliveryBinding(ready.head, remote: remote), ready.record.binding)
+    }
+
+    func testAddingOriginRefreshesLocalChoicesOnlyAfterReconfirmation() async throws {
+        var ready = try Ready()
+        let engine = try ready.engine()
+        try ready.fixture.git(["remote", "add", "origin", "https://github.com/fixture/demo.git"])
+        guard try ready.git.github() != nil else { throw XCTSkip("需要本机已安装 gh，不使用账号或网络") }
+        let first = try await ready.deliver(engine)
+        XCTAssertEqual(first.phase, .blocked)
+        XCTAssertEqual(try ready.fixture.git(["rev-parse", "HEAD"]), ready.head.base)
+        _ = try await engine.accept(UUID(), .control(id: first.id, revision: first.revision, action: .resume))
+        let refreshed = await engine.records[first.id]
+        ready.record = try XCTUnwrap(refreshed)
+        XCTAssertEqual(ready.record.view.phase, .ready)
+        XCTAssertEqual(ready.record.binding?.github, "fixture/demo")
+        XCTAssertTrue(ready.record.view.destination?.contains("fixture/demo") == true)
+        let final = try await ready.deliver(engine)
+        XCTAssertEqual(final.phase, .delivered, final.detail)
+        XCTAssertEqual(try ready.fixture.git(["rev-parse", "HEAD"]), ready.head.candidate)
     }
 
     func testOnlyConfirmedFastForwardChangesTheCheckedOutBranch() async throws {
@@ -339,6 +381,7 @@ private final class TestRemote: DeliveryRemote {
     var lostResponse: DeliveryStep?
     var hideReceipt = false
     var removeAfterPush = false
+    var beforeApply: ((DeliveryStep, VerifiedHead, Int?) throws -> Void)?
 
     func fetch(_ oid: String) throws { throw WorkflowError("未提供远端对象") }
     func status() throws -> DeliveryStatus {
@@ -349,6 +392,7 @@ private final class TestRemote: DeliveryRemote {
 
     func apply(_ step: DeliveryStep, head: VerifiedHead, pull: Int?) throws {
         requests.append(step)
+        try beforeApply?(step, head, pull)
         switch step {
         case .push: state.source = head.candidate
         case .create, .merge:
@@ -387,6 +431,84 @@ private extension WorkflowEngine {
 }
 
 extension DeliveryTests {
+    func testRejectedPushRequiresAnExplicitRefusalAndFreshAuthorization() async throws {
+        let remote = TestRemote()
+        let ready = try Ready(remote: remote)
+        let target = ready.git.deliveryBranch
+        let url = "https://github.com/" + remote.repository
+        func refused(_ result: String, branch: String, diagnostic: String = "") -> Bool {
+            let line = "To \(url).git\n!\t\(ready.head.candidate):refs/heads/\(branch)\t\(result)\nDone\n"
+            let output = Execution.Output(code: 1, data: Data(line.utf8), diagnostic: diagnostic)
+            return GitHubDelivery.rejectedPush(output, branch: target, url: url)
+        }
+        XCTAssertTrue(refused("[remote rejected] (pre-receive hook declined)", branch: target))
+        XCTAssertFalse(refused("[remote rejected] (pre-receive hook declined)", branch: "other"))
+        XCTAssertFalse(refused("[remote failure] (remote failed to report status)", branch: target))
+        XCTAssertFalse(refused("connection lost", branch: target, diagnostic: "remote: HTTP 403"))
+        XCTAssertTrue(refused("denied", branch: target,
+                              diagnostic: "fatal: unable to access '\(url).git/': The requested URL returned error: 403"))
+        remote.beforeApply = { step, _, _ in
+            if step == .push { throw DeliveryRejection(reason: "拒绝推送") }
+        }
+        do {
+            let engine = try ready.engine(capacity: 0)
+            try await engine.dispatch(ready.head, kind: .pullRequest, remote: remote)
+            XCTFail("被拒绝的推送不能当成成功")
+        } catch is WorkflowError {}
+        let engine = try WorkflowEngine(root: ready.root, harness: RefuseHarness(), capacity: 0)
+        let id = ready.head.runID
+        let blocked = await engine.records[id]
+        XCTAssertEqual(blocked?.uncertainDelivery, false)
+        XCTAssertNil(blocked?.confirmedStep)
+        _ = try await engine.accept(UUID(), .control(id: id, revision: try XCTUnwrap(blocked?.view.revision), action: .resume))
+        XCTAssertEqual(remote.requests, [.push])
+        remote.beforeApply = nil
+        try await engine.dispatch(ready.head, kind: .pullRequest, remote: remote)
+        XCTAssertEqual(remote.requests, [.push, .push, .create])
+        let delivered = await engine.records[id]?.view
+        XCTAssertEqual(delivered?.phase, .delivered)
+    }
+
+    func testRejectedPRCanBeSettledEvenAfterRestartButUnknownResponsesStayLocked() async throws {
+        for (response, rejected) in [("HTTP/2.0 403 Forbidden", true), ("HTTP/1.1 422 Unprocessable Entity", true),
+                                     ("HTTP/2.0 503 Unavailable", false), ("timeout after POST", false)] {
+            let remote = TestRemote()
+            let ready = try Ready(remote: remote)
+            let cli = ready.git.root.appendingPathComponent("gh-refusal")
+            try Data("#!/bin/sh\n[ \"$5\" = POST ] || exit 11\necho '\(response)'\nexit 1\n".utf8).write(to: cli)
+            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: cli.path)
+            let api = GitHubDelivery(git: ready.git, repository: remote.repository, cli: cli.path,
+                                     reviewer: nil, summary: "synthetic")
+            remote.beforeApply = { step, head, pull in
+                if step == .create { try api.apply(step, head: head, pull: pull) }
+            }
+            remote.lostResponse = .create
+            remote.hideReceipt = true
+            do {
+                let engine = try ready.engine(capacity: 0)
+                try await engine.dispatch(ready.head, kind: .pullRequest, remote: remote)
+                XCTFail("未读到创建结果")
+            } catch is WorkflowError {}
+            let engine = try WorkflowEngine(root: ready.root, harness: RefuseHarness(), capacity: 0)
+            let id = ready.head.runID
+            let pending = await engine.records[id]
+            XCTAssertEqual(pending?.uncertainDelivery, true)
+            remote.hideReceipt = false
+            do {
+                try await engine.reconcileDelivery(id, remote: remote)
+                XCTAssertTrue(rejected)
+            } catch { XCTAssertFalse(rejected, response) }
+            let settled = await engine.records[id]
+            XCTAssertEqual(settled?.uncertainDelivery, !rejected, response)
+            XCTAssertEqual(settled?.confirmedStep, .push)
+            let cancel = WorkflowCommand.control(id: id, revision: try XCTUnwrap(settled?.view.revision), action: .cancel)
+            if case .receipt = await engine.handle(.send(UUID(), cancel)) {
+                XCTAssertTrue(rejected)
+            } else { XCTAssertFalse(rejected) }
+            XCTAssertEqual(remote.requests, [.push, .create])
+        }
+    }
+
     func testConfirmedPushCannotBeReplayedAfterRestartEvenWhenRemoteBranchDisappears() async throws {
         let remote = TestRemote()
         remote.removeAfterPush = true

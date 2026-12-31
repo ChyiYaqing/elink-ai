@@ -31,14 +31,16 @@ extension WorkflowEngine {
     func execute(_ id: UUID, job: Execution) async throws {
         let start = try current(id, job)
         let card = start.view.card
-        let git = GitWorkspace(root: store.root, run: start.view, execution: job)
+        let root = store.root
+        let git = GitWorkspace(root: root, run: start.view, execution: job)
         let previous = start.source
         let dependencies = card.dependsOn.compactMap { records[$0]?.view }.filter { $0.phase == .delivered }
         let base = try await background {
             let base = start.view.base.isEmpty ? try git.target() : start.view.base
             for dependency in dependencies {
-                guard let head = dependency.verified,
-                      try git.contains(head.candidate, in: base, imported: previous != nil) else {
+                let archive = GitWorkspace(root: root, run: dependency, execution: job)
+                guard let head = dependency.verified, head.runID == dependency.id, head.epoch == dependency.epoch,
+                      try git.includesChange(head.candidate, from: archive, in: base, imported: previous != nil) else {
                     throw WorkflowError("前置变更还未进入目标分支")
                 }
             }
@@ -60,14 +62,14 @@ extension WorkflowEngine {
 
         let verifier = HostVerifier(workspace: git)
         let plan: CheckPlan
-        if let frozen = start.plan {
+        // 旧版可能在预检之前就存下了计划。已有本版候选时必须复用原来的验收标准。
+        if let frozen = start.plan, start.view.attempts.contains(where: { $0.epoch == git.epoch }) {
             plan = frozen
         } else {
             let text = try await readOnly(card.planner, role: .plan, prompt: Prompt.plan(card), oid: base, git: git)
             plan = try Prompt.decode(CheckPlan.self, from: text)
             try plan.validate()
             try update(id) {
-                $0.plan = plan
                 $0.note("验收目标 · \(plan.criteria)\n" + plan.checks.map {
                     "\($0.tool.rawValue) · \($0.directory) · \($0.selector) · \($0.expected)"
                 }.joined(separator: "\n"))
@@ -76,10 +78,13 @@ extension WorkflowEngine {
 
         let baseline = try await background { try verifier.verify(base, plan: plan) }
         _ = try current(id, job)
-        try update(id) { $0.note("宿主基线 · \(baseline.description)") }
         let repeated = try await background { try verifier.verify(base, plan: plan) }
         guard repeated == baseline else { throw WorkflowError("基线结果不稳定，无法复现") }
         _ = try current(id, job)
+        try update(id) {
+            $0.plan = plan
+            $0.note("宿主基线 · \(baseline.description)")
+        }
         if baseline.failed.isEmpty {
             try update(id) {
                 $0.view.phase = .alreadySatisfied
@@ -369,9 +374,7 @@ extension WorkflowEngine {
             item.pendingBest = nil
             item.source = nil
             item.view.phase = .ready
-            item.binding = binding
-            item.view.deliveryOptions = binding.options
-            item.view.destination = binding.github.map { "github.com/\($0) · \(git.deliveryBranch)" }
+            item.bind(binding, branch: git.deliveryBranch)
             item.note("待交付 · \(head.candidate.prefix(12)) · \(acceptance.result.description)")
             if binding.options.isEmpty {
                 item.note("验收通过。仓库规则或远端配置未允许自动交付，请查看 Diff 和日志")

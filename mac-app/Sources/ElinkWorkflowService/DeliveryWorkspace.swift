@@ -11,6 +11,11 @@ struct DeliveryBinding: Codable, Equatable {
     let issue: Int?
     let github: String?
     let options: [DeliveryKind]
+
+    func sameLocalTarget(as other: DeliveryBinding) -> Bool {
+        head == other.head && repository == other.repository && device == other.device && directoryID == other.directoryID
+            && branch == other.branch && issue == other.issue
+    }
 }
 
 extension GitWorkspace {

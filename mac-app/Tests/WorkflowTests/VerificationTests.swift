@@ -3,6 +3,84 @@ import WorkflowProtocol
 @testable import ElinkWorkflowService
 
 final class VerificationTests: XCTestCase {
+    func testPytestUsesProjectImportsAndCountsPassingSubtests() throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let source = """
+        import unittest
+        from cart import price
+
+        class Cart(unittest.TestCase):
+            def test_price(self):
+                self.assertEqual(price(), 1)
+
+            def test_types(self):
+                for n in (1, 2):
+                    with self.subTest(n=n):
+                        self.assertIsInstance(price(), int)
+
+            def test_empty(self):
+                self.assertEqual(price(False), 0)
+        """
+        try Data("[pytest]\npythonpath = lib\n".utf8).write(to: f.repo.appendingPathComponent("pytest.ini"))
+        try Data(source.utf8).write(to: f.repo.directory("qa").appendingPathComponent("test_cart.py"))
+        try Data("def price(full=True): return 0\n".utf8).write(to: f.repo.directory("lib").appendingPathComponent("cart.py"))
+        try Data("def price(full=True): return int(full)\n".utf8).write(to: f.repo.directory("src").appendingPathComponent("cart.py"))
+        try f.git(["add", "."])
+        try f.git(["commit", "-qm", "declared import path and subtests"])
+        let card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["lib"],
+                                agents: f.card.agents, planner: f.card.planner, reviewer: f.card.reviewer)
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(card), execution: f.execution)
+        let base = try git.target()
+        try git.prepare(base: base)
+        let verifier = HostVerifier(workspace: git)
+        let plan = CheckPlan(criteria: "price", checks: [
+            .init(tool: .pytest, directory: ".", selector: "qa/test_cart.py", expected: "test_price")
+        ], regression: nil)
+        let red: Evidence
+        do { red = try verifier.verify(base, plan: plan) }
+        catch let error as WorkflowError where error.message.contains("缺少 pytest") { throw XCTSkip(error.message) }
+        XCTAssertEqual(red.failed, ["0/qa.test_cart.Cart.test_price"])
+        XCTAssertEqual(red.passed, ["0/qa.test_cart.Cart.test_empty", "0/qa.test_cart.Cart.test_types"])
+        func candidate(_ operation: String, changed: Bool = true) throws -> Evidence {
+            let oid = try git.withTree(base) { tree in
+                let code = "def price(full=True):\n    if full: return 1\n    \(operation)\n"
+                try Data(code.utf8).write(to: tree.appendingPathComponent("lib/cart.py"))
+                return try git.archive(tree, parent: base, id: UUID())
+            }
+            return try verifier.verify(oid, plan: plan, changedFrom: changed ? base : nil)
+        }
+        XCTAssertEqual(try candidate("return min([])").failed, ["0/qa.test_cart.Cart.test_empty"])
+        XCTAssertThrowsError(try candidate("return min([])", changed: false))
+        XCTAssertThrowsError(try candidate("raise FileNotFoundError()"))
+        XCTAssertThrowsError(try candidate("raise unittest.SkipTest()"))
+        XCTAssertTrue(try candidate("return 0").covers(red))
+    }
+
+    func testPytestSubprojectRootKeepsTheFullProtectedPath() throws {
+        let f = try Fixture()
+        let root = try f.repo.directory("backend")
+        let report = f.root.appendingPathComponent("cases.xml")
+        let check = CheckPlan.Check(tool: .pytest, directory: ".", selector: "backend/qa", expected: "test_price")
+        try Data("""
+        <testsuites><testsuite errors="0" failures="0" tests="1">
+        <testcase classname="qa.cart" name="test_price"/></testsuite></testsuites>
+        """.utf8).write(to: report)
+        func inspect(_ file: String, at dir: URL) throws -> Evidence {
+            let line = "rootdir: \(dir.path)\n\(file)::test_price PASSED"
+            let output = Execution.Output(code: 0, data: Data(line.utf8), diagnostic: "")
+            return try HostVerifier.evidence(for: check, output: output, report: report, directory: f.repo)
+        }
+        let result = try inspect("backend/qa/cart.py", at: root)
+        XCTAssertEqual(result.passed, ["qa.cart.test_price"])
+        XCTAssertEqual(result.pythonSources, ["backend/qa/cart.py"])
+        for path in ["backend.qa/cart.py", "backend2/qa/cart.py", "qa/cart.py", "backend/../qa/cart.py"] {
+            XCTAssertThrowsError(try inspect(path, at: root))
+        }
+        XCTAssertThrowsError(try inspect("qa/cart.py", at: f.root.directory("elsewhere")))
+        XCTAssertThrowsError(try inspect("qa/cart.py", at: f.root))
+    }
+
     func testImportedUnittestAndLoadTestsProtectTheDefiningModule() throws {
         let f = try Fixture()
         try f.requireSandbox()
@@ -262,6 +340,12 @@ final class VerificationTests: XCTestCase {
             try Data(invalid.utf8).write(to: report)
             XCTAssertThrowsError(try inspect(), invalid)
         }
+        let subtests = HostVerifier.PythonManifest(sources: ["test_goal.py"], passedSubtests: 2, candidateErrors: [:])
+        let success = Execution.Output(code: 0, data: Data("test_goal.py::Goal::test_value PASSED".utf8), diagnostic: "")
+        try Data(xml.replacingOccurrences(of: "tests=\"1\"", with: "tests=\"3\"").utf8).write(to: report)
+        XCTAssertThrowsError(try inspect())
+        XCTAssertEqual(try HostVerifier.evidence(for: check, output: success, report: report, collected: subtests).passed,
+                       ["test_goal.Goal.test_value"])
         let failed = xml.replacingOccurrences(of: "failures=\"0\"", with: "failures=\"1\"")
             .replacingOccurrences(of: "</testcase>", with: "<failure message=\"assert 0 == 1\"/></testcase>")
         try Data(failed.utf8).write(to: report)
@@ -269,6 +353,18 @@ final class VerificationTests: XCTestCase {
         XCTAssertEqual(try inspect(1, line).failed, ["test_goal.Goal.test_value"])
         try Data(failed.replacingOccurrences(of: "assert 0 == 1", with: "FileNotFoundError: missing").utf8).write(to: report)
         XCTAssertThrowsError(try inspect(1, line))
+        let output = Execution.Output(code: 1, data: Data(line.utf8), diagnostic: "")
+        func verifyFailure(_ name: String, baseline: Bool = false) throws -> Evidence {
+            let manifest = HostVerifier.PythonManifest(sources: ["test_goal.py"], passedSubtests: 0,
+                                                       candidateErrors: [name: "ValueError"])
+            return try HostVerifier.evidence(for: check, output: output, report: report, isBaseline: baseline,
+                                             collected: manifest)
+        }
+        XCTAssertThrowsError(try verifyFailure("test_goal.Goal.test_value"))
+        try Data(failed.replacingOccurrences(of: "assert 0 == 1", with: "ValueError: empty").utf8).write(to: report)
+        XCTAssertThrowsError(try verifyFailure("test_goal.Other.test_value"))
+        XCTAssertThrowsError(try verifyFailure("test_goal.Goal.test_value", baseline: true))
+        XCTAssertEqual(try verifyFailure("test_goal.Goal.test_value").failed, ["test_goal.Goal.test_value"])
         try Data(failed.utf8).write(to: report)
         try FileManager.default.moveItem(at: report, to: dir.appendingPathComponent("other.xml"))
         try FileManager.default.createSymbolicLink(atPath: report.path, withDestinationPath: "other.xml")

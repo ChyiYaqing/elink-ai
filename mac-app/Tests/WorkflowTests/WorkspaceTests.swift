@@ -194,13 +194,44 @@ final class WorkspaceTests: XCTestCase {
             .init(tool: .unittest, directory: "lib", selector: "tests.Goal", expected: "test_value"),
             .init(tool: .pytest, directory: "lib", selector: "qa/discount.py::Goal::test_value", expected: "test_value")
         ], regression: nil)
-        for file in files {
+        for file in files + ["lib/pytest.toml", "lib/.pytest.toml", "lib/.pytest.ini"] {
             let oid = try git.withTree(base) { tree in
-                let altered = Fixture.test.replacingOccurrences(of: "value, 1", with: "value, 0")
+                let altered = file.hasSuffix(".py")
+                    ? Fixture.test.replacingOccurrences(of: "value, 1", with: "value, 0")
+                    : "pythonpath = src\n"
                 try Data(altered.utf8).write(to: tree.appendingPathComponent(file))
                 return try git.archive(tree, parent: base, id: UUID())
             }
             XCTAssertThrowsError(try git.reviewDiff(base, oid, plan: plan, baseline: Evidence()))
+        }
+    }
+
+    func testIgnoredBuildFilesAreCheckedButDoNotCountTowardTheCandidateLimit() throws {
+        let f = try Fixture()
+        try Data("build/\n".utf8).write(to: f.repo.appendingPathComponent(".gitignore"))
+        try f.git(["add", ".gitignore"])
+        try f.git(["commit", "-qm", "ignore products"])
+        let card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["."],
+                                agents: f.card.agents, planner: f.card.planner, reviewer: f.card.reviewer)
+        let git = GitWorkspace(root: f.root, run: WorkflowRun(card), execution: f.execution)
+        let base = try git.target()
+        try git.prepare(base: base)
+        try git.withTree(base) { tree in
+            let build = try tree.directory("build")
+            for i in 0...200 { try Data("synthetic".utf8).write(to: build.appendingPathComponent("\(i).o")) }
+            try Data("value = 1\n".utf8).write(to: tree.appendingPathComponent("task.py"))
+            let oid = try git.archive(tree, parent: base, id: UUID())
+            XCTAssertEqual(try git.git(["diff", "--name-only", base, oid]), "task.py")
+        }
+        try git.withTree(base) { tree in
+            let link = try tree.directory("build").appendingPathComponent("alias")
+            try FileManager.default.createSymbolicLink(atPath: link.path, withDestinationPath: "../task.py")
+            XCTAssertThrowsError(try git.archive(tree, parent: base, id: UUID()))
+        }
+        try git.withTree(base) { tree in
+            for i in 0...200 { try Data().write(to: tree.appendingPathComponent("\(i).py")) }
+            XCTAssertThrowsError(try git.archive(tree, parent: base, id: UUID()))
+            XCTAssertEqual(try git.git(["diff", "--cached", "--name-only"], at: tree), "")
         }
     }
 

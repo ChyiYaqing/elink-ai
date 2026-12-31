@@ -5,6 +5,28 @@ import XCTest
 @testable import ElinkAIBridge
 
 final class WorkflowWorkspaceTests: XCTestCase {
+    func testNewTaskAfterLostReceiptsDoesNotReuseAnAcceptedCard() throws {
+        var sent = draft()
+        sent.authorizeModels = true
+        let first = WorkflowRun(try sent.card(installed: HarnessID.allCases))
+        // 原请求未收到回复时，直接重发仍用原卡片。同步已能看见该运行后，显式新建须换 ID。
+        XCTAssertEqual(try sent.card(installed: HarnessID.allCases, runs: [first]), first.card)
+        var next = sent
+        next.startNew(runs: [first])
+        XCTAssertNotEqual(next.id, first.card.id)
+        XCTAssertTrue(next.goal.isEmpty)
+        XCTAssertFalse(next.authorizeModels)
+        XCTAssertFalse(next.acknowledge(sent))
+        var edited = sent
+        edited.goal = "Task B"
+        edited.startNew(runs: [first])
+        let second = try edited.card(installed: HarnessID.allCases, runs: [first])
+        XCTAssertEqual(second.goal, "Task B")
+        XCTAssertNotEqual(second.id, first.card.id)
+        XCTAssertFalse(second.authorizeModels)
+        XCTAssertFalse(edited.acknowledge(sent))
+    }
+
     func testSubmissionReceiptCannotClearANewerEditOrReuseItsID() {
         let sent = draft()
         var edited = sent

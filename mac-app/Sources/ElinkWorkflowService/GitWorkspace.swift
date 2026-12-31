@@ -177,18 +177,17 @@ struct GitWorkspace {
         let ref = prefix + "attempts/" + id.uuidString
         if let existing = try resolve(ref) { return existing }
         guard try git(["rev-parse", "HEAD"], at: tree) == parent else { throw WorkflowError("工作树父版本已变化") }
-        // 在 git add 之前检查未跟踪文件（含被忽略的文件），避免先将越界内容写入对象库。
-        let files = try git(["ls-files", "-z", "--modified", "--others"], at: tree).split(separator: "\0")
+        // 暂存前只对实际候选计数，但仍流式核对忽略产物，禁止越界内容进入对象库。
+        let entries = ["ls-files", "-z", "--modified", "--others"]
+        let files = try git(entries + ["--exclude-standard"], at: tree).split(separator: "\0")
         guard files.count <= 200 else { throw WorkflowError("候选超过文件数限制，已隔离现场") }
-        for file in files {
+        let unsafe = try containsRecord(entries, at: tree) { file in
+            guard Self.allowed(String(file), under: card.paths), !file.contains("\u{FFFD}") else { return true }
             var info = stat()
             let exists = lstat(tree.appendingPathComponent(String(file)).path, &info) == 0
-            let valid = exists ? (info.st_mode & S_IFMT) == S_IFREG && info.st_nlink == 1 : errno == ENOENT
-            guard Self.allowed(String(file), under: card.paths), !file.contains("\u{FFFD}"),
-                  valid else {
-                throw WorkflowError("候选有越界路径、链接或特殊文件，已隔离现场")
-            }
+            return exists ? (info.st_mode & S_IFMT) != S_IFREG || info.st_nlink != 1 : errno != ENOENT
         }
+        guard !unsafe else { throw WorkflowError("候选有越界路径、链接或特殊文件，已隔离现场") }
         try git(["add", "--all", "--", "."], at: tree)
         // --raw -z 配合 --no-renames 每项只含一组模式与一个路径，不随整个索引的大小增长。
         let changes = try git(["diff", "--cached", "--no-renames", "--raw", "-z", parent], at: tree)
@@ -236,7 +235,8 @@ struct GitWorkspace {
             let name = parts.last ?? ""
             let test = parts.contains("tests") || parts.contains("test") || name.hasPrefix("test_")
                 || name.hasSuffix("tests.swift") || name.hasSuffix("_test.py")
-            let entry = ["package.swift", "package.resolved", "pyproject.toml", "pytest.ini", "conftest.py",
+            let entry = ["package.swift", "package.resolved", "pyproject.toml", "pytest.ini", ".pytest.ini",
+                         "pytest.toml", ".pytest.toml", "conftest.py",
                          "setup.cfg", "tox.ini", "sitecustomize.py", "usercustomize.py", "agents.md",
                          ".gitattributes", ".gitignore", "claude.md", "gemini.md"]
             if plan.protects(String(path)) || pythonSources.contains(path.lowercased()) || entry.contains(String(name))
@@ -267,5 +267,14 @@ struct GitWorkspace {
 
     func contains(_ oid: String, in target: String, imported: Bool = false) throws -> Bool {
         try invoke(["merge-base", "--is-ancestor", oid, target], at: imported ? store : source).code == 0
+    }
+
+    func includesChange(_ oid: String, from archive: GitWorkspace, in target: String, imported: Bool) throws -> Bool {
+        guard Self.isOID(oid), Self.isOID(target) else { return false }
+        if try contains(oid, in: target, imported: imported) { return true }
+        // squash 后原提交可能只存在前置任务的私有库。只接受完全相同的树，不推断部分补丁。
+        guard try archive.resolve(archive.prefix + "best") == oid,
+              let tree = try archive.resolve(oid + "^{tree}") else { return false }
+        return try git(["rev-parse", "--verify", target + "^{tree}"], at: imported ? store : source) == tree
     }
 }

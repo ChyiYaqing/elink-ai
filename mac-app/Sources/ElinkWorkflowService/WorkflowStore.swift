@@ -62,6 +62,12 @@ struct Record: Codable {
     }
     var uncertainDelivery: Bool { intent != nil }
 
+    mutating func bind(_ target: DeliveryBinding, branch: String) {
+        binding = target
+        view.deliveryOptions = target.options
+        view.destination = target.github.map { "github.com/\($0) · \(branch)" }
+    }
+
     mutating func note(_ text: String) {
         view.detail = String(text.prefix(700))
         log.append("\(ISO8601DateFormatter().string(from: Date()))  [\(view.epoch).\(view.round)]  \(text.prefix(4096))")

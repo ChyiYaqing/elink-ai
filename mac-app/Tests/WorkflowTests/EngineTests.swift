@@ -4,6 +4,59 @@ import WorkflowProtocol
 @testable import ElinkWorkflowService
 
 final class EngineTests: XCTestCase {
+    func testResumeReplansAfterAZeroHitBaseline() async throws {
+        let f = try Fixture()
+        try f.requireSandbox()
+        let harness = FakeHarness()
+        harness.scenario = .wrongFirstPlan
+        var card = WorkflowCard(repository: f.repo.path, branch: "main", goal: f.card.goal, paths: ["task.py"],
+                                agents: [Seat(.codex)], planner: f.card.planner, reviewer: f.card.reviewer)
+        card.authorizeModels = true
+        let engine = try WorkflowEngine(root: f.root.appendingPathComponent("service"), harness: harness)
+        let id = try await engine.accept(UUID(), .enqueue(card))
+        let blocked = try await waitFor(id, engine, until: [.blocked, .ready])
+        XCTAssertEqual(blocked.phase, .blocked)
+        XCTAssertEqual(blocked.round, 0)
+        let plan = await engine.records[id]?.plan
+        XCTAssertNil(plan)
+        _ = try await engine.accept(UUID(), .control(id: id, revision: blocked.revision, action: .resume))
+        let ready = try await waitFor(id, engine, until: [.blocked, .ready])
+        XCTAssertEqual(ready.phase, .ready, ready.detail)
+        XCTAssertEqual(harness.events, [.plan, .plan, .implement, .review, .review])
+    }
+
+    func testApprovedCallsCompeteForSlotsByPriorityThenAge() async throws {
+        let f = try Fixture()
+        let harness = FakeHarness()
+        harness.scenario = .holdPlanning
+        let engine = try WorkflowEngine(root: f.root.appendingPathComponent("service"), harness: harness, capacity: 1)
+        var waiting: [WorkflowRun] = []
+        for priority in [0, 0, 9, 9, 4] {
+            var card = f.card
+            card.priority = priority
+            let id = try await engine.accept(UUID(), .enqueue(card))
+            waiting.append(try await waitFor(id, engine, until: [.waitingPermission]))
+        }
+        for run in waiting {
+            let request = try XCTUnwrap(run.permission)
+            let approve = WorkflowAction.decidePermission(id: request.id, digest: request.digest, decision: .allowOnce)
+            _ = try await engine.accept(UUID(), .control(id: run.id, revision: run.revision, action: approve))
+        }
+        // 第一个授权已占住唯一的槽。释放后两个同优先级的任务应按创建顺序启动。
+        for index in [0, 2, 3, 4, 1] {
+            var started: WorkflowRun?
+            for _ in 0..<300 {
+                started = await engine.records.values.map(\.view).first { $0.calls == 1 && $0.phase.running }
+                if started != nil { break }
+                try await Task.sleep(nanoseconds: 10_000_000)
+            }
+            let run = try XCTUnwrap(started)
+            XCTAssertEqual(run.id, waiting[index].id)
+            _ = try await engine.accept(UUID(), .control(id: run.id, revision: run.revision, action: .cancel))
+        }
+        await engine.terminate()
+    }
+
     func testCandidateThatRegressesAPassingCaseCanRetry() async throws {
         let f = try Fixture()
         try f.requireSandbox()
@@ -639,7 +692,7 @@ private final class SyntheticCLIs: HarnessRunner {
 }
 
 private final class FakeHarness: HarnessRunner {
-    enum Scenario { case race, unavailable, earlyStop, secondChoice, badEntry, twoCandidates }
+    enum Scenario { case race, unavailable, earlyStop, secondChoice, badEntry, twoCandidates, wrongFirstPlan, holdPlanning }
     var beforeReview: ((Int, Execution) throws -> Void)?
     var firstSource: String?
     var scenario = Scenario.race
@@ -654,7 +707,17 @@ private final class FakeHarness: HarnessRunner {
             return events.filter { $0 == .review }.count
         }
         switch role {
-        case .plan: return AgentResponse(text: String(decoding: try encoded(Fixture.plan), as: UTF8.self))
+        case .plan:
+            if scenario == .holdPlanning {
+                while true { try workspace.execution.check(); usleep(10_000) }
+            }
+            if scenario == .wrongFirstPlan && events.count == 1 {
+                let plan = CheckPlan(criteria: "value", checks: [
+                    .init(tool: .unittest, directory: ".", selector: "test_goal", expected: "test_missing")
+                ], regression: nil)
+                return AgentResponse(text: String(decoding: try encoded(plan), as: UTF8.self))
+            }
+            return AgentResponse(text: String(decoding: try encoded(Fixture.plan), as: UTF8.self))
         case .implement:
             if scenario == .unavailable { throw WorkflowError("模拟未登录") }
             if let firstSource, prompt.contains("Round 1.") {
