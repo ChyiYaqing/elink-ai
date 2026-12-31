@@ -1,6 +1,6 @@
 import SwiftUI
 
-/// 实时对话直接读取会话快照，模型请求与完整指标按需加载。
+/// 会话的状态、指标、对话和模型请求。对话已保存时由外面传入完整内容，否则直接读取会话快照。
 struct SessionDetailView: View {
     enum DetailTab: String, CaseIterable, Identifiable {
         case transcript, steps
@@ -25,6 +25,8 @@ struct SessionDetailView: View {
     let isVisible: Bool
     let showTerminal: (pid_t, @escaping (Bool) -> Void) -> Void
     let onBack: () -> Void
+    /// 已保存的完整对话，代替日志里最近的一段
+    let conversation: AnyView?
 
     @AppStorage(MascotProvider.claude.defaultsKey) private var claudeMascot = PixelPet.defaultOption(for: .claude).id
     @AppStorage(MascotProvider.codex.defaultsKey) private var codexMascot = PixelPet.defaultOption(for: .codex).id
@@ -43,6 +45,7 @@ struct SessionDetailView: View {
          loadInspection: @escaping (AgentSession, @escaping (SessionInspection) -> Void) -> Void,
          layout: WorkspaceLayoutStyle = .compact, isVisible: Bool = true,
          showTerminal: @escaping (pid_t, @escaping (Bool) -> Void) -> Void = SessionTerminal.show,
+         conversation: AnyView? = nil,
          onBack: @escaping () -> Void) {
         self.session = session
         self.theme = theme
@@ -51,7 +54,8 @@ struct SessionDetailView: View {
         self.isVisible = isVisible
         self.showTerminal = showTerminal
         self.onBack = onBack
-        _tab = State(initialValue: Self.defaultTab(for: session))
+        self.conversation = conversation
+        _tab = State(initialValue: conversation == nil ? Self.defaultTab(for: session) : .transcript)
     }
 
     private var pet: [String] {
@@ -79,7 +83,7 @@ struct SessionDetailView: View {
                 contextBar
             }
             if session.isRemote {
-                Label(tr("最近对话", "Recent transcript") + " · " + session.deviceLabel, systemImage: "desktopcomputer")
+                Label((conversation == nil ? tr("最近对话", "Recent transcript") : tr("对话", "Conversation")) + " · " + session.deviceLabel, systemImage: "desktopcomputer")
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(theme.textSecondary)
                     .lineLimit(1)
@@ -88,7 +92,8 @@ struct SessionDetailView: View {
                 tabBar
             }
             switch tab {
-            case .transcript: transcriptList
+            case .transcript:
+                if let conversation { conversation } else { transcriptList }
             case .steps: stepList
             }
         }
@@ -100,18 +105,20 @@ struct SessionDetailView: View {
         .onChange(of: session.metrics) { _ in refresh(isVisible: isVisible) }
         .onChange(of: session.id) { _ in
             userSelectedTab = false
-            tab = Self.defaultTab(for: session)
+            tab = nextDefault
             onlyAnomalies = false
             expandedTools = []
             inspection = nil
             refresh(isVisible: isVisible)
         }
-        .onChange(of: Self.defaultTab(for: session)) { next in
+        .onChange(of: nextDefault) { next in
             if !userSelectedTab && tab == .steps && next == .transcript {
                 tab = .transcript
             }
         }
     }
+
+    private var nextDefault: DetailTab { conversation == nil ? Self.defaultTab(for: session) : .transcript }
 
     private var header: some View {
         VStack(alignment: .leading, spacing: 4) {
@@ -285,9 +292,9 @@ struct SessionDetailView: View {
             ForEach(DetailTab.allCases) { item in
                 let transcript = item == .transcript
                 let title = transcript
-                    ? (compact ? tr("对话", "Transcript") : tr("实时对话", "Live Transcript"))
+                    ? tr("对话", "Conversation")
                     : (compact ? tr("请求", "Requests") : tr("模型请求", "Model Requests"))
-                let count = transcript ? session.transcript.count : inspection?.steps.count ?? 0
+                let count = transcript ? (conversation == nil ? session.transcript.count : 0) : inspection?.steps.count ?? 0
                 pill(title, selected: tab == item, count: count, compact: compact) {
                     userSelectedTab = true
                     tab = item
@@ -455,49 +462,10 @@ struct SessionDetailView: View {
     }
 
     private func toolRow(_ entry: TranscriptEntry) -> some View {
-        let expanded = expandedTools.contains(entry.id)
-        return VStack(alignment: .leading, spacing: 8) {
-            if let detail = entry.detail {
-                Button {
-                    transcriptFollow.userToggledRow()
-                    expandedTools.formSymmetricDifference([entry.id])
-                } label: {
-                    toolSummary(entry, marker: expanded ? "▾ " : "▸ ")
-                }
-                .buttonStyle(.plain)
-                .accessibilityValue(expanded ? tr("已展开", "Expanded") : tr("已折叠", "Collapsed"))
-                if expanded {
-                    Text(detail)
-                        .foregroundStyle(theme.textSecondary)
-                        .textSelection(.enabled)
-                        .fixedSize(horizontal: false, vertical: true)
-                }
-            } else {
-                toolSummary(entry, marker: "")
-                    .textSelection(.enabled)
-            }
+        ToolCallRow(entry: entry, theme: theme, expanded: expandedTools.contains(entry.id)) {
+            transcriptFollow.userToggledRow()
+            expandedTools.formSymmetricDifference([entry.id])
         }
-        .font(.system(size: 11, design: .monospaced))
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 4)
-        .background(theme.glassBackground, in: RoundedRectangle(cornerRadius: 6))
-    }
-
-    private func toolSummary(_ entry: TranscriptEntry, marker: String) -> some View {
-        HStack(alignment: .firstTextBaseline, spacing: 8) {
-            Text(marker + entry.title)
-                .fontWeight(.semibold)
-                .foregroundStyle(theme.textSecondary)
-                .lineLimit(1)
-                .layoutPriority(1)
-            Text(entry.text)
-                .foregroundStyle(theme.textTertiary)
-                .lineLimit(2)
-                .truncationMode(.middle)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .contentShape(Rectangle())
     }
 
     @ViewBuilder

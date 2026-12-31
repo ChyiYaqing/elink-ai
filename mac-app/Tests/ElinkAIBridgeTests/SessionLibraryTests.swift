@@ -166,7 +166,7 @@ final class SessionLibraryTests: XCTestCase {
     }
 
     @MainActor
-    func testRouteChoosesActivityOrConversation() async {
+    func testRouteChoosesSessionAndItsConversation() async {
         let sessions = [saved("a"), saved("old")]
         let history = HistoryWorkspaceModel(reader: .init(list: { _, _ in
             .init(allSessions: sessions, rows: sessions.map { .init(session: $0) })
@@ -178,25 +178,24 @@ final class SessionLibraryTests: XCTestCase {
         let window = MainWindowModel(destination: .init(section: .sessions))
         let view = SessionsWorkspaceView(model: panel, windowModel: window, history: history, theme: PanelTheme(.light),
                                          localID: "local", localName: "", nodes: [])
-        func check(_ session: String?, _ key: String?, _ conversation: Bool, _ message: String, line: UInt = #line) {
+        func check(_ session: String?, _ key: String?, _ message: String, line: UInt = #line) {
             let current = view.current
             XCTAssertEqual(current.session?.id, session.map { "/p/\($0).jsonl" }, message, line: line)
             XCTAssertEqual(current.key?.sessionID, key, message, line: line)
-            XCTAssertEqual(current.showsConversation, conversation, message, line: line)
         }
-        check("new", nil, false, "默认选第一个近期会话，没保存就没有对话可切")
+        check("new", nil, "默认选第一个近期会话，没保存就只有实时内容")
         view.select(panel.agentSessions[1])
-        check("a", "a", false, "先看实时过程")
+        check("a", "a", "近期会话带上已保存的对话")
         window.navigate(to: .init(section: .sessions, historyKey: sessions[0].key))
-        check("a", "a", true, "切到对话，左侧仍选中同一个会话")
+        check("a", "a", "按对话打开时仍是同一个近期会话")
         window.navigate(to: .init(section: .sessions, historyKey: sessions[1].key))
-        check(nil, "old", true, "更早的会话直接看对话")
+        check(nil, "old", "更早的会话直接看对话")
         view.select(panel.agentSessions[1])
         panel.agentSessions.removeLast()
-        check(nil, "a", true, "近期会话过期后接着显示它的对话")
+        check(nil, "a", "近期会话过期后接着显示它的对话")
         panel.agentSessionsEnabled = false
         window.navigate(to: .init(section: .sessions))
-        check(nil, nil, false, "关闭监控后没有默认选中")
+        check(nil, nil, "关闭监控后没有默认选中")
     }
 
     @MainActor

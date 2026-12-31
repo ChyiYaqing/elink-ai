@@ -33,38 +33,70 @@ extension SessionsWorkspaceView {
                     }.map(history.title) ?? origin.sessionID
                     Text(tr("接续自 \(name)", "Continued from \(name)")).lineLimit(1).help(name)
                 }
-                if let index = history.hitIndex, let count = history.detail?.hitSequences.count {
-                    HStack(spacing: 14) {
-                        Text(tr("第 \(index + 1) 条，共 \(count) 条", "Match \(index + 1) of \(count)"))
-                            .monospacedDigit()
-                        jumpButton(-1, symbol: "chevron.up", label: tr("上一条命中", "Previous match"))
-                            .disabled(index == 0)
-                        jumpButton(1, symbol: "chevron.down", label: tr("下一条命中", "Next match"))
-                            .disabled(index + 1 == count)
-                    }
-                }
+                hitNavigation
             }
             .font(.system(size: 11))
             .foregroundStyle(theme.textSecondary)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(14)
             PanelDivider(theme: theme)
-            if history.detailFailed {
+            conversationBody(session)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    @ViewBuilder
+    private var hitNavigation: some View {
+        if let index = history.hitIndex, let count = history.detail?.hitSequences.count {
+            HStack(spacing: 14) {
+                Text(tr("第 \(index + 1) 条，共 \(count) 条", "Match \(index + 1) of \(count)"))
+                    .monospacedDigit()
+                jumpButton(-1, symbol: "chevron.up", label: tr("上一条命中", "Previous match"))
+                    .disabled(index == 0)
+                jumpButton(1, symbol: "chevron.down", label: tr("下一条命中", "Next match"))
+                    .disabled(index + 1 == count)
+            }
+        }
+    }
+
+    /// 正文和输入框。`live` 是同一个会话的实时内容，会话还在近期列表里时才有。
+    func conversationBody(_ session: HistorySession, live: AgentSession? = nil) -> some View {
+        let messages = visibleMessages(for: session.key)
+        let merged = activity.update(live, detail: history.detail?.id, messages: messages)
+        let version = activity.version
+        // 要赶在新内容排版之前记下是不是停在末尾
+        let _ = scrollPosition.willShow(version, in: live == nil || messages.isEmpty ? nil : session.key)
+        return VStack(spacing: 0) {
+            if live != nil, history.hitIndex != nil {
+                hitNavigation
+                    .font(.system(size: 11)).foregroundStyle(theme.textSecondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 12).padding(.bottom, 4)
+            }
+            // 正在续聊时不能连回答一起收起来
+            if history.detailFailed, turn == nil {
                 placeholder("exclamationmark.circle", tr("无法读取消息", "Could not load messages"))
             } else {
                 ScrollViewReader { proxy in
                     ScrollView {
                         LazyVStack(spacing: 12) {
-                            ForEach(visibleMessages(for: session.key)) { row in
-                                HistoryMessageRow(row: row, excerpt: history.detail?.excerpts[row.id],
-                                                  keyword: history.keyword, active: history.currentHit == row.id,
-                                                  provider: session.key.provider,
-                                                  providerLabel: providerName(session.key.provider), theme: theme,
-                                                  scrollPosition: scrollPosition)
+                            ForEach(messages) { row in
+                                VStack(spacing: 12) {
+                                    HistoryMessageRow(row: row, excerpt: history.detail?.excerpts[row.id],
+                                                      keyword: history.keyword, active: history.currentHit == row.id,
+                                                      provider: session.key.provider,
+                                                      providerLabel: providerName(session.key.provider), theme: theme,
+                                                      scrollPosition: scrollPosition)
+                                    if let tools = merged.attached[row.id] {
+                                        ToolGroupView(items: tools, theme: theme,
+                                                      running: live?.isBusy == true && merged.tail.isEmpty && row.id == messages.last?.id)
+                                    }
+                                }
                                     .id(row.id)
                                     .onAppear { scrollPosition.builtRows.insert(row.id) }
                                     .onDisappear { scrollPosition.builtRows.remove(row.id) }
                             }
+                            liveTail(merged, busy: live?.isBusy == true, session: session)
                             if let turn { pendingRows(turn, session: session).id(Self.pendingAnchor) }
                             Color.clear.frame(height: 1).id(Self.endAnchor)
                         }
@@ -74,7 +106,10 @@ extension SessionsWorkspaceView {
                     .accessibilityIdentifier("history-messages")
                     // 用户自己一滚动，正在进行的跳转就停手
                     .onReceive(NotificationCenter.default.publisher(for: NSScrollView.willStartLiveScrollNotification)) {
-                        if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
+                        if scrollPosition.owns($0) {
+                            scrollPosition.cancelReveal()
+                            scrollPosition.followsContent = false
+                        }
                     }
                     .onReceive(NotificationCenter.default.publisher(for: NSScrollView.didLiveScrollNotification)) {
                         if scrollPosition.owns($0) { scrollPosition.cancelReveal() }
@@ -92,9 +127,17 @@ extension SessionsWorkspaceView {
                         scroll(to: history.jump, with: proxy)
                     }
                     .onChange(of: turn?.revision) { _ in scrollToPending(with: proxy) }
+                    .onChange(of: version) { _ in
+                        guard scrollPosition.followsContent else { return }
+                        DispatchQueue.main.async {
+                            guard scrollPosition.followsContent else { return }
+                            scrollPosition.followsContent = false
+                            proxy.scrollTo(Self.endAnchor, anchor: .bottom)
+                        }
+                    }
                 }
                 .overlay {
-                    if history.detail == nil {
+                    if history.detail == nil, !history.detailFailed {
                         ProgressView().controlSize(.small)
                             .accessibilityLabel(tr("正在读取消息", "Loading messages"))
                     }
@@ -117,6 +160,49 @@ extension SessionsWorkspaceView {
         .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
+    /// 还没保存的最新内容
+    @ViewBuilder
+    private func liveTail(_ merged: LiveActivity.Merged, busy: Bool, session: HistorySession) -> some View {
+        let provider = session.key.provider
+        let tail = unshown(merged.tail, session: session)
+        if merged.separated, !tail.isEmpty {
+            HStack(spacing: 8) {
+                PanelDivider(theme: theme)
+                Text(tr("最近活动", "Recent activity")).font(.system(size: 11)).foregroundStyle(theme.textTertiary).fixedSize()
+                PanelDivider(theme: theme)
+            }
+        }
+        // 编号错开，避免和消息的滚动标识相同
+        ForEach(tail.map { (id: "live-\($0.id)", chunk: $0) }, id: \.id) { row in
+            switch row.chunk {
+            case let .message(item) where item.entry.role == .user:
+                ConversationMessageRow(label: tr("你", "You"), color: theme.textPrimary, isUser: true, theme: theme,
+                                       content: Text(item.entry.text))
+            case let .message(item):
+                HistoryMarkdownMessage(provider: provider, label: providerName(provider), sentAt: nil,
+                                       bodyText: item.entry.text, keyword: "", theme: theme)
+            case let .tools(items):
+                ToolGroupView(items: items, theme: theme, running: busy && row.chunk == tail.last)
+            }
+        }
+    }
+
+    /// 去掉下面流式视图已经显示的内容
+    private func unshown(_ tail: [LiveActivity.Chunk], session: HistorySession) -> [LiveActivity.Chunk] {
+        guard let turn, turn.target == nil || turn.target == session.key else { return tail }
+        if turn.running { return [] }
+        let pending = pendingMessages(turn, session: session)
+        var shown: [(TranscriptEntry.Role, String)] = (pending.user ? [(.user, turn.prompt)] : [])
+            + (pending.assistant ? [(.assistant, turn.answer)] : [])
+        return tail.filter { chunk in
+            guard case let .message(item) = chunk, let index = shown.firstIndex(where: {
+                $0.0 == item.entry.role && LiveActivity.matches(item.entry, $0.1)
+            }) else { return true }
+            shown.remove(at: index)
+            return false
+        }
+    }
+
     func visibleMessages(for key: HistoryKey) -> ArraySlice<HistoryWorkspaceModel.Message> {
         let messages = history.detail?.messages ?? []
         // 周期归档可能先看到这一轮仍在生成的正文。发送中的消息只由流式视图显示。
@@ -126,19 +212,26 @@ extension SessionsWorkspaceView {
         return messages[...]
     }
 
-    @ViewBuilder
-    func pendingRows(_ turn: HistoryChatCoordinator.Turn, session: HistorySession) -> some View {
+    /// 这一轮的提问和回答是否还要由流式视图显示
+    private func pendingMessages(_ turn: HistoryChatCoordinator.Turn, session: HistorySession) -> (user: Bool, assistant: Bool) {
         let stored = turn.target == session.key && turn.archiveCount > 0
             && (history.detail?.messages.count ?? 0) >= turn.archiveCount
         let persisted = !turn.running && turn.target == session.key
             ? history.detail?.messages.dropFirst(turn.baseline ?? Int.max) : nil
         let recordedUser = persisted?.contains { $0.message.role == .user } == true
         let recordedAssistant = persisted?.contains { $0.message.role == .assistant } == true
-        if (!stored || !turn.archivedUser) && !recordedUser {
+        return ((!stored || !turn.archivedUser) && !recordedUser,
+                !turn.answer.isEmpty && (!stored || !turn.archivedAssistant) && !recordedAssistant)
+    }
+
+    @ViewBuilder
+    func pendingRows(_ turn: HistoryChatCoordinator.Turn, session: HistorySession) -> some View {
+        let pending = pendingMessages(turn, session: session)
+        if pending.user {
             ConversationMessageRow(label: tr("你", "You"), color: theme.textPrimary, isUser: true,
                                    theme: theme, content: Text(String(turn.prompt.prefix(1_500))), sentAt: turn.sentAt)
         }
-        if !turn.answer.isEmpty && (!stored || !turn.archivedAssistant) && !recordedAssistant {
+        if pending.assistant {
             let provider = turn.target?.provider ?? session.key.provider
             HistoryMarkdownMessage(provider: provider, label: providerName(provider),
                                    sentAt: turn.answerSentAt, bodyText: turn.answer, keyword: "", theme: theme)
@@ -212,6 +305,7 @@ extension SessionsWorkspaceView {
         // 换会话时 jump 会先清空，旧的跳转也要停
         let request = scrollPosition.cancelReveal()
         guard let jump else { return }
+        scrollPosition.followsContent = false
         // 等这一轮布局接收消息标识再滚动，避免查询刚完成时找不到目标。
         DispatchQueue.main.async {
             guard history.jump == jump, scrollPosition.revealRequest == request else { return }
@@ -470,6 +564,19 @@ final class HistoryChatScrollPosition {
     var followOffset: CGFloat? {
         guard let metrics, Self.shouldFollow(distanceFromBottom: metrics.bottom) else { return nil }
         return metrics.top
+    }
+
+    /// 实时内容变化前停在末尾，排版后要跟到新的末尾
+    var followsContent = false
+    private var shown: (key: HistoryKey, version: Int)?
+
+    /// 新内容排版前调用。换会话或正文还没读到时传 nil，只记录，不跟随。
+    func willShow(_ version: Int, in key: HistoryKey?) {
+        guard let key else { shown = nil; followsContent = false; return }
+        defer { shown = (key, version) }
+        guard let shown, shown.key == key else { followsContent = false; return }
+        // 末尾留白和锚点一共二十几点，看全最后一条就算在末尾
+        if shown.version != version, let metrics, metrics.bottom <= 40 { followsContent = true }
     }
 
     static func shouldFollow(distanceFromBottom: CGFloat) -> Bool { distanceFromBottom <= 12 }

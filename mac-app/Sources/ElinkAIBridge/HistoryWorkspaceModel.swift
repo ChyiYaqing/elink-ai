@@ -46,6 +46,8 @@ final class HistoryWorkspaceModel: ObservableObject {
     }
 
     struct Detail {
+        /// 每次读取各不相同，用来判断内容有没有换过
+        let id = UUID()
         let messages: [Message]
         let excerpts: [Int: String]
         let hitSequences: [Int]
