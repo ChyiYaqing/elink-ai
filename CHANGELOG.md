@@ -6,6 +6,23 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1-rc28
+
+### Changed
+
+- Agent sessions and History in the Mac app are now one page. Recent sessions
+  are at the top and all other saved conversations are below, with one search,
+  one set of filters, and one total. A recent session that is saved can switch
+  between live activity and its conversation.
+- Searching or filtering no longer closes the conversation you have open.
+- Searches and filters also find subagents, and open the session they belong to.
+
+### Fixed
+
+- Gemini CLI sessions from your other Macs, and sessions with very long file
+  paths, are matched to their saved conversation instead of being listed twice.
+  Update both Macs for this to work.
+
 ## 0.2.1-rc27
 
 ### Added
