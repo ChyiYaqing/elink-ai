@@ -44,7 +44,7 @@ final class HTTPServer {
     private let port: NWEndpoint.Port
     private let routes: [HTTPRouteKey: Route]
     private let queue = DispatchQueue(label: "elink.bridge.http")
-    private var listener: NWListener?
+    private(set) var listener: NWListener?
     var onRequest: ((String, String) -> Void)?
 
     init(port: UInt16, routes: [HTTPRouteKey: Route]) {
