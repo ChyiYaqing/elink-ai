@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import ipaddress
 import json
 import logging
 import threading
@@ -10,6 +11,33 @@ from . import __version__
 from .service import AgentService
 
 logger = logging.getLogger(__name__)
+
+
+# 只在局域网内解析的名字。
+LOCAL_SUFFIXES = (".local", ".lan", ".internal", ".home.arpa")
+
+
+def from_website(host: str | None, origin: str | None) -> bool:
+    """请求是否可能来自网页。
+
+    这些接口没有登录，浏览器里打开的任何网页都可能来调用。浏览器跨站 POST 一定带
+    `Origin`；DNS 重绑定读取时可以不带，但 `Host` 必须是攻击者的公网域名，而我们
+    自己的客户端只用 IP 或局域网名字。
+    """
+    return origin is not None or (host is not None and not _is_local_name(host))
+
+
+def _is_local_name(host: str) -> bool:
+    host = host.strip()
+    name = host[1:].split("]")[0] if host.startswith("[") else host.split(":")[0]
+    name = name.rstrip(".").lower()
+    if "." not in name or name.endswith(LOCAL_SUFFIXES):
+        return True
+    try:
+        ipaddress.ip_address(name)
+    except ValueError:
+        return False
+    return True
 
 
 class _BoundedThreadingHTTPServer(ThreadingHTTPServer):
@@ -70,6 +98,14 @@ class AgentHTTPServer:
             # 宣称一个 body 长度然后不发（或者一秒一个字节），读会一直阻塞。给连接
             # 设死超时，慢速客户端最多占住一个 worker 十秒。
             timeout = 10
+
+            def parse_request(self) -> bool:
+                if not super().parse_request():
+                    return False
+                if from_website(self.headers.get("Host"), self.headers.get("Origin")):
+                    self._json(403, {"error": "requests from websites are not allowed"})
+                    return False
+                return True
 
             def do_GET(self) -> None:
                 path = urlsplit(self.path).path

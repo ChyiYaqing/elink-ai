@@ -725,7 +725,12 @@ pub fn run_headless(database: &Path, config: LighthouseConfig) -> anyhow::Result
         match listener.accept() {
             Ok((mut stream, _)) => {
                 let now = crate::util::epoch_now();
-                let target = request_target(&mut stream).unwrap_or_default();
+                let request = read_request(&mut stream);
+                if request_from_website(&request) {
+                    let _ = respond(stream, "403 Forbidden", "{}");
+                    continue;
+                }
+                let target = request_target(&request).unwrap_or_default();
                 let body = match history_window(&target) {
                     Some(window) => {
                         let since = bucket_start((now - window) as f64);
@@ -738,7 +743,7 @@ pub fn run_headless(database: &Path, config: LighthouseConfig) -> anyhow::Result
                         snapshot_json(&stored, &roster, config.default_port, now)
                     }
                 };
-                let _ = respond(stream, &body);
+                let _ = respond(stream, "200 OK", &body);
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(200));
@@ -804,25 +809,42 @@ fn spawn_prober(database: &Path, interval: Duration) {
     });
 }
 
-/// Reads the request line and returns its target, e.g. `/history?window=86400`.
+/// The start of the request, or nothing when it never arrives.
+fn read_request(stream: &mut TcpStream) -> String {
+    let mut buffer = [0u8; 4096];
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let read = stream.read(&mut buffer).unwrap_or(0);
+    String::from_utf8_lossy(&buffer[..read]).into_owned()
+}
+
+fn request_from_website(request: &str) -> bool {
+    let header = |wanted: &str| {
+        request
+            .lines()
+            .skip(1)
+            .take_while(|line| !line.is_empty())
+            .filter_map(|line| line.split_once(':'))
+            .find(|(name, _)| name.eq_ignore_ascii_case(wanted))
+            .map(|(_, value)| value.trim())
+    };
+    crate::http_guard::from_website(header("host"), header("origin"))
+}
+
+/// The target in the request line, e.g. `/history?window=86400`.
 ///
 /// `None` for a request that never arrives or does not parse; the caller serves
 /// the roster in that case, which is what this endpoint answered to every
 /// request before history existed.
-fn request_target(stream: &mut TcpStream) -> Option<String> {
-    let mut buffer = [0u8; 1024];
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let read = stream.read(&mut buffer).ok()?;
-    let text = String::from_utf8_lossy(&buffer[..read]);
-    let mut fields = text.lines().next()?.split_whitespace();
+fn request_target(request: &str) -> Option<String> {
+    let mut fields = request.lines().next()?.split_whitespace();
     let _method = fields.next()?;
     Some(fields.next()?.to_string())
 }
 
-fn respond(mut stream: TcpStream, body: &str) -> std::io::Result<()> {
+fn respond(mut stream: TcpStream, status: &str, body: &str) -> std::io::Result<()> {
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let response = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     stream.write_all(response.as_bytes())
@@ -831,6 +853,19 @@ fn respond(mut stream: TcpStream, body: &str) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_rebinding_website_cannot_read_the_roster() {
+        let request =
+            |host: &str| format!("GET /history?window=60 HTTP/1.1\r\nHost: {host}\r\n\r\n");
+        assert!(request_from_website(&request("evil.example:8767")));
+        assert!(!request_from_website(&request("192.0.2.200:8767")));
+        assert!(!request_from_website(""));
+        assert_eq!(
+            request_target(&request("x")).as_deref(),
+            Some("/history?window=60")
+        );
+    }
 
     fn sample(cert: &str, ip: &str, port: u16) -> LighthouseSample {
         LighthouseSample {

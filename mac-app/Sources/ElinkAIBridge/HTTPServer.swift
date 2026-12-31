@@ -175,8 +175,9 @@ final class HTTPServer {
         let request = HTTPRequest(
             method: method, path: path, query: query, headers: headers, body: body, peer: peer
         )
-        let response = routes[HTTPRouteKey(method, path)]?(request)
-            ?? HTTPResponse.error("not found", status: 404)
+        let response = WebsiteGuard.isFromWebsite(headers)
+            ? HTTPResponse.error("requests from websites are not allowed", status: 403)
+            : routes[HTTPRouteKey(method, path)]?(request) ?? HTTPResponse.error("not found", status: 404)
         let phrase: String
         switch response.status {
         case 200: phrase = "OK"

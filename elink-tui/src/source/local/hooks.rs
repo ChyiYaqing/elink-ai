@@ -215,6 +215,20 @@ fn handle(
     stream.set_write_timeout(Some(Duration::from_secs(5)))?;
     let request = read_request(&mut stream, Instant::now() + REQUEST_DEADLINE)?;
     let response: (u16, &str, Vec<u8>) = match request {
+        // Cluster requests are signed, and peers may be reached by domain name.
+        Some(request)
+            if !is_cluster_path(&request.path)
+                && crate::http_guard::from_website(
+                    request.headers.get("host").map(String::as_str),
+                    request.headers.get("origin").map(String::as_str),
+                ) =>
+        {
+            (
+                403,
+                "Forbidden",
+                br#"{"ok":false,"error":"requests from websites are not allowed"}"#.to_vec(),
+            )
+        }
         Some(request) if request.method == "POST" && request.path == "/v1/event" => {
             match serde_json::from_slice::<Value>(&request.body) {
                 Ok(event) => {
@@ -248,10 +262,7 @@ fn handle(
         Some(request) if request.method == "GET" && request.path == "/v1/health" => {
             (200, "OK", br#"{"ok":true,"schema_version":1}"#.to_vec())
         }
-        Some(request)
-            if request.path.starts_with("/v2/cluster/")
-                || request.path.starts_with("/v3/cluster/") =>
-        {
+        Some(request) if is_cluster_path(&request.path) => {
             let response = cluster.handle_http(ClusterHttpRequest {
                 method: request.method,
                 path: request.path,
@@ -273,6 +284,10 @@ fn handle(
         response.2.len()
     )?;
     stream.write_all(&response.2)
+}
+
+fn is_cluster_path(path: &str) -> bool {
+    path.starts_with("/v2/cluster/") || path.starts_with("/v3/cluster/")
 }
 
 struct ParsedRequest {
@@ -565,6 +580,19 @@ mod tests {
         let response = send(address, "GET /v1/status HTTP/1.1\r\nHost: x\r\n\r\n");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
         assert!(response.ends_with(r#"{"schema_version":1}"#), "{response}");
+
+        for request in [
+            "GET /v1/status HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+            "POST /v1/event HTTP/1.1\r\nHost: x\r\nOrigin: https://evil.example\r\n\r\n",
+        ] {
+            let response = send(address, request);
+            assert!(response.starts_with("HTTP/1.1 403"), "{response}");
+        }
+        let response = send(
+            address,
+            "GET /v2/cluster/manifest HTTP/1.1\r\nHost: node.example\r\n\r\n",
+        );
+        assert!(!response.starts_with("HTTP/1.1 403"), "{response}");
     }
 
     #[test]
