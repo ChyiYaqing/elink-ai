@@ -6,6 +6,59 @@ and `Removed`.
 
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
+## 0.2.1
+
+### Packaging
+
+- The Mac app includes a background service for workflows and the SwiftTerm
+  terminal library. Both Apple silicon and Intel Macs use the same installer.
+
+### Added
+
+- Open the [Workflows preview](https://github.com/ChyiYaqing/elink-ai/blob/v0.2.1/docs/workflow-architecture.md)
+  with ⌘8. Enable the service, choose a Git repository, and describe your
+  goal and which files can change. The service is off by default.
+- Assign one agent in Board or run up to four agents in Legion, each in a
+  separate Git worktree. They use your local Claude Code, Codex, Antigravity
+  (`agy`), or Grok CLI. Model calls can send repository contents to the
+  selected provider and may incur charges.
+- The planner proposes checks for your goal. Your Mac runs them against the
+  starting commit and the candidates, then a separate agent reviews passing
+  changes. Inspect saved diffs and logs before approving a local fast-forward
+  or creating a GitHub pull request. Automatic PR merging is disabled.
+- Search saved conversations across Claude, Codex, Gemini, and Grok, then
+  continue a conversation in read-only mode. To share history between Macs,
+  enable **Sync conversation history** on each Mac.
+- Monitor Linux and macOS servers over SSH and open a terminal inside the
+  app. With an Elink account, **Sync SSH servers** is on by default. It
+  includes saved passwords and key passphrases, encrypted before upload.
+  Private key files stay on the Mac.
+
+### Changed
+
+- Recent sessions now show live activity, usage, the saved conversation, and
+  the input box together. Tool calls appear under the matching message, and
+  new replies stay visible while the conversation is being saved.
+- The menu bar shows usage by account, quota reset times, and recent token
+  output speed. Grok usage and live sessions are now included.
+- By default, only this Mac and the configured e-paper device can read status
+  on port 8765. To keep using a remote TUI or MCP client,
+  [allow its IP address](https://github.com/ChyiYaqing/elink-ai#apis-and-security).
+
+### Fixed
+
+- Live conversations keep your reading position while new output arrives.
+  History search scrolls to the matching line, including inside code blocks.
+- Conversations downloaded from another Mac stay on this Mac when you sign
+  out or turn off history sync. Update every Mac before disabling history
+  sync on any of them.
+
+### Removed
+
+- The Mac app no longer pairs or syncs directly over the LAN. Sign in to
+  the same Elink account on each Mac to sync usage. Direct sync between
+  Linux TUI hosts is still available.
+
 ## 0.2.1-rc28
 
 ### Changed
