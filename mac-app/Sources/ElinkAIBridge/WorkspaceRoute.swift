@@ -3,7 +3,7 @@ import Foundation
 enum WorkspaceLayoutStyle: Equatable { case compact, regular }
 
 enum WorkspaceSection: String, CaseIterable, Identifiable, Hashable {
-    case overview, usage, sessions, receipt, mesh, vps, screen, settings
+    case overview, usage, sessions, receipt, mesh, vps, screen, workflow, settings
     static let workspaceCases = allCases.filter { $0 != .settings }
     var id: String { rawValue }
 }

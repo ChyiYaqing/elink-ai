@@ -98,15 +98,19 @@ jobs:
             --triple "${{ matrix.triple }}" \
             --scratch-path "$SCRATCH" \
             --show-bin-path)
-          BINARY="$RUNNER_TEMP/ElinkAIBridge-${{ matrix.arch }}"
-          cp "$BIN_DIR/ElinkAIBridge" "$BINARY"
-          lipo "$BINARY" -verify_arch "${{ matrix.arch }}"
+          for NAME in ElinkAIBridge ElinkWorkflowService; do
+            BINARY="$RUNNER_TEMP/$NAME-${{ matrix.arch }}"
+            cp "$BIN_DIR/$NAME" "$BINARY"
+            lipo "$BINARY" -verify_arch "${{ matrix.arch }}"
+          done
         working-directory: mac-app
 
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         with:
           name: ElinkAIBridge-${{ matrix.arch }}
-          path: ${{ runner.temp }}/ElinkAIBridge-${{ matrix.arch }}
+          path: |
+            ${{ runner.temp }}/ElinkAIBridge-${{ matrix.arch }}
+            ${{ runner.temp }}/ElinkWorkflowService-${{ matrix.arch }}
           if-no-files-found: error
           retention-days: 1
 
@@ -192,15 +196,17 @@ jobs:
 
       - name: Create Universal Binary
         run: |
-          ARM64="$RUNNER_TEMP/binaries/ElinkAIBridge-arm64"
-          X86_64="$RUNNER_TEMP/binaries/ElinkAIBridge-x86_64"
-          UNIVERSAL="$RUNNER_TEMP/ElinkAIBridge"
-          chmod 0755 "$ARM64" "$X86_64"
-          lipo -create "$ARM64" "$X86_64" -output "$UNIVERSAL"
-          # Xcode 27 的 lipo 把 -verify_arch 之后多出来的架构当成输入文件，逐个检查
-          lipo "$UNIVERSAL" -verify_arch arm64
-          lipo "$UNIVERSAL" -verify_arch x86_64
-          file "$UNIVERSAL"
+          for NAME in ElinkAIBridge ElinkWorkflowService; do
+            ARM64="$RUNNER_TEMP/binaries/$NAME-arm64"
+            X86_64="$RUNNER_TEMP/binaries/$NAME-x86_64"
+            UNIVERSAL="$RUNNER_TEMP/$NAME"
+            chmod 0755 "$ARM64" "$X86_64"
+            lipo -create "$ARM64" "$X86_64" -output "$UNIVERSAL"
+            # Xcode 27 的 lipo 把 -verify_arch 之后多出来的架构当成输入文件，逐个检查
+            lipo "$UNIVERSAL" -verify_arch arm64
+            lipo "$UNIVERSAL" -verify_arch x86_64
+            file "$UNIVERSAL"
+          done
 
       - name: Build DMG
         run: |

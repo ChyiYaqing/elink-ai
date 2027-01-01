@@ -94,7 +94,7 @@ final class MainWindowController: NSObject, NSWindowDelegate {
             model: runtime.model, operations: runtime.operations, windowModel: model, cluster: runtime.cluster,
             mesh: runtime.mesh, kiwi: runtime.kiwi, sshServers: runtime.sshServers, terminals: runtime.terminals,
             settingsModel: settingsModel, updater: runtime.updater,
-            historyScanner: runtime.historyScanner, historyChat: runtime.historyChat
+            historyScanner: runtime.historyScanner, historyChat: runtime.historyChat, workflow: runtime.workflow
         ))
         host.sizingOptions = []
         window.contentView = host

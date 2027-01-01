@@ -35,6 +35,16 @@ The editable source is [docs/architecture.drawio](docs/architecture.drawio)
   <img src="docs/images/mac-app-settings.png" alt="In-panel settings page with device pairing, launch at login, logs, and about" width="390">
 </p>
 
+### Local coding workflows (preview)
+
+In the packaged app, open **Workflows** (⌘8) and enable the optional background
+service. Describe the goal, choose a local Git branch and limit the paths that
+agents may change. Board uses one agent. Legion can run Claude Code, Codex,
+Antigravity CLI and Grok in separate worktrees. The service uses each CLI's
+local sign-in. Model calls can send repository content and incur charges.
+Review the diff, host checks and independent review before confirming a local
+fast-forward or a GitHub pull request. See the [setup guide and current limits](docs/workflow-architecture.md).
+
 ### Usage statistics
 
 <p>
