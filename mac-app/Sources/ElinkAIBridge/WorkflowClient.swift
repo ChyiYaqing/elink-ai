@@ -5,15 +5,39 @@ import ServiceManagement
 import WorkflowProtocol
 import HarnessKit
 
+/// 进度只通知正在显示这项任务的行和详情，任务顺序由客户端维护。
+final class WorkflowRunItem: ObservableObject, Identifiable {
+    let id: UUID
+    let createdAt: Date
+    let objectWillChange = ObservableObjectPublisher()
+    fileprivate(set) var run: WorkflowRun {
+        willSet { objectWillChange.send() }
+    }
+
+    init(_ run: WorkflowRun) {
+        id = run.id
+        createdAt = run.createdAt
+        self.run = run
+    }
+}
+
 /// App 不读工作流数据库。每次调用有独立的超时，重连后按游标补齐变化。
 final class WorkflowClient: ObservableObject {
-    @Published private(set) var runs: [WorkflowRun] = []
+    enum Service: Equatable {
+        case off, unpackaged, requiresApproval, connecting, connected, failed(String)
+    }
+
+    private(set) var items: [WorkflowRunItem] = []
+    private var byID: [UUID: WorkflowRunItem] = [:]
+    @Published private(set) var delivering = 0
     @Published private(set) var installed: [HarnessID] = []
-    @Published private(set) var status = tr("工作流服务未启用", "Workflow service off")
-    @Published private(set) var enabled = false
-    @Published private(set) var connected = false
+    @Published private(set) var service = Service.off
     @Published private(set) var busy = false
     @Published var error: String?
+
+    var connected: Bool { service == .connected }
+    var enabled: Bool { service != .off && service != .unpackaged }
+    func item(_ id: UUID?) -> WorkflowRunItem? { id.flatMap { byID[$0] } }
 
     private let queue = DispatchQueue(label: "local.elink-ai.workflow.client", qos: .userInitiated)
     private var cursor: WorkflowCursor?
@@ -24,11 +48,11 @@ final class WorkflowClient: ObservableObject {
 
     #if DEBUG
     init(previewRuns: [WorkflowRun], installed: [HarnessID]) {
-        self.runs = previewRuns
+        items = previewRuns.map(WorkflowRunItem.init)
+        byID = Dictionary(uniqueKeysWithValues: items.map { ($0.id, $0) })
+        delivering = previewRuns.filter { $0.phase == .delivering }.count
         self.installed = installed
-        enabled = true
-        connected = true
-        status = tr("后台服务已连接", "Background service connected")
+        service = .connected
     }
     #endif
 
@@ -41,18 +65,15 @@ final class WorkflowClient: ObservableObject {
     func refresh() {
         guard !busy, !refreshing else { refreshAgain = true; return }
         guard Self.packaged else {
-            status = tr("请使用打包后的 App", "Use the packaged app")
-            connected = false
+            setService(.unpackaged)
             return
         }
         let state = Self.agent.status
-        enabled = state == .enabled || state == .requiresApproval
         guard state == .enabled else {
-            connected = false
-            status = state == .requiresApproval ? tr("请在系统设置中允许后台运行", "Allow background activity in System Settings")
-                : tr("工作流服务未启用", "Workflow service off")
+            setService(state == .requiresApproval ? .requiresApproval : .off)
             return
         }
+        if !enabled || service == .requiresApproval { setService(.connecting) }
         refreshing = true
         let start = cursor
         queue.async {
@@ -75,20 +96,62 @@ final class WorkflowClient: ObservableObject {
                 }
                 switch result {
                 case let .success((installed, pages)):
-                    self.installed = installed
-                    self.connected = true
-                    self.status = tr("后台服务已连接", "Background service connected")
-                    var byID = Dictionary(uniqueKeysWithValues: self.runs.map { ($0.id, $0) })
-                    for page in pages {
-                        if page.reset { byID.removeAll() }
-                        for run in page.runs { byID[run.id] = run }
-                        self.cursor = page.cursor
-                    }
-                    self.runs = byID.values.sorted { $0.createdAt > $1.createdAt }
+                    self.apply(installed: installed, pages: pages)
                 case let .failure(error):
-                    self.connected = false
-                    self.status = error.localizedDescription
+                    self.setService(.failed(error.localizedDescription))
                 }
+            }
+        }
+    }
+
+    private func setService(_ state: Service) {
+        if service != state { service = state }
+    }
+
+    func apply(installed: [HarnessID], pages: [BoardPage]) {
+        if self.installed != installed { self.installed = installed }
+        setService(.connected)
+        guard let last = pages.last else { return }
+        cursor = last.cursor
+        guard pages.contains(where: { $0.reset || !$0.runs.isEmpty }) else { return }
+
+        // 同一批分页中服务也可能换库。最后一次 reset 之前的记录都不再有效。
+        let batch = pages[(pages.lastIndex(where: \.reset) ?? pages.startIndex)...]
+        let reset = batch.first?.reset == true
+        if reset { byID.removeAll() }
+        var activeDeliveries = reset ? 0 : delivering
+        var eligibilityChanged = false
+        var additions: [WorkflowRunItem] = []
+        for page in batch {
+            for run in page.runs {
+                if let item = byID[run.id] {
+                    let old = item.run.phase
+                    if old == .delivering { activeDeliveries -= 1 }
+                    if old.dependencyUnavailable != run.phase.dependencyUnavailable { eligibilityChanged = true }
+                    item.run = run
+                } else {
+                    let item = WorkflowRunItem(run)
+                    byID[item.id] = item
+                    additions.append(item)
+                }
+                if run.phase == .delivering { activeDeliveries += 1 }
+            }
+        }
+        if activeDeliveries != delivering { delivering = activeDeliveries }
+        // 前置任务列表的成员也会在任务取消或耗尽轮次时变化。
+        if reset || !additions.isEmpty || eligibilityChanged { objectWillChange.send() }
+        guard reset || !additions.isEmpty else { return }
+        additions.sort { $0.createdAt > $1.createdAt }
+        if reset || items.isEmpty {
+            items = additions
+        } else if let first = items.first, let last = additions.last, last.createdAt >= first.createdAt {
+            items.insert(contentsOf: additions, at: 0)
+        } else {
+            // 补读按变更序号分页，后到的任务不一定更早创建。
+            let previous = items.last?.createdAt
+            items.append(contentsOf: additions)
+            if let previous, let newest = additions.first, newest.createdAt > previous {
+                items.sort { $0.createdAt > $1.createdAt }
             }
         }
     }

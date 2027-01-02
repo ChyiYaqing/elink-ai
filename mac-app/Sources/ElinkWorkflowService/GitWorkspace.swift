@@ -25,15 +25,7 @@ struct GitWorkspace {
         self.execution = execution
     }
 
-    static func allowedPath(_ path: String) -> Bool {
-        let parts = path.lowercased().split(separator: "/", omittingEmptySubsequences: false)
-        return !path.isEmpty && path.utf8.count < 1024 && !path.hasPrefix("-")
-            && path.unicodeScalars.allSatisfy { !CharacterSet.controlCharacters.contains($0) }
-            && parts.allSatisfy {
-                !["", ".", "..", ".git", ".gitmodules", ".ssh", ".aws", ".env", ".netrc", "credentials.json"].contains($0)
-                    && !$0.hasPrefix(".env.") && !$0.hasSuffix(".pem") && !$0.hasSuffix(".key")
-            }
-    }
+    static func allowedPath(_ path: String) -> Bool { WorkflowCard.allowedPath(path) }
 
     static func allowed(_ path: String, under paths: [String]) -> Bool {
         allowedPath(path) && paths.contains { $0 == "." || $0 == path || path.hasPrefix($0 + "/") }

@@ -39,10 +39,11 @@ struct WorkflowDraft: Equatable {
         return true
     }
 
-    mutating func startNew(runs: [WorkflowRun]) {
+    mutating func startNew(runs: some Collection<WorkflowRun>) {
         // 提交和回执查询可能都断线。已受理的原稿可以清空，后续编辑须保留。
         if let accepted = runs.first(where: { $0.card.id == id }) {
-            if (try? card(installed: HarnessID.allCases, runs: runs)) == accepted.card {
+            let prerequisites = runs.filter { dependencies.contains($0.id) }
+            if (try? card(installed: HarnessID.allCases, runs: prerequisites)) == accepted.card {
                 self = WorkflowDraft()
                 return
             }
@@ -51,20 +52,60 @@ struct WorkflowDraft: Equatable {
         id = UUID()
     }
 
-    private func eligible(_ run: WorkflowRun) -> Bool {
-        run.card.repository == repository && run.card.branch == branch.trimmingCharacters(in: .whitespacesAndNewlines)
-            && !run.phase.dependencyUnavailable
+    struct Target: Equatable {
+        let repository: String
+        let branch: String
+
+        func accepts(_ run: WorkflowRun) -> Bool {
+            run.card.repository == repository && run.card.branch == branch && !run.phase.dependencyUnavailable
+        }
+
+        func unavailable(_ selected: Set<UUID>, in client: WorkflowClient) -> [UUID] {
+            selected.filter { id in
+                guard let run = client.item(id)?.run else { return true }
+                return !accepts(run)
+            }.sorted { $0.uuidString < $1.uuidString }
+        }
     }
 
-    func dependencyChoices(_ runs: [WorkflowRun]) -> [WorkflowRun] {
-        runs.filter { dependencies.contains($0.id) || eligible($0) }
+    var target: Target {
+        Target(repository: repository, branch: branch.trimmingCharacters(in: .whitespacesAndNewlines))
+    }
+
+    private var relativePaths: [String] {
+        paths.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .filter { !$0.isEmpty }
+    }
+
+    mutating func addPaths(_ urls: [URL]) throws {
+        let root = URL(fileURLWithPath: repository).standardizedFileURL
+        let prefix = root.path + "/"
+        let resolved = root.resolvingSymlinksInPath().path + "/"
+        let selected = relativePaths
+        var additions: [String] = []
+        for url in urls {
+            let file = url.standardizedFileURL
+            let path = String(file.path.dropFirst(prefix.count))
+            guard url.isFileURL, file.path.hasPrefix(prefix), file.resolvingSymlinksInPath().path.hasPrefix(resolved),
+                  path == path.trimmingCharacters(in: .whitespacesAndNewlines), !path.contains(where: \.isNewline),
+                  WorkflowCard.allowedPath(path) else {
+                throw WorkflowError(tr("请选择仓库内允许修改的文件或目录。", "Choose files or folders allowed inside this repository."))
+            }
+            if !selected.contains(path), !additions.contains(path) { additions.append(path) }
+        }
+        guard selected.count + additions.count <= 16 else {
+            throw WorkflowError(tr("最多选择 16 个路径。", "Choose up to 16 paths."))
+        }
+        guard !additions.isEmpty else { return }
+        if !paths.isEmpty && paths.last?.isNewline != true { paths += "\n" }
+        paths += additions.joined(separator: "\n")
     }
 
     func card(installed: [HarnessID], runs: [WorkflowRun] = [], now: Date = Date()) throws -> WorkflowCard {
         guard repository.hasPrefix("/"), repository != "/" else {
             throw WorkflowError(tr("请选择本机 Git 仓库。", "Choose a local Git repository."))
         }
-        let branch = branch.trimmingCharacters(in: .whitespacesAndNewlines)
+        let branch = target.branch
         guard !branch.isEmpty, branch.count <= 200, !branch.contains(" ") else {
             throw WorkflowError(tr("请填写目标分支。", "Enter the target branch."))
         }
@@ -72,13 +113,9 @@ struct WorkflowDraft: Equatable {
         guard !goal.isEmpty, goal.utf8.count <= 8000 else {
             throw WorkflowError(tr("请填写任务目标，不超过 8,000 字节。", "Enter a goal of up to 8,000 bytes."))
         }
-        let paths = paths.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
-            .filter { !$0.isEmpty }
-        guard (1...16).contains(paths.count), paths.allSatisfy({ path in
-            path == "." || path.split(separator: "/", omittingEmptySubsequences: false)
-                .allSatisfy { !["", ".", "..", ".git"].contains($0.lowercased()) }
-        }) else {
-            throw WorkflowError(tr("请每行填写一个仓库内的相对路径，最多 16 个。", "Enter up to 16 relative paths, one per line."))
+        let paths = relativePaths
+        guard (1...16).contains(paths.count), paths.allSatisfy({ $0 == "." || WorkflowCard.allowedPath($0) }) else {
+            throw WorkflowError(tr("请按行填写允许修改的仓库相对路径，最多 16 个。", "Enter up to 16 permitted relative paths, one per line."))
         }
         let ids = legion ? HarnessID.allCases.filter(members.contains) : [executor.cli]
         guard !legion || ids.count >= 2 else {
@@ -101,7 +138,7 @@ struct WorkflowDraft: Equatable {
         guard issue.isEmpty || (Int(issue) ?? 0) > 0 else {
             throw WorkflowError(tr("Issue 编号必须是正整数。", "Enter a positive issue number."))
         }
-        guard dependencies.isSubset(of: Set(runs.filter(eligible).map(\.id))) else {
+        guard dependencies.isSubset(of: Set(runs.filter(target.accepts).map(\.id))) else {
             throw WorkflowError(tr("请在「排队与 Issue」中移除已失效的前置任务。", "Remove unavailable tasks under Queue and issue."))
         }
         var card = WorkflowCard(id: id, repository: repository, branch: branch, goal: goal, paths: paths,
@@ -116,7 +153,7 @@ struct WorkflowDraft: Equatable {
     }
 }
 
-private extension HarnessID {
+extension HarnessID {
     var name: String {
         switch self {
         case .claude: return "Claude Code"
@@ -127,7 +164,7 @@ private extension HarnessID {
     }
 }
 
-private extension WorkflowPhase {
+extension WorkflowPhase {
     var label: String {
         switch self {
         case .queued: return tr("排队中", "Queued")
@@ -160,37 +197,68 @@ struct WorkflowWorkspaceView: View {
     @ObservedObject var client: WorkflowClient
     let active: Bool
     let theme: PanelTheme
+    var mascots = PixelPetSelection()
     @State private var draft = WorkflowDraft()
     @State private var selectedID: UUID?
     @State private var pendingSelection: (id: UUID, draft: WorkflowDraft)?
-    @State private var confirmStop = false
+    @State private var showTasks = false
+
+    private var selected: WorkflowRunItem? { client.item(selectedID) }
 
     var body: some View {
         GeometryReader { bounds in
-            VStack(spacing: 12) {
-                service
-                HStack(spacing: 12) {
-                    tasks
-                        .frame(width: min(260, bounds.size.width * 0.32))
-                        .listSurface(theme)
+            let hasTasks = !client.items.isEmpty
+            let split = hasTasks && bounds.size.width >= 800
+            VStack(spacing: 14) {
+                HStack(spacing: 10) {
+                    if hasTasks && !split {
+                        PillButton(title: tr("任务", "Tasks") + " \(client.items.count)",
+                                   icon: "list.bullet", theme: theme) { showTasks.toggle() }
+                            .popover(isPresented: $showTasks) {
+                                tasks.frame(width: 286, height: 352)
+                            }
+                        if selected != nil { newTask }
+                    }
+                    if selected == nil {
+                        Text(tr("新建任务", "New task")).font(.system(size: 19, weight: .semibold))
+                    } else if split {
+                        Text(tr("任务详情", "Task details")).font(.system(size: 19, weight: .semibold))
+                    }
+                    Spacer(minLength: 0)
+                    WorkflowServiceStatus(client: client, theme: theme)
+                }
+                if let error = client.error {
+                    Text(error).foregroundStyle(theme.statusCritical).textSelection(.enabled)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                HStack(alignment: .top, spacing: 20) {
+                    if split {
+                        tasks.frame(width: min(248, bounds.size.width * 0.27)).listSurface(theme)
+                    }
                     Group {
-                        if let run = client.runs.first(where: { $0.id == selectedID }) {
-                            WorkflowRunView(client: client, run: run, theme: theme).id(run.id)
+                        if let selected {
+                            WorkflowSelection(item: selected, client: client, available: client.connected && !client.busy, theme: theme)
+                                .id(selected.id)
                         } else {
-                            WorkflowComposer(client: client, draft: $draft, theme: theme) { pendingSelection = ($0, draft) }
+                            WorkflowComposer(client: client, draft: $draft, theme: theme, mascots: mascots) { pendingSelection = ($0, draft) }
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .glassCard(theme)
                 }
             }
-            .frame(width: bounds.size.width, height: bounds.size.height)
+            .frame(maxWidth: split ? 1240 : 900, maxHeight: .infinity, alignment: .top)
+            .frame(width: bounds.size.width, height: bounds.size.height, alignment: .top)
         }
+        .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workflow-workspace")
-        .onAppear { selectedID = selectedID ?? client.runs.first?.id }
-        .onChange(of: client.runs.first { $0.id == pendingSelection?.id }?.id) { id in
+        .onAppear { selectedID = selected?.id ?? client.items.first?.id }
+        .onChange(of: selected?.id) { _ in
+            // 换库移除当前任务后，旧记录即使再次同步也不能抢走正在编辑的草稿。
+            if selectedID != nil && selected == nil { selectedID = nil }
+        }
+        .onChange(of: client.item(pendingSelection?.id)?.id) { id in
             guard let id else { return }
-            if selectedID == nil, draft == pendingSelection?.draft { selectedID = id }
+            if selected == nil, draft == pendingSelection?.draft { selectedID = id }
             pendingSelection = nil
         }
         .task(id: active) {
@@ -201,90 +269,47 @@ struct WorkflowWorkspaceView: View {
         }
     }
 
-    private var service: some View {
-        HStack(spacing: 10) {
-            Circle().fill(client.connected ? theme.statusHealthy : theme.statusWarning).frame(width: 8, height: 8)
-            VStack(alignment: .leading, spacing: 3) {
-                Text(client.status).font(.system(size: 13, weight: .semibold))
-                if let error = client.error {
-                    Text(error).foregroundStyle(theme.statusCritical).textSelection(.enabled)
-                } else {
-                    Text(tr("退出 App 后，已授权的任务仍会在本机运行。",
-                            "Approved tasks keep running on this Mac after you quit the app."))
-                        .foregroundStyle(theme.textSecondary)
-                }
+    private var newTask: some View {
+        let resume = selected != nil && (!draft.goal.isEmpty || !draft.paths.isEmpty || !draft.repository.isEmpty)
+        return PillButton(title: resume ? tr("返回草稿", "Resume draft") : tr("新建", "New"),
+                          icon: resume ? "square.and.pencil" : "plus", theme: theme) {
+            // 返回草稿沿用提交标识。请求或回执中断时，重试仍能找回同一次提交。
+            if !resume {
+                draft.startNew(runs: client.items.lazy.map(\.run))
+                pendingSelection = nil
             }
-            .font(.system(size: 12))
-            Spacer(minLength: 0)
-            if client.enabled {
-                PillButton(title: tr("停用服务…", "Disable service…"), icon: "stop", theme: theme) {
-                    confirmStop = true
-                }
-                .disabled(client.busy || client.runs.contains { $0.phase == .delivering })
-                .alert(tr("停用工作流服务？", "Disable the workflow service?"), isPresented: $confirmStop) {
-                    Button(tr("停用", "Disable"), role: .destructive) { client.disable() }
-                    Button(tr("取消", "Cancel"), role: .cancel) {}
-                } message: {
-                    Text(tr("停止接单并暂停执行中的任务，保留已有记录。", "Stop accepting tasks and pause active work. Records are kept."))
-                }
-            } else {
-                Button(tr("启用服务", "Enable service")) { client.enable() }
-                    .buttonStyle(.borderedProminent)
-                    .disabled(client.busy || !WorkflowClient.packaged)
-            }
+            selectedID = nil
+            showTasks = false
         }
-        .layoutPriority(1)
+        .disabled(client.busy)
+        .accessibilityIdentifier("workflow-new")
     }
 
     private var tasks: some View {
-        VStack(spacing: 8) {
-            HStack {
-                Text(tr("任务", "Tasks")).font(.headline)
-                Text("\(client.runs.count)").monospacedDigit().foregroundStyle(theme.textSecondary)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 6) {
+                Text(tr("任务", "Tasks")).fontWeight(.semibold)
+                Text("\(client.items.count)").monospacedDigit().foregroundStyle(theme.textTertiary)
                 Spacer(minLength: 0)
-                PillButton(title: tr("新建", "New"), icon: "plus", theme: theme) {
-                    draft.startNew(runs: client.runs)
-                    pendingSelection = nil
-                    selectedID = nil
-                }
+                newTask
             }
             .padding(.horizontal, 4)
-            if client.runs.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "tray").font(.system(size: 22))
-                    Text(client.connected ? tr("暂无任务", "No tasks yet") : tr("未连接服务", "Service offline"))
-                    Text(client.connected ? tr("在右侧填写目标并提交。", "Submit a goal on the right.")
-                        : tr("可以先填写草稿，连接后再提交。", "Draft a task now and submit it once connected."))
-                        .font(.caption).multilineTextAlignment(.center)
-                }
-                .foregroundStyle(theme.textSecondary)
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-            } else {
-                if !client.connected {
-                    Text(tr("上次同步的记录", "Last synced tasks")).font(.caption).foregroundStyle(theme.statusWarning)
-                }
-                ScrollView {
-                    LazyVStack(spacing: 4) {
-                        ForEach(client.runs) { run in
-                            Button { selectedID = run.id } label: {
-                                VStack(alignment: .leading, spacing: 5) {
-                                    Text(run.card.goal).fontWeight(.medium).lineLimit(2)
-                                    Text(URL(fileURLWithPath: run.card.repository).lastPathComponent + " · " + run.card.branch)
-                                        .foregroundStyle(theme.textSecondary).lineLimit(1)
-                                    HStack {
-                                        Text(run.phase.label).foregroundStyle(run.phase.color(theme))
-                                        Spacer(minLength: 0)
-                                        if run.card.agents.count > 1 { Text("Legion") }
-                                    }
-                                    .font(.caption)
-                                }
-                                .padding(9)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .rowHighlight(theme, selected: selectedID == run.id, fill: theme.navigationFill)
-                            }
-                            .buttonStyle(WorkspaceButtonStyle())
-                            .accessibilityAddTraits(selectedID == run.id ? .isSelected : [])
+            if !client.connected {
+                Text(tr("上次同步的记录", "Last synced tasks")).font(.caption).foregroundStyle(theme.textSecondary)
+            }
+            ScrollView {
+                LazyVStack(spacing: 4) {
+                    ForEach(client.items) { item in
+                        Button {
+                            selectedID = item.id
+                            showTasks = false
+                        } label: {
+                            WorkflowQueueRow(item: item, theme: theme)
+                                .rowHighlight(theme, selected: selectedID == item.id)
                         }
+                        .buttonStyle(WorkspaceButtonStyle())
+                        .accessibilityIdentifier("workflow-task-" + item.id.uuidString)
+                        .accessibilityAddTraits(selectedID == item.id ? .isSelected : [])
                     }
                 }
             }
@@ -294,200 +319,107 @@ struct WorkflowWorkspaceView: View {
     }
 }
 
-private struct WorkflowComposer: View {
-    @ObservedObject var client: WorkflowClient
-    @Binding var draft: WorkflowDraft
-    let theme: PanelTheme
-    let select: (UUID) -> Void
-    @State private var validation: String?
+#if DEBUG
+extension WorkflowWorkspaceView {
+    // 模拟提交已获回执，队列尚未同步的时刻，无需启动后台服务。
+    init(client: WorkflowClient, acknowledged id: UUID, nextDraft: WorkflowDraft) {
+        self.init(client: client, active: false, theme: PanelTheme(.light))
+        _draft = State(initialValue: nextDraft)
+        _pendingSelection = State(initialValue: (id, nextDraft))
+    }
+}
+#endif
 
-    private func submit() {
-        do {
-            let sent = draft
-            let card = try sent.card(installed: client.installed, runs: client.runs)
-            validation = nil
-            client.submit(card) { id in
-                if draft.acknowledge(sent) { select(id) }
-            }
-        } catch {
-            validation = error.localizedDescription
+private struct WorkflowServiceStatus: View {
+    @ObservedObject var client: WorkflowClient
+    let theme: PanelTheme
+    @State private var confirmStop = false
+
+    private var label: String {
+        switch client.service {
+        case .off: return tr("后台未启用，可先起草", "Service off · Drafts available")
+        case .unpackaged: return tr("请使用打包后的 App", "Use the packaged app")
+        case .requiresApproval: return tr("需允许后台运行", "Approval required")
+        case .connecting: return tr("正在连接", "Connecting")
+        case .connected:
+            let count = client.installed.count
+            return tr("后台已连接 · \(count) 个 CLI", "Connected · \(count) " + (count == 1 ? "CLI" : "CLIs"))
+        case let .failed(message): return message
         }
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Text(tr("新任务", "New task")).font(.headline)
-                Spacer()
-                Picker(tr("模式", "Mode"), selection: $draft.legion) {
-                    Text(tr("看板", "Board")).tag(false)
-                    Text("Legion").tag(true)
-                }
-                .labelsHidden().pickerStyle(.segmented).frame(width: 174)
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle().fill(client.connected ? theme.statusHealthy : theme.statusWarning)
+                    .frame(width: 7, height: 7)
+                Text(label).font(.system(size: 12, weight: .medium)).monospacedDigit()
+                    .foregroundStyle(theme.textSecondary).lineLimit(2)
             }
-            .padding(.horizontal, 16).padding(.vertical, 12)
-            PanelDivider(theme: theme)
-            ScrollView {
-                VStack(alignment: .leading, spacing: 12) {
-                    repository
-                    Text(tr("任务目标", "Goal")).fontWeight(.semibold)
-                    TextField(tr("描述期望的结果和验收条件", "Describe the outcome and how to verify it"),
-                              text: $draft.goal, axis: .vertical)
-                        .lineLimit(2...6)
-                    Text(tr("允许修改的路径", "Allowed changes")).fontWeight(.semibold)
-                    TextField(tr("每行一个相对路径，如 Sources 或 Tests", "One relative path per line, e.g. Sources or Tests"),
-                              text: $draft.paths, axis: .vertical)
-                        .lineLimit(2...5)
-                    if draft.paths.split(whereSeparator: \.isNewline).contains(where: { $0.trimmingCharacters(in: .whitespaces) == "." }) {
-                        Text(tr("“.” 允许修改整个仓库。", "“.” allows changes across the repository."))
-                            .font(.caption).foregroundStyle(theme.statusWarning)
-                    }
-                    PanelDivider(theme: theme)
-                    seats
-                    PanelDivider(theme: theme)
-                    limits
-                }
-                .textFieldStyle(.roundedBorder)
-                .padding(16)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            .help(client.connected
+                  ? client.installed.map(\.name).joined(separator: ", ") + "\n"
+                      + tr("退出 App 后，已授权的任务仍会在本机运行。", "Approved tasks keep running after you quit the app.")
+                  : label)
+            if client.service == .requiresApproval {
+                PillButton(title: tr("系统设置", "Settings"), icon: "gearshape", theme: theme) { client.enable() }
             }
-            PanelDivider(theme: theme)
-            VStack(alignment: .leading, spacing: 6) {
-                if let validation {
-                    Text(validation).font(.caption).foregroundStyle(theme.statusCritical)
+            if client.enabled {
+                PillButton(title: tr("停用服务…", "Disable…"), icon: "stop", theme: theme) {
+                    confirmStop = true
                 }
-                HStack(spacing: 8) {
-                    Toggle(tr("自动调用所选模型", "Allow automatic model calls"), isOn: $draft.authorizeModels)
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Button(draft.authorizeModels ? tr("授权并提交", "Approve and submit") : tr("提交任务", "Submit task")) {
-                        submit()
-                    }
+                .disabled(client.delivering > 0)
+                .alert(tr("停用工作流服务？", "Disable the workflow service?"), isPresented: $confirmStop) {
+                    Button(tr("停用", "Disable"), role: .destructive) { client.disable() }
+                    Button(tr("取消", "Cancel"), role: .cancel) {}
+                } message: {
+                    Text(tr("停止接单并暂停执行中的任务，保留已有记录。", "Stop accepting tasks and pause active work. Records are kept."))
+                }
+            } else if client.service == .off {
+                Button(tr("启用服务", "Enable service")) { client.enable() }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!client.connected)
-                }
-                Text(tr("使用本机 CLI 登录。模型可读取整个工作树，调用可能产生费用。未勾选时逐次确认，交付另行确认。",
-                        "Uses your local CLI sign-in. Models can read the entire worktree. Charges may apply. Leave unchecked to approve each call. Delivery requires separate approval."))
-                    .font(.caption).foregroundStyle(theme.textSecondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    .disabled(!WorkflowClient.packaged)
+                    .help(tr("启用后，即使退出 App，已授权的任务也会在本机继续运行。",
+                             "Approved tasks keep running on this Mac even after you quit the app."))
             }
-            .padding(.horizontal, 16).padding(.vertical, 12)
         }
         .disabled(client.busy)
     }
+}
 
-    private var repository: some View {
-        HStack {
-            PillButton(title: tr("选择仓库…", "Choose repo…"), icon: "folder", theme: theme) {
-                let panel = NSOpenPanel()
-                panel.canChooseDirectories = true
-                panel.canChooseFiles = false
-                panel.allowsMultipleSelection = false
-                panel.begin { reply in
-                    if reply == .OK, let url = panel.url { draft.repository = url.path }
-                }
+private struct WorkflowQueueRow: View {
+    @ObservedObject var item: WorkflowRunItem
+    let theme: PanelTheme
+
+    var body: some View {
+        let run = item.run
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 5) {
+                Circle().fill(run.phase.color(theme)).frame(width: 6, height: 6)
+                Text(run.phase.label)
+                Spacer(minLength: 0)
+                if run.card.agents.count > 1 { Text("Legion") }
             }
-            .fixedSize()
-            Text(draft.repository.isEmpty ? tr("未选择", "No folder") : draft.repository)
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(theme.textSecondary)
+            Text(run.card.goal).fontWeight(.medium).lineLimit(2)
+                .multilineTextAlignment(.leading)
+            Text(URL(fileURLWithPath: run.card.repository).lastPathComponent + " · " + run.card.branch)
+                .font(.system(size: 11)).foregroundStyle(theme.textTertiary)
                 .lineLimit(1).truncationMode(.middle)
-                .foregroundStyle(theme.textSecondary)
-                .help(draft.repository)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            Image(systemName: "arrow.triangle.branch").foregroundStyle(theme.textSecondary).accessibilityHidden(true)
-            TextField(tr("目标分支", "Target branch"), text: $draft.branch)
-                .frame(width: 98)
-                .accessibilityLabel(tr("目标分支", "Target branch"))
         }
-        .onChange(of: draft.repository) { _ in draft.dependencies.removeAll() }
-        .onChange(of: draft.branch) { _ in draft.dependencies.removeAll() }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
+}
 
-    @ViewBuilder private var seats: some View {
-        if draft.legion {
-            Text(tr("选择至少两位执行者，各自生成候选。", "Select at least two agents to propose separate changes."))
-                .foregroundStyle(theme.textSecondary)
-            ForEach(HarnessID.allCases, id: \.self) { cli in
-                HStack {
-                    Toggle(cli.name, isOn: membership(cli, in: $draft.members))
-                        .frame(width: 158, alignment: .leading)
-                    modelField(cli.name, role: $draft.executor, cli: cli)
-                        .disabled(!draft.members.contains(cli))
-                }
-            }
-        } else {
-            roleRow(tr("执行", "Agent"), $draft.executor)
-        }
-        roleRow(tr("规划", "Planner"), $draft.planner)
-        roleRow(tr("复审", "Reviewer"), $draft.reviewer)
-        if client.connected {
-            let names = client.installed.map(\.name).joined(separator: " · ")
-            Text(names.isEmpty ? tr("服务未检测到 CLI。", "No CLI detected.") : tr("已检测到 \(names)", "Detected \(names)"))
-                .font(.caption).foregroundStyle(theme.textSecondary)
-        }
-    }
+private struct WorkflowSelection: View {
+    @ObservedObject var item: WorkflowRunItem
+    let client: WorkflowClient
+    let available: Bool
+    let theme: PanelTheme
 
-    private func roleRow(_ title: String, _ role: Binding<WorkflowDraft.Role>) -> some View {
-        HStack {
-            Text(title).frame(width: 60, alignment: .leading)
-            Picker(title, selection: role.cli) {
-                ForEach(HarnessID.allCases, id: \.self) { cli in Text(cli.name).tag(cli) }
-            }
-            .labelsHidden().frame(width: 138)
-            modelField(title, role: role, cli: role.wrappedValue.cli)
-        }
-    }
-
-    private func modelField(_ title: String, role: Binding<WorkflowDraft.Role>, cli: HarnessID) -> some View {
-        TextField(tr("默认模型", "Default model"), text: Binding(
-            get: { role.wrappedValue.models[cli] ?? "" },
-            set: { role.wrappedValue.models[cli] = $0 }
-        ))
-            .accessibilityLabel(tr("\(title)模型 ID", "\(title) model ID"))
-    }
-
-    private func membership<T: Hashable>(_ id: T, in group: Binding<Set<T>>) -> Binding<Bool> {
-        Binding(get: { group.wrappedValue.contains(id) }, set: { selected in
-            if selected { group.wrappedValue.insert(id) } else { group.wrappedValue.remove(id) }
-        })
-    }
-
-    @ViewBuilder private var limits: some View {
-        let deadline = DatePicker(tr("截止时间", "Deadline"), selection: $draft.deadline)
-            .datePickerStyle(.field)
-            .fixedSize()
-        let rounds = Stepper(tr("最多尝试 \(draft.rounds) 轮", "Up to \(draft.rounds) rounds"), value: $draft.rounds, in: 1...6)
-        ViewThatFits(in: .horizontal) {
-            HStack(spacing: 24) {
-                deadline
-                rounds
-            }
-            VStack(alignment: .leading) {
-                deadline
-                rounds
-            }
-        }
-        DisclosureGroup(tr("排队与 Issue", "Queue and issue")) {
-            VStack(alignment: .leading, spacing: 8) {
-                Stepper(tr("优先级 \(draft.priority)", "Priority \(draft.priority)"), value: $draft.priority, in: 0...9)
-                TextField(tr("Issue 编号（可选）", "Issue number (optional)"), text: $draft.issue)
-                let runs = draft.dependencyChoices(client.runs)
-                let missing = draft.dependencies.subtracting(runs.map(\.id)).sorted { $0.uuidString < $1.uuidString }
-                if !runs.isEmpty || !missing.isEmpty {
-                    Text(tr("等待以下任务完成", "Wait for these tasks")).fontWeight(.medium)
-                    ForEach(runs) { run in
-                        let label = run.phase.dependencyUnavailable ? "\(run.phase.label) · \(run.card.goal)" : run.card.goal
-                        Toggle(label, isOn: membership(run.id, in: $draft.dependencies))
-                            .lineLimit(2)
-                            .disabled(draft.dependencies.count >= 20 && !draft.dependencies.contains(run.id))
-                    }
-                    ForEach(missing, id: \.self) { id in
-                        Toggle(tr("前置任务已失效", "Unavailable task") + " · " + id.uuidString.prefix(8),
-                               isOn: membership(id, in: $draft.dependencies))
-                    }
-                }
-            }
-            .padding(.vertical, 6)
-        }
+    var body: some View {
+        WorkflowRunView(client: client, available: available, run: item.run, theme: theme)
     }
 }
 
@@ -521,7 +453,8 @@ private extension DeliveryKind {
 }
 
 private struct WorkflowRunView: View {
-    @ObservedObject var client: WorkflowClient
+    let client: WorkflowClient
+    let available: Bool
     let run: WorkflowRun
     let theme: PanelTheme
     @State private var confirmation: Confirmation?
@@ -544,53 +477,94 @@ private struct WorkflowRunView: View {
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    Text(run.phase.label).font(.headline).foregroundStyle(run.phase.color(theme))
-                    Spacer(minLength: 0)
-                    controls
+            VStack(alignment: .leading, spacing: 16) {
+                VStack(alignment: .leading, spacing: 9) {
+                    HStack(spacing: 8) {
+                        StateBadge(text: run.phase.label, color: run.phase.color(theme))
+                        let rounds = run.round == 0
+                            ? tr("最多 \(run.card.rounds) 轮", "Up to \(run.card.rounds) rounds")
+                            : tr("第 \(run.round)/\(run.card.rounds) 轮", "Round \(run.round)/\(run.card.rounds)")
+                        Text(rounds + tr(" · \(run.calls) 次调用", " · \(run.calls) calls"))
+                            .font(.system(size: 12)).foregroundStyle(theme.textSecondary).monospacedDigit()
+                        Spacer(minLength: 0)
+                        controls
+                    }
+                    Text(run.card.goal).font(.system(size: 17, weight: .semibold))
+                        .fixedSize(horizontal: false, vertical: true).textSelection(.enabled)
+                    HStack(spacing: 6) {
+                        Image(systemName: "folder")
+                        Text(run.card.repository).textSelection(.enabled)
+                        Image(systemName: "arrow.triangle.branch").padding(.leading, 6)
+                        Text(run.card.branch).monospaced().textSelection(.enabled)
+                    }
+                    .font(.system(size: 12)).foregroundStyle(theme.textSecondary)
                 }
-                Text(run.card.goal).font(.system(size: 16, weight: .semibold)).textSelection(.enabled)
-                Text(run.card.repository + " · " + run.card.branch)
-                    .foregroundStyle(theme.textSecondary).textSelection(.enabled)
-                if !run.detail.isEmpty { Text(run.detail).textSelection(.enabled) }
+
                 if run.uncertainDelivery {
-                    Text(tr("交付结果待核对，已锁定操作。", "Delivery is unconfirmed. Controls are locked."))
-                        .foregroundStyle(theme.statusWarning)
-                    if run.phase == .blocked {
-                        Button(tr("只读核对交付结果", "Check delivery status")) { client.reconcile(run) }
-                            .disabled(!client.connected || client.busy)
+                    VStack(alignment: .leading, spacing: 10) {
+                        Label(tr("交付结果待核对，已锁定操作。", "Delivery is unconfirmed. Controls are locked."),
+                              systemImage: "lock.fill")
+                            .fontWeight(.medium).foregroundStyle(theme.statusWarning)
+                        if run.phase == .blocked {
+                            PillButton(title: tr("只读核对交付结果", "Check delivery status"), icon: "arrow.clockwise", theme: theme) {
+                                client.reconcile(run)
+                            }
+                            .disabled(!available)
+                        }
                     }
                 } else if run.phase == .waitingPermission, let request = run.permission {
                     permission(request)
                 }
-                if let receipt = run.published { Text(receipt).textSelection(.enabled) }
-                PanelDivider(theme: theme)
-                HStack {
-                    Button(tr("运行日志", "Run log")) {
-                        artifact = Document(snapshot: run, artifact: .log, title: tr("运行日志", "Run log"))
+
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        if let head = run.verified {
+                            Label(tr("已验收版本", "Verified change"), systemImage: "checkmark.shield.fill")
+                                .font(.headline).foregroundStyle(theme.statusHealthy)
+                            Spacer()
+                            PillButton(title: tr("验收 Diff", "Verified diff"), icon: "plus.forwardslash.minus", theme: theme) {
+                                artifact = Document(snapshot: run, artifact: .diff(nil), title: tr("验收 Diff", "Verified diff") + " · " + head.candidate)
+                            }
+                        } else {
+                            Text(tr("运行记录", "Activity")).font(.headline)
+                            Spacer()
+                        }
+                        PillButton(title: tr("运行日志", "Run log"), icon: "doc.text", theme: theme) {
+                            artifact = Document(snapshot: run, artifact: .log, title: tr("运行日志", "Run log"))
+                        }
                     }
+                    .disabled(!available)
                     if let head = run.verified {
-                        Button(tr("验收 Diff", "Verified diff")) {
-                            artifact = Document(snapshot: run, artifact: .diff(nil), title: head.candidate)
+                        Text("\(head.base.prefix(12)) → \(head.candidate.prefix(12))")
+                            .font(.system(size: 13, design: .monospaced)).textSelection(.enabled)
+                            .help("\(head.base) → \(head.candidate)")
+                    }
+                    if !run.detail.isEmpty { Text(run.detail).textSelection(.enabled) }
+                    if let receipt = run.published { Text(receipt).textSelection(.enabled) }
+                    if run.phase == .ready, !run.uncertainDelivery, let head = run.verified {
+                        PanelDivider(theme: theme)
+                        delivery(head)
+                    }
+                }
+                .padding(14)
+                .background(theme.glassBackground, in: RoundedRectangle(cornerRadius: 10))
+
+                if !run.attempts.isEmpty {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack(spacing: 6) {
+                            Text(tr("候选与验证", "Candidates and checks")).font(.headline)
+                            Text("\(run.attempts.count)").foregroundStyle(theme.textSecondary).monospacedDigit()
+                        }
+                        ForEach(run.attempts.reversed()) { attempt in
+                            candidate(attempt)
+                            PanelDivider(theme: theme)
                         }
                     }
                 }
-                .disabled(!client.connected || client.busy)
-                if run.phase == .ready, let head = run.verified {
-                    delivery(head)
-                }
-                if !run.attempts.isEmpty {
-                    PanelDivider(theme: theme)
-                    Text(tr("候选与验证", "Candidates and checks")).font(.headline)
-                    ForEach(run.attempts.reversed()) { attempt in
-                        candidate(attempt)
-                    }
-                }
-                PanelDivider(theme: theme)
+                Text(tr("任务配置", "Task settings")).font(.headline)
                 summary
             }
-            .padding(16)
+            .padding(.vertical, 2)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
         .alert(item: $confirmation) { item in
@@ -604,7 +578,7 @@ private struct WorkflowRunView: View {
     }
 
     private func send(_ action: WorkflowAction, snapshot: WorkflowRun) {
-        guard client.connected, !client.busy, client.runs.contains(snapshot), snapshot.allows(action) else {
+        guard client.connected, !client.busy, client.item(snapshot.id)?.run == snapshot, snapshot.allows(action) else {
             client.error = tr("任务或授权已变化，请核对后再试。", "Task or approval changed. Check the latest state and retry.")
             return
         }
@@ -612,60 +586,70 @@ private struct WorkflowRunView: View {
     }
 
     @ViewBuilder private var controls: some View {
-        if !run.phase.finished {
-            HStack {
+        if !run.phase.finished && !run.uncertainDelivery && run.phase != .delivering {
+            HStack(spacing: 10) {
                 if run.phase == .paused || run.phase == .blocked {
-                    Button(tr("恢复", "Resume")) { send(.resume, snapshot: run) }
-                        .disabled(!run.allows(.resume))
+                    TimelineView(.explicit([run.card.deadline])) { _ in
+                        PillButton(title: tr("恢复", "Resume"), icon: "play.fill", theme: theme) { send(.resume, snapshot: run) }
+                            .disabled(!run.allows(.resume))
+                    }
                 } else if run.allows(.pause) {
-                    Button(tr("暂停", "Pause")) { send(.pause, snapshot: run) }
+                    PillButton(title: tr("暂停", "Pause"), icon: "pause.fill", theme: theme) { send(.pause, snapshot: run) }
                 }
                 Button(tr("取消任务…", "Cancel task…")) {
                     confirmation = Confirmation(snapshot: run, action: .cancel, title: tr("取消任务", "Cancel task"),
                                                 message: run.card.goal)
                 }
+                .buttonStyle(.plain).font(.system(size: 12)).foregroundStyle(theme.textSecondary)
                 .disabled(!run.allows(.cancel))
             }
-            .disabled(!client.connected || client.busy)
+            .disabled(!available)
         }
     }
 
     private func permission(_ request: PermissionRequest) -> some View {
         let approve = WorkflowAction.decidePermission(id: request.id, digest: request.digest, decision: .allowOnce)
         let deny = WorkflowAction.decidePermission(id: request.id, digest: request.digest, decision: .deny)
-        return VStack(alignment: .leading, spacing: 8) {
-            Text(tr("允许向模型提供工作树内容？", "Share worktree contents with the model?")).fontWeight(.semibold)
-            Text(request.scope).textSelection(.enabled)
-            Text(tr("有效期至 ", "Expires ") + request.expiresAt.formatted()).font(.caption)
-            HStack {
-                Button(tr("允许一次", "Allow once")) { send(approve, snapshot: run) }
-                    .buttonStyle(.borderedProminent)
-                Button(tr("拒绝", "Deny")) { send(deny, snapshot: run) }
+        let expires = min(request.expiresAt, run.card.deadline)
+        return VStack(alignment: .leading, spacing: 10) {
+            Label(tr("允许向模型提供工作树内容？", "Share worktree contents with the model?"), systemImage: "lock.shield")
+                .font(.headline).foregroundStyle(theme.statusWarning)
+            Text(request.scope).lineSpacing(3).textSelection(.enabled)
+            TimelineView(.explicit([expires])) { _ in
+                let valid = run.allows(approve)
+                HStack(spacing: 10) {
+                    Text(valid ? tr("有效期至 ", "Expires ") + expires.formatted() : tr("授权已过期", "Approval expired"))
+                        .font(.system(size: 12)).foregroundStyle(theme.textSecondary).monospacedDigit()
+                    Spacer()
+                    Button(tr("拒绝", "Deny")) { send(deny, snapshot: run) }
+                    Button(tr("允许一次", "Allow once")) { send(approve, snapshot: run) }
+                        .buttonStyle(.borderedProminent)
+                }
+                .disabled(!available || !valid)
             }
-            .disabled(!client.connected || client.busy || !run.allows(approve))
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(theme.statusWarning.opacity(0.10), in: RoundedRectangle(cornerRadius: 8))
+        .padding(14)
+        .background(theme.statusWarning.opacity(0.10), in: RoundedRectangle(cornerRadius: 10))
     }
 
-    private func delivery(_ head: VerifiedHead) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            Text("\(head.base.prefix(12)) → \(head.candidate.prefix(12))")
-                .font(.system(.body, design: .monospaced)).textSelection(.enabled)
-            if run.deliveryOptions.isEmpty {
-                Text(tr("当前没有可用的交付方式。", "No delivery method available."))
-                Button(tr("刷新交付方式", "Refresh delivery options")) { send(.resume, snapshot: run) }
-                    .disabled(!client.connected || client.busy || !run.allows(.resume))
+    @ViewBuilder private func delivery(_ head: VerifiedHead) -> some View {
+        if run.deliveryOptions.isEmpty {
+            Text(tr("当前没有可用的交付方式。", "No delivery method available."))
+            PillButton(title: tr("刷新交付方式", "Refresh delivery options"), icon: "arrow.clockwise", theme: theme) {
+                send(.resume, snapshot: run)
             }
+            .disabled(!available || !run.allows(.resume))
+        } else {
             let choices = ForEach(run.deliveryOptions, id: \.self) { kind in
-                Button(kind.title + "…") {
+                let icon = kind == .fastForward ? "arrow.right.to.line" : kind == .pullRequest ? "arrow.up" : "arrow.triangle.merge"
+                PillButton(title: kind.title + "…", icon: icon, theme: theme) {
                     let destination = kind == .fastForward ? run.card.repository : run.destination ?? run.card.repository
                     let message = "\(destination)\n\(run.card.branch)\n\(head.base)\n→ \(head.candidate)"
                     confirmation = Confirmation(snapshot: run, action: .deliver(kind, head), title: kind.title,
                                                 message: message)
                 }
-                .disabled(!client.connected || client.busy || !run.allows(.deliver(kind, head)))
+                .disabled(!available || !run.allows(.deliver(kind, head)))
             }
             ViewThatFits(in: .horizontal) {
                 HStack { choices }
@@ -686,14 +670,13 @@ private struct WorkflowRunView: View {
             }
         }
         return Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 7) {
-            row(tr("进度", "Progress"), tr("第 \(run.round)/\(card.rounds) 轮 · \(run.calls) 次调用",
-                                           "Round \(run.round)/\(card.rounds) · \(run.calls) calls"))
             row(tr("截止时间", "Deadline"), card.deadline.formatted())
             row(tr("允许修改", "Allowed changes"), card.paths.joined(separator: " · "))
-            row(tr("执行", "Agents"), card.agents.map(seat).joined(separator: ", "))
             row(tr("规划", "Planner"), seat(card.planner))
-            row(tr("复审", "Reviewer"), seat(card.reviewer))
-            if !run.checkpoint.isEmpty {
+            row(tr("执行", "Agents"), card.agents.map(seat).joined(separator: ", "))
+            row(tr("独立复审", "Reviewer"), seat(card.reviewer))
+            if let issue = card.issue { row("Issue", "#\(issue)") }
+            if !run.checkpoint.isEmpty && run.checkpoint != run.verified?.candidate {
                 row(tr("检查点", "Checkpoint"), String(run.checkpoint.prefix(12)))
             }
         }
@@ -701,20 +684,24 @@ private struct WorkflowRunView: View {
     }
 
     private func candidate(_ attempt: AttemptView) -> some View {
-        let label = "\(attempt.producer) · v\(attempt.epoch) · " + tr("第 \(attempt.round) 轮", "Round \(attempt.round)")
-        return VStack(alignment: .leading, spacing: 5) {
-            HStack {
-                Text(label).fontWeight(.medium)
+        let name = HarnessID(rawValue: attempt.producer)?.name ?? attempt.producer
+        let stage = "v\(attempt.epoch) · " + tr("第 \(attempt.round) 轮", "Round \(attempt.round)")
+        return VStack(alignment: .leading, spacing: 4) {
+            HStack(spacing: 8) {
+                Text(name).fontWeight(.semibold)
+                Text(stage).font(.system(size: 12)).foregroundStyle(theme.textSecondary)
                 if attempt.passed {
                     Image(systemName: "checkmark.circle.fill").foregroundStyle(theme.statusHealthy)
                         .accessibilityLabel(tr("通过", "Passed"))
                 }
                 Spacer(minLength: 0)
                 if let oid = attempt.oid {
-                    Button("Diff") {
-                        artifact = Document(snapshot: run, artifact: .diff(attempt.id), title: "\(label) · \(oid.prefix(12))")
+                    Text(String(oid.prefix(12))).font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(theme.textSecondary).textSelection(.enabled).help(oid)
+                    PillButton(title: "Diff", icon: "plus.forwardslash.minus", theme: theme) {
+                        artifact = Document(snapshot: run, artifact: .diff(attempt.id), title: "\(name) · \(stage) · \(oid.prefix(12))")
                     }
-                    .disabled(!client.connected || client.busy)
+                    .disabled(!available)
                 }
             }
             if !attempt.summary.isEmpty {
@@ -744,9 +731,10 @@ private struct WorkflowDocumentView: View {
                 case nil: ProgressView()
                 case let .failure(error): Text(error.localizedDescription).textSelection(.enabled)
                 case let .success(text):
-                    ScrollView([.horizontal, .vertical]) {
-                        Text(verbatim: text.isEmpty ? tr("暂无内容", "No content") : text)
-                            .font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
+                    if text.isEmpty {
+                        Text(tr("暂无内容", "No content")).foregroundStyle(.secondary)
+                    } else {
+                        WorkflowArtifactText(text: text).accessibilityLabel(title)
                     }
                 }
             }
@@ -755,5 +743,38 @@ private struct WorkflowDocumentView: View {
         .padding(16)
         .frame(width: 740, height: 470)
         .onAppear { client.read(run, artifact) { result = $0 } }
+    }
+}
+
+/// 日志和 Diff 保持原始行，不在打开窗口时排版整份归档。
+struct WorkflowArtifactText: NSViewRepresentable {
+    let text: String
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSScrollView()
+        scroll.hasVerticalScroller = true
+        scroll.hasHorizontalScroller = true
+        scroll.autohidesScrollers = true
+        let editor = NSTextView(usingTextLayoutManager: false)
+        editor.layoutManager?.allowsNonContiguousLayout = true
+        editor.isEditable = false
+        editor.isSelectable = true
+        editor.isRichText = false
+        editor.usesFindBar = true
+        editor.font = .monospacedSystemFont(ofSize: 12, weight: .regular)
+        editor.textColor = .textColor
+        editor.textContainerInset = NSSize(width: 8, height: 8)
+        editor.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        editor.isHorizontallyResizable = true
+        editor.isVerticallyResizable = true
+        editor.textContainer?.widthTracksTextView = false
+        editor.textContainer?.containerSize = editor.maxSize
+        scroll.documentView = editor
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        guard let editor = scroll.documentView as? NSTextView, editor.string != text else { return }
+        editor.string = text
     }
 }

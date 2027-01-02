@@ -5,6 +5,226 @@ import XCTest
 @testable import ElinkAIBridge
 
 final class WorkflowWorkspaceTests: XCTestCase {
+    func testIdleRefreshDoesNotInvalidateTheWorkspace() throws {
+        let client = WorkflowClient()
+        let run = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        let cursor = WorkflowCursor(store: UUID(), sequence: 1)
+        client.apply(installed: [.codex], pages: [BoardPage(runs: [run], cursor: cursor, reset: true, more: false)])
+        var changes = 0
+        let observer = client.objectWillChange.sink { changes += 1 }
+        defer { observer.cancel() }
+        let empty = BoardPage(runs: [], cursor: cursor, reset: false, more: false)
+        client.apply(installed: [.codex], pages: [empty])
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(client.items.map(\.run), [run])
+        client.apply(installed: [.codex, .grok], pages: [empty])
+        XCTAssertEqual(client.installed, [.codex, .grok])
+        XCTAssertGreaterThan(changes, 0)
+    }
+
+    @MainActor
+    private func draftEditors(in host: NSView) -> [NSTextView] {
+        host.layoutSubtreeIfNeeded()
+        return host.descendants.compactMap { $0 as? NSTextView }.filter { $0.isEditable && !$0.isFieldEditor }
+            .sorted { ($0.enclosingScrollView?.bounds.height ?? 0) > ($1.enclosingScrollView?.bounds.height ?? 0) }
+    }
+
+    @MainActor
+    func testEmptyBoardGivesMultilineEditorsTheFullWorkspace() throws {
+        let host = NSHostingView(rootView: WorkflowWorkspaceView(client: WorkflowClient(), active: false,
+                                                                  theme: PanelTheme(.dark, .violet)))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 880, height: 910)
+        let editors = draftEditors(in: host)
+        XCTAssertGreaterThanOrEqual(editors.count, 2)
+        let goal = try XCTUnwrap(editors.first)
+        let frame = try XCTUnwrap(goal.enclosingScrollView).bounds
+        XCTAssertGreaterThan(frame.width, host.bounds.width * 0.78)
+        XCTAssertGreaterThan(frame.height, 90)
+    }
+
+    @MainActor
+    func testModeChangeAndFirstQueueRefreshKeepMultilineDraft() throws {
+        let client = WorkflowClient()
+        let host = NSHostingView(rootView: WorkflowWorkspaceView(client: client, active: false, theme: PanelTheme(.dark)))
+        let rect = NSRect(x: 0, y: 0, width: 800, height: 730)
+        let window = NSWindow(contentRect: rect, styleMask: .borderless, backing: .buffered, defer: false)
+        window.isReleasedWhenClosed = false
+        host.sizingOptions = []
+        window.contentView = host
+        defer { window.contentView = nil }
+        host.frame = rect
+
+        let input = ["Check totals\n保持现有折扣逻辑。", "Sources/App\nTests"]
+        for (editor, value) in zip(draftEditors(in: host), input) {
+            editor.insertText(value, replacementRange: NSRange(location: 0, length: 0))
+        }
+        let mode = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }.first)
+        mode.selectedSegment = 1
+        mode.sendAction(mode.action, to: mode.target)
+        host.layoutSubtreeIfNeeded()
+        let run = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        let page = BoardPage(runs: [run], cursor: WorkflowCursor(store: UUID(), sequence: 1), reset: true, more: false)
+        client.apply(installed: HarnessID.allCases, pages: [page])
+        XCTAssertEqual(draftEditors(in: host).map(\.string), input)
+        XCTAssertEqual(host.descendants.compactMap { $0 as? NSSegmentedControl }.first?.selectedSegment, 1)
+    }
+
+    @MainActor
+    func testResetDoesNotReselectAnOldTaskWhileWritingANewDraft() throws {
+        let run = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        let client = WorkflowClient()
+        let original = UUID()
+        func switchStore(to store: UUID, runs: [WorkflowRun]) {
+            let cursor = WorkflowCursor(store: store, sequence: Int64(runs.count))
+            client.apply(installed: [.codex], pages: [BoardPage(runs: runs, cursor: cursor, reset: true, more: false)])
+        }
+        switchStore(to: original, runs: [run])
+        let host = NSHostingView(rootView: WorkflowWorkspaceView(client: client, active: false, theme: PanelTheme(.dark)))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 840, height: 700)
+        XCTAssertTrue(draftEditors(in: host).isEmpty)
+        switchStore(to: UUID(), runs: [])
+        let field = try XCTUnwrap(draftEditors(in: host).first)
+        field.insertText("Unsubmitted draft", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertEqual(draftEditors(in: host).first?.string, "Unsubmitted draft")
+        switchStore(to: original, runs: [run])
+        XCTAssertEqual(draftEditors(in: host).first?.string, "Unsubmitted draft")
+    }
+
+    @MainActor
+    func testReadOnlyEvidencePreservesLongLinesAndTheEndOfALargeDiff() throws {
+        let long = String(repeating: "x", count: 480)
+        let content = "+ \(long)\n" + String(repeating: " context\n", count: 8_000) + "- end"
+        let host = NSHostingView(rootView: WorkflowArtifactText(text: content))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 640, height: 400)
+        host.layoutSubtreeIfNeeded()
+        let text = try XCTUnwrap(host.descendants.compactMap { $0 as? NSTextView }.first)
+        XCTAssertEqual(text.string, content)
+        XCTAssertFalse(text.isEditable)
+        XCTAssertTrue(text.isSelectable)
+        let scroll = try XCTUnwrap(text.enclosingScrollView)
+        text.scrollRangeToVisible(NSRange(location: 450, length: 1))
+        XCTAssertGreaterThan(scroll.contentView.bounds.minX, 0)
+        text.scrollRangeToVisible(NSRange(location: content.utf16.count - 3, length: 3))
+        XCTAssertGreaterThan(scroll.contentView.bounds.minY, 0)
+        host.rootView = WorkflowArtifactText(text: "Updated")
+        host.layoutSubtreeIfNeeded()
+        XCTAssertEqual(text.string, "Updated")
+    }
+
+    func testChangingOneTaskKeepsOrderAndOnlyUpdatesItsRow() throws {
+        let client = WorkflowClient()
+        let first = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        var second = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        let store = UUID()
+        func update(_ runs: [WorkflowRun], _ sequence: Int64) {
+            let page = BoardPage(runs: runs, cursor: WorkflowCursor(store: store, sequence: sequence),
+                                 reset: sequence == 2, more: false)
+            client.apply(installed: [.codex], pages: [page])
+        }
+        update([second, first], 2)
+        let item = try XCTUnwrap(client.item(second.id))
+        var changes = 0, rowChanges = 0
+        let board = client.objectWillChange.sink { changes += 1 }
+        let row = item.objectWillChange.sink { rowChanges += 1 }
+        defer { board.cancel(); row.cancel() }
+        second.phase = .racing
+        second.revision += 1
+        update([second], 3)
+        XCTAssertEqual(changes, 0)
+        XCTAssertEqual(rowChanges, 1)
+        XCTAssertTrue(item === client.item(second.id))
+        XCTAssertEqual(client.items.map(\.run), [second, first])
+        second.phase = .delivering
+        update([second], 4)
+        XCTAssertEqual(client.delivering, 1)
+        second.phase = .delivered
+        update([second], 5)
+        XCTAssertEqual(client.delivering, 0)
+    }
+
+    func testPagedBoardMergesByCreationAndDiscardsEverythingBeforeLastReset() throws {
+        let client = WorkflowClient()
+        var old = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        old.phase = .delivering
+        let middle = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        var recent = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        let original = UUID(), replacement = UUID()
+        func page(_ runs: [WorkflowRun], store: UUID, reset: Bool = false, sequence: Int64) -> BoardPage {
+            BoardPage(runs: runs, cursor: WorkflowCursor(store: store, sequence: sequence), reset: reset, more: false)
+        }
+        client.apply(installed: [], pages: [page([recent, old], store: original, reset: true, sequence: 2)])
+        client.apply(installed: [], pages: [page([middle], store: original, sequence: 3)])
+        XCTAssertEqual(client.items.map(\.createdAt), [recent.createdAt, middle.createdAt, old.createdAt])
+        XCTAssertEqual(Set(client.items.map(\.id)), [recent.id, middle.id, old.id])
+        var delivered = recent
+        delivered.phase = .delivered
+        delivered.revision += 1
+        recent.phase = .delivering
+        client.apply(installed: [], pages: [page([old], store: original, sequence: 4),
+            page([recent], store: replacement, reset: true, sequence: 1),
+            page([middle, delivered], store: replacement, sequence: 3)])
+        XCTAssertEqual(client.items.map(\.run), [delivered, middle])
+        XCTAssertNil(client.item(old.id))
+        XCTAssertEqual(client.delivering, 0)
+        client.apply(installed: [], pages: [page([], store: UUID(), reset: true, sequence: 0)])
+        XCTAssertTrue(client.items.isEmpty)
+        XCTAssertNil(client.item(middle.id))
+    }
+
+    func testPickingPathsIsRelativeAndRejectsInvalidSelectionsAsAGroup() throws {
+        let manager = FileManager.default
+        let tmp = manager.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        let repo = tmp.appendingPathComponent("repo", isDirectory: true)
+        try manager.createDirectory(at: repo, withIntermediateDirectories: true)
+        defer { try? manager.removeItem(at: tmp) }
+        let sources = repo.appendingPathComponent("Sources/App")
+        try manager.createDirectory(at: sources, withIntermediateDirectories: true)
+        let link = repo.appendingPathComponent("outside")
+        try manager.createSymbolicLink(at: link, withDestinationURL: tmp)
+        var input = draft()
+        input.repository = repo.path
+        input.paths = "Tests"
+        try input.addPaths([sources, sources])
+        XCTAssertEqual(input.paths, "Tests\nSources/App")
+        for invalid in [tmp.appendingPathComponent("repo-2/file"), repo, link,
+                        repo.appendingPathComponent(".git/config"), repo.appendingPathComponent("head\n.")] {
+            XCTAssertThrowsError(try input.addPaths([repo.appendingPathComponent("readme"), invalid]))
+            XCTAssertEqual(input.paths, "Tests\nSources/App")
+        }
+        XCTAssertThrowsError(try input.addPaths((0..<15).map { repo.appendingPathComponent("file\($0)") }))
+        XCTAssertEqual(input.paths, "Tests\nSources/App")
+    }
+
+    func testPickerAndManualInputUseTheServicePathRules() throws {
+        for path in ["-option", ".env.dev", "Sources/.aws/key", ".gitmodules", "certs/test.pem",
+                     "x\tfile", String(repeating: "a", count: 1024)] {
+            var entry = draft()
+            entry.paths = path
+            XCTAssertThrowsError(try entry.card(installed: HarnessID.allCases), path)
+            let file = URL(fileURLWithPath: entry.repository).appendingPathComponent(path)
+            entry.paths = "Sources"
+            XCTAssertThrowsError(try entry.addPaths([file]), path)
+            XCTAssertEqual(entry.paths, "Sources")
+        }
+        var entry = draft()
+        entry.paths = "."
+        XCTAssertEqual(try entry.card(installed: HarnessID.allCases).paths, ["."])
+    }
+
+    func testAddingPathsPreservesManualTextAndSkipsDuplicates() throws {
+        var entry = draft()
+        let original = entry.paths
+        let repo = URL(fileURLWithPath: entry.repository)
+        try entry.addPaths([repo.appendingPathComponent("Tests")])
+        XCTAssertEqual(entry.paths, original)
+        try entry.addPaths([repo.appendingPathComponent("Package.swift")])
+        XCTAssertEqual(entry.paths, original + "\nPackage.swift")
+        XCTAssertEqual(try entry.card(installed: HarnessID.allCases).paths, ["Sources/Device", "Tests", "Package.swift"])
+    }
+
     func testNewTaskAfterLostReceiptsDoesNotReuseAnAcceptedCard() throws {
         var sent = draft()
         sent.authorizeModels = true
@@ -51,14 +271,30 @@ final class WorkflowWorkspaceTests: XCTestCase {
         var first = WorkflowRun(try draft().card(installed: HarnessID.allCases))
         input.dependencies = [first.id]
         XCTAssertEqual(try input.card(installed: HarnessID.allCases, runs: [first]).dependsOn, [first.id])
+        let client = WorkflowClient()
+        let store = UUID()
+        func publish() {
+            let page = BoardPage(runs: [first], cursor: WorkflowCursor(store: store, sequence: Int64(first.revision)),
+                                 reset: false, more: false)
+            client.apply(installed: [.codex], pages: [page])
+        }
+        publish()
+        XCTAssertTrue(input.target.unavailable(input.dependencies, in: client).isEmpty)
+        var changes = 0
+        let observer = client.objectWillChange.sink { changes += 1 }
+        defer { observer.cancel() }
         for phase in [WorkflowPhase.cancelled, .exhausted] {
             first.phase = phase
-            XCTAssertEqual(input.dependencyChoices([first]).map(\.id), [first.id])
+            first.revision += 1
+            publish()
+            XCTAssertEqual(changes, 1)
+            XCTAssertEqual(input.target.unavailable(input.dependencies, in: client), [first.id])
             XCTAssertThrowsError(try input.card(installed: HarnessID.allCases, runs: [first]))
         }
         XCTAssertThrowsError(try input.card(installed: HarnessID.allCases, runs: []))
         input.dependencies.remove(first.id)
-        XCTAssertTrue(input.dependencyChoices([first]).isEmpty)
+        XCTAssertTrue(input.target.unavailable(input.dependencies, in: client).isEmpty)
+        XCTAssertFalse(input.target.accepts(first))
         XCTAssertTrue(try input.card(installed: HarnessID.allCases, runs: [first]).dependsOn.isEmpty)
     }
 
@@ -189,7 +425,7 @@ final class WorkflowWorkspaceTests: XCTestCase {
         let client = WorkflowClient()
         let host = NSHostingView(rootView: WorkflowWorkspaceView(client: client, active: false, theme: PanelTheme(.light)))
         host.sizingOptions = []
-        host.frame = NSRect(x: 0, y: 0, width: 586, height: 500)
+        host.frame = NSRect(x: 0, y: 0, width: 564, height: 500)
         host.layoutSubtreeIfNeeded()
         let mode = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }.first)
         for index in [0, 1] {
@@ -199,16 +435,41 @@ final class WorkflowWorkspaceTests: XCTestCase {
             for control in host.descendants where control is NSControl || control is NSScrollView {
                 let rect = host.convert(control.bounds, from: control)
                 XCTAssertGreaterThanOrEqual(rect.minX, -0.5)
-                XCTAssertLessThanOrEqual(rect.maxX, 586.5)
+                XCTAssertLessThanOrEqual(rect.maxX, host.bounds.width + 0.5)
             }
         }
         XCTAssertFalse(client.enabled)
-        XCTAssertTrue(client.runs.isEmpty)
+        XCTAssertTrue(client.items.isEmpty)
     }
 }
 
 #if DEBUG
 extension WorkflowWorkspaceTests {
+    @MainActor
+    func testLateQueueSyncSelectsAcknowledgedTaskOnlyWhileNextDraftIsUntouched() throws {
+        let sent = draft()
+        let accepted = WorkflowRun(try sent.card(installed: HarnessID.allCases))
+        for editing in [false, true] {
+            let client = WorkflowClient()
+            var next = sent
+            XCTAssertTrue(next.acknowledge(sent))
+            let workspace = WorkflowWorkspaceView(client: client, acknowledged: accepted.id, nextDraft: next)
+            let host = NSHostingView(rootView: workspace)
+            host.sizingOptions = []
+            host.frame = NSRect(x: 0, y: 0, width: 840, height: 700)
+            let editor = try XCTUnwrap(draftEditors(in: host).first)
+            if editing {
+                editor.insertText("Task B", replacementRange: NSRange(location: 0, length: 0))
+                XCTAssertEqual(draftEditors(in: host).first?.string, "Task B")
+            }
+
+            let page = BoardPage(runs: [accepted], cursor: WorkflowCursor(store: UUID(), sequence: 1), reset: true, more: false)
+            client.apply(installed: HarnessID.allCases, pages: [page])
+            if editing { XCTAssertEqual(draftEditors(in: host).first?.string, "Task B") }
+            else { XCTAssertTrue(draftEditors(in: host).isEmpty) }
+        }
+    }
+
     @MainActor
     func testWorkflowScreenshotsWhenRequested() throws {
         let environment = ProcessInfo.processInfo.environment
@@ -230,9 +491,13 @@ extension WorkflowWorkspaceTests {
         for scheme in [ColorScheme.light, .dark] {
             let name = scheme == .dark ? "dark" : "light"
             UserDefaults.standard.set(name, forKey: AppTheme.Appearance.defaultsKey)
-            for (layout, size) in [("min", MainWindowController.minimumSize), ("regular", MainWindowController.defaultSize)] {
-                for (state, records) in [("create", []), ("detail", runs)] {
-                    let client = WorkflowClient(previewRuns: records, installed: HarnessID.allCases)
+            let sizes = [("min", MainWindowController.minimumSize), ("regular", MainWindowController.defaultSize),
+                         ("tall", NSSize(width: 1128, height: 1004))]
+            for (layout, size) in sizes {
+                runtime.model.theme = layout == "tall" ? .violet : .graphite
+                for (state, records) in [("create", []), ("legion", []), ("detail", runs), ("approval", [runs[1]])] {
+                    let client = layout == "tall" && state == "create"
+                        ? WorkflowClient() : WorkflowClient(previewRuns: records, installed: HarnessID.allCases)
                     let model = MainWindowModel(destination: .init(section: .workflow))
                     model.isVisible = false
                     let workspace = MainWorkspaceView(model: runtime.model, operations: runtime.operations,
@@ -253,6 +518,12 @@ extension WorkflowWorkspaceTests {
                     XCTAssertEqual(host.bounds.size, size, "\(state) \(layout) \(name)")
                     let split = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSplitView }.first)
                     XCTAssertLessThanOrEqual(split.bounds.height, size.height + 0.5, "\(state) \(layout) \(name)")
+                    if state == "legion" {
+                        let mode = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }.first)
+                        mode.selectedSegment = 1
+                        mode.sendAction(mode.action, to: mode.target)
+                        host.layoutSubtreeIfNeeded()
+                    }
                     let image = try XCTUnwrap(host.bitmapImageRepForCachingDisplay(in: host.bounds))
                     host.cacheDisplay(in: host.bounds, to: image)
                     let file = directory.appendingPathComponent("workflow-\(state)-\(layout)-\(name).png")
@@ -279,18 +550,32 @@ extension WorkflowWorkspaceTests {
         run.verified = VerifiedHead(runID: run.id, epoch: 0, base: run.base, candidate: run.checkpoint,
                                     planID: "plan", evidenceDigest: "proof", reviewID: UUID())
         run.deliveryOptions = [.fastForward, .pullRequest]
-        var attempt = AttemptView(id: UUID(), epoch: 0, round: 1, producer: "Codex")
+        var attempt = AttemptView(id: UUID(), epoch: 0, round: 1, producer: "codex")
         attempt.oid = run.checkpoint
         attempt.passed = true
         attempt.summary = tr("保留刷新策略与测试的改动。", "Changes are limited to refresh policy and tests.")
-        run.attempts = [attempt]
+        var alternate = AttemptView(id: UUID(), epoch: 0, round: 1, producer: "claude")
+        alternate.oid = "df19db13673b"
+        alternate.summary = tr("重新连接后仍重复刷新，保留原检查点。", "Refresh repeated after reconnect. Kept the prior checkpoint.")
+        run.attempts = [alternate, attempt]
         var other = draft()
+        other.repository = input.repository
         other.goal = tr("补充设备断线重连测试", "Test reconnection after a device drops offline")
         var waiting = WorkflowRun(try other.card(installed: HarnessID.allCases))
         waiting.phase = .waitingPermission
-        waiting.permission = PermissionRequest(id: UUID(), scope: "Codex · plan", digest: "digest",
-                                               expiresAt: Date().addingTimeInterval(600))
-        return [run, waiting]
+        let scope = """
+        agy · default · plan
+        \(tr("使用本机 CLI 登录，模型可读取整个工作树，可能产生费用。", "Uses local CLI sign-ins. Models may read the full worktree and incur charges."))
+        \(other.repository) @ \(run.base)
+        \(tr("可提交范围 · 只读", "Allowed changes · Read-only"))
+        """
+        waiting.permission = PermissionRequest(id: UUID(), scope: scope, digest: "digest", expiresAt: Date().addingTimeInterval(600))
+        var testing = draft()
+        testing.repository = input.repository
+        testing.goal = tr("核对离线统计与按日汇总是否一致", "Check that offline metrics match daily totals")
+        var active = WorkflowRun(try testing.card(installed: HarnessID.allCases))
+        active.phase = .racing
+        return [run, waiting, active]
     }
 }
 #endif
