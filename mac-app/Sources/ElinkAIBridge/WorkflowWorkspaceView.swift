@@ -319,6 +319,17 @@ struct WorkflowWorkspaceView: View {
     }
 }
 
+#if DEBUG
+extension WorkflowWorkspaceView {
+    // 模拟提交已获回执，队列尚未同步的时刻，无需启动后台服务。
+    init(client: WorkflowClient, acknowledged id: UUID, nextDraft: WorkflowDraft) {
+        self.init(client: client, active: false, theme: PanelTheme(.light))
+        _draft = State(initialValue: nextDraft)
+        _pendingSelection = State(initialValue: (id, nextDraft))
+    }
+}
+#endif
+
 private struct WorkflowServiceStatus: View {
     @ObservedObject var client: WorkflowClient
     let theme: PanelTheme

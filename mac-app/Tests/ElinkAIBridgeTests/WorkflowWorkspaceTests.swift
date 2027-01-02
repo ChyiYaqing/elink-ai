@@ -23,15 +23,21 @@ final class WorkflowWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    private func draftEditors(in host: NSView) -> [NSTextView] {
+        host.layoutSubtreeIfNeeded()
+        return host.descendants.compactMap { $0 as? NSTextView }.filter { $0.isEditable && !$0.isFieldEditor }
+            .sorted { ($0.enclosingScrollView?.bounds.height ?? 0) > ($1.enclosingScrollView?.bounds.height ?? 0) }
+    }
+
+    @MainActor
     func testEmptyBoardGivesMultilineEditorsTheFullWorkspace() throws {
         let host = NSHostingView(rootView: WorkflowWorkspaceView(client: WorkflowClient(), active: false,
                                                                   theme: PanelTheme(.dark, .violet)))
         host.sizingOptions = []
         host.frame = NSRect(x: 0, y: 0, width: 880, height: 910)
-        host.layoutSubtreeIfNeeded()
-        let editors = host.descendants.compactMap { $0 as? NSTextView }.filter { $0.isEditable && !$0.isFieldEditor }
+        let editors = draftEditors(in: host)
         XCTAssertGreaterThanOrEqual(editors.count, 2)
-        let goal = try XCTUnwrap(editors.max { $0.bounds.height < $1.bounds.height })
+        let goal = try XCTUnwrap(editors.first)
         let frame = try XCTUnwrap(goal.enclosingScrollView).bounds
         XCTAssertGreaterThan(frame.width, host.bounds.width * 0.78)
         XCTAssertGreaterThan(frame.height, 90)
@@ -48,14 +54,9 @@ final class WorkflowWorkspaceTests: XCTestCase {
         window.contentView = host
         defer { window.contentView = nil }
         host.frame = rect
-        host.layoutSubtreeIfNeeded()
 
-        func editors() -> [NSTextView] {
-            host.descendants.compactMap { $0 as? NSTextView }.filter { $0.isEditable && !$0.isFieldEditor }
-                .sorted { ($0.enclosingScrollView?.bounds.height ?? 0) > ($1.enclosingScrollView?.bounds.height ?? 0) }
-        }
         let input = ["Check totals\n保持现有折扣逻辑。", "Sources/App\nTests"]
-        for (editor, value) in zip(editors(), input) {
+        for (editor, value) in zip(draftEditors(in: host), input) {
             editor.insertText(value, replacementRange: NSRange(location: 0, length: 0))
         }
         let mode = try XCTUnwrap(host.descendants.compactMap { $0 as? NSSegmentedControl }.first)
@@ -65,8 +66,7 @@ final class WorkflowWorkspaceTests: XCTestCase {
         let run = WorkflowRun(try draft().card(installed: HarnessID.allCases))
         let page = BoardPage(runs: [run], cursor: WorkflowCursor(store: UUID(), sequence: 1), reset: true, more: false)
         client.apply(installed: HarnessID.allCases, pages: [page])
-        host.layoutSubtreeIfNeeded()
-        XCTAssertEqual(editors().map(\.string), input)
+        XCTAssertEqual(draftEditors(in: host).map(\.string), input)
         XCTAssertEqual(host.descendants.compactMap { $0 as? NSSegmentedControl }.first?.selectedSegment, 1)
     }
 
@@ -83,17 +83,13 @@ final class WorkflowWorkspaceTests: XCTestCase {
         let host = NSHostingView(rootView: WorkflowWorkspaceView(client: client, active: false, theme: PanelTheme(.dark)))
         host.sizingOptions = []
         host.frame = NSRect(x: 0, y: 0, width: 840, height: 700)
-        func editors() -> [NSTextView] {
-            host.layoutSubtreeIfNeeded()
-            return host.descendants.compactMap { $0 as? NSTextView }.filter { $0.isEditable && !$0.isFieldEditor }
-        }
-        XCTAssertTrue(editors().isEmpty)
+        XCTAssertTrue(draftEditors(in: host).isEmpty)
         switchStore(to: UUID(), runs: [])
-        let field = try XCTUnwrap(editors().first)
+        let field = try XCTUnwrap(draftEditors(in: host).first)
         field.insertText("Unsubmitted draft", replacementRange: NSRange(location: 0, length: 0))
-        XCTAssertTrue(editors().contains { $0.string == "Unsubmitted draft" })
+        XCTAssertEqual(draftEditors(in: host).first?.string, "Unsubmitted draft")
         switchStore(to: original, runs: [run])
-        XCTAssertTrue(editors().contains { $0.string == "Unsubmitted draft" })
+        XCTAssertEqual(draftEditors(in: host).first?.string, "Unsubmitted draft")
     }
 
     @MainActor
@@ -449,6 +445,31 @@ final class WorkflowWorkspaceTests: XCTestCase {
 
 #if DEBUG
 extension WorkflowWorkspaceTests {
+    @MainActor
+    func testLateQueueSyncSelectsAcknowledgedTaskOnlyWhileNextDraftIsUntouched() throws {
+        let sent = draft()
+        let accepted = WorkflowRun(try sent.card(installed: HarnessID.allCases))
+        for editing in [false, true] {
+            let client = WorkflowClient()
+            var next = sent
+            XCTAssertTrue(next.acknowledge(sent))
+            let workspace = WorkflowWorkspaceView(client: client, acknowledged: accepted.id, nextDraft: next)
+            let host = NSHostingView(rootView: workspace)
+            host.sizingOptions = []
+            host.frame = NSRect(x: 0, y: 0, width: 840, height: 700)
+            let editor = try XCTUnwrap(draftEditors(in: host).first)
+            if editing {
+                editor.insertText("Task B", replacementRange: NSRange(location: 0, length: 0))
+                XCTAssertEqual(draftEditors(in: host).first?.string, "Task B")
+            }
+
+            let page = BoardPage(runs: [accepted], cursor: WorkflowCursor(store: UUID(), sequence: 1), reset: true, more: false)
+            client.apply(installed: HarnessID.allCases, pages: [page])
+            if editing { XCTAssertEqual(draftEditors(in: host).first?.string, "Task B") }
+            else { XCTAssertTrue(draftEditors(in: host).isEmpty) }
+        }
+    }
+
     @MainActor
     func testWorkflowScreenshotsWhenRequested() throws {
         let environment = ProcessInfo.processInfo.environment
