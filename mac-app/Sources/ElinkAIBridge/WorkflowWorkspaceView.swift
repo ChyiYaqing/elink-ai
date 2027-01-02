@@ -203,11 +203,12 @@ struct WorkflowWorkspaceView: View {
     @State private var pendingSelection: (id: UUID, draft: WorkflowDraft)?
     @State private var showTasks = false
 
+    private var selected: WorkflowRunItem? { client.item(selectedID) }
+
     var body: some View {
         GeometryReader { bounds in
             let hasTasks = !client.items.isEmpty
             let split = hasTasks && bounds.size.width >= 800
-            let selected = client.item(selectedID)
             VStack(spacing: 14) {
                 HStack(spacing: 10) {
                     if hasTasks && !split {
@@ -250,10 +251,14 @@ struct WorkflowWorkspaceView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("workflow-workspace")
-        .onAppear { selectedID = selectedID ?? client.items.first?.id }
+        .onAppear { selectedID = selected?.id ?? client.items.first?.id }
+        .onChange(of: selected?.id) { _ in
+            // 换库移除当前任务后，旧记录即使再次同步也不能抢走正在编辑的草稿。
+            if selectedID != nil && selected == nil { selectedID = nil }
+        }
         .onChange(of: client.item(pendingSelection?.id)?.id) { id in
             guard let id else { return }
-            if selectedID == nil, draft == pendingSelection?.draft { selectedID = id }
+            if selected == nil, draft == pendingSelection?.draft { selectedID = id }
             pendingSelection = nil
         }
         .task(id: active) {
@@ -265,7 +270,7 @@ struct WorkflowWorkspaceView: View {
     }
 
     private var newTask: some View {
-        let resume = selectedID != nil && (!draft.goal.isEmpty || !draft.paths.isEmpty || !draft.repository.isEmpty)
+        let resume = selected != nil && (!draft.goal.isEmpty || !draft.paths.isEmpty || !draft.repository.isEmpty)
         return PillButton(title: resume ? tr("返回草稿", "Resume draft") : tr("新建", "New"),
                           icon: resume ? "square.and.pencil" : "plus", theme: theme) {
             // 返回草稿沿用提交标识。请求或回执中断时，重试仍能找回同一次提交。

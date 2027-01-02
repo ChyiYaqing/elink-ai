@@ -71,6 +71,32 @@ final class WorkflowWorkspaceTests: XCTestCase {
     }
 
     @MainActor
+    func testResetDoesNotReselectAnOldTaskWhileWritingANewDraft() throws {
+        let run = WorkflowRun(try draft().card(installed: HarnessID.allCases))
+        let client = WorkflowClient()
+        let original = UUID()
+        func switchStore(to store: UUID, runs: [WorkflowRun]) {
+            let cursor = WorkflowCursor(store: store, sequence: Int64(runs.count))
+            client.apply(installed: [.codex], pages: [BoardPage(runs: runs, cursor: cursor, reset: true, more: false)])
+        }
+        switchStore(to: original, runs: [run])
+        let host = NSHostingView(rootView: WorkflowWorkspaceView(client: client, active: false, theme: PanelTheme(.dark)))
+        host.sizingOptions = []
+        host.frame = NSRect(x: 0, y: 0, width: 840, height: 700)
+        func editors() -> [NSTextView] {
+            host.layoutSubtreeIfNeeded()
+            return host.descendants.compactMap { $0 as? NSTextView }.filter { $0.isEditable && !$0.isFieldEditor }
+        }
+        XCTAssertTrue(editors().isEmpty)
+        switchStore(to: UUID(), runs: [])
+        let field = try XCTUnwrap(editors().first)
+        field.insertText("Unsubmitted draft", replacementRange: NSRange(location: 0, length: 0))
+        XCTAssertTrue(editors().contains { $0.string == "Unsubmitted draft" })
+        switchStore(to: original, runs: [run])
+        XCTAssertTrue(editors().contains { $0.string == "Unsubmitted draft" })
+    }
+
+    @MainActor
     func testReadOnlyEvidencePreservesLongLinesAndTheEndOfALargeDiff() throws {
         let long = String(repeating: "x", count: 480)
         let content = "+ \(long)\n" + String(repeating: " context\n", count: 8_000) + "- end"
