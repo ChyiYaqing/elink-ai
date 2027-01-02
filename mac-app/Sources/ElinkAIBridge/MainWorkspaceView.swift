@@ -223,7 +223,7 @@ struct MainWorkspaceView: View {
                                   scanner: historyScanner, chat: historyChat, theme: theme, localID: cluster.nodeID,
                                   localName: cluster.nodeName, nodes: cluster.nodes)
         case .workflow:
-            WorkflowWorkspaceView(client: workflow, active: windowModel.isVisible, theme: theme)
+            WorkflowWorkspaceView(client: workflow, active: windowModel.isVisible, theme: theme, mascots: model.mascots)
         case .receipt:
             ReceiptView(theme: theme, clusterEnabled: cluster.enabled, store: cluster.store,
                         language: model.language, sessionCounter: receiptSessionCounter)
